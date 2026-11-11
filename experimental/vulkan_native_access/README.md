@@ -2,7 +2,8 @@
 
 Branch: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. This branch owns the
 bridge, its isolated proof, internal scene cache, device/ledger hooks, optional
-runtime device flag, GPU timestamp profiling and Blockfield comparison adapter. The
+runtime device flag, GPU timestamp profiling, Blockfield comparison adapter and
+opaque Bistro geometry benchmark. The
 renderer CPU optimization edits in the original worktree are outside this experiment.
 
 The experiment tests whether Kin can add native ray-query work while retaining
@@ -735,6 +736,109 @@ both policies. Both policies also passed bounded llvmpipe synchronization checks
 inserted, with synchronization shader-access analysis enabled; no validation
 errors or synchronization hazards were reported. These are focused checks, not
 full platform or complete Bistro game coverage.
+
+### Raster versus RT on the same Bistro geometry
+
+The same executable now accepts `--shadow-mode raster|rt` (RT remains the default).
+`run_scene_compare.py --compare-raster` compares raster with RT fast-trace; its
+original BLAS-policy comparison remains available without that flag. For example,
+after preparing the geometry above:
+
+```sh
+python3 -B experimental/vulkan_native_access/run_scene_compare.py \
+  out/build/dev/bin/kin_vulkan_scene_bench out/runs/bistro-blas/geometry \
+  out/runs/bistro-raster/720p --compare-raster --triangles 1000000 \
+  --height 720 --repeats 4
+python3 -B experimental/vulkan_native_access/run_scene_compare.py \
+  out/build/dev/bin/kin_vulkan_scene_bench out/runs/bistro-blas/geometry \
+  out/runs/bistro-raster/1440p --compare-raster --triangles 1000000 \
+  --height 1440 --repeats 4
+python3 -B experimental/vulkan_native_access/test_scene_compare.py
+```
+
+Use a working X11 display or wrap each comparison with `xvfb-run -a`. Add
+`--provisional` when collecting with known concurrent GPU work. The selected modes
+use the same RT-capable device, retained CPU geometry, neutral material, camera,
+sun, four meshes, 250-unit camera/ray reach and replacement schedule. Raster uses
+four 2048-square cascades (Bistro's daytime map count/resolution), fitted over
+250 camera units, with conventional 3x3 PCF and the existing exact shadow cache.
+RT uses full-size depth/normals and hard sun visibility. This is a comparison of
+those feature settings, not equal shadow quality or the full authored game.
+
+Raster's cache first confirms two matching recordings, so changing a mesh may
+redraw maps on both the replacement frame and the following unchanged frame.
+The harness retains this behavior and validates actual draw/cache counters and
+timestamp masks. Paired source-frame cohorts distinguish replacement, confirmation
+and settled reuse; `shadow_work` is raster sun work versus RT prepass + BLAS + TLAS
++ ray work. The inclusive `view` interval is reported separately and contains
+those costs; it is never added to them. All phases also retain means and p50/p95.
+
+The CPU CSV adds actual shadow selection, map draws/cache/cascades, feature-target
+bytes and the GPU memory ledger's texture/buffer/transfer payload. The latter is
+an accounting estimate, including the native arena reservation, not physical VRAM
+or driver allocations. Raster allocates no native AS pool; RT keeps its fixed
+512 MiB stress-test pool. Both use the same CPU mesh creation/upload path, whose
+time is separate from GPU view time. There are no timing-only waits/readbacks.
+Each mode's captures must remain identical across replacement cadences; raster/RT
+captures are retained for visual inspection and are allowed to differ.
+
+On 11 November 2026 the same RTX 4080 Laptop / 580.178.04 completed 80 runs:
+1M triangles, two resolutions, five cadences and four alternating pairs per case,
+with 180 warm-up plus 600 measured frames each. Each pair shared 597–599 completed
+GPU source frames; no interior frames were missing. Raster's mean inclusive GPU
+view interval was lower in all 40 pairs. The table is the median of four run means,
+in milliseconds per view, using only common source frames:
+
+| Replace one quarter of geometry | 720p raster | 720p RT | 1440p raster | 1440p RT |
+| --- | ---: | ---: | ---: | ---: |
+| Never, after initial build | 2.15 | 3.48 | 3.17 | 7.46 |
+| Every frame | 4.21 | 11.77 | 6.53 | 16.29 |
+| Every 4 frames | 3.55 | 5.82 | 4.63 | 9.53 |
+| Every 16 frames | 2.27 | 3.85 | 3.98 | 7.27 |
+| Every 60 frames | 1.89 | 3.76 | 3.97 | 6.77 |
+
+These are **provisional contended-GPU intervals**, not idle-device timings or
+game FPS. The CUDA training process remained present at about 9.5 GiB VRAM, with
+load/thermal variation visible in the retained telemetry and unchanged phases.
+Typical-frame medians alone hide rebuild spikes: at 720p/every-four-frame updates,
+the median of run medians was 3.35 ms raster versus 3.29 ms RT, while the means above
+favor raster in every pair. Source-matched means/p50/p95, deltas and cohorts are
+retained so neither that median nor a separately aggregated ratio becomes a
+general speed claim.
+
+For every-frame replacements, the median of run-mean BLAS+TLAS intervals was
+8.79 ms at 720p and 9.42 ms at 1440p. Raster sun draws instead cost 3.50/3.30 ms;
+RT's receiver prepass plus rays added 1.18/4.47 ms. These phase intervals include
+scheduling under contention. Static raster reused its maps throughout measurement;
+RT had no AS rebuilds there but continued its prepass/rays. This profile does not
+show a performance advantage for RT. It still needs an idle-GPU repeat before
+drawing conclusions beyond this workload and load condition.
+
+The static GPU ledger payload was approximately 198.29 MiB raster versus
+656.82 MiB RT at 720p, and 251.02 versus 741.20 MiB at 1440p. Raster's four D32 maps
+account for 64 MiB. RT reserves 512 MiB for its arena and reports 10.55/42.19 MiB
+for receiver/visibility targets. The arena supports large replacement meshes and
+spares with zero warmed native allocation calls; this reservation is not a minimum
+RT memory requirement. All 80 runs retained zero warmed native buffer allocation/
+free, AS-object creation and descriptor creation; raster created none of those
+native resources. Peak process RSS in the sweep was 829.5 MiB.
+
+All 20 captures were stable across cadences within each mode. Raster/RT background
+silhouettes matched exactly; their different shadow pixels were inspected at both
+resolutions. RT preserves distinct thin-railing shadows with hard aliased edges;
+the raster maps blur/bias those edges. No ground-truth quality equivalence or
+temporal stability claim follows from this fixed-camera comparison.
+
+Evidence is under `out/runs/vulkan-bistro-raster-20261111/`: `720p/` and `1440p/`
+contain source-matched phase/cohort reports, raw CPU/GPU samples, captures and
+per-run GPU telemetry. `analyze.py`, `analysis.txt` and `evidence.json` retain memory
+and capture checks. The original BLAS-policy runner still passes its paired smoke
+and identical-capture checks. Three asset-free comparison tests cover cached
+raster admission, invalid timestamp-mask rejection and source-identity/cohort
+joining; the native-access and GPU-geometry suites passed. Hardware core and
+synchronization validation covered the 1M-triangle 1440p/every-four-frame case;
+both modes passed hardware and bounded llvmpipe synchronization checks with shader
+access analysis enabled and no reported errors/hazards. This is focused validation.
 
 ## Checks
 

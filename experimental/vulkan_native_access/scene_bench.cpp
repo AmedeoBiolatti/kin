@@ -1,4 +1,4 @@
-// Controlled large-mesh BLAS policy comparison. Uses stock rendering and its existing
+// Controlled large-mesh raster/RT and BLAS policy comparison. Uses stock rendering and its existing
 // source-attributed GPU timers. Replacing one identical mesh forces a full BLAS build;
 // this is a rebuild-cost experiment, not deformation/refitting or game frame throughput.
 #include <array>
@@ -26,7 +26,7 @@ void check(bool ok, const std::string& message) {
         throw std::runtime_error(message);
 }
 struct Options {
-    std::string model, out, policy = "trace", screenshot;
+    std::string model, out, policy = "trace", shadow = "rt", screenshot;
     int frames = 600, warmup = 180, cadence = 0, width = 1280, height = 720;
     u64 budget = 512ull * 1048576;
 };
@@ -42,6 +42,8 @@ Options options(int argc, char** argv) {
             o.out = value;
         else if (arg == "--blas-mode")
             o.policy = value;
+        else if (arg == "--shadow-mode")
+            o.shadow = value;
         else if (arg == "--cadence")
             o.cadence = std::stoi(value);
         else if (arg == "--frames")
@@ -61,6 +63,8 @@ Options options(int argc, char** argv) {
     }
     check(!o.model.empty() && !o.out.empty(), "--model and --out required");
     check(o.policy == "trace" || o.policy == "build", "--blas-mode trace|build");
+    check(o.shadow == "rt" || o.shadow == "raster", "--shadow-mode raster|rt");
+    check(o.shadow == "rt" || o.policy == "trace", "--blas-mode build requires --shadow-mode rt");
     check(o.cadence >= 0 && o.cadence <= 60 && o.frames >= 16 && o.frames <= 4800 && o.warmup >= 16 &&
               o.warmup <= 600 && o.width >= 64 && o.width <= 2560 && o.height >= 64 && o.height <= 1440 &&
               o.budget >= 32 * 1048576 && o.budget <= 1024ull * 1048576,
@@ -103,7 +107,13 @@ int run(const Options& o) {
     scene.lights.sun = {.direction = {.6f, .8f, .15f}, .color = {2.5f, 2.3f, 2.0f}};
     scene.lights.ambient = {.2f, .23f, .28f};
     scene.lights.shadow_area = {{-150, -30, -150}, {150, 100, 150}};
-    scene.lights.ray_query_shadow.enabled = true;
+    // Same setup/device/CPU geometry in both modes. Raster retains its ordinary exact cache.
+    scene.lights.shadow_cascades = 4;
+    scene.lights.shadow_resolution = 2048;
+    scene.lights.shadow_distance = 250;
+    scene.lights.cache_shadows = true;
+    const bool ray = o.shadow == "rt";
+    scene.lights.ray_query_shadow.enabled = ray;
     scene.lights.ray_query_shadow.blas_fast_build = o.policy == "build";
     scene.lights.ray_query_shadow.max_native_bytes = o.budget;
     scene.lights.ray_query_shadow.max_distance = 250;
@@ -116,11 +126,13 @@ int run(const Options& o) {
     cpu << std::setprecision(12)
         << "frame,replaced_mesh,mesh_upload_ms,cpu_render_ms,triangles,blas_builds,tlas_builds,native_bytes,"
            "allocations,"
-           "frees,blas_creations,tlas_creations,descriptors,slot_reuses\n";
+           "frees,blas_creations,tlas_creations,descriptors,slot_reuses,ray_active,shadow_draws,shadow_cached,"
+           "shadow_cascades,feature_bytes,gpu_texture_bytes,gpu_buffer_bytes,gpu_transfer_bytes,gpu_payload_bytes\n";
     gpu << std::setprecision(12)
         << "source_frame,observed_frame,mask,blas_builds,tlas_builds,sun_ms,geometry_ms,blas_ms,"
            "tlas_ms,rays_ms,main_ms,output_ms,view_ms\n";
     u32 revision = 0;
+    int previous_replaced = -1;
     RenderDebugStats3D warmed;
     for (int frame = 0; frame < o.warmup + o.frames; ++frame) {
         int replaced = -1;
@@ -139,13 +151,21 @@ int run(const Options& o) {
         check(bool(r3d.render(view, scene)), "render benchmark view");
         const auto render_ms = elapsed(render_start);
         const auto& stats = r3d.debug_stats();
-        check(stats.ray_shadow_active, "ray fallback: " + stats.ray_shadow_fallback);
-        check(stats.ray_shadow_blas_fast_build == (o.policy == "build"), "BLAS policy was not applied");
+        check(stats.ray_shadow_active == ray && stats.ray_shadow_fallback.empty(),
+              "unexpected shadow selection: " + stats.ray_shadow_fallback);
+        check(stats.ray_shadow_blas_fast_build == (ray && o.policy == "build"), "BLAS policy was not applied");
+        check(ray ? stats.shadow_draws == 0 && stats.shadow_cascades == 0
+                  : stats.shadow_cascades == 4 && (stats.shadow_cached || stats.shadow_draws > 0),
+              "requested raster shadow maps were not applied");
+        // The existing cache confirms two identical recordings before retaining the map.
+        if (!ray && frame >= 2 && replaced < 0 && previous_replaced < 0)
+            check(stats.shadow_cached, "unchanged raster scene did not reuse shadow maps");
         check(stats.native_gpu_timing_supported && stats.native_gpu_timing_error.empty() &&
                   stats.native_gpu_timing_skipped == 0 && stats.native_gpu_query_pools == 1,
               "GPU timing refused/skipped: " + stats.native_gpu_timing_error);
-        check(stats.ray_shadow_buffer_allocations == 2 && stats.ray_shadow_buffer_frees == 0 &&
-                  stats.ray_shadow_native_bytes == o.budget && stats.ray_shadow_descriptor_sets == 64,
+        check(stats.ray_shadow_buffer_allocations == (ray ? 2u : 0u) && stats.ray_shadow_buffer_frees == 0 &&
+                  stats.ray_shadow_native_bytes == (ray ? o.budget : 0) &&
+                  stats.ray_shadow_descriptor_sets == (ray ? 64u : 0u),
               "native fixed allocation budget changed");
         if (frame == o.warmup - 1)
             warmed = stats;
@@ -161,14 +181,20 @@ int run(const Options& o) {
                 gpu << ',' << ms;
             gpu << '\n';
         }
+        const auto memory = renderer.backend_stats().gpu_memory;
+        check(memory.available, "GPU memory ledger unavailable");
         cpu << frame << ',' << replaced << ',' << upload_ms << ',' << render_ms << ',' << stats.triangles << ','
             << stats.ray_shadow_blas_builds << ',' << stats.ray_shadow_tlas_builds << ','
             << stats.ray_shadow_native_bytes << ',' << stats.ray_shadow_buffer_allocations << ','
             << stats.ray_shadow_buffer_frees << ',' << stats.ray_shadow_blas_creations << ','
             << stats.ray_shadow_tlas_creations << ',' << stats.ray_shadow_descriptor_sets << ','
-            << stats.ray_shadow_slot_reuses << '\n';
+            << stats.ray_shadow_slot_reuses << ',' << stats.ray_shadow_active << ',' << stats.shadow_draws << ','
+            << stats.shadow_cached << ',' << stats.shadow_cascades << ',' << stats.feature_bytes << ','
+            << memory.texture_bytes << ',' << memory.buffer_bytes << ',' << memory.transfer_bytes << ','
+            << memory.payload_bytes() << '\n';
         // No swapchain or timing-only wait/readback in the measurement loop.
         renderer.present();
+        previous_replaced = replaced;
     }
     std::ofstream report(o.out + ".json");
     check(report.is_open(), "open report");
@@ -177,6 +203,11 @@ int run(const Options& o) {
         .begin_object()
         .field("model", o.model)
         .field("blas_mode", o.policy)
+        .field("shadow_mode", o.shadow)
+        .field("shadow_resolution", scene.lights.shadow_resolution)
+        .field("shadow_cascades_requested", scene.lights.shadow_cascades)
+        .field("shadow_distance", scene.lights.shadow_distance)
+        .field("shadow_cache_enabled", scene.lights.cache_shadows)
         .field("triangles", triangles)
         .field("meshes", 4)
         .field("rebuild_cadence", o.cadence)
