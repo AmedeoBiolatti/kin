@@ -27,6 +27,7 @@ struct NativeGpuSample3D {
 struct RenderDebugStats3D : RenderStats3D {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool ray_shadow_active = false;
+    bool ray_shadow_blas_fast_build = false;
     std::string ray_shadow_fallback;
     // Cumulative submitted AS builds observed at recording time, not planned builds.
     u64 ray_shadow_blas_builds = 0, ray_shadow_tlas_builds = 0;

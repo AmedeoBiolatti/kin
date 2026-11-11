@@ -962,6 +962,13 @@ rebuild-frame spike. A terrain BLAS fast-build/fast-trace A/B is the next RT exp
 include scheduling/barriers and can perturb overlap; untimed controls and all timing limits are in the
 [source-attributed results](../experimental/vulkan_native_access/README.md#source-attributed-gpu-timestamps).
 
+The BLAS preference A/B is complete: four alternating trace/build pairs at each resolution preserved world/pixels,
+source build attribution and zero warmed allocations. Fast-build reduced median BLAS construction time by 11–21%,
+but increased median ray time in every pair (8–11% at 720p, 2–13% at 1440p). Combined build+ray mean cost was higher
+in three of four pairs at each resolution, with substantial scheduling/clock noise. Fast-trace remains the default;
+the build preference is opt-in for further workloads. See the
+[policy comparison and limits](../experimental/vulkan_native_access/README.md#blas-build-preference-comparison).
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

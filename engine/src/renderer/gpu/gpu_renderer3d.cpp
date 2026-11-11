@@ -6698,6 +6698,7 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
     const auto& options = scene.lights.ray_query_shadow;
     auto& stats = ctx.stats;
     stats.ray_shadow_active = false;
+    stats.ray_shadow_blas_fast_build = false;
     stats.ray_shadow_fallback.clear();
     stats.ray_shadow_blas_builds = stats.ray_shadow_tlas_builds = 0;
     stats.ray_shadow_native_bytes = stats.ray_shadow_peak_native_bytes = 0;
@@ -6743,11 +6744,14 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
                                      .min_distance = options.min_distance};
         if (!NativeRayScene::validate_shadow(view._size, shadow, reason))
             throw std::runtime_error(reason);
-        if (!view._ray_scene || view._ray_budget != options.max_native_bytes) {
+        if (!view._ray_scene || view._ray_budget != options.max_native_bytes ||
+            view._ray_fast_build != options.blas_fast_build) {
             view._ray_scene.reset();
-            view._ray_scene = std::make_unique<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"),
-                                                               NativeRaySceneLimits{.bytes = options.max_native_bytes});
+            view._ray_scene = std::make_unique<NativeRayScene>(
+                *_device, native_ray_shader("shadow.comp.spv"),
+                NativeRaySceneLimits{.bytes = options.max_native_bytes, .blas_fast_build = options.blas_fast_build});
             view._ray_budget = options.max_native_bytes;
+            view._ray_fast_build = options.blas_fast_build;
         }
         if (!view._ray_scene->prepare(scene, reason))
             throw std::runtime_error(reason);
@@ -6764,6 +6768,7 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
         ctx.ray_shadow = true;
         ctx.contact_wanted = false; // the full RT visibility replaces the short screen-space march
         const auto native = view._ray_scene->stats();
+        stats.ray_shadow_blas_fast_build = native.blas_fast_build;
         stats.ray_shadow_blas_builds = native.blas_builds;
         stats.ray_shadow_tlas_builds = native.tlas_builds;
         stats.ray_shadow_native_bytes = native.native_bytes;

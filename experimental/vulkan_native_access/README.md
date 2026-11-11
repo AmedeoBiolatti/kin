@@ -562,6 +562,74 @@ untimed paired runs, source-joined summaries/raw GPU CSV, captures, validation a
 regression logs and `evidence.json`. The earlier delayed fence estimate remains a
 separate metric; it is not substituted for these query results.
 
+
+### BLAS build preference comparison
+
+`Lights3D::ray_query_shadow.blas_fast_build` selects Vulkan's
+[fast-build preference](https://docs.vulkan.org/refpages/latest/refpages/source/VkBuildAccelerationStructureFlagBitsKHR.html)
+for BLAS only; false retains fast-trace. TLAS always uses fast-trace. Each immutable
+pool uses the same flags for size queries and build commands. Changing the setting
+recreates the scene cache; old fence-held pools retire normally. This is a cold
+reconfiguration, while constant-policy rendering retains the zero-allocation path.
+The debug result reports the actual cached BLAS build flag.
+
+Blockfield exposes `--blas-mode trace|build` with `--shadow-mode rt`. The existing
+runner's `--compare-blas` enables GPU timestamps and compares both settings. For
+example, after the ordinary experiment build:
+
+```sh
+xvfb-run -a -s '-screen 0 2560x1440x24' python3 examples/blockfield/run_ray_compare.py \
+  out/build/dev/bin/blockfield out/runs/blockfield-blas-compare --compare-blas --repeats 4
+```
+
+Four alternating pairs at each of 720p/1440p ran the same 180 loading/warm-up and
+900 measured frames. All sixteen routes matched source geometry, main visibility,
+camera, edits and stream state. Reports verify requested and applied preferences.
+Paired GPU comparisons join common source frames, require matching masks/build
+counts, and separate build/reuse cohorts. Each pair had 897 common measured frames,
+including all 100 BLAS and 106 TLAS builds. All sixteen runs retained two startup
+buffer allocations, zero frees, zero new warmed AS/descriptor objects, a fixed
+32 MiB buffer reservation, one query pool and zero query drops. Four stationary /
+end-route image pairs have identical world pixels outside the scaled dynamic HUD.
+
+Median of four per-run GPU medians, milliseconds (the same NVIDIA host/driver):
+
+| Phase | 720p trace | 720p build | 1440p trace | 1440p build |
+| --- | ---: | ---: | ---: | ---: |
+| BLAS construction, active builds | .325 | .288 | .385 | .329 |
+| TLAS construction, active builds | .103 | .103 | .118 | .116 |
+| Ray dispatch, every sampled frame | .085 | .094 | .349 | .375 |
+
+Fast-build lowered the BLAS median in every pair: 11–12% at 720p and 11–21% at
+1440p. Ray medians increased in every pair: 8–11% and 2–13%, respectively. The
+construction benefit occurs on 100 of 897 sampled frames; traversal runs on every
+sampled frame. The measured mean of combined BLAS+TLAS+ray intervals was higher
+with fast-build in three of four pairs at each resolution. Paired mean deltas
+(build minus trace) ranged from -.016 to +.061 ms/frame at 720p and -.083 to
++.029 ms/frame at 1440p. These means include scheduling outliers; this is no
+consistent net win and does not justify changing the default.
+
+Whole-view timing also varied substantially, including phases whose policy was
+unchanged. Clocks and other GPU scheduling were uncontrolled. The results establish
+this build/traversal tradeoff for this route, not a general hardware ranking or
+controlled FPS gain. Fast-trace stays the default; fast-build remains an experimental
+opt-in for other mesh lifetimes/workloads. Main shading is still the larger overall
+budget, and a terrain/sky split is the next general profiling target.
+
+The full scene-cache regression runs both policies through replacement/growth,
+cancellation, queue overlap, budget failure/recovery, slot reuse and timestamp
+checks. The stock proof switches a live view to fast-build and back, verifying
+cache invalidation, applied flags and pixel parity. Hardware core/synchronization
+validation covered the full fast-build route; synchronization validation also
+covered fast-trace. Both ran bounded llvmpipe game cases, and the complete probe
+passed hardware/software synchronization validation. Blockfield, geometry and
+runtime suites, both policy input smoke tests, and the legacy raster/RT runner
+path passed.
+
+Evidence is in `out/runs/vulkan-blockfield-blas-20261111/`: raw paired CSV/GPU
+samples, per-source/cohort deltas in `pairs.json`, reports/captures, pixel checks,
+validation summaries, regression logs, `attribution.json` and `evidence.json`.
+
 ## Checks
 
 The original triangle proof checks optional-initialization fallback using an unsupported extension,

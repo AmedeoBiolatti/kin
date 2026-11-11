@@ -21,7 +21,7 @@
 #include <vector>
 
 #ifdef KIN_EXPERIMENTAL_3D
-void check_native_scene(kin::App&);
+void check_native_scene(kin::App&, bool fast_build = false);
 void check_native_shadow(kin::App&);
 void check_native_stock(kin::App&, bool);
 #endif
@@ -429,6 +429,7 @@ int main(int argc, char** argv) {
 #ifdef KIN_EXPERIMENTAL_3D
         if (result == 0) {
             check_native_scene(app);
+            check_native_scene(app, true);
             check_native_shadow(app);
             check_native_stock(app, false);
         }

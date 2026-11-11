@@ -126,6 +126,14 @@ void check_stock(Fixture& f, bool native) {
     check(f.raster.debug_stats().ray_shadow_active && f.raster.debug_stats().ao_dispatches > 0,
           "stock AO and RT share geometry safely");
     f.scene.ambient_occlusion.enabled = false;
+    const auto trace_pixels = f.picture(view);
+    f.scene.lights.ray_query_shadow.blas_fast_build = true;
+    check(f.picture(view) == trace_pixels && f.raster.debug_stats().ray_shadow_active &&
+              f.raster.debug_stats().ray_shadow_blas_fast_build,
+          "stock BLAS preference switch recreates cache and preserves visibility");
+    f.scene.lights.ray_query_shadow.blas_fast_build = false;
+    check(f.picture(view) == trace_pixels && !f.raster.debug_stats().ray_shadow_blas_fast_build,
+          "stock BLAS preference switches back to fast-trace");
     // Known unsupported conditions are selected before the map/caster preparation, with exact baseline pixels.
     const auto fallback = [&](const char* reason) {
         view.reset_history();

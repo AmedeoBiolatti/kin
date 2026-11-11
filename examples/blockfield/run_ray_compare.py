@@ -105,6 +105,36 @@ def summarize_gpu(path, rows, state, mode, label):
     return result
 
 
+
+def compare_gpu_policies(trace_path, build_path):
+    trace = {int(s['source_frame']): s for s in load_csv(trace_path) if int(s['source_frame']) >= 180}
+    build = {int(s['source_frame']): s for s in load_csv(build_path) if int(s['source_frame']) >= 180}
+    common = sorted(trace.keys() & build.keys())
+    assert len(common) >= max(len(trace), len(build))-16, 'insufficient shared GPU source frames'
+    for source in common:
+        for key in ('mask', 'blas_builds', 'tlas_builds'):
+            assert trace[source][key] == build[source][key], (source, key, 'policy source attribution')
+    result = dict(common_source_frames=len(common), cohorts={})
+    for name, condition in [('all', lambda s: True),
+                            ('build', lambda s: int(s['blas_builds']) or int(s['tlas_builds'])),
+                            ('reuse', lambda s: not (int(s['blas_builds']) or int(s['tlas_builds'])))]:
+        sources = [source for source in common if condition(trace[source])]
+        if not sources:
+            continue
+        cohort = {}
+        for metric in ('blas', 'tlas', 'rays', 'main', 'view', 'as_plus_rays'):
+            def value(sample):
+                if metric == 'as_plus_rays':
+                    return sum(float(sample[p+'_ms']) for p in ('blas', 'tlas', 'rays'))
+                return float(sample[metric+'_ms'])
+            a = [value(trace[source]) for source in sources]
+            b = [value(build[source]) for source in sources]
+            cohort[metric] = dict(trace=distribution(a), build=distribution(b),
+                                  build_minus_trace_ms=distribution([y-x for x,y in zip(a,b)]))
+        result['cohorts'][name] = cohort
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -115,7 +145,9 @@ def main():
     parser.add_argument("--skip-captures", action="store_true")
     parser.add_argument("--profile", action="store_true", help="record CPU source scopes (KIN_ENABLE_PROFILING=ON)")
     parser.add_argument("--gpu-timestamps", action="store_true", help="record source-attributed Vulkan GPU pass timings")
+    parser.add_argument("--compare-blas", action="store_true", help="compare RT fast-trace/fast-build BLAS; enables GPU timestamps")
     args = parser.parse_args()
+    args.gpu_timestamps = args.gpu_timestamps or args.compare_blas
     if not 240 <= args.frames <= 4800 or not 1 <= args.repeats <= 4:
         parser.error("use 240..4800 frames and 1..4 repeats")
     root = args.output.resolve()
@@ -124,19 +156,23 @@ def main():
     env = dict(os.environ, KIN_RENDER_BACKEND="gpu", KIN_REQUIRE_GPU_TESTS="1", SDL_VIDEO_DRIVER="x11",
                SDL_AUDIO_DRIVER="dummy", XDG_DATA_HOME=str(root/"user-data"))
     runs, pairs = [], []
+    variants = ['trace', 'build'] if args.compare_blas else ['raster', 'rt']
     for height in args.heights:
         width = height * 16 // 9
         for repeat in range(1, args.repeats+1):
             paired = {}
-            modes = ["raster", "rt"] if repeat % 2 else ["rt", "raster"]
+            modes = variants if repeat % 2 else list(reversed(variants))
             for mode in modes:
+                shadow_mode = 'rt' if args.compare_blas else mode
                 label = f"{height}p-{repeat}-{mode}"
                 metrics = root / f"{label}.csv"
                 report = root / f"{label}.json"
                 telemetry = root / f"{label}.jsonl"
-                command = [binary, "--shadow-mode", mode, "--distance", "3", "--benchmark", "--headless",
+                command = [binary, "--shadow-mode", shadow_mode, "--distance", "3", "--benchmark", "--headless",
                            "--frames", str(180+args.frames), "--seed", "1", "--width", str(width), "--height", str(height),
                            "--metrics", metrics, "--report", report]
+                if args.compare_blas:
+                    command += ['--blas-mode', mode]
                 if args.profile:
                     command += ["--profile-lines", "--profile-json="+str(root / f"{label}.profile.json")]
                 if args.gpu_timestamps:
@@ -153,10 +189,12 @@ def main():
                         raise RuntimeError("CPU source scopes missing: build with KIN_ENABLE_PROFILING=ON")
                 state = json.loads(report.read_text())["scenes"][0]["state"]
                 assert len(rows) == 180+args.frames == state["frames_rendered"], label
-                assert state["warmup_frames"] == 180 and state["shadow_comparison"] == mode, label
+                assert state["warmup_frames"] == 180 and state["shadow_comparison"] == shadow_mode, label
                 assert state["samples_used"] == 1 and not state["taa_dispatches"] and not state["contact_dispatches"], label
-                stable, moving = verify_rows(rows, mode, label)
-                if mode == "rt":
+                if args.compare_blas:
+                    assert state['blas_mode'] == mode and state['blas_fast_build'] == (mode == 'build'), label
+                stable, moving = verify_rows(rows, shadow_mode, label)
+                if shadow_mode == "rt":
                     assert moving > 20, (label, "moving-camera reuse coverage")
                 measured = rows[180:]
                 assert int(measured[-1]["blocks_changed"]) > int(measured[0]["blocks_changed"]), label
@@ -168,7 +206,7 @@ def main():
                 for index in range(180, len(rows)):
                     source_changed = any(rows[index][k] != rows[index-1][k] for k in ("mesh_revision", "chunks_evicted"))
                     (changed if source_changed else unchanged).append(float(rows[index]["cpu_render_ms"]))
-                result = dict(label=label, mode=mode, width=width, height=height, repeat=repeat,
+                result = dict(label=label, mode=shadow_mode, blas_mode=mode if args.compare_blas else "trace", width=width, height=height, repeat=repeat,
                               unchanged_source_reuse_frames=stable, camera_only_reuse_frames=moving, process=process,
                               cpu_frame_work_ms=distribution([r["cpu"]["work_ms"] for r in frames[180:]]),
                               frame_interval_ms=distribution([r["cpu"]["interval_ms"] for r in frames[180:]]),
@@ -189,32 +227,41 @@ def main():
                                           "percentiles_valid":False,
                                           "sample_serials_observed":len({r["gpu_sample_serial"] for r in measured})})
                 if args.gpu_timestamps:
-                    result['gpu_timing'] = summarize_gpu(root / f'{label}.gpu.csv', rows, state, mode, label)
+                    result['gpu_timing'] = summarize_gpu(root / f'{label}.gpu.csv', rows, state, shadow_mode, label)
+                if args.compare_blas:
+                    assert result['measured_blas_creations'] == result['measured_tlas_creations'] == 0, (label, 'warmed object churn')
                 runs.append(result)
                 paired[mode] = rows
                 (root / "runs.json").write_text(json.dumps(runs, indent=2)+"\n")
                 print(f'{label}: CPU frame work p50 {result["cpu_frame_work_ms"]["p50"]:.3f} ms, '
                       f'interval p50 {result["frame_interval_ms"]["p50"]:.3f} ms', flush=True)
-            compare_rows(paired["raster"], paired["rt"])
-            pairs.append(dict(height=height, repeat=repeat, matching_world_stream_edits_camera_and_main_visibility=True))
+            compare_rows(paired[variants[0]], paired[variants[1]])
+            pair = dict(height=height, repeat=repeat, matching_world_stream_edits_camera_and_main_visibility=True)
+            if args.compare_blas:
+                pair['gpu_comparison'] = compare_gpu_policies(root / f'{height}p-{repeat}-trace.gpu.csv',
+                                                             root / f'{height}p-{repeat}-build.gpu.csv')
+            pairs.append(pair)
             (root / "pairs.json").write_text(json.dumps(pairs, indent=2)+"\n")
         if not args.skip_captures:
             captures = {}
-            for mode in ["raster", "rt"]:
+            for mode in variants:
+                shadow_mode = 'rt' if args.compare_blas else mode
                 label = f"{height}p-stationary-{mode}"
-                command = [binary, "--shadow-mode", mode, "--distance", "3", "--benchmark", "--headless", "--frames", "180",
+                command = [binary, "--shadow-mode", shadow_mode, "--distance", "3", "--benchmark", "--headless", "--frames", "180",
                            "--width", str(width), "--height", str(height), "--seed", "1",
                            "--metrics", root / f"{label}.csv", "--report", root / f"{label}.json",
                            "--screenshot="+str(root / f"{label}.png")]
+                if args.compare_blas:
+                    command += ['--blas-mode', mode]
                 bounded_run(command, label, root, env=env, rss_limit=3072)
                 captures[mode] = load_csv(root / f"{label}.csv")
-                verify_rows(captures[mode], mode, label)
-            compare_rows(captures["raster"], captures["rt"])
+                verify_rows(captures[mode], shadow_mode, label)
+            compare_rows(captures[variants[0]], captures[variants[1]])
     metadata = dict(binary=str(binary), binary_sha256=hashlib.file_digest(binary.open("rb"),"sha256").hexdigest(),
                     frames=args.frames, repeats=args.repeats, heights=args.heights, native_budget_bytes=32*1024*1024,
                     captures=not args.skip_captures,
                     cpu_source_profiles=args.profile,
-                    gpu_timestamps=args.gpu_timestamps,
+                    gpu_timestamps=args.gpu_timestamps, compare_blas=args.compare_blas,
                     timing="CPU work/intervals include gameplay and present; optional GPU query boundaries are separately source-attributed and may perturb overlap",
                     pairs=pairs, runs=runs)
     (root / "summary.json").write_text(json.dumps(metadata,indent=2)+"\n")

@@ -238,6 +238,10 @@ void NativeRayScene::clear() {
 }
 NativeRaySceneStats NativeRayScene::stats() const {
     auto result = *_state->stats;
+    result.blas_fast_build =
+        _state->cache.empty()
+            ? _state->limits.blas_fast_build
+            : bool(_state->cache.front().blas->build.flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR);
     result.native_bytes = _state->budget->used;
     result.peak_native_bytes = _state->budget->peak;
     result.buffer_allocations = _state->budget->allocations;

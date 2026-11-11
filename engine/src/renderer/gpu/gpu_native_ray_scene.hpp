@@ -10,8 +10,10 @@ struct NativeGpuTimestamp;
 struct NativeRaySceneLimits {
     u32 meshes = 64, instances = 1024;
     u64 bytes = 32ull * 1024 * 1024;
+    bool blas_fast_build = false;
 };
 struct NativeRaySceneStats {
+    bool blas_fast_build = false;
     u64 blas_builds = 0, tlas_builds = 0, cache_hits = 0;
     u64 native_bytes = 0, peak_native_bytes = 0;
     u64 buffer_allocations = 0, buffer_frees = 0;

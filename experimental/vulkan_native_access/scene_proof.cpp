@@ -51,7 +51,7 @@ void inputs(GpuFrame& frame, const GpuTexture& depth, const GpuTexture& normals)
     SDL_EndGPURenderPass(pass);
 }
 } // namespace
-void check_native_scene(App& app) {
+void check_native_scene(App& app, bool fast_build) {
     auto& window = app.create_window({.title = "native scene cache", .width = 64, .height = 64, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
     auto* gpu = backend.get();
@@ -63,7 +63,8 @@ void check_native_scene(App& app) {
     opaque.double_sided = true;
     Scene3D scene;
     check(bool(scene.draw(mesh, Mat4f::identity(), opaque)), "submit scene caster");
-    NativeRayScene cache(device, KIN_VK_SHADER);
+    NativeRayScene cache(device, KIN_VK_SHADER, {.blas_fast_build = fast_build});
+    check(cache.stats().blas_fast_build == fast_build, "scene BLAS build preference");
     std::string error;
     auto output = device.create_target(64, 64, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                                        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
@@ -100,6 +101,7 @@ void check_native_scene(App& app) {
     check(cache.stats().blas_builds == 0 && cache.stats().tlas_builds == 0, "canceled builds were not published");
     submit(scene, true);
     check(cache.stats().blas_builds == 1 && cache.stats().tlas_builds == 1, "initial BLAS/TLAS builds");
+    check(cache.stats().blas_fast_build == fast_build, "recorded BLAS flags match the selected preference");
     for (unsigned i = 0; i < 36; ++i) {
         scene.camera.position = {1000.f + float(i), 0, 100};
         submit(scene, true);
@@ -343,5 +345,6 @@ void check_native_scene(App& app) {
         }
         check(sources == 511, "timestamp pressure sources remain unique");
     }
-    std::cout << "PASS scene BLAS/TLAS cache, mutations, cancellation, budgets and sidedness\n";
+    std::cout << "PASS scene " << (fast_build ? "fast-build" : "fast-trace")
+              << " BLAS cache, mutations, cancellation, budgets, sidedness and timestamps\n";
 }

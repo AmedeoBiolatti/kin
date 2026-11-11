@@ -354,6 +354,7 @@ private:
     std::unique_ptr<NativeRayScene> _ray_scene;
     GpuTexture _ray_visibility;
     u64 _ray_budget = 0;
+    bool _ray_fast_build = false;
     std::shared_ptr<NativeGpuTimer> _gpu_timer;
     u64 _gpu_render_serial = 0;
 #endif

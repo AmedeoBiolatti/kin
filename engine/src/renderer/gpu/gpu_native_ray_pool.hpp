@@ -220,7 +220,9 @@ struct Pool {
             }
             slot.build = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
             slot.build.type = type;
-            slot.build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+            slot.build.flags = !top && limits.blas_fast_build
+                                   ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+                                   : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
             slot.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
             slot.build.geometryCount = 1;
             slot.build.pGeometries = &slot.geometry;

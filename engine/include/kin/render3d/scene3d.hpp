@@ -432,6 +432,7 @@ struct GroundAmbient3D {
 // Device creation must also request native ray queries. Distances/offsets are world units.
 struct RayQueryShadow3D {
     bool enabled = false;
+    bool blas_fast_build = false; // experimental build/trace tradeoff; changing it recreates the native pool
     f32 max_distance = 100, normal_offset = .002f, min_distance = .001f;
     u64 max_native_bytes = 32ull * 1024 * 1024;
 };
