@@ -3,6 +3,9 @@
 #include "gpu_renderer2d_backend.hpp"
 #include "../rounded_rect_loop.hpp"
 #include "embedded_gpu_shader.hpp"
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+#include "gpu_native_ray_scene.hpp"
+#endif
 
 #include <kin/assets/texture_file.hpp>
 #include <kin/platform/log.hpp>
@@ -2509,6 +2512,30 @@ Texture GpuRenderer2DBackend::create_storage_texture(Vec2i size, TextureFormat f
                                texture_format_bytes(format), SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
     return Texture{std::make_shared<gpu::GpuTextureBackend>(std::move(tex), false, ScaleMode::Nearest, format)};
 }
+
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+bool GpuRenderer2DBackend::record_native_shadow(gpu::NativeRayScene& scene, const Texture& output,
+                                               const GeometryTargets3D& geometry, const gpu::NativeRayShadow& shadow,
+                                               std::string& error) {
+    const auto* out = as_gpu(output.backend().get());
+    const auto* depth = as_gpu(geometry.depth.backend().get());
+    const auto* normals = as_gpu(geometry.normals.backend().get());
+    if (!out || !depth || !normals) {
+        error = "native shadow textures must belong to this GPU renderer";
+        return false;
+    }
+    ensure_frame();
+    flush_to_frame();
+    if (!scene.record(*_frame, out->texture(), depth->texture(), normals->texture(), error, shadow))
+        return false;
+    for (const auto& texture : {output, geometry.depth, geometry.normals}) {
+        retain(texture);
+        as_gpu(texture.backend().get())->mark_material_read(_frame_serial);
+    }
+    out->bump_version();
+    return true;
+}
+#endif
 
 bool GpuRenderer2DBackend::dispatch_compute(ComputeShaderHandle handle, Vec2i groups, const ComputeBindings& bindings) {
     if (handle.value == 0 || handle.value > _compute_pipelines.size()) {

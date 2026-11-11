@@ -18,5 +18,11 @@ endif()
 
 if(KIN_EXPERIMENTAL_3D)
     target_sources(kin_engine PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu/gpu_native_ray_scene.cpp")
-    target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp)
+    target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp)
+    kin_compile_glsl(shadow_shaders OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
+        SOURCES shadow.comp.glsl shadow.frag.glsl)
+    target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders})
+    target_compile_definitions(kin_vulkan_access_probe PRIVATE
+        KIN_VK_SHADOW_SHADER="${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv"
+        KIN_VK_SHADOW_MATERIAL="${CMAKE_CURRENT_BINARY_DIR}/shadow.frag.spv")
 endif()

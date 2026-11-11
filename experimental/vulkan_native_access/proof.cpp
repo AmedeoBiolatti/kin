@@ -22,6 +22,7 @@
 
 #ifdef KIN_EXPERIMENTAL_3D
 void check_native_scene(kin::App&);
+void check_native_shadow(kin::App&);
 #endif
 using namespace kin;
 using namespace kin::gpu;
@@ -419,8 +420,10 @@ int main(int argc, char** argv) {
         if (result == 0)
             check_device_teardown(app);
 #ifdef KIN_EXPERIMENTAL_3D
-        if (result == 0)
+        if (result == 0) {
             check_native_scene(app);
+            check_native_shadow(app);
+        }
 #endif
         return result;
     } catch (const std::exception& e) {

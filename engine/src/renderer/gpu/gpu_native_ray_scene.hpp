@@ -15,6 +15,13 @@ struct NativeRaySceneStats {
     u64 native_bytes = 0, peak_native_bytes = 0;
     u32 cached_meshes = 0, instances = 0;
 };
+// Must match the camera that produced the unjittered geometry attachments.
+// Distances and normal offset are world units; direction points toward the selected light.
+struct NativeRayShadow {
+    Camera3D camera;
+    Vec3f toward_light{0, 1, 0};
+    f32 max_distance = 100, normal_offset = .002f, min_distance = .001f;
+};
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes create fresh TLAS storage; old submissions retain their snapshot.
 class NativeRayScene {
@@ -24,7 +31,7 @@ public:
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
-                std::string& error);
+                std::string& error, const NativeRayShadow& = {});
     void clear();
     NativeRaySceneStats stats() const;
 

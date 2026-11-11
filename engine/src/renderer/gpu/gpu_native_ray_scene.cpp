@@ -11,6 +11,12 @@
 namespace kin::gpu {
 namespace {
 struct Dispatch;
+struct ShadowConstants {
+    Mat4f inverse_view_projection;
+    Vec4f toward_distance;
+    Vec4f offset_min;
+};
+static_assert(sizeof(ShadowConstants) == 96);
 struct Blas : NativeRayResources {
     VkAccelerationStructureKHR handle{};
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -96,6 +102,7 @@ struct Pipeline {
     std::shared_ptr<NativeGpuResource> owner;
 };
 struct Dispatch {
+    ShadowConstants shadow;
     std::shared_ptr<Snapshot> snapshot;
     std::shared_ptr<NativeGpuResource> snapshot_owner;
     Pipeline pipeline;
@@ -155,6 +162,7 @@ struct Dispatch {
         gpu.vkCmdBindPipeline(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
         gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.set, 0,
                                     nullptr);
+        gpu.vkCmdPushConstants(out->commands, gpu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(d.shadow), &d.shadow);
         gpu.vkCmdDispatch(out->commands, (out->width + 7) / 8, (out->height + 7) / 8, 1);
         return true;
     }
@@ -191,7 +199,7 @@ struct NativeRayScene::State {
                        "native scene limits");
         budget->limit = options.bytes;
         pipeline.gpu = std::make_shared<NativeRayResources>(d.handle(), 0, budget);
-        pipeline.gpu->init_pipeline(shader, false);
+        pipeline.gpu->init_pipeline(shader, false, sizeof(ShadowConstants));
         pipeline.owner =
             d.own_native(pipeline.gpu, [](void* p) noexcept { static_cast<NativeRayResources*>(p)->cleanup(); });
     }
@@ -319,17 +327,35 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
     }
 }
 bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const GpuTexture& depth,
-                            const GpuTexture& normals, std::string& error) {
+                            const GpuTexture& normals, std::string& error, const NativeRayShadow& shadow) {
     auto& state = *_state;
     error.clear();
     try {
         native_require(state.valid() && state.current && state.owner->get(),
                        "native scene must be prepared before recording");
+        native_require(output.width() && output.height(), "native shadow extent");
+        const auto vp = shadow.camera.view_projection(float(output.width()) / output.height());
+        for (float value : vp.m)
+            native_require(std::isfinite(value), "non-finite native shadow camera");
+        native_require(std::isfinite(vp.determinant()) && vp.determinant() != 0, "singular native shadow camera");
+        const auto inverse = vp.inverse();
+        for (float value : inverse.m)
+            native_require(std::isfinite(value), "invalid native shadow inverse camera");
+        const float direction_length = length(shadow.toward_light);
+        native_require(std::isfinite(direction_length) && direction_length > 0, "invalid native light direction");
+        native_require(std::isfinite(shadow.max_distance) && std::isfinite(shadow.min_distance) &&
+                           std::isfinite(shadow.normal_offset) && shadow.min_distance >= 0 &&
+                           shadow.max_distance > shadow.min_distance && shadow.normal_offset >= 0,
+                       "invalid native shadow distance or offset");
         native_require(!unsubmitted(state.current->pending), "native TLAS has an unsubmitted recording");
         for (auto& entry : state.current->meshes)
             native_require(entry.blas->built || !unsubmitted(entry.blas->pending),
                            "native BLAS has an unsubmitted recording");
         auto dispatch = std::make_shared<Dispatch>();
+        const auto toward = shadow.toward_light / direction_length;
+        dispatch->shadow = {inverse,
+                            {toward.x, toward.y, toward.z, shadow.max_distance},
+                            {shadow.normal_offset, shadow.min_distance, 0, 0}};
         dispatch->snapshot = state.current;
         dispatch->snapshot_owner = state.owner;
         dispatch->pipeline = state.pipeline;

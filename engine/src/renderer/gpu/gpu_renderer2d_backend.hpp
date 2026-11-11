@@ -32,6 +32,10 @@
 namespace kin {
 
 namespace gpu {
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+class NativeRayScene;
+struct NativeRayShadow;
+#endif
 // Wraps a GpuTexture so it lives behind a kin::Texture.
 class GpuTextureBackend : public ITextureBackend {
 public:
@@ -110,6 +114,10 @@ public:
     );
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     gpu::GpuDevice& native_device() { return _device; }
+#ifdef KIN_EXPERIMENTAL_3D
+    bool record_native_shadow(gpu::NativeRayScene&, const Texture& output, const GeometryTargets3D&,
+                              const gpu::NativeRayShadow&, std::string& error);
+#endif
 #endif
     ~GpuRenderer2DBackend() override;
 

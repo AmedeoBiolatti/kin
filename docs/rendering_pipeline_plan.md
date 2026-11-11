@@ -888,6 +888,27 @@ Both SDL API modes passed hardware core/synchronization and llvmpipe synchroniza
 renderer, startup-policy, 3D direct-cache and attachment-graph suites. Evidence is under
 `out/runs/vulkan-native-scene-20261111/` in the experimental worktree.
 
+#### Camera-correct directional visibility follow-up
+
+The experimental proof now records actual standalone raster depth/normals, ray-query sun visibility, linear surface
+shading and output conversion through a compiled resource graph. It unprojects top-left pixel centres with the exact
+inverse unjittered camera matrix, preserving reverse-Z depth and the homogeneous divide. Per-dispatch push constants
+retain camera/light/distance/offset values independently of later edits. Rays have an explicit world-distance bound,
+normal-origin offset and minimum distance; background pixels are visible.
+
+The existing custom-material `KIN_DIRECT_LIGHT` callback replaces only the selected sun's visibility, respecting
+`receives_shadow`. Its stock BRDF, fill/local light terms, ambient/IBL and emission remain separate. An independent
+CPU camera-ray/plane oracle checks rasterized receivers and a raster-culled off-camera caster across perspective,
+orthographic, cropped and moved cameras, world transforms, resize and light/distance edits. The proof also checks
+parameter admission/retry, self-intersection and stable AS reuse. There is no readback between graph stages.
+Both SDL API modes passed hardware core/synchronization and llvmpipe synchronization validation without reported
+errors/hazards, plus seven focused existing checks. Two foreign-device cases passed separately on llvmpipe.
+
+This is an internal single-light opaque/static hard-shadow proof. Stock-renderer RT selection/fallback, transparent or
+jittered receivers, broader caster support, cross-vendor hardware coverage and whole-frame 720p/1440p performance and
+quality signoff remain open before V1 acceptance. Details and retained local validation evidence are in the
+[experiment README](../experimental/vulkan_native_access/README.md) and `out/runs/vulkan-native-shadow-20261111/`.
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

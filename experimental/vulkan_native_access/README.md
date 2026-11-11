@@ -150,14 +150,66 @@ can be recorded repeatedly. Keep the bound `GpuDevice` at a stable address while
 using the cache, and call it on the renderer thread. The normal renderer backend
 already has a fixed address; the cache is not transferable across devices.
 
-The proof creates meshes through the real 3D renderer but still uses controlled
-raster-clear depth/normal inputs and the analytic triangle ray kernel. Camera-correct
-receiver unprojection, directional-light visibility, graph integration and selected
-light shading are the next stage; this cache does not yet produce scene shadows.
+The cache regression fixture creates meshes through the real 3D renderer and uses
+controlled raster-clear depth/normal inputs with the analytic triangle ray kernel.
+The directional-shadow proof below adds actual rasterized receivers and lighting.
+
+## Directional-light visibility proof
+
+With 3D enabled, `shadow_proof.cpp` records a compiled resource graph:
+
+```text
+raster geometry (D32F + RG16F) -> ray-query sun visibility (RGBA8)
+                             -> linear mesh surface -> output conversion
+```
+
+The graph owns ordinary texture attachments and the exported visibility image.
+AS allocation, build barriers and fence retention stay inside `NativeRayScene`'s
+recorder. No readback occurs between these stages. The proof reads final images
+only to verify pixels. `GpuRenderer2DBackend::record_native_shadow` is an internal,
+experiment-only hook that flushes pending 2D geometry, records into the current
+frame and retains the texture wrappers. It does not expose a public native API.
+
+`NativeRayShadow` supplies the exact camera that produced the standalone geometry
+attachments, a direction **toward** the light, maximum ray distance, normal offset
+and minimum ray distance. The recorder copies a 96-byte push-constant block into
+the command buffer for each dispatch, so subsequent camera/light edits do not
+change queued parameters. It validates finite/invertible camera matrices, finite
+nonzero direction, nonnegative offsets/minimum distance and a finite maximum
+greater than the minimum before native recording. Directions are normalized on
+the CPU. Admission refusal leaves the frame usable.
+
+`shadow.comp.glsl` converts top-left pixel centres to clip X/Y, preserves reverse-Z
+depth in [0,1], and applies the inverse unjittered view-projection matrix followed
+by the homogeneous divide. This handles perspective, orthographic, cropped and
+moved cameras. Background depth zero produces visibility one. Signed octahedral
+world normals offset the ray origin into the light's hemisphere, including the
+back of a two-sided receiver. The offset and both distances use world units; ray
+distances are measured from the displaced origin. Defaults are 100 maximum, .001 minimum and .002 normal
+offset. Rays use opaque first-hit queries with the cache's existing sidedness
+policy. Output RGB is binary linear visibility (one visible, zero blocked); alpha
+is one. This is a deterministic hard-shadow baseline.
+
+`shadow.frag.glsl` uses the existing `KIN_DIRECT_LIGHT` material callback and one
+extra sampled texture. It replaces visibility only for `KIN_LIGHT_SUN` when the
+material receives shadows. The stock BRDF, fill/point/spot lights, ambient/IBL,
+emission and output conversion keep their own terms. Disabling the material's
+visibility parameter or `receives_shadow` shades the receiver without this sun
+shadow. The proof uses matching stock-material source geometry for RT admission
+and custom materials only for the surface consumer; it does not bypass the cache's
+refusal of arbitrary custom casters.
+
+Scope remains one selected directional light, static stock opaque caster geometry,
+single-sample unjittered world geometry and matching receiver/output extents.
+Callers must keep camera, geometry, visibility and surface versions aligned.
+The material fixture samples by fragment pixel at that extent; it is not suitable
+for transparent/overlay receivers, TAA or mismatched projections. No stock-renderer
+RT toggle, automatic light selection/fallback, temporal filtering, soft-light
+sampling, denoising or performance signoff is added here.
 
 ## Checks
 
-The proof checks optional-initialization fallback using an unsupported extension,
+The original triangle proof checks optional-initialization fallback using an unsupported extension,
 ABI mismatch, bounded allocation failure, analytic triangle hit/miss pixels after
 sampling through Kin's stock `GpuGeometryBatch`, repeated frames, output resizing
 and cycling, native retirement, command cancellation, partial-recording failure and
@@ -209,6 +261,23 @@ checks, source-guard refusal and experiment-disabled syntax checks. The scene pr
 passed hardware core and synchronization validation and llvmpipe synchronization
 validation in both SDL API modes, without reported validation errors or hazards.
 
-Scene shadows, alpha-tested/skinned geometry, graph acceleration-structure resources,
-stock-renderer shadow integration, cross-vendor hardware checks and hardware
-performance signoff remain separate work.
+The directional-shadow fixture compares the GPU visibility image against an
+independent camera-ray/plane intersection oracle. A raster-culled off-camera caster
+shadows the visible receiver. Checks cover perspective/orthographic/cropped and
+moved cameras, a translated/rotated world, non-workgroup-multiple resize, light
+changes, distance cutoff, receiver self-intersection, parameter refusal/retry,
+steady AS reuse and `receives_shadow=false`. A red sun, green fill, ambient light
+and blue emission verify that shadowing removes only the sun's contribution.
+The complete graph records before readback. Evidence is under
+`out/runs/vulkan-native-shadow-20261111/` in this worktree.
+Both SDL API modes passed hardware core/synchronization validation and llvmpipe
+synchronization validation with shader-access analysis enabled and no reported
+errors/hazards. Seven focused renderer, startup-policy, geometry/preparation,
+material-input/lifetime and attachment-graph tests passed in each mode. Two live
+foreign-device cases deliberately skipped on NVIDIA; both passed separately on
+llvmpipe. Experiment-disabled and 2D-only syntax checks passed. This is focused
+local validation, not a full platform or cross-vendor hardware matrix.
+
+Alpha-tested/skinned geometry, public graph acceleration-structure resources,
+stock-renderer RT integration, cross-vendor hardware checks and whole-frame
+performance/quality signoff remain separate work.

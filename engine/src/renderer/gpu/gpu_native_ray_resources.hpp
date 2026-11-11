@@ -53,6 +53,7 @@ struct NativeRayBudget {
     X(vkUpdateDescriptorSets) \
     X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) \
+    X(vkCmdPushConstants) \
     X(vkCmdDispatch) \
     X(vkCreateSampler) \
     X(vkDestroySampler)
@@ -216,7 +217,7 @@ public:
         auto& scratch = buffer(sizes.buildScratchSize + alignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         build.scratchData.deviceAddress = (scratch.address + alignment - 1) & ~VkDeviceAddress(alignment - 1);
     }
-    void init_pipeline(const char* shader_path, bool legacy_pool = true) {
+    void init_pipeline(const char* shader_path, bool legacy_pool = true, uint32_t push_bytes = 0) {
         VkDescriptorSetLayoutBinding bindings[4] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -230,6 +231,10 @@ public:
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         li.setLayoutCount = 1;
         li.pSetLayouts = &set_layout;
+        native_require(push_bytes <= device_properties.limits.maxPushConstantsSize, "native push constant limit");
+        VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, push_bytes};
+        li.pushConstantRangeCount = push_bytes ? 1 : 0;
+        li.pPushConstantRanges = push_bytes ? &push : nullptr;
         native_vkcheck(vkCreatePipelineLayout(context.device, &li, nullptr, &layout), "create pipeline layout");
         std::ifstream file(shader_path, std::ios::binary | std::ios::ate);
         native_require(bool(file), "open ray-query SPIR-V");
