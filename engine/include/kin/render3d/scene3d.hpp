@@ -671,6 +671,10 @@ struct GiProbes3D {
     // less: the mean of its updates so far, until that weighs as much.
     f32 hysteresis = 0.97f;
     f32 intensity = 1.0f; // their light's strength
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Experimental triangle-hit gather; unsupported scenes retain voxel gathering.
+    bool native_ray_query = false;
+#endif
 };
 
 // Global illumination (docs/rendering_3d.md, "Global illumination"; docs/3d_plan.md, G5): light that reaches a surface

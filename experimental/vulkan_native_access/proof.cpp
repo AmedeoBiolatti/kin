@@ -24,6 +24,8 @@
 void check_native_scene(kin::App&, bool fast_build = false);
 void check_native_shadow(kin::App&);
 void check_native_stock(kin::App&, bool);
+void check_native_probes(kin::App&);
+int run_probe_room(kin::App&, int, char**);
 #endif
 using namespace kin;
 using namespace kin::gpu;
@@ -418,6 +420,8 @@ int main(int argc, char** argv) {
     try {
         App app{{.mode = AppMode::Windowed}};
 #ifdef KIN_EXPERIMENTAL_3D
+        if (argc > 1 && std::string_view(argv[1]) == "--gi-room")
+            return run_probe_room(app, argc, argv);
         if (argc > 1 && std::string_view(argv[1]) == "--benchmark-stock") {
             check_native_stock(app, true);
             return 0;
@@ -431,6 +435,7 @@ int main(int argc, char** argv) {
             check_native_scene(app);
             check_native_scene(app, true);
             check_native_shadow(app);
+            check_native_probes(app);
             check_native_stock(app, false);
         }
 #endif

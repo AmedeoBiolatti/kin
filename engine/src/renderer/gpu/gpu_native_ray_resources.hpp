@@ -80,6 +80,8 @@ public:
     VkDescriptorPool pool{};
     VkShaderModule shader{};
     VkSampler sampler{};
+    VkSampler linear_sampler{};
+    bool probe_layout = false;
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR properties{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -123,6 +125,8 @@ public:
             vkDestroyDescriptorPool(context.device, pool, nullptr);
         if (sampler)
             vkDestroySampler(context.device, sampler, nullptr);
+        if (linear_sampler)
+            vkDestroySampler(context.device, linear_sampler, nullptr);
         if (pipeline)
             vkDestroyPipeline(context.device, pipeline, nullptr);
         if (shader)
@@ -147,6 +151,7 @@ public:
         buffers.clear();
         pool = VK_NULL_HANDLE;
         sampler = VK_NULL_HANDLE;
+        linear_sampler = VK_NULL_HANDLE;
         pipeline = VK_NULL_HANDLE;
         shader = VK_NULL_HANDLE;
         layout = VK_NULL_HANDLE;
@@ -248,14 +253,29 @@ public:
     void init_pipeline(const char* path, bool legacy_pool = true, uint32_t push_bytes = 0) {
         init_pipeline(read_shader(path), legacy_pool, push_bytes);
     }
-    void init_pipeline(std::span<const uint8_t> bytes, bool legacy_pool = true, uint32_t push_bytes = 0) {
-        VkDescriptorSetLayoutBinding bindings[4] = {
+    void init_pipeline(std::span<const uint8_t> bytes, bool legacy_pool = true, uint32_t push_bytes = 0,
+                       bool probes = false) {
+        probe_layout = probes;
+        VkDescriptorSetLayoutBinding bindings[9] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        if (probes) {
+            const VkDescriptorType types[9] = {VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                               VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER};
+            for (uint32_t i = 0; i < 9; ++i)
+                bindings[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
         VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        si.bindingCount = 4;
+        si.bindingCount = probes ? 9 : 4;
         si.pBindings = bindings;
         native_vkcheck(vkCreateDescriptorSetLayout(context.device, &si, nullptr, &set_layout),
                        "create descriptor layout");
@@ -282,27 +302,28 @@ public:
         pi.stage.pName = "main";
         native_vkcheck(vkCreateComputePipelines(context.device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline),
                        "create ray-query pipeline");
-        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32},
-                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}};
-        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        pool_info.maxSets = 32;
-        pool_info.poolSizeCount = 3;
-        pool_info.pPoolSizes = sizes;
         if (legacy_pool)
-            native_vkcheck(vkCreateDescriptorPool(context.device, &pool_info, nullptr, &pool),
-                           "create descriptor pool");
+            pool = make_pool(32);
         VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sampler_info.magFilter = sampler_info.minFilter = VK_FILTER_NEAREST;
         sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW =
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         native_vkcheck(vkCreateSampler(context.device, &sampler_info, nullptr, &sampler), "create input sampler");
+        if (probes) {
+            sampler_info.magFilter = sampler_info.minFilter = VK_FILTER_LINEAR;
+            native_vkcheck(vkCreateSampler(context.device, &sampler_info, nullptr, &linear_sampler),
+                           "create probe sampler");
+        }
     }
     VkDescriptorPool make_pool(uint32_t sets = 1) {
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, sets},
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * sets}};
+        if (probe_layout) {
+            sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * sets};
+            sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * sets};
+        }
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         info.maxSets = sets;
         info.poolSizeCount = 3;

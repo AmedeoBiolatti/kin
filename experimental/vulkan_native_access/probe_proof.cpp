@@ -1,0 +1,298 @@
+#include "gpu_native_ray_resources.hpp"
+#include "gpu_native_ray_scene.hpp"
+#include "gpu_renderer2d_backend.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstring>
+#include <iostream>
+#include <kin/platform/app.hpp>
+#include <kin/render3d/renderer3d.hpp>
+#include <kin/renderer/renderer2d.hpp>
+
+using namespace kin;
+using namespace kin::gpu;
+namespace {
+void need(bool ok, const std::string& why) {
+    if (!ok)
+        throw std::runtime_error(why + ": " + SDL_GetError());
+}
+void upload(GpuDevice& device, const GpuTexture& texture, u32 w, u32 h, u32 depth, const std::vector<u16>& values) {
+    SDL_GPUTransferBufferCreateInfo info{.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = u32(values.size() * 2)};
+    auto* transfer = SDL_CreateGPUTransferBuffer(device.handle(), &info);
+    need(transfer, "probe upload staging");
+    auto* mapped = SDL_MapGPUTransferBuffer(device.handle(), transfer, false);
+    need(mapped, "probe upload mapping");
+    std::memcpy(mapped, values.data(), values.size() * 2);
+    SDL_UnmapGPUTransferBuffer(device.handle(), transfer);
+    auto frame = device.begin_frame();
+    auto* pass = SDL_BeginGPUCopyPass(frame.command_buffer());
+    SDL_GPUTextureTransferInfo source{.transfer_buffer = transfer, .pixels_per_row = w, .rows_per_layer = h};
+    SDL_GPUTextureRegion target{.texture = texture.handle(), .w = w, .h = h, .d = depth};
+    SDL_UploadToGPUTexture(pass, &source, &target, false);
+    SDL_EndGPUCopyPass(pass);
+    frame.submit();
+    device.wait_idle();
+    SDL_ReleaseGPUTransferBuffer(device.handle(), transfer);
+}
+} // namespace
+void check_native_probes(App& app) {
+    auto& window = app.create_window({.title = "native GI probe proof", .width = 96, .height = 96, .hidden = true});
+    auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
+    auto& device = backend->native_device();
+    Renderer2D renderer(std::move(backend));
+    Renderer3D raster(renderer);
+    auto mesh = raster.create_mesh(meshes::plane({100, 100})).value_or({});
+    need(bool(mesh), "probe plane mesh");
+    const auto use = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+    auto probes = device.create_volume(2, 2, 2, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+    auto irradiance = device.create_volume(16, 16, 2, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+    auto moments = device.create_volume(32, 32, 2, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, use);
+    std::vector<u16> data(2 * 2 * 2 * 4, 0);
+    data[3] = 0x3c00;
+    upload(device, probes, 2, 2, 2, data);
+    upload(device, irradiance, 16, 16, 2, std::vector<u16>(16 * 16 * 2 * 4, 0));
+    upload(device, moments, 32, 32, 2, std::vector<u16>(32 * 32 * 2 * 2, 0));
+    const u32 zero = 0;
+    auto list = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, &zero, 4);
+    auto rays = device.create_buffer(
+        SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 256);
+    NativeRayProbes params;
+    params.probes[0] = {2, 2, 2, 0};
+    params.probes[1] = {.3f, .1f, 1, 1};
+    params.probes[2] = {0, 0, 0, 1};
+    params.batch = {0, 1, 16, 0};
+    params.sun_direction = {0, 0, -1, 0};
+    params.ambient = params.ground = {.05f, .1f, .2f, 0};
+    params.tuning = {200, .002f, .001f, 0};
+    NativeRayScene cache(device, KIN_VK_SHADOW_SHADER);
+    const auto shader = NativeRayResources::read_shader(KIN_VK_PROBE_SHADER);
+    Scene3D scene;
+    scene.global_illumination.emitters = GiEmitters3D::Probes;
+    scene.lights.fill.color = {0, 0, 0};
+    Material3D material;
+    material.set_emission({.4f, .2f, .1f});
+    std::string error;
+    auto source = [&](float z, bool blocker = false) {
+        scene.clear();
+        need(bool(scene.draw(mesh, Mat4f::translation({0, 0, z}) * Mat4f::rotation_x(-90), material)),
+             "probe emissive submission");
+        if (blocker)
+            need(bool(scene.draw(mesh, Mat4f::translation({0, 0, 1}) * Mat4f::rotation_x(-90), Material3D{})),
+                 "probe occluder submission");
+    };
+    auto gather = [&] {
+        need(cache.prepare_probes(scene, shader, error), error);
+        auto frame = device.begin_frame();
+        need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error), error);
+        frame.submit();
+        std::vector<u8> bytes;
+        need(device.read_buffer(rays.handle(), 0, 256, bytes), "probe ray readback");
+        std::array<Vec4f, 16> result;
+        std::memcpy(result.data(), bytes.data(), 256);
+        return result;
+    };
+    auto verify = [&](const auto& samples, float plane, bool back, bool black) {
+        for (u32 i = 0; i < 16; ++i) {
+            const float z = 1.f - (2.f * i + 1) / 16;
+            const bool hit = (plane > 0) == (z > 0);
+            const auto value = samples[i];
+            need(std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z) && std::isfinite(value.w),
+                 "finite GI ray answer");
+            if (hit) {
+                const float expected = std::abs(plane / z) * (back ? -1 : 1);
+                need(std::abs(value.w - expected) < .003f, "analytic closest-hit distance/back classification");
+                need(std::abs(value.x - ((back || black) ? 0 : .4f)) < .0001f &&
+                         std::abs(value.y - ((back || black) ? 0 : .2f)) < .0001f &&
+                         std::abs(value.z - ((back || black) ? 0 : .1f)) < .0001f,
+                     "analytic emission or occluded radiance");
+            } else
+                need(value.w == 1e4f && std::abs(value.x - .05f) < .0001f && std::abs(value.y - .1f) < .0001f &&
+                         std::abs(value.z - .2f) < .0001f,
+                     "analytic sky miss");
+        }
+    };
+    source(2);
+    need(cache.prepare_probes(scene, shader, error), error);
+    {
+        auto cancelled = device.begin_frame();
+        need(cache.record_probes(cancelled, rays, list, probes, irradiance, moments, params, error), error);
+    }
+    need(cache.stats().blas_builds == 0 && cache.stats().tlas_builds == 0, "cancelled GI build is not published");
+    verify(gather(), 2, false, false);
+    const auto initial = cache.stats();
+    for (int i = 0; i < 12; ++i)
+        verify(gather(), 2, false, false);
+    auto stable = cache.stats();
+    need(stable.blas_builds == 1 && stable.tlas_builds == 1 &&
+             stable.buffer_allocations == initial.buffer_allocations && stable.buffer_frees == 0 &&
+             stable.blas_creations == initial.blas_creations && stable.descriptor_sets == 128,
+         "static native GI cache/allocations");
+    // Two queued gathers must retain their own material parameters and descriptors.
+    {
+        auto other = device.create_buffer(
+            SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 256);
+        auto first = device.begin_frame();
+        need(cache.prepare_probes(scene, shader, error), error);
+        need(cache.record_probes(first, rays, list, probes, irradiance, moments, params, error), error);
+        material.set_emission({.1f, .3f, .6f});
+        source(2);
+        need(cache.prepare_probes(scene, shader, error), error);
+        auto second = device.begin_frame();
+        need(cache.record_probes(second, other, list, probes, irradiance, moments, params, error), error);
+        first.submit();
+        second.submit();
+        for (const auto [buffer, expected] :
+             {std::pair{rays.handle(), Vec3f{.4f, .2f, .1f}}, std::pair{other.handle(), Vec3f{.1f, .3f, .6f}}}) {
+            std::vector<u8> bytes;
+            need(device.read_buffer(buffer, 0, 16, bytes), "queued GI readback");
+            Vec4f got;
+            std::memcpy(&got, bytes.data(), 16);
+            need(length(Vec3f{got.x, got.y, got.z} - expected) < .0002f,
+                 "queued GI material snapshots remain immutable");
+        }
+        material.set_emission({.4f, .2f, .1f});
+        source(2);
+    }
+    {
+        auto frame = device.begin_frame();
+        const auto valid = params;
+        params.rotation = Mat4f::scaling({0, 0, 0});
+        need(!cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error),
+             "singular probe rotation refused");
+        params = valid;
+        need(!cache.record_probes(frame, rays, rays, probes, irradiance, moments, params, error),
+             "aliased probe buffers refused");
+        auto* pass = SDL_BeginGPUComputePass(frame.command_buffer(), nullptr, 0, nullptr, 0);
+        need(pass, "GI active pass fixture");
+        need(!cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error),
+             "GI recording inside SDL pass refused");
+        SDL_EndGPUComputePass(pass);
+        need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error),
+             "refused GI admission keeps frame usable");
+        frame.submit();
+        device.wait_idle();
+    }
+    source(2, true);
+    verify(gather(), 1, false, true);
+    source(-2);
+    verify(gather(), -2, true, false);
+    material.double_sided = true;
+    source(-2);
+    verify(gather(), -2, false, false);
+    // Independent direct-light value, then a blocker along the light ray which
+    // does not intersect primary ray zero.
+    material = Material3D{};
+    material.color = Color::rgb(128, 255, 0);
+    params.sun_direction = {.70710678f, 0, -.70710678f, 1};
+    params.sun_colour = {2, 1, 3, 0};
+    source(2);
+    auto lit = gather();
+    const float cosine = .70710678f;
+    need(std::abs(lit[0].x - srgb_to_linear(128.f / 255) * 2 * cosine) < .0002f &&
+             std::abs(lit[0].y - cosine) < .0002f && lit[0].z == 0,
+         "analytic diffuse sun hit shading");
+    const float hit_x = std::sqrt(1 - .9375f * .9375f) * 2 / .9375f;
+    Material3D blocker;
+    blocker.double_sided = true;
+    need(bool(scene.draw(mesh,
+                         Mat4f::translation({hit_x + 1, 0, 1}) * Mat4f::rotation_x(-90) *
+                             Mat4f::scaling({.005f, .005f, .005f}),
+                         blocker)),
+         "off-primary sunlight blocker");
+    auto shadow = gather();
+    need(shadow[0].x == 0 && shadow[0].y == 0 && shadow[0].z == 0 && std::abs(shadow[0].w - 2 / .9375f) < .001f,
+         "analytic GI-hit sun occlusion");
+    params.sun_direction.w = .5f;
+    auto soft = gather();
+    need(std::abs(soft[0].x - lit[0].x * .5f) < .0002f && std::abs(soft[0].y - lit[0].y * .5f) < .0002f,
+         "GI-hit sun shadow strength");
+    // Constant previous-probe irradiance has a known diffuse bounce result.
+    params.sun_colour = {0, 0, 0, 0};
+    params.sun_direction = {0, 0, -1, 0};
+    params.tuning.w = 1;
+    params.probes[0] = {2, 2, 2, 1};
+    params.probes[1] = {0, 0, 1, 1};
+    params.probes[2] = {0, 0, 0, 64};
+    params.probes[6] = {32, 32, 32, -1};
+    for (u32 i = 0; i < 8; ++i)
+        data[i * 4 + 3] = 0x3c00;
+    upload(device, probes, 2, 2, 2, data);
+    std::vector<u16> ir(16 * 16 * 2 * 4, 0x3400);
+    for (u32 i = 0; i < 16 * 16 * 2; ++i)
+        ir[i * 4 + 3] = 0x3c00;
+    upload(device, irradiance, 16, 16, 2, ir);
+    std::vector<u16> mo(32 * 32 * 2 * 2);
+    for (u32 i = 0; i < 32 * 32 * 2; ++i) {
+        mo[i * 2] = 0x5640;
+        mo[i * 2 + 1] = 0x70e2;
+    }
+    upload(device, moments, 32, 32, 2, mo);
+    source(2);
+    auto bounced = gather();
+    need(std::abs(bounced[3].x - srgb_to_linear(128.f / 255) * .25f) < .0002f &&
+             std::abs(bounced[3].y - .25f) < .0002f && bounced[3].z == 0,
+         "analytic previous-probe bounce feedback");
+    params.probes[1].z = .5f;
+    const auto reduced = gather();
+    need(std::abs(reduced[3].x - bounced[3].x * .5f) < .0002f && std::abs(reduced[3].y - bounced[3].y * .5f) < .0002f,
+         "native GI feedback respects probe intensity");
+    material.blend = Blend3D::Mask;
+    source(2);
+    need(!cache.prepare_probes(scene, shader, error) && !error.empty(), "cutout GI is refused before native recording");
+    cache.clear();
+    device.wait_idle();
+    need(cache.stats().native_bytes == 0 && cache.stats().buffer_frees == cache.stats().buffer_allocations,
+         "GI native memory released");
+    // Stock integration uses the same probe update/resolve, and unsupported
+    // lighting must select the exact ordinary voxel result from a fresh history.
+    Scene3D stock;
+    stock.camera = Camera3D::look_at({0, 2, 6}, {0, 0, 0}, 50);
+    stock.lights.fill.color = {0, 0, 0};
+    stock.lights.sun.color = {0, 0, 0};
+    stock.lights.ambient = {.1f, .1f, .1f};
+    stock.lights.shadow_area = {{-3, -1, -3}, {3, 3, 3}};
+    stock.global_illumination.enabled = true;
+    stock.global_illumination.area = {{-2, -1, -2}, {2, 3, 2}};
+    stock.global_illumination.cell = .25f;
+    stock.global_illumination.levels = 1;
+    stock.global_illumination.side = stock.global_illumination.height = 32;
+    stock.global_illumination.emitters = GiEmitters3D::Probes;
+    stock.global_illumination.probes.rays = 16;
+    stock.global_illumination.probes.per_render = 512;
+    auto cube = raster.create_mesh(meshes::box({1, 1, 1})).value_or({});
+    Material3D glow;
+    glow.set_emission({.2f, .1f, .05f});
+    need(bool(stock.draw(cube, Mat4f::identity(), glow)), "stock GI test geometry");
+    auto picture = [&](bool native) {
+        stock.global_illumination.probes.native_ray_query = native;
+        auto view = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        for (int i = 0; i < 12; ++i) {
+            need(bool(raster.render(view, stock)), "stock GI render");
+            renderer.present();
+        }
+        const auto& stats = raster.debug_stats();
+        need(stats.gi_resolved && stats.gi_lit, "stock GI probe resolve");
+        if (native && stock.lights.points.empty())
+            need(stats.ray_gi_active && stats.ray_gi_fallback.empty(), "stock RT GI admitted");
+        if (native && !stock.lights.points.empty())
+            need(!stats.ray_gi_active && !stats.ray_gi_fallback.empty(),
+                 "unsupported native GI selects voxel fallback");
+        auto target = renderer.create_render_target({64, 64});
+        std::vector<u8> pixels;
+        Vec2i actual;
+        {
+            auto scope = renderer.scoped_render_target(target);
+            renderer.clear(colors::black);
+            renderer.draw_texture(view.texture(), {0, 0, 64, 64});
+            need(renderer.read_rgba({0, 0, 64, 64}, pixels, actual), "stock GI capture");
+        }
+        renderer.present();
+        return pixels;
+    };
+    picture(true);
+    stock.lights.points.push_back({.position = {0, 2, 1}, .color = {.3f, .2f, .1f}, .radius = 5});
+    const auto baseline = picture(false);
+    need(picture(true) == baseline, "native GI unsupported lighting preserves voxel pixels");
+    std::cout << "PASS native GI radiance/distance, closest hits, back faces, cache and bounds\n";
+}

@@ -1252,6 +1252,10 @@ the plan's G5b results.
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
   Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). One whose rays meet more
   than a quarter backs of one-sided surfaces is inside something and gives nothing.
+  With `KIN_EXPERIMENTAL_VULKAN_ACCESS`, `probes.native_ray_query` optionally replaces
+  only the gather with triangle-hit radiance/distance for a restricted opaque diffuse
+  profile. Unsupported scenes retain voxel gathering. See the
+  [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
 - **What a surface reads:** the probes of the finest level whose window holds it: the eight round it, each weighted by
   distance, by whether it is in front of the surface, and by whether it can see it (Chebyshev's inequality on its
   distances that way), the look-up moved out three tenths of a spacing along the normal and a tenth toward the eye;

@@ -100,6 +100,7 @@ struct Pool {
     std::vector<std::shared_ptr<Snapshot>> snapshots;
     std::array<std::shared_ptr<Descriptor>, recordings> descriptors;
     VkDescriptorPool descriptor_pool{};
+    std::array<Range, 9> probe_inputs{};
     Pool(SDL_GPUDevice* d, std::shared_ptr<NativeRayBudget> budget, Pipeline p, NativeRaySceneLimits options,
          std::shared_ptr<NativeRaySceneStats> counters)
         : gpu(d, 0, std::move(budget)), pipeline(std::move(p)), limits(options), stats(std::move(counters)) {
@@ -107,7 +108,9 @@ struct Pool {
             KIN_PROFILE_SCOPE("ray.pool.init");
             const auto host_bytes = (limits.bytes / 4) & ~u64(255);
             native_require(host_bytes && limits.bytes - host_bytes >= 256, "native fixed arena budget");
-            input = &gpu.buffer(host_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+            input = &gpu.buffer(host_bytes,
+                                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                 nullptr, true);
             const auto device_bytes = (limits.bytes - gpu.budget->used) & ~u64(255);
             native_require(device_bytes, "native fixed arena budget");
@@ -140,6 +143,11 @@ struct Pool {
         }
     }
     ~Pool() { cleanup(); }
+    void warm_probes(u64 bytes) {
+        for (auto& range : probe_inputs)
+            if (!range.size)
+                range = inputs.take(bytes);
+    }
     void release(AsSlot& slot) noexcept {
         if (slot.handle)
             gpu.vkDestroyAccelerationStructureKHR(gpu.context.device, slot.handle, nullptr);

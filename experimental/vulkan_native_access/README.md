@@ -3,7 +3,7 @@
 Branch: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. This branch owns the
 bridge, its isolated proof, internal scene cache, device/ledger hooks, optional
 runtime device flag, GPU timestamp profiling, Blockfield comparison adapter and
-opaque Bistro geometry benchmark. The
+opaque Bistro geometry benchmark and experimental probe GI gather. The
 renderer CPU optimization edits in the original worktree are outside this experiment.
 
 The experiment tests whether Kin can add native ray-query work while retaining
@@ -42,8 +42,8 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 3, including queue-family identity
-and timestamp-only recording). An RGBA8, single-sample,
+and callback are internal experiment interfaces (ABI 4, including queue-family identity, timestamp-only recording and probe-buffer recording).
+For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
 [standalone geometry contract](../../docs/render_graph.md#geometry-operations-and-data-attachments).
@@ -922,3 +922,105 @@ validation in both SDL API modes with no reported errors/hazards. Eight existing
 renderer, startup-policy, direct-cache, geometry/preparation, material-input/lifetime
 and attachment-graph checks passed in each mode. Experiment-disabled factory/backend
 syntax and corrected 2D-only syntax checks passed. Shared SDL sources remain clean.
+
+
+## Experimental triangle-hit probe GI
+
+With both experimental build options enabled, set
+`scene.global_illumination.probes.native_ray_query = true` and
+`scene.global_illumination.emitters = GiEmitters3D::Probes`. The flag defaults off.
+This replaces the voxel ray gather with closest triangle hits; it keeps the existing
+voxel placement, voxel lighting, probe scheduling, irradiance/distance histories,
+classification and half-resolution resolve. Direct sun shadows remain raster maps.
+It is a correctness/performance prototype, with no production material parity claim.
+
+The first supported profile is static stock opaque, uniform-colour, nonmetallic
+meshes, including instance tint, independent/base-relative emission and double-sided
+surfaces. Hits return distance and emission plus diffuse sun lighting (a secondary
+visibility ray) and previous-probe irradiance. Misses return ambient/ground ambient;
+one-sided back hits return negative distance for the existing inside classifier.
+Textures, vertex colour variation, custom surfaces/shaders, skin/morph/dynamic meshes,
+local/fill lights, sky/environment maps, exact area emitters and particle/weather/
+overlay geometry fall back to the ordinary voxel gather, with a reason in
+`RenderDebugStats3D::ray_gi_fallback`. Changing gather backend invalidates probe
+history. Native recording failures after admission fail the frame rather than
+switching an already recorded frame to another backend.
+
+ABI 4 adds a narrow probe entry point: two SDL storage buffers and three sampled
+single-level 3D atlases (probe data RGBA16F, irradiance RGBA16F, moments RG16F).
+The bridge resolves current buffer/texture backings, uses SDL's compute prepare/
+cycle/track transitions, and restores default usage. Views and buffers cannot escape
+the callback. GI reuses the sun implementation's AS cache/pool code; each view's GI state owns
+its own cache, pipeline and descriptors. Nine fence-retired host ranges retain immutable
+parameters/materials while queued recordings finish. A warmed static scene creates
+no additional native buffer allocations, AS objects or descriptor sets. This does
+not assert zero CPU heap allocation: the existing GI scheduler uses CPU vectors.
+The default native pool remains 32 MiB in two allocations; descriptor/pipeline driver
+memory and the existing voxel/probe textures are additional.
+
+The `Rays` GPU timestamp interval records either native sun visibility or probe gather.
+For the voxel comparison it brackets the corresponding voxel gather. Whole-view cost
+still includes retained voxel passes, probe update and resolve. Attempted probe rays
+include sleeping probes, which exit before tracing; secondary sun rays are additional.
+
+The asset-free room uses the existing proof executable, with cached raster direct
+shadows, 1,728 probes and 64 rays per probe. Frame 120 moves the occluder; frame 240
+changes the ceiling emitter from white to blue. Captures happen only after each run.
+The room disables the separate GI sun map, using the existing voxel sun march so
+all GI passes are inside the timed stock graph.
+
+```sh
+cmake --build out/build/dev --target kin_vulkan_access_probe
+KIN_RENDER_BACKEND=gpu SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy \
+  out/build/dev/bin/kin_vulkan_access_probe --gi-room rt out/runs/probe-room 360 480
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/probe-comparison
+```
+
+The comparison alternates off/voxel/native order, matches geometry/probe/shadow
+schedules and source-frame timing cohorts, and checks warmed native object counts.
+It writes raw timings, telemetry, final captures and a JSON report. Extra captures
+at frames 96/128/240/248 show convergence and changes without readbacks in timed
+runs. The full proof checks analytic radiance/distance, closest hits, back faces,
+sun occlusion/strength, previous-probe feedback/intensity, queued material snapshots,
+cancellation, admission recovery, static
+cache reuse and pixel-identical voxel fallback. It also exercises lighting turns
+with no work in a small voxel volume; those turns skip upload/dispatch.
+
+
+### Room evidence (2026-11-11, provisional)
+
+`out/runs/vulkan-probe-gi-20261111/final/` contains six 360-frame runs at
+480 x 360 and twelve convergence/change captures. Each final pair has 261 matched
+source frames after 96 warm-up frames; the final three frames are not collected.
+The room has 120 triangles, 1,728 probes and 110,592 attempted primary rays per
+update. Both gather modes visibly differ from GI-off; the emitter colour change
+also changes indirect lighting away from the emitter. These display-space checks
+establish a working lighting path, not error against a reference renderer.
+
+| Paired repeat | Interval | Voxel median / mean (ms) | Native median / mean (ms) |
+|---|---|---:|---:|
+| 0 | Gather | 0.084 / 0.175 | 0.083 / 0.177 |
+| 1 | Gather | 0.084 / 0.159 | 0.082 / 0.100 |
+| 0 | Inclusive view | 0.296 / 0.511 | 0.284 / 0.652 |
+| 1 | Inclusive view | 0.298 / 0.507 | 0.280 / 0.404 |
+
+The RTX 4080 Laptop was at 88 C, with another CUDA process holding about 9.7 GiB
+and varying GPU load. An earlier pass gave native gather medians near 0.15 ms
+against voxel 0.09–0.11 ms; the final means also change ordering between repeats.
+There is no reliable throughput win established under this contention. This tiny
+room is a correctness/convergence fixture; larger geometry and an idle GPU are
+needed before a performance decision. Retained voxel passes and the coarse probe
+grid also mean this prototype establishes neither memory savings nor a general
+quality advantage over the existing GI implementation.
+
+Across motion and emission changes, native storage stays at 32 MiB in two
+allocations, with zero frees and no warmed AS-object/descriptor growth. One BLAS
+build is followed by two total TLAS builds (initial and moved occluder); changing
+emission rebuilds neither. Five focused CTest suites passed: GI resolve, GI surface
+history, GI history, geometry and runtime. The expanded native proof passed on
+NVIDIA and llvmpipe under Khronos core plus synchronization/shader-access
+validation; full 360-frame native/voxel hardware rooms and a 16-frame software
+native room also produced no validation errors. SDL's existing 3D-image
+`layerCount` maintenance9 compatibility warnings remain in the logs. Three affected
+translation units also passed syntax checks with the experiment disabled.

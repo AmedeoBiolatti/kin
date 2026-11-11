@@ -135,3 +135,58 @@ bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GP
 void kin_vk_retain_fence(SDL_GPUFence* fence) {
     SDL_AtomicIncRef(&((VulkanFenceHandle*)fence)->referenceCount);
 }
+
+bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUBuffer* rays,
+                          SDL_GPUBuffer* list, SDL_GPUTexture* probes, SDL_GPUTexture* irradiance,
+                          SDL_GPUTexture* moments, KinVkProbeRecorder recorder, void* user) {
+    KinVkContext context;
+    if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
+        return false;
+    if (!commands || !rays || !list || rays == list || !probes || !irradiance || !moments || !recorder)
+        return SDL_SetError("Kin probe bridge missing/aliased binding");
+    VulkanCommandBuffer* cmd = (VulkanCommandBuffer*)commands;
+    if (cmd->kinSubmitted || cmd->swapchainRequested || cmd->kinPass != 0 || cmd->common.device != device ||
+        cmd->renderer != (VulkanRenderer*)device->driverData)
+        return SDL_SetError("Kin probe bridge invalid command state");
+    VulkanBufferContainer* output = (VulkanBufferContainer*)rays;
+    VulkanBufferContainer* input = (VulkanBufferContainer*)list;
+    if (!(output->activeBuffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) ||
+        !(input->activeBuffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ))
+        return SDL_SetError("Kin probe bridge invalid buffer usage");
+    VulkanTextureContainer* textures[3] = {(VulkanTextureContainer*)probes, (VulkanTextureContainer*)irradiance,
+                                           (VulkanTextureContainer*)moments};
+    for (Uint32 i = 0; i < 3; ++i) {
+        const SDL_GPUTextureCreateInfo* info = &textures[i]->header.info;
+        if (info->type != SDL_GPU_TEXTURETYPE_3D || info->num_levels != 1 ||
+            info->sample_count != SDL_GPU_SAMPLECOUNT_1 || !(info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) ||
+            info->format != (i == 2 ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT : SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT))
+            return SDL_SetError("Kin probe bridge invalid atlas descriptor");
+    }
+    const SDL_GPUTextureCreateInfo* p = &textures[0]->header.info;
+    for (Uint32 i = 1; i < 3; ++i) {
+        const SDL_GPUTextureCreateInfo* a = &textures[i]->header.info;
+        const Uint32 tile = i == 1 ? 8 : 16;
+        if ((SDL_GPUTexture*)textures[i] == probes || irradiance == moments || a->width != p->width * tile ||
+            a->height != p->height * tile || a->layer_count_or_depth != p->layer_count_or_depth)
+            return SDL_SetError("Kin probe bridge atlas extent mismatch");
+    }
+    for (Uint32 i = 0; i < 3; ++i)
+        VULKAN_INTERNAL_TrackTexture(cmd, textures[i]->activeTexture);
+    const SDL_GPUStorageBufferReadWriteBinding binding = {rays, true};
+    VULKAN_BeginComputePass(commands, NULL, 0, &binding, 1);
+    VULKAN_BindComputeStorageBuffers(commands, 0, &list, 1);
+    const KinVkProbeOutput resolved = {cmd->commandBuffer,
+                                       cmd->readWriteComputeStorageBufferBindings[0],
+                                       cmd->readOnlyComputeStorageBufferBindings[0],
+                                       cmd->readWriteComputeStorageBuffers[0]->size,
+                                       input->activeBuffer->size,
+                                       textures[0]->activeTexture->fullView,
+                                       textures[1]->activeTexture->fullView,
+                                       textures[2]->activeTexture->fullView,
+                                       p->width,
+                                       p->height,
+                                       p->layer_count_or_depth};
+    const bool result = recorder(&context, &resolved, user);
+    VULKAN_EndComputePass(commands);
+    return result;
+}

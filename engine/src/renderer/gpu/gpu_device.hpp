@@ -23,7 +23,9 @@
 struct KinVkContext;
 struct KinVkOutput;
 struct KinVkTimestamp;
+struct KinVkProbeOutput;
 using NativeGpuRecorder = bool (*)(const KinVkContext*, const KinVkOutput*, void*);
+using NativeProbeRecorder = bool (*)(const KinVkContext*, const KinVkProbeOutput*, void*);
 #endif
 
 namespace kin {
@@ -335,6 +337,9 @@ public:
     bool record_timestamp(const std::shared_ptr<NativeGpuResource>& owner, const KinVkTimestamp&);
     bool record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                        const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
+    bool record_native_probes(const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
+                              const GpuTexture& irradiance, const GpuTexture& moments,
+                              const std::shared_ptr<NativeGpuResource>& owner, NativeProbeRecorder);
 #endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }

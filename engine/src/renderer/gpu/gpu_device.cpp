@@ -1375,6 +1375,43 @@ bool GpuFrame::record_native(const GpuTexture& output, const GpuTexture& depth, 
         _native_failed = true;
     return result;
 }
+
+bool GpuFrame::record_native_probes(const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
+                                    const GpuTexture& irradiance, const GpuTexture& moments,
+                                    const std::shared_ptr<NativeGpuResource>& owner, NativeProbeRecorder recorder) {
+    if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
+        owner->_device != _device->handle() || !recorder || !rays.belongs_to(_device->handle()) ||
+        !list.belongs_to(_device->handle()) || !probes.belongs_to(_device->handle()) ||
+        !irradiance.belongs_to(_device->handle()) || !moments.belongs_to(_device->handle()))
+        return SDL_SetError("native probe pass has invalid, foreign or failed-frame bindings");
+    const bool added = std::find(_native_owners.begin(), _native_owners.end(), owner) == _native_owners.end();
+    if (added) {
+        if (_native_owners.size() >= 64)
+            return SDL_SetError("native frame owner budget exhausted");
+        _native_owners.push_back(owner);
+    }
+    struct Call {
+        NativeProbeRecorder recorder;
+        void* user;
+        bool invoked = false;
+    } call{recorder, owner->get()};
+    auto invoke = [](const KinVkContext* context, const KinVkProbeOutput* output, void* user) -> bool {
+        auto& c = *static_cast<Call*>(user);
+        c.invoked = true;
+        try {
+            return c.recorder(context, output, c.user);
+        } catch (...) {
+            return SDL_SetError("native probe callback threw an exception");
+        }
+    };
+    const bool result = kin_vk_record_probes(_device->handle(), _command_buffer, rays.handle(), list.handle(),
+                                             probes.handle(), irradiance.handle(), moments.handle(), invoke, &call);
+    if (!call.invoked && added)
+        _native_owners.pop_back();
+    if (call.invoked && !result)
+        _native_failed = true;
+    return result;
+}
 #endif
 
 GpuFrame::GpuFrame(GpuDevice& device, bool should_acquire_swapchain) : _device(&device) {

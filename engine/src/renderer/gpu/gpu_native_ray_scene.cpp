@@ -11,6 +11,13 @@
 namespace kin::gpu {
 namespace native_ray {
 struct Dispatch;
+struct ProbeMaterial {
+    std::array<u32, 4> triangles{}; // float offset in shared input, triangle count
+    Vec4f albedo_side{};
+    Vec4f emission{};
+};
+static_assert(sizeof(ProbeMaterial) == 48);
+constexpr u64 probe_material_offset = 512;
 struct ShadowConstants {
     Mat4f inverse_view_projection;
     Vec4f toward_distance;
@@ -46,12 +53,19 @@ struct Dispatch {
     std::shared_ptr<NativeRaySceneStats> stats;
     std::vector<std::shared_ptr<Blas>> builds;
     std::shared_ptr<NativeGpuTimestamp> timestamps;
+    std::shared_ptr<NativeRayResources> probe_gpu;
+    std::shared_ptr<NativeGpuResource> probe_owner;
+    VkDescriptorSet probe_set{};
+    Range probe_input;
+    NativeRayProbes probes;
     u64 generation = 0;
     bool active = false, submitted = false;
     ~Dispatch() { cleanup(); }
     void cleanup() noexcept {
         builds.clear();
         timestamps.reset();
+        probe_owner.reset();
+        probe_gpu.reset();
         snapshot.reset();
         descriptor.reset();
         pool_owner.reset();
@@ -71,55 +85,111 @@ struct Dispatch {
             ++d.stats->tlas_builds;
         }
     }
+    void build_scene(VkCommandBuffer commands) {
+        auto& gpu = *pool->pipeline.gpu;
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
+        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        if (timestamps) {
+            timestamps->sample.blas_builds = u32(builds.size());
+            timestamps->sample.tlas_builds = !snapshot->built;
+            if (!builds.empty())
+                timestamps->mark_native(commands, NativeGpuPhase3D::Blas, false);
+        }
+        for (auto& blas : builds) {
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = blas->count;
+            const auto* ranges = &range;
+            gpu.vkCmdBuildAccelerationStructuresKHR(commands, 1, &blas->build, &ranges);
+        }
+        if (!builds.empty())
+            gpu.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                     VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, nullptr,
+                                     0, nullptr);
+        if (!snapshot->built) {
+            if (timestamps) {
+                if (!builds.empty())
+                    timestamps->mark_native(commands, NativeGpuPhase3D::Blas, true);
+                timestamps->mark_native(commands, NativeGpuPhase3D::Tlas, false);
+            }
+            VkAccelerationStructureBuildRangeInfoKHR range{};
+            range.primitiveCount = static_cast<u32>(snapshot->instances.size());
+            const auto* ranges = &range;
+            gpu.vkCmdBuildAccelerationStructuresKHR(commands, 1, &snapshot->build, &ranges);
+            gpu.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
+                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+        }
+        if (timestamps) {
+            if (!snapshot->built)
+                timestamps->mark_native(commands, NativeGpuPhase3D::Tlas, true);
+            else if (!builds.empty())
+                timestamps->mark_native(commands, NativeGpuPhase3D::Blas, true);
+            timestamps->mark_native(commands, NativeGpuPhase3D::Rays, false);
+        }
+    }
     static bool callback(const KinVkContext*, const KinVkOutput* out, void* user) noexcept {
         KIN_PROFILE_SCOPE("ray.commands");
         auto& d = *static_cast<Dispatch*>(user);
         auto& gpu = *d.pool->pipeline.gpu;
         gpu.write_set(d.descriptor->set, d.snapshot->handle, *out);
-        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
-        barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
-        if (d.timestamps) {
-            d.timestamps->sample.blas_builds = u32(d.builds.size());
-            d.timestamps->sample.tlas_builds = !d.snapshot->built;
-            if (!d.builds.empty())
-                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Blas, false);
-        }
-        for (auto& blas : d.builds) {
-            VkAccelerationStructureBuildRangeInfoKHR range{};
-            range.primitiveCount = blas->count;
-            const auto* ranges = &range;
-            gpu.vkCmdBuildAccelerationStructuresKHR(out->commands, 1, &blas->build, &ranges);
-        }
-        if (!d.builds.empty())
-            gpu.vkCmdPipelineBarrier(out->commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                                     VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, nullptr,
-                                     0, nullptr);
-        if (!d.snapshot->built) {
-            if (d.timestamps) {
-                if (!d.builds.empty())
-                    d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Blas, true);
-                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Tlas, false);
-            }
-            VkAccelerationStructureBuildRangeInfoKHR range{};
-            range.primitiveCount = static_cast<u32>(d.snapshot->instances.size());
-            const auto* ranges = &range;
-            gpu.vkCmdBuildAccelerationStructuresKHR(out->commands, 1, &d.snapshot->build, &ranges);
-            gpu.vkCmdPipelineBarrier(out->commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-                                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
-        }
-        if (d.timestamps) {
-            if (!d.snapshot->built)
-                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Tlas, true);
-            else if (!d.builds.empty())
-                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Blas, true);
-            d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Rays, false);
-        }
+        d.build_scene(out->commands);
         gpu.vkCmdBindPipeline(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
         gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.descriptor->set,
                                     0, nullptr);
         gpu.vkCmdPushConstants(out->commands, gpu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(d.shadow), &d.shadow);
         gpu.vkCmdDispatch(out->commands, (out->width + 7) / 8, (out->height + 7) / 8, 1);
+        if (d.timestamps)
+            d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Rays, true);
+        return true;
+    }
+    static bool probe_callback(const KinVkContext*, const KinVkProbeOutput* out, void* user) noexcept {
+        auto& d = *static_cast<Dispatch*>(user);
+        auto& gpu = *d.probe_gpu;
+        const auto& c = d.probes.probes[0];
+        const auto levels = d.probes.probes[1].w;
+        if (out->probe_width != u32(c.x) || out->probe_height != u32(c.y) || out->probe_depth != u32(c.z * levels) ||
+            out->ray_bytes < u64(d.probes.batch[1]) * d.probes.batch[2] * 16 ||
+            out->list_bytes < u64(d.probes.batch[1]) * 4)
+            return SDL_SetError("native probe resolved binding size mismatch");
+        VkWriteDescriptorSetAccelerationStructureKHR as{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        as.accelerationStructureCount = 1;
+        as.pAccelerationStructures = &d.snapshot->handle;
+        VkDescriptorBufferInfo buffers[5] = {{out->rays, 0, out->ray_bytes},
+                                             {out->list, 0, out->list_bytes},
+                                             {d.pool->input->buffer, 0, (d.pool->limits.bytes / 4) & ~u64(255)},
+                                             {d.pool->input->buffer, d.probe_input.offset + probe_material_offset,
+                                              std::max<u64>(1, d.snapshot->instances.size()) * sizeof(ProbeMaterial)},
+                                             {d.pool->input->buffer, d.probe_input.offset, sizeof(NativeRayProbes)}};
+        VkDescriptorImageInfo images[3] = {
+            {gpu.sampler, out->probes, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {gpu.linear_sampler, out->irradiance, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+            {gpu.linear_sampler, out->moments, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet writes[9]{};
+        const u32 buffer_at[5] = {1, 2, 4, 5, 6}, image_at[3] = {3, 7, 8};
+        for (u32 i = 0; i < 9; ++i) {
+            writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            writes[i].dstSet = d.probe_set;
+            writes[i].dstBinding = i;
+            writes[i].descriptorCount = 1;
+        }
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        writes[0].pNext = &as;
+        for (u32 i = 0; i < 5; ++i) {
+            writes[buffer_at[i]].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            writes[buffer_at[i]].pBufferInfo = &buffers[i];
+        }
+        for (u32 i = 0; i < 3; ++i) {
+            writes[image_at[i]].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[image_at[i]].pImageInfo = &images[i];
+        }
+        gpu.vkUpdateDescriptorSets(gpu.context.device, 9, writes, 0, nullptr);
+        d.build_scene(out->commands);
+        gpu.vkCmdBindPipeline(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
+        gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.probe_set, 0,
+                                    nullptr);
+        const u32 count = d.probes.batch[1] * d.probes.batch[2];
+        gpu.vkCmdDispatch(out->commands, (count + 63) / 64, 1, 1);
         if (d.timestamps)
             d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Rays, true);
         return true;
@@ -162,6 +232,9 @@ struct NativeRayScene::State {
     std::shared_ptr<Snapshot> current;
     std::shared_ptr<Pool> pool;
     std::shared_ptr<NativeGpuResource> pool_owner;
+    Pipeline probe_pipeline;
+    std::array<VkDescriptorSet, 64> probe_sets{};
+    std::vector<ProbeMaterial> materials;
     struct Recording {
         std::shared_ptr<Dispatch> dispatch;
         std::shared_ptr<NativeGpuResource> owner;
@@ -182,6 +255,7 @@ struct NativeRayScene::State {
         copies.reserve(options.instances);
         instances.reserve(options.instances);
         recordings.reserve(Pool::recordings);
+        materials.reserve(options.instances);
     }
     bool valid() const { return alive && *alive && device->handle() == *alive && pipeline.owner->get(); }
     void collect() {
@@ -411,6 +485,180 @@ bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const Gpu
             state.current->pending = {dispatch, dispatch->generation};
         for (auto& blas : dispatch->builds)
             blas->pending = {dispatch, dispatch->generation};
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+bool NativeRayScene::validate_probe_scene(const Scene3D& scene, std::string& error) {
+    error.clear();
+    try {
+        native_require(scene.global_illumination.emitters == GiEmitters3D::Probes,
+                       "native GI requires probe-only emitters");
+        native_require(!scene.lights.environment && !scene.sky.enabled && scene.lights.points.empty() &&
+                           scene.lights.spots.empty() && scene.lights.fill.color.r == 0 &&
+                           scene.lights.fill.color.g == 0 && scene.lights.fill.color.b == 0,
+                       "native GI supports sun/ambient without sky maps or local/fill lights");
+        native_require(scene.particle_draws().empty() && !scene.weather.active() && !scene.overlay_if_any(),
+                       "native GI particle/weather/overlay geometry unsupported");
+        for (const auto& draw : scene.draws()) {
+            if (!draw.count)
+                continue;
+            const auto& m = draw.material;
+            auto mesh = std::dynamic_pointer_cast<GpuMesh3D>(draw.mesh.backend());
+            native_require(m.casts_shadow && m.receives_shadow && !m.unlit && !m.wireframe &&
+                               m.blend == Blend3D::Opaque && !m.shader && !m.surface && m.metallic == 0 && !m.texture &&
+                               !m.normal && !m.metallic_roughness && !m.occlusion && !m.emissive_texture &&
+                               !m.graph_maps && mesh && mesh->native_uniform_colour,
+                           "native GI requires stock opaque uniform-colour diffuse meshes");
+            native_require(std::isfinite(m.emissive) && m.emissive >= 0 && std::isfinite(m.emission_color.r) &&
+                               std::isfinite(m.emission_color.g) && std::isfinite(m.emission_color.b) &&
+                               m.emission_color.r >= 0 && m.emission_color.g >= 0 && m.emission_color.b >= 0,
+                           "native GI invalid emission");
+        }
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> shader, std::string& error) {
+    auto& state = *_state;
+    error.clear();
+    try {
+        if (!validate_probe_scene(scene, error))
+            return false;
+        if (!prepare(scene, error))
+            return false;
+        state.materials.clear();
+        for (const auto& draw : scene.draws()) {
+            if (!draw.count)
+                continue;
+            const auto& m = draw.material;
+            const auto rows = draw.batch ? draw.batch.instances() : scene.instances();
+            auto mesh = std::dynamic_pointer_cast<GpuMesh3D>(draw.mesh.backend());
+            auto entry = std::find_if(state.cache.begin(), state.cache.end(),
+                                      [&](const MeshEntry& e) { return e.key == mesh.get(); });
+            native_require(entry != state.cache.end(), "native GI missing geometry entry");
+            for (u32 i = 0; i < draw.count; ++i) {
+                const auto tint = rows[draw.first + i].tint;
+                const auto channel = [](u8 a, u8 b) {
+                    return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
+                };
+                ProbeMaterial material;
+                material.triangles = {u32(entry->blas->input.offset / sizeof(f32)), entry->blas->count, 0, 0};
+                material.albedo_side = {channel(m.color.r, tint.r), channel(m.color.g, tint.g),
+                                        channel(m.color.b, tint.b), m.double_sided ? 1.f : 0.f};
+                material.emission =
+                    m.emission_mode == EmissionMode3D::Independent
+                        ? Vec4f{m.emission_color.r * m.emissive, m.emission_color.g * m.emissive,
+                                m.emission_color.b * m.emissive, 0}
+                        : Vec4f{material.albedo_side.x * m.emissive, material.albedo_side.y * m.emissive,
+                                material.albedo_side.z * m.emissive, 0};
+                native_require(std::isfinite(material.emission.x) && std::isfinite(material.emission.y) &&
+                                   std::isfinite(material.emission.z),
+                               "native GI emission overflow");
+                state.materials.push_back(material);
+            }
+        }
+        if (!state.probe_pipeline.gpu) {
+            auto gpu = std::make_shared<NativeRayResources>(*state.alive, 0, state.budget);
+            gpu->init_pipeline(shader, false, 0, true);
+            gpu->pool = gpu->make_pool(64);
+            auto owner =
+                state.device->own_native(gpu, [](void* p) noexcept { static_cast<NativeRayResources*>(p)->cleanup(); });
+            for (auto& set : state.probe_sets)
+                set = gpu->allocate_set(gpu->pool);
+            state.probe_pipeline = {gpu, owner};
+            state.stats->descriptor_sets += 64;
+        }
+        native_require((state.limits.bytes / 4) <=
+                           state.probe_pipeline.gpu->device_properties.limits.maxStorageBufferRange,
+                       "native GI input arena exceeds storage binding limit");
+        state.pool->warm_probes(probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances);
+        return recordable(error);
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
+
+bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const GpuBuffer& list,
+                                   const GpuTexture& probes, const GpuTexture& irradiance, const GpuTexture& moments,
+                                   const NativeRayProbes& params, std::string& error,
+                                   const std::shared_ptr<NativeGpuTimestamp>& timestamps) {
+    auto& state = *_state;
+    error.clear();
+    try {
+        if (!recordable(error))
+            return false;
+        native_require(state.probe_pipeline.owner && state.probe_pipeline.owner->get() &&
+                           state.materials.size() == state.current->instances.size(),
+                       "native GI not prepared");
+        native_require(params.batch[1] && params.batch[1] <= (1u << 16) && params.batch[2] >= 16 &&
+                           params.batch[2] <= 256 && u64(params.batch[1]) * params.batch[2] <= (1u << 20) &&
+                           rays.size() >= u64(params.batch[1]) * params.batch[2] * 16 &&
+                           list.size() >= u64(params.batch[1]) * 4,
+                       "native GI batch binding budget");
+        for (const auto& v : params.probes)
+            native_require(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w),
+                           "native GI non-finite probe layout");
+        const auto counts = params.probes[0];
+        native_require(counts.x >= 2 && counts.y >= 2 && counts.z >= 2 &&
+                           counts.x * counts.y * counts.z <= max_gi_probes && std::floor(counts.x) == counts.x &&
+                           std::floor(counts.y) == counts.y && std::floor(counts.z) == counts.z &&
+                           params.probes[1].w >= 1 && params.probes[1].w <= max_gi_levels &&
+                           std::floor(params.probes[1].w) == params.probes[1].w && std::isfinite(params.tuning.x) &&
+                           params.tuning.x > params.tuning.z && params.tuning.z > 0 && std::isfinite(params.tuning.y) &&
+                           std::isfinite(params.tuning.z) && std::isfinite(params.tuning.w) && params.tuning.y >= 0 &&
+                           params.tuning.w >= 0 && params.tuning.w <= 1,
+                       "native GI invalid layout/distances");
+        for (u32 k = 0; k < u32(params.probes[1].w); ++k)
+            native_require(params.probes[k + 2].w > 0, "native GI invalid probe spacing");
+        (void)determinant(params.rotation);
+        for (const auto& v : {params.sun_direction, params.sun_colour, params.ambient, params.ground})
+            native_require(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w),
+                           "native GI non-finite lighting");
+        for (const auto& v : {params.sun_colour, params.ambient, params.ground})
+            native_require(v.x >= 0 && v.y >= 0 && v.z >= 0, "native GI negative lighting");
+        native_require(length(Vec3f{params.sun_direction.x, params.sun_direction.y, params.sun_direction.z}) > 0,
+                       "native GI invalid sun direction");
+        auto& recording = state.recording();
+        const auto slot = std::size_t(&recording - state.recordings.data());
+        native_require(slot < 9, "native GI recording slot budget exhausted");
+        auto d = recording.dispatch;
+        d->probe_input = state.pool->probe_inputs[slot];
+        native_require(d->probe_input.size != 0, "native GI input slots unavailable");
+        d->probes = params;
+        d->timestamps = timestamps;
+        d->probes.batch[3] = u32(state.materials.size());
+        auto* data = static_cast<u8*>(state.pool->mapped) + d->probe_input.offset;
+        std::memcpy(data, &d->probes, sizeof(d->probes));
+        if (!state.materials.empty())
+            std::memcpy(data + probe_material_offset, state.materials.data(),
+                        state.materials.size() * sizeof(ProbeMaterial));
+        d->snapshot = state.current;
+        d->pool = state.pool;
+        d->pool_owner = state.pool_owner;
+        d->probe_gpu = state.probe_pipeline.gpu;
+        d->probe_owner = state.probe_pipeline.owner;
+        d->probe_set = state.probe_sets[slot];
+        d->submitted = false;
+        d->active = true;
+        ++d->generation;
+        for (auto& entry : state.current->meshes)
+            if (!entry.blas->built)
+                d->builds.push_back(entry.blas);
+        if (!frame.record_native_probes(rays, list, probes, irradiance, moments, recording.owner,
+                                        Dispatch::probe_callback)) {
+            error = SDL_GetError();
+            return false;
+        }
+        if (!state.current->built)
+            state.current->pending = {d, d->generation};
+        for (auto& blas : d->builds)
+            blas->pending = {d, d->generation};
         return true;
     } catch (const std::exception& e) {
         error = e.what();

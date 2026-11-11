@@ -27,6 +27,15 @@ struct NativeRayShadow {
     Vec3f toward_light{0, 1, 0};
     f32 max_distance = 100, normal_offset = .002f, min_distance = .001f;
 };
+// Existing KinGiProbes layout (seven vec4s), followed by a bounded gather's inputs.
+struct NativeRayProbes {
+    std::array<Vec4f, 7> probes{};
+    std::array<u32, 4> batch{}; // y: probes this batch, z: rays per probe
+    Mat4f rotation;
+    Vec4f sun_direction{}, sun_colour{}, ambient{}, ground{};
+    Vec4f tuning{100, .002f, .001f, 1}; // max distance, normal offset, minimum t, bounce feedback
+};
+static_assert(sizeof(NativeRayProbes) == 272);
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
@@ -37,9 +46,14 @@ public:
     static bool validate_shadow(Vec2i extent, const NativeRayShadow&, std::string& error);
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
+    static bool validate_probe_scene(const Scene3D&, std::string& error);
+    bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});
+    bool record_probes(GpuFrame&, const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
+                       const GpuTexture& irradiance, const GpuTexture& moments, const NativeRayProbes&,
+                       std::string& error, const std::shared_ptr<NativeGpuTimestamp>& = {});
     void clear();
     NativeRaySceneStats stats() const;
 

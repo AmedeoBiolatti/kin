@@ -7,6 +7,11 @@
 #include "gpu_geometry_batch.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "gpu_vulkan_timing.hpp"
+#include "native_probe_shader.hpp"
+#include "native_ray_shader.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -2250,13 +2255,38 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
 
 bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                               const GpuEnvironment3D* environment, const Mat4f& to_environment,
-                              RenderDebugStats3D& stats) {
+                              RenderDebugStats3D& stats
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                              ,
+                              const std::shared_ptr<NativeGpuTimestamp>& timestamps
+#endif
+) {
     GpuView3D::Gi& g = view._gi;
     const GiProbes3D& settings = scene.global_illumination.probes;
     if (!g.valid || !settings.enabled) {
         g.lit = false;
         return false;
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    const bool previous_backend = g.ray_selected;
+    g.ray_selected = false;
+    if (settings.native_ray_query && NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback)) {
+        try {
+            if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
+                throw std::runtime_error("native GI ray queries were not enabled on this device");
+            if (!g.ray_scene)
+                g.ray_scene = std::make_shared<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"));
+            g.ray_selected =
+                g.ray_scene->prepare_probes(scene, native_probe_shader("probe.comp.spv"), stats.ray_gi_fallback);
+        } catch (const std::exception& e) {
+            stats.ray_gi_fallback = e.what();
+        }
+    }
+    if (previous_backend != g.ray_selected)
+        g.probes_valid = false;
+    if (!g.ray_selected)
+        g.ray_scene.reset();
+#endif
     const u32 levels = g.levels;
     const std::array<u32, 3> size = g.size;
     // The probes' windows: a probe every `spacing` voxels (2, 4 or 8; further apart where a level would have more than
@@ -2489,94 +2519,97 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             lit_blocks.push_back(x | (y << 8) | (z << 16) | (k << 24));
         }
         ++g.renders;
-        const GiMarker marker{commands, _gpu_markers, "kin3d.gi_light"};
-        const u32 bytes = static_cast<u32>(lit_blocks.size() * sizeof(u32));
-        ensure_buffer(g.light_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
-        _device->upload_storage_buffer(g.light_list->handle(), 0, bytes, lit_blocks.data(), /*cycle=*/true);
-        GiLightUniforms u{};
-        u.scene = scene_u;
-        u.count[0] = static_cast<u32>(list.size());
-        u.count[1] = static_cast<u32>(lit_blocks.size());
-        const LinearRgb sun = lights.sun.color, fill = lights.fill.color;
-        const bool sun_shines = sun.r + sun.g + sun.b > 0.0f && length_squared(lights.sun.direction) > 0.0f;
-        const bool fill_shines = fill.r + fill.g + fill.b > 0.0f && length_squared(lights.fill.direction) > 0.0f;
-        const Vec3f to_sun = sun_shines ? normalize(lights.sun.direction) : Vec3f{0.0f, 1.0f, 0.0f};
-        const Vec3f to_fill = fill_shines ? normalize(lights.fill.direction) : Vec3f{0.0f, 1.0f, 0.0f};
-        put4(u.sun_direction, to_sun.x, to_sun.y, to_sun.z, std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f));
-        put4(u.sun_colour, sun.r, sun.g, sun.b, sun_shines ? 1.0f : 0.0f);
-        put4(u.fill_direction, to_fill.x, to_fill.y, to_fill.z, 0.0f);
-        put4(u.fill_colour, fill.r, fill.g, fill.b, fill_shines ? 1.0f : 0.0f);
-        u.probes = probes_u;
-        if (_gi_sun_on && _gi_sun_map) {
-            std::memcpy(u.sun_matrix, _gi_sun_matrix.m, sizeof(u.sun_matrix));
-            put4(u.sun_map, 1.0f, _gi_sun_bias, 1.0f / static_cast<f32>(_gi_sun_side), _gi_sun_texel);
-        }
-        const bool area_on =
-            scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built && g.area_emitter_count > 0;
-        if (area_on) {
-            // A new epoch when the strengths changed (the cached light has them in it).
-            if (g.area_strengths != g.emitter_strength) {
-                g.area_strengths = g.emitter_strength;
-                g.area_epoch = g.area_epoch % 1024 + 1;
+        // Small GI volumes can have no blocks in the final turns of the lighting cycle.
+        if (!lit_blocks.empty()) {
+            const GiMarker marker{commands, _gpu_markers, "kin3d.gi_light"};
+            const u32 bytes = static_cast<u32>(lit_blocks.size() * sizeof(u32));
+            ensure_buffer(g.light_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+            _device->upload_storage_buffer(g.light_list->handle(), 0, bytes, lit_blocks.data(), /*cycle=*/true);
+            GiLightUniforms u{};
+            u.scene = scene_u;
+            u.count[0] = static_cast<u32>(list.size());
+            u.count[1] = static_cast<u32>(lit_blocks.size());
+            const LinearRgb sun = lights.sun.color, fill = lights.fill.color;
+            const bool sun_shines = sun.r + sun.g + sun.b > 0.0f && length_squared(lights.sun.direction) > 0.0f;
+            const bool fill_shines = fill.r + fill.g + fill.b > 0.0f && length_squared(lights.fill.direction) > 0.0f;
+            const Vec3f to_sun = sun_shines ? normalize(lights.sun.direction) : Vec3f{0.0f, 1.0f, 0.0f};
+            const Vec3f to_fill = fill_shines ? normalize(lights.fill.direction) : Vec3f{0.0f, 1.0f, 0.0f};
+            put4(u.sun_direction, to_sun.x, to_sun.y, to_sun.z, std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f));
+            put4(u.sun_colour, sun.r, sun.g, sun.b, sun_shines ? 1.0f : 0.0f);
+            put4(u.fill_direction, to_fill.x, to_fill.y, to_fill.z, 0.0f);
+            put4(u.fill_colour, fill.r, fill.g, fill.b, fill_shines ? 1.0f : 0.0f);
+            u.probes = probes_u;
+            if (_gi_sun_on && _gi_sun_map) {
+                std::memcpy(u.sun_matrix, _gi_sun_matrix.m, sizeof(u.sun_matrix));
+                put4(u.sun_map, 1.0f, _gi_sun_bias, 1.0f / static_cast<f32>(_gi_sun_side), _gi_sun_texel);
             }
-            if (!g.area_cache || g.area_cache.width() != g.radiance.width() ||
-                g.area_cache.height() != g.radiance.height()) {
-                g.area_cache = _device->create_volume(g.radiance.width(), g.radiance.height(), g.size[2] * g.levels,
-                                                      SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                                                      SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                                                          SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
-                g.area_epoch = g.area_epoch % 1024 + 1;
+            const bool area_on =
+                scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built && g.area_emitter_count > 0;
+            if (area_on) {
+                // A new epoch when the strengths changed (the cached light has them in it).
+                if (g.area_strengths != g.emitter_strength) {
+                    g.area_strengths = g.emitter_strength;
+                    g.area_epoch = g.area_epoch % 1024 + 1;
+                }
+                if (!g.area_cache || g.area_cache.width() != g.radiance.width() ||
+                    g.area_cache.height() != g.radiance.height()) {
+                    g.area_cache = _device->create_volume(
+                        g.radiance.width(), g.radiance.height(), g.size[2] * g.levels,
+                        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                        SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
+                    g.area_epoch = g.area_epoch % 1024 + 1;
+                }
+                u.count[2] = static_cast<u32>(g.made.size()); // the first entries, made this render: lit afresh
             }
-            u.count[2] = static_cast<u32>(g.made.size()); // the first entries, made this render: lit afresh
+            if (area_on) {
+                put4(u.area, static_cast<f32>(g.area_emitter_count), static_cast<f32>(g.area_epoch),
+                     static_cast<f32>(g.area_explicit_count), static_cast<f32>(g.area_copies_at));
+                put4(u.area_scene, static_cast<f32>(g.area_copies_at), static_cast<f32>(g.area_settled_at[1]),
+                     static_cast<f32>(g.area_settled_at[0]), g.area_settled_triangles > 0 ? 1.0f : 0.0f);
+            }
+            // (Without area lights the cache's binding is a 1 x 1 x 1 stand-in, never touched.)
+            const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> radiance{
+                SDL_GPUStorageTextureReadWriteBinding{.texture = g.radiance.handle()},
+                SDL_GPUStorageTextureReadWriteBinding{.texture = g.radiance_back.handle()},
+                SDL_GPUStorageTextureReadWriteBinding{.texture = area_on && g.area_cache ? g.area_cache.handle()
+                                                                                         : _area_cache_none.handle()}};
+            SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, radiance.data(), 3, nullptr, 0);
+            if (!pass) {
+                return false;
+            }
+            const std::array<SDL_GPUTextureSamplerBinding, 3> probes = gi_atlases(view, g.lit);
+            const std::array<SDL_GPUTextureSamplerBinding, 8> samplers{
+                SDL_GPUTextureSamplerBinding{g.distance.handle(), _gi_sampler},
+                SDL_GPUTextureSamplerBinding{g.albedo.handle(), _gi_sampler},
+                SDL_GPUTextureSamplerBinding{g.normal.handle(), _gi_sampler},
+                SDL_GPUTextureSamplerBinding{g.emission.handle(), _gi_sampler},
+                probes[0],
+                probes[1],
+                probes[2],
+                SDL_GPUTextureSamplerBinding{_gi_sun_on && _gi_sun_map ? _gi_sun_map.handle() : _no_shadow.handle(),
+                                             _compare_sampler}};
+            const bool area =
+                scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built && g.area_emitter_count > 0;
+            const auto or_empty = [&](const std::shared_ptr<GpuBuffer>& b) {
+                return area && b ? b->handle() : _gi_empty->handle();
+            };
+            const std::array<SDL_GPUBuffer*, 8> buffers{_gi_lights->handle(),
+                                                        g.light_list->handle(),
+                                                        _gi_emitters ? _gi_emitters->handle() : _gi_empty->handle(),
+                                                        or_empty(g.area_triangles),
+                                                        or_empty(g.area_nodes),
+                                                        or_empty(g.area_emitters),
+                                                        or_empty(g.area_explicit),
+                                                        or_empty(g.area_scene)};
+            SDL_BindGPUComputePipeline(pass, _gi_light);
+            SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
+            SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), static_cast<u32>(buffers.size()));
+            SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
+            const std::array<u32, 2> groups = gi_groups(static_cast<u64>(lit_blocks.size()) * 512);
+            SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
+            SDL_EndGPUComputePass(pass);
+            ++dispatches;
         }
-        if (area_on) {
-            put4(u.area, static_cast<f32>(g.area_emitter_count), static_cast<f32>(g.area_epoch),
-                 static_cast<f32>(g.area_explicit_count), static_cast<f32>(g.area_copies_at));
-            put4(u.area_scene, static_cast<f32>(g.area_copies_at), static_cast<f32>(g.area_settled_at[1]),
-                 static_cast<f32>(g.area_settled_at[0]), g.area_settled_triangles > 0 ? 1.0f : 0.0f);
-        }
-        // (Without area lights the cache's binding is a 1 x 1 x 1 stand-in, never touched.)
-        const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> radiance{
-            SDL_GPUStorageTextureReadWriteBinding{.texture = g.radiance.handle()},
-            SDL_GPUStorageTextureReadWriteBinding{.texture = g.radiance_back.handle()},
-            SDL_GPUStorageTextureReadWriteBinding{.texture = area_on && g.area_cache ? g.area_cache.handle()
-                                                                                     : _area_cache_none.handle()}};
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, radiance.data(), 3, nullptr, 0);
-        if (!pass) {
-            return false;
-        }
-        const std::array<SDL_GPUTextureSamplerBinding, 3> probes = gi_atlases(view, g.lit);
-        const std::array<SDL_GPUTextureSamplerBinding, 8> samplers{
-            SDL_GPUTextureSamplerBinding{g.distance.handle(), _gi_sampler},
-            SDL_GPUTextureSamplerBinding{g.albedo.handle(), _gi_sampler},
-            SDL_GPUTextureSamplerBinding{g.normal.handle(), _gi_sampler},
-            SDL_GPUTextureSamplerBinding{g.emission.handle(), _gi_sampler},
-            probes[0],
-            probes[1],
-            probes[2],
-            SDL_GPUTextureSamplerBinding{_gi_sun_on && _gi_sun_map ? _gi_sun_map.handle() : _no_shadow.handle(),
-                                         _compare_sampler}};
-        const bool area =
-            scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built && g.area_emitter_count > 0;
-        const auto or_empty = [&](const std::shared_ptr<GpuBuffer>& b) {
-            return area && b ? b->handle() : _gi_empty->handle();
-        };
-        const std::array<SDL_GPUBuffer*, 8> buffers{_gi_lights->handle(),
-                                                    g.light_list->handle(),
-                                                    _gi_emitters ? _gi_emitters->handle() : _gi_empty->handle(),
-                                                    or_empty(g.area_triangles),
-                                                    or_empty(g.area_nodes),
-                                                    or_empty(g.area_emitters),
-                                                    or_empty(g.area_explicit),
-                                                    or_empty(g.area_scene)};
-        SDL_BindGPUComputePipeline(pass, _gi_light);
-        SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
-        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), static_cast<u32>(buffers.size()));
-        SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
-        const std::array<u32, 2> groups = gi_groups(static_cast<u64>(lit_blocks.size()) * 512);
-        SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
-        SDL_EndGPUComputePass(pass);
-        ++dispatches;
     }
 
     // 3. This render's batch casts its rays: the probes waiting first (new to their windows: the nearest level's
@@ -2630,6 +2663,37 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     }
     ensure_buffer(g.rays, static_cast<u32>(batch.size()) * rays * 16u, 4096,
                   SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (g.ray_selected) {
+        const GiMarker marker{commands, _gpu_markers, "kin3d.gi_trace_native"};
+        NativeRayProbes params;
+        std::memcpy(params.probes.data(), &probes_u, sizeof(probes_u));
+        params.batch = {0, u32(batch.size()), rays, 0};
+        params.rotation = rotation;
+        const auto sun = scene.lights.sun;
+        const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
+        params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(scene.lights.sun_shadow_strength, 0.f, 1.f)};
+        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
+        const auto up = scene.lights.ambient;
+        const auto down = scene.lights.ground_ambient.enabled ? scene.lights.ground_ambient.color : up;
+        params.ambient = {up.r, up.g, up.b, 0};
+        params.ground = {down.r, down.g, down.b, 0};
+        params.tuning.x = std::max(1.f, length(scene.global_illumination.area.size()) * 2);
+        if (!g.ray_scene->record_probes(*_owner->_frame, *g.rays, *g.batch_list, g.probe_data, g.irradiance, g.moments,
+                                        params, stats.ray_gi_fallback, timestamps))
+            return false;
+        const auto native = g.ray_scene->stats();
+        stats.ray_gi_active = true;
+        stats.ray_gi_blas_builds = native.blas_builds;
+        stats.ray_gi_tlas_builds = native.tlas_builds;
+        stats.ray_gi_native_bytes = native.native_bytes;
+        stats.ray_gi_allocations = native.buffer_allocations;
+        stats.ray_gi_frees = native.buffer_frees;
+        stats.ray_gi_as_creations = native.blas_creations + native.tlas_creations;
+        stats.ray_gi_descriptor_sets = native.descriptor_sets;
+        ++dispatches;
+    } else
+#endif
     {
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_trace"};
         GiTraceUniforms u{};
@@ -2647,6 +2711,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         put4(u.ambient, up.r, up.g, up.b, 0.0f);
         put4(u.ground, down.r, down.g, down.b, 0.0f);
         const SDL_GPUStorageBufferReadWriteBinding out{.buffer = g.rays->handle(), .cycle = true};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (timestamps)
+            view._gpu_timer->mark(*_owner->_frame, timestamps, NativeGpuPhase3D::Rays, false);
+#endif
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, &out, 1);
         if (!pass) {
             return false;
@@ -2668,6 +2736,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         const std::array<u32, 2> groups = gi_groups(static_cast<u64>(batch.size()) * rays);
         SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
         SDL_EndGPUComputePass(pass);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (timestamps)
+            view._gpu_timer->mark(*_owner->_frame, timestamps, NativeGpuPhase3D::Rays, true);
+#endif
         ++dispatches;
     }
     // 4. And takes them in.

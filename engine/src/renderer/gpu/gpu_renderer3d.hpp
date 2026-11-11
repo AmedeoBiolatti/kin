@@ -178,6 +178,9 @@ public:
     std::vector<Bounds3D> gi_runs;
     // And level 0's triangles (three corners each, the mesh's space): the area lights' shadows (gpu_area_lights3d.hpp).
     std::vector<Vec3f> gi_triangles;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool native_uniform_colour = false;
+#endif
 };
 constexpr u32 gi_run_triangles = 64;
 // The GI scene's emitters: an emissive voxel holds its colour and, in its alpha (half float: whole numbers to 2048
@@ -493,6 +496,10 @@ private:
     // read; a window's counts, the spacing in voxels, the levels, each window's first probe, those waiting to be traced
     // first, the next in turn, the updates so far (the rays' turn) and whether their light is shown.
     struct Gi {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        std::shared_ptr<NativeRayScene> ray_scene;
+        bool ray_selected = false;
+#endif
         GpuTexture distance, albedo, normal, emission, radiance, radiance_back;
         std::shared_ptr<GpuBuffer> owners, seeds;
         std::array<u32, 3> size{};
@@ -912,7 +919,12 @@ private:
     // rays meet is `environment` (null: the hemisphere of Lights3D::ambient and ground_ambient) turned by
     // `to_environment`. True when the probes' light is in the picture this render.
     bool gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
-                   const GpuEnvironment3D* environment, const Mat4f& to_environment, RenderDebugStats3D& stats);
+                   const GpuEnvironment3D* environment, const Mat4f& to_environment, RenderDebugStats3D& stats
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                   ,
+                   const std::shared_ptr<NativeGpuTimestamp>& timestamps = {}
+#endif
+    );
     // What the light variants bind for global illumination (samplers 12 and 13: the probes' light on the view, when
     // `resolved`), dummies without; and the probes' three atlases as the compute and the debug view read them.
     std::array<SDL_GPUTextureSamplerBinding, 3> gi_bindings(const GpuView3D& view, bool resolved) const;

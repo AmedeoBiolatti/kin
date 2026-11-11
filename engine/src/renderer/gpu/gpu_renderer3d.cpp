@@ -2870,6 +2870,8 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
         }
         bool retain_triangles = _capabilities.global_illumination;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        mesh->native_uniform_colour = std::all_of(data.vertices.begin(), data.vertices.end(),
+                                                  [](const auto& vertex) { return vertex.color == colors::white; });
         retain_triangles = retain_triangles || (!source.skinned() && !source.morphed() &&
             SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false));
 #endif
@@ -16133,6 +16135,17 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     ++view->_gpu_render_serial;
     stats.native_gpu_timing_count = 0;
+    stats.ray_gi_active = false;
+    stats.ray_gi_fallback.clear();
+    stats.ray_gi_blas_builds = stats.ray_gi_tlas_builds = stats.ray_gi_native_bytes = 0;
+    stats.ray_gi_allocations = stats.ray_gi_frees = stats.ray_gi_as_creations = stats.ray_gi_descriptor_sets = 0;
+    if ((!scene.global_illumination.enabled || !scene.global_illumination.probes.enabled ||
+         !scene.global_illumination.probes.native_ray_query) &&
+        view->_gi.ray_scene) {
+        view->_gi.probes_valid = false;
+        view->_gi.ray_selected = false;
+        view->_gi.ray_scene.reset();
+    }
     stats.native_gpu_timing_supported = false;
     stats.native_gpu_timing_error.clear();
 #endif
@@ -16236,7 +16249,16 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                  const Mat4f to_environment =
                      Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -scene.lights.environment_rotation);
                  ctx.gi_lit =
-                     _lights_available && gi_probes(ctx.commands, *view, scene, ctx.environment, to_environment, stats);
+                     _lights_available && gi_probes(ctx.commands, *view, scene, ctx.environment, to_environment, stats
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                                    ,
+                                                    ctx.gpu_timestamps
+#endif
+                                          );
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                 if (view->_gi.ray_selected && !stats.ray_gi_fallback.empty())
+                     return false;
+#endif
                  ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
              }
              return true;

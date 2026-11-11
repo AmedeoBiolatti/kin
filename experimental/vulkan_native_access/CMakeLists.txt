@@ -21,15 +21,19 @@ if(KIN_EXPERIMENTAL_3D)
     add_executable(kin_vulkan_scene_bench EXCLUDE_FROM_ALL scene_bench.cpp)
     target_link_libraries(kin_vulkan_scene_bench PRIVATE kin::engine)
     target_sources(kin_engine PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu/gpu_native_ray_scene.cpp")
-    target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp)
+    target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp probe_proof.cpp probe_room.cpp)
     kin_compile_glsl(shadow_shaders OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
-        SOURCES shadow.comp.glsl shadow.frag.glsl)
+        SOURCES shadow.comp.glsl shadow.frag.glsl probe.comp.glsl)
     target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders})
     kin_embed_files(kin_engine NAME native_ray_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv")
+    kin_embed_files(kin_engine NAME native_probe_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv")
     # The engine target lives in another CMake directory; give its generated source an explicit producer.
     add_custom_target(kin_native_ray_embed DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_engine/native_ray_shader.cpp")
     add_dependencies(kin_engine kin_native_ray_embed)
+    add_custom_target(kin_native_probe_embed DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_engine/native_probe_shader.cpp")
+    add_dependencies(kin_engine kin_native_probe_embed)
     target_compile_definitions(kin_vulkan_access_probe PRIVATE
         KIN_VK_SHADOW_SHADER="${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv"
+        KIN_VK_PROBE_SHADER="${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv"
         KIN_VK_SHADOW_MATERIAL="${CMAKE_CURRENT_BINARY_DIR}/shadow.frag.spv")
 endif()
