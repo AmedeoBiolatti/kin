@@ -909,6 +909,26 @@ jittered receivers, broader caster support, cross-vendor hardware coverage and w
 quality signoff remain open before V1 acceptance. Details and retained local validation evidence are in the
 [experiment README](../experimental/vulkan_native_access/README.md) and `out/runs/vulkan-native-shadow-20261111/`.
 
+#### Stock selection and whole-frame cost follow-up
+
+The experimental build now exposes explicit native device creation and `Lights3D::ray_query_shadow` selection.
+Supported stock frames reuse view-owned BLAS/TLAS caches, skip the raster sun map/contact march, share the ordinary
+geometry prepass with AO and feed the existing screen-space sun visibility binding. Unsupported geometry/receivers,
+settings, budgets and unavailable features select raster before fitting/culling; debug stats retain the reason.
+Late native/receiver recording failures fail the render. No public graph/material interface is added.
+
+The stock fixture checks sun-only composition, receive-shadow flags, camera reuse, resize, AO, empty scenes and
+unsubmitted builds, and compares known fallback cases byte-for-byte with explicit raster output. The existing proof
+executable also measures first-render and warmed CPU-plus-GPU completion latency at 720p/1440p for 400 retained cubes
+and a floor, against cached and uncached raster maps. Frames are serialized with `wait_idle()`, with no timed readback;
+this is neither GPU timestamps nor pipelined throughput. See the [protocol and evidence](../experimental/vulkan_native_access/README.md#whole-frame-measurement)
+and `out/runs/vulkan-stock-shadow-20261111/`. On the RTX 4080 Laptop GPU, two warmed runs measured RT median
+completion latency of 0.302–0.341 ms at 720p and 0.943–0.950 ms at 1440p; cached raster measured 0.205–0.206 ms and
+0.568–0.577 ms respectively. RT held at two BLAS/one TLAS builds and 206,720 native buffer bytes. This fixture shows
+no RT performance win. Both SDL modes passed hardware core/synchronization and software synchronization validation,
+and eight focused existing checks. Broader caster/receiver coverage, cross-vendor hardware and quality/performance
+acceptance remain open; a synthetic hard-shadow timing comparison alone does not close V1.
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

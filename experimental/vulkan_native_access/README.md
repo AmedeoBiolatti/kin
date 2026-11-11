@@ -203,9 +203,121 @@ Scope remains one selected directional light, static stock opaque caster geometr
 single-sample unjittered world geometry and matching receiver/output extents.
 Callers must keep camera, geometry, visibility and surface versions aligned.
 The material fixture samples by fragment pixel at that extent; it is not suitable
-for transparent/overlay receivers, TAA or mismatched projections. No stock-renderer
-RT toggle, automatic light selection/fallback, temporal filtering, soft-light
-sampling, denoising or performance signoff is added here.
+for transparent/overlay receivers, TAA or mismatched projections. Stock selection
+and raster fallback are described below; temporal filtering, soft-light sampling
+and denoising remain later work.
+
+## Experimental stock renderer selection
+
+The experimental build adds a provisional C++ device opt-in and per-scene sun
+selector. Normal builds omit these fields/arguments; defaults retain raster:
+
+```cpp
+Renderer2D renderer(make_render_backend(window, false, true, /*native_ray_query=*/true));
+Renderer3D r3d(renderer);
+auto view = r3d.create_view(size, {.samples = 1}).value_or({});
+scene.lights.ray_query_shadow.enabled = true;
+scene.lights.ray_query_shadow.max_distance = 100;
+// Keep the ordinary nonempty lights.shadow_area and a sun that casts shadows.
+if (!r3d.render(view, scene)) return;
+const auto& status = r3d.debug_stats();
+// status.ray_shadow_active; status.ray_shadow_fallback (owned reason, empty when active/off).
+```
+
+Device creation still falls back to baseline Vulkan when optional RT feature
+initialization fails. A device created without the opt-in uses raster even if a
+scene requests RT. These C++ experiment settings are not serialized/editor/Lua
+quality options. `max_native_bytes` defaults to 32 MiB per view; the existing 64
+mesh/1,024 instance limits remain. Each view owns a cache and full-size RGBA8
+visibility image. The compute shader is embedded in the engine binary; deployed
+copies do not depend on a build-tree shader path.
+
+Selection runs before sun-map fitting and caster culling. Active RT skips raster
+sun-map allocation/draw requests and the short contact-shadow march. It uses the
+stock D32F/RG16F prepass (shared with AO) and feeds visibility through the existing
+screen-space sun binding. Stock BRDFs, material receive-shadow flags, other lights,
+ambient/IBL, emission and sun-shadow strength keep their existing semantics.
+Geometry and ray work remain inside the stock prepass graph operation with real
+native barriers; there is no new public graph resource kind or material slot.
+
+Known unsupported input takes the ordinary raster path with an owned diagnostic:
+missing RT device features, native budgets/admission failure, invalid ray settings,
+MSAA, TAA, partial views, nonopaque/custom receivers, unsupported casters, overlays,
+particles/weather, GI/borrowed GI, fog and decals. Inactive suns/empty shadow areas
+retain the ordinary unshadowed behavior. A second recording that depends on a
+first unsubmitted AS build takes raster fallback. Supported stable frames reuse
+submitted structures; disabling RT drops cache/visibility references and lets
+in-flight work retire through its fences. The per-view pipeline can remain cached.
+
+A recording/device failure after GPU work starts cannot safely change rendering
+paths: it fails the render instead of publishing an unshadowed success. Native
+callback failures still poison the frame under the existing cancellation contract.
+Device-loss and failed fence allocation have not been fault-injected.
+
+`RenderDebugStats3D` reports active/fallback status. Active RT frames also report
+cumulative submitted BLAS/TLAS builds observed at recording time, and current/peak
+native buffer bytes; these counters are zero on off/fallback frames. The
+current frame's newly recorded build counts appear only after successful submission
+and a subsequent observation. `feature_bytes` includes the RT visibility image;
+native buffer accounting remains separate and participates in the device ledger.
+Driver pipeline/descriptor memory and SDL cycle backings are outside those estimates.
+
+The stock fixture checks sun-only pixels, `receives_shadow=false`, stable camera
+motion, AO sharing, resize, empty scenes and queued recordings. It compares fallback
+images byte-for-byte against explicit raster selection for a baseline-only device,
+cutout/transparent geometry, TAA, allocation budgets and invalid distances.
+
+## Whole-frame measurement
+
+Run the existing executable separately from validation, on hardware and with a
+virtual display large enough for the requested window sizes:
+
+```sh
+xvfb-run -a -s '-screen 0 2560x1440x24' \
+  out/build/dev/bin/kin_vulkan_access_probe --benchmark-stock \
+  > out/runs/vulkan-stock-shadow-20261111/benchmark.log 2>&1
+```
+
+This uses stock `Renderer3D::render()` for a floor and 400 retained cube instances,
+one directional sun, 2,048-square raster shadow map, one sample, and no AO/TAA/GI,
+fog or postprocessing options. The view and window both render at 1,280×720 or
+2,560×1,440. All modes use the same RT-enabled device: raster with map caching off,
+raster with caching on, and RT. Each mode uses a fresh preallocated view. The first
+render is recorded separately, followed by at least 500 ms/12 warm-up frames and 240 samples.
+`BENCH_SAMPLE` lines retain per-frame wall/CPU recording times; `BENCH_CSV` lines
+contain first-render, p50/p95 frame and CPU-p50 times plus memory/build counters.
+
+The measured interval starts before clear/render, includes submission/presentation,
+and ends after `wait_idle()`. It contains no readback and serializes frames, measuring
+CPU-plus-GPU completion latency, not GPU timestamp duration or pipelined throughput.
+First render includes native pipeline/AS startup but excludes view allocation and
+is affected by prior driver/shader caches. Steady RT samples assert unchanged build
+counts; cached raster asserts a map hit. Hard RT and filtered raster shadows have
+different edge filtering, so these timings alone are not a quality/performance signoff.
+
+Measured on 11 November 2026, RTX 4080 Laptop GPU / driver 580.178.04, Release
+development configuration with SDL dynamic API enabled, hidden X11/mailbox window.
+Two runs with the warm-up/sample protocol above produced these median completion
+latencies (range of the two per-run medians, milliseconds):
+
+| Mode | 720p | 1440p |
+| --- | ---: | ---: |
+| Raster, map rebuilt | 0.217–0.238 | 0.601–0.603 |
+| Raster, map cached | 0.205–0.206 | 0.568–0.577 |
+| RT | 0.302–0.341 | 0.943–0.950 |
+
+RT was slower than both raster paths in this static fixture. Its first render was
+5.80 ms at 720p and 7.79–9.19 ms at 1440p with prior driver/shader caches present.
+Native buffer current/peak usage was 206,720 bytes; RT geometry/visibility target
+payload was 10.55 MiB at 720p and 42.19 MiB at 1440p. Both runs held at two submitted
+BLAS builds and one TLAS build throughout steady samples. Payload is not measured
+physical residency. Different filtering and this small static scene limit the
+comparison; it does not establish general game throughput or a hardware win.
+GPU telemetry snapshots were 80–81°C at idle clocks before/after runs; in-run clock
+and thermal behavior were not controlled. A short pilot run preceded the retained
+240-sample runs and is excluded from the table. Aggregates, all raw samples and
+telemetry are in `out/runs/vulkan-stock-shadow-20261111/benchmark-{2,3}*` and
+`gpu-{before,after}.txt`.
 
 ## Checks
 
@@ -275,9 +387,17 @@ synchronization validation with shader-access analysis enabled and no reported
 errors/hazards. Seven focused renderer, startup-policy, geometry/preparation,
 material-input/lifetime and attachment-graph tests passed in each mode. Two live
 foreign-device cases deliberately skipped on NVIDIA; both passed separately on
-llvmpipe. Experiment-disabled and 2D-only syntax checks passed. This is focused
+llvmpipe. Experiment-disabled syntax checks passed; corrected 2D-only checks are
+recorded with the stock follow-up. This is focused
 local validation, not a full platform or cross-vendor hardware matrix.
 
-Alpha-tested/skinned geometry, public graph acceleration-structure resources,
-stock-renderer RT integration, cross-vendor hardware checks and whole-frame
-performance/quality signoff remain separate work.
+Stock integration validation and measurement evidence is retained under
+`out/runs/vulkan-stock-shadow-20261111/`. Alpha-tested/skinned caster support,
+transparent/jittered receiver support, public graph acceleration-structure resources,
+cross-vendor hardware checks and broader performance/quality signoff remain separate work.
+
+The stock follow-up passed hardware core/synchronization and llvmpipe synchronization
+validation in both SDL API modes with no reported errors/hazards. Eight existing
+renderer, startup-policy, direct-cache, geometry/preparation, material-input/lifetime
+and attachment-graph checks passed in each mode. Experiment-disabled factory/backend
+syntax and corrected 2D-only syntax checks passed. Shared SDL sources remain clean.

@@ -9,6 +9,9 @@
 #include "gpu_mesh_pool.hpp"
 #include "gpu_shader.hpp"
 #include "gpu_texture.hpp"
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "gpu_native_ray_scene.hpp"
+#endif
 
 #include <SDL3/SDL.h>
 #include <array>
@@ -344,6 +347,11 @@ public:
 
 private:
     friend class GpuRenderer3D;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    std::unique_ptr<NativeRayScene> _ray_scene;
+    GpuTexture _ray_visibility;
+    u64 _ray_budget = 0;
+#endif
     // What a render fills, from the top-left (set_render_size): the whole when unset.
     Vec2i extent() const { return _extent.x > 0 ? _extent : _size; }
     Vec2i _extent{};
@@ -815,6 +823,9 @@ private:
     // pass in the middle of the frame is followed by resume_2d().
     struct FrameCtx;
     struct DrawRef;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    void select_ray_shadow(FrameCtx& ctx);
+#endif
     void setup_frame(FrameCtx& ctx);     // cameras, temporal anti-aliasing and its jitter
     void fit_sun_shadow(FrameCtx& ctx);  // the shadow map and its cascades or box
     void cull_and_upload(FrameCtx& ctx); // what is seen, and the instance buffers

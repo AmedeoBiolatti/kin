@@ -92,6 +92,11 @@ An image sky still needs a runtime environment-map handle, set on the active
 These values survive save/load, inspection, patches and collection. RGB file
 fields stay linear triples; HDR colours are never encoded as byte tints.
 
+The opt-in native Vulkan experiment provides provisional C++ stock sun ray-query
+selection with raster fallback. It requires explicit device feature creation and
+single-sample unjittered views; see the [experiment's setup, coverage and diagnostics](../experimental/vulkan_native_access/README.md#experimental-stock-renderer-selection).
+Normal builds retain the shadow-map interfaces below.
+
 ## Automatic rendering paths
 
 Renderer implementation A/B environment variables have been retired. The supported optimizations are automatic;

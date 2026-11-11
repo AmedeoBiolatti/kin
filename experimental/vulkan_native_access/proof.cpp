@@ -23,6 +23,7 @@
 #ifdef KIN_EXPERIMENTAL_3D
 void check_native_scene(kin::App&);
 void check_native_shadow(kin::App&);
+void check_native_stock(kin::App&, bool);
 #endif
 using namespace kin;
 using namespace kin::gpu;
@@ -416,6 +417,12 @@ int main(int argc, char** argv) {
     }
     try {
         App app{{.mode = AppMode::Windowed}};
+#ifdef KIN_EXPERIMENTAL_3D
+        if (argc > 1 && std::string_view(argv[1]) == "--benchmark-stock") {
+            check_native_stock(app, true);
+            return 0;
+        }
+#endif
         const int result = run(required, app);
         if (result == 0)
             check_device_teardown(app);
@@ -423,6 +430,7 @@ int main(int argc, char** argv) {
         if (result == 0) {
             check_native_scene(app);
             check_native_shadow(app);
+            check_native_stock(app, false);
         }
 #endif
         return result;

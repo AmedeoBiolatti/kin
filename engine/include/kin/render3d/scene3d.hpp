@@ -427,7 +427,19 @@ struct GroundAmbient3D {
     LinearRgb color{0.25f, 0.25f, 0.28f};
 };
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+// Experimental stock sun replacement. Unsupported scenes use their ordinary raster shadows.
+// Device creation must also request native ray queries. Distances/offsets are world units.
+struct RayQueryShadow3D {
+    bool enabled = false;
+    f32 max_distance = 100, normal_offset = .002f, min_distance = .001f;
+    u64 max_native_bytes = 32ull * 1024 * 1024;
+};
+#endif
 struct Lights3D {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    RayQueryShadow3D ray_query_shadow;
+#endif
     DirectionalLight3D sun{};
     // A second sun that casts no shadow, to lift the far side (black: none).
     DirectionalLight3D fill{.direction = {0.6f, 0.4f, -0.5f}, .color = {0.0f, 0.0f, 0.0f}};

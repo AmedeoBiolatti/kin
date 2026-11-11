@@ -6,6 +6,7 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -217,7 +218,21 @@ public:
         auto& scratch = buffer(sizes.buildScratchSize + alignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         build.scratchData.deviceAddress = (scratch.address + alignment - 1) & ~VkDeviceAddress(alignment - 1);
     }
-    void init_pipeline(const char* shader_path, bool legacy_pool = true, uint32_t push_bytes = 0) {
+    static std::vector<uint8_t> read_shader(const char* path) {
+        std::ifstream file(path, std::ios::binary | std::ios::ate);
+        native_require(bool(file), "open ray-query SPIR-V");
+        auto bytes = file.tellg();
+        native_require(bytes > 0 && bytes % 4 == 0, "SPIR-V size");
+        std::vector<uint8_t> code(static_cast<size_t>(bytes));
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(code.data()), bytes);
+        native_require(bool(file), "read SPIR-V");
+        return code;
+    }
+    void init_pipeline(const char* path, bool legacy_pool = true, uint32_t push_bytes = 0) {
+        init_pipeline(read_shader(path), legacy_pool, push_bytes);
+    }
+    void init_pipeline(std::span<const uint8_t> bytes, bool legacy_pool = true, uint32_t push_bytes = 0) {
         VkDescriptorSetLayoutBinding bindings[4] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -236,14 +251,9 @@ public:
         li.pushConstantRangeCount = push_bytes ? 1 : 0;
         li.pPushConstantRanges = push_bytes ? &push : nullptr;
         native_vkcheck(vkCreatePipelineLayout(context.device, &li, nullptr, &layout), "create pipeline layout");
-        std::ifstream file(shader_path, std::ios::binary | std::ios::ate);
-        native_require(bool(file), "open ray-query SPIR-V");
-        auto bytes = file.tellg();
-        native_require(bytes > 0 && bytes % 4 == 0, "SPIR-V size");
-        std::vector<uint32_t> code(static_cast<size_t>(bytes) / 4);
-        file.seekg(0);
-        file.read(reinterpret_cast<char*>(code.data()), bytes);
-        native_require(bool(file), "read SPIR-V");
+        native_require(!bytes.empty() && bytes.size() % 4 == 0, "SPIR-V size");
+        std::vector<uint32_t> code(bytes.size() / 4);
+        std::memcpy(code.data(), bytes.data(), bytes.size());
         VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         mi.codeSize = code.size() * 4;
         mi.pCode = code.data();

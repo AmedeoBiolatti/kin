@@ -27,9 +27,12 @@ struct NativeRayShadow {
 class NativeRayScene {
 public:
     NativeRayScene(GpuDevice&, const char* shader_path, NativeRaySceneLimits = {});
+    NativeRayScene(GpuDevice&, std::span<const u8> shader, NativeRaySceneLimits = {});
     ~NativeRayScene();
+    static bool validate_shadow(Vec2i extent, const NativeRayShadow&, std::string& error);
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
+    bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {});
     void clear();

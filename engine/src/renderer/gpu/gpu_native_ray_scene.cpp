@@ -17,6 +17,26 @@ struct ShadowConstants {
     Vec4f offset_min;
 };
 static_assert(sizeof(ShadowConstants) == 96);
+ShadowConstants shadow_constants(Vec2i extent, const NativeRayShadow& shadow) {
+    native_require(extent.x > 0 && extent.y > 0, "native shadow extent");
+    const auto vp = shadow.camera.view_projection(float(extent.x) / extent.y);
+    for (float value : vp.m)
+        native_require(std::isfinite(value), "non-finite native shadow camera");
+    native_require(std::isfinite(vp.determinant()) && vp.determinant() != 0, "singular native shadow camera");
+    const auto inverse = vp.inverse();
+    for (float value : inverse.m)
+        native_require(std::isfinite(value), "invalid native shadow inverse camera");
+    const float direction_length = length(shadow.toward_light);
+    native_require(std::isfinite(direction_length) && direction_length > 0, "invalid native light direction");
+    native_require(std::isfinite(shadow.max_distance) && std::isfinite(shadow.min_distance) &&
+                       std::isfinite(shadow.normal_offset) && shadow.min_distance >= 0 &&
+                       shadow.max_distance > shadow.min_distance && shadow.normal_offset >= 0,
+                   "invalid native shadow distance or offset");
+    const auto toward = shadow.toward_light / direction_length;
+    return {inverse,
+            {toward.x, toward.y, toward.z, shadow.max_distance},
+            {shadow.normal_offset, shadow.min_distance, 0, 0}};
+}
 struct Blas : NativeRayResources {
     VkAccelerationStructureKHR handle{};
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
@@ -193,7 +213,7 @@ struct NativeRayScene::State {
     std::unordered_map<const GpuMesh3D*, MeshEntry> cache;
     std::shared_ptr<Snapshot> current;
     std::shared_ptr<NativeGpuResource> owner;
-    State(GpuDevice& d, const char* shader, NativeRaySceneLimits options)
+    State(GpuDevice& d, std::span<const u8> shader, NativeRaySceneLimits options)
         : device(&d), alive(d.shared()), limits(options) {
         native_require(options.meshes && options.instances && options.instances <= 0xffffff && options.bytes,
                        "native scene limits");
@@ -206,8 +226,20 @@ struct NativeRayScene::State {
     bool valid() const { return alive && *alive && device->handle() == *alive && pipeline.owner->get(); }
 };
 NativeRayScene::NativeRayScene(GpuDevice& device, const char* shader, NativeRaySceneLimits limits)
+    : NativeRayScene(device, NativeRayResources::read_shader(shader), limits) {}
+NativeRayScene::NativeRayScene(GpuDevice& device, std::span<const u8> shader, NativeRaySceneLimits limits)
     : _state(std::make_unique<State>(device, shader, limits)) {}
 NativeRayScene::~NativeRayScene() = default;
+bool NativeRayScene::validate_shadow(Vec2i extent, const NativeRayShadow& shadow, std::string& error) {
+    error.clear();
+    try {
+        (void)shadow_constants(extent, shadow);
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
 void NativeRayScene::clear() {
     _state->current.reset();
     _state->owner.reset();
@@ -326,36 +358,32 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
         return false;
     }
 }
+bool NativeRayScene::recordable(std::string& error) const {
+    error.clear();
+    const auto& state = *_state;
+    try {
+        native_require(state.valid() && state.current && state.owner->get(),
+                       "native scene must be prepared before recording");
+        native_require(!unsubmitted(state.current->pending), "native TLAS has an unsubmitted recording");
+        for (const auto& entry : state.current->meshes)
+            native_require(entry.blas->built || !unsubmitted(entry.blas->pending),
+                           "native BLAS has an unsubmitted recording");
+        return true;
+    } catch (const std::exception& e) {
+        error = e.what();
+        return false;
+    }
+}
 bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const GpuTexture& depth,
                             const GpuTexture& normals, std::string& error, const NativeRayShadow& shadow) {
     auto& state = *_state;
     error.clear();
     try {
-        native_require(state.valid() && state.current && state.owner->get(),
-                       "native scene must be prepared before recording");
-        native_require(output.width() && output.height(), "native shadow extent");
-        const auto vp = shadow.camera.view_projection(float(output.width()) / output.height());
-        for (float value : vp.m)
-            native_require(std::isfinite(value), "non-finite native shadow camera");
-        native_require(std::isfinite(vp.determinant()) && vp.determinant() != 0, "singular native shadow camera");
-        const auto inverse = vp.inverse();
-        for (float value : inverse.m)
-            native_require(std::isfinite(value), "invalid native shadow inverse camera");
-        const float direction_length = length(shadow.toward_light);
-        native_require(std::isfinite(direction_length) && direction_length > 0, "invalid native light direction");
-        native_require(std::isfinite(shadow.max_distance) && std::isfinite(shadow.min_distance) &&
-                           std::isfinite(shadow.normal_offset) && shadow.min_distance >= 0 &&
-                           shadow.max_distance > shadow.min_distance && shadow.normal_offset >= 0,
-                       "invalid native shadow distance or offset");
-        native_require(!unsubmitted(state.current->pending), "native TLAS has an unsubmitted recording");
-        for (auto& entry : state.current->meshes)
-            native_require(entry.blas->built || !unsubmitted(entry.blas->pending),
-                           "native BLAS has an unsubmitted recording");
+        if (!recordable(error))
+            return false;
+        const auto constants = shadow_constants({int(output.width()), int(output.height())}, shadow);
         auto dispatch = std::make_shared<Dispatch>();
-        const auto toward = shadow.toward_light / direction_length;
-        dispatch->shadow = {inverse,
-                            {toward.x, toward.y, toward.z, shadow.max_distance},
-                            {shadow.normal_offset, shadow.min_distance, 0, 0}};
+        dispatch->shadow = constants;
         dispatch->snapshot = state.current;
         dispatch->snapshot_owner = state.owner;
         dispatch->pipeline = state.pipeline;

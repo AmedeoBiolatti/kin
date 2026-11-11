@@ -8,6 +8,9 @@
 #include "gpu_shadow_mesh.hpp"
 #include "gpu_shadow_reach.hpp"
 #include "gpu_sphere_cull4.hpp"
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "native_ray_shader.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -3744,6 +3747,9 @@ bool GpuRenderer3D::resize_view(IViewBackend3D& base, Vec2i size) {
 // write whole targets (the temporal resolve's history, the HDR output and bloom, GI's screen probes, the fog's sun
 // shafts, the occlusion pyramid, picking, the contact shadows, the overlay's velocity).
 bool GpuRenderer3D::renders_part(const IViewBackend3D& base, const Scene3D& scene, const IViewBackend3D* lit_by) const {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (scene.lights.ray_query_shadow.enabled) return false;
+#endif
     const auto* view = dynamic_cast<const GpuView3D*>(&base);
     if (!view || view->_hdr || view->_options.pick)
         return false;
@@ -4420,6 +4426,9 @@ u64 texture_bytes(const GpuTexture& t) {
 
 u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     u64 bytes = 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bytes += texture_bytes(view._ray_visibility);
+#endif
     for (const GpuTexture* t :
          {&view._ao_chain, &view._ao_depth, &view._ao_normals, &view._ao_raw, &view._ao_across, &view._ao_upsampled,
           &view._contact_raw, &view._contact_across, &view._fog_sun, &view._taa_depth, &view._taa_in, &view._taa_sharp,
@@ -4952,6 +4961,7 @@ struct GpuRenderer3D::FrameCtx {
     std::array<Mat4f, 2> drawn{};            // with the temporal anti-aliasing's jitter
     std::array<GpuFrustum, 2> frustums{};
     std::array<GpuFrustum, 2> whole_frustums{}; // without the clip plane: for draws it does not cut (DrawClip3D)
+    bool ray_shadow = false;
     bool sun_shines = false;
     bool decals = false; // Scene3D::decals to draw (they need the pre-pass)
     bool contact_wanted =
@@ -6676,6 +6686,89 @@ bool scene_has_soft_particles(const Scene3D& scene) {
 
 } // namespace
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    const auto& options = scene.lights.ray_query_shadow;
+    auto& stats = ctx.stats;
+    stats.ray_shadow_active = false;
+    stats.ray_shadow_fallback.clear();
+    stats.ray_shadow_blas_builds = stats.ray_shadow_tlas_builds = 0;
+    stats.ray_shadow_native_bytes = stats.ray_shadow_peak_native_bytes = 0;
+    if (!options.enabled) {
+        if (view._ray_scene)
+            view._ray_scene->clear();
+        view._ray_visibility = {};
+        return;
+    }
+    auto& reason = stats.ray_shadow_fallback;
+    try {
+        const auto require = [](bool value, const char* why) {
+            if (!value)
+                throw std::runtime_error(why);
+        };
+        require(SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false),
+                "native ray queries were not enabled on this device");
+        require(!scene.taa.enabled && view._samples == 1 && view.extent() == view._size,
+                "ray shadows require a full-size single-sample unjittered view");
+        require(_ao_available && _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                "ray shadows require sampled D32F depth and RG16F normals");
+        const auto area = scene.lights.shadow_area.size();
+        require(ctx.sun_shines && scene.lights.sun_shadow_strength > 0 && area.x > 0 && area.y >= 0 && area.z > 0,
+                "sun shadows are inactive or the shadow area is empty");
+        require(!scene.global_illumination.enabled && !_gi_borrowed && !scene.fog.enabled && scene.decals().empty(),
+                "ray shadows do not yet support GI, fog or decals");
+        const auto* overlay = scene.overlay_if_any();
+        require(!overlay || (overlay->draws().empty() && overlay->particle_draws().empty() && !overlay->weather.active()),
+                "ray shadows do not yet support overlay receivers");
+        require(scene.particle_draws().empty() && !scene.weather.active(),
+                "ray shadows do not yet support particle receivers");
+        for (const auto& draw : scene.draws())
+            require(!draw.count ||
+                        (draw.material.blend == Blend3D::Opaque && !draw.material.shader && !draw.material.surface),
+                    "ray shadows require stock opaque receivers");
+        const NativeRayShadow shadow{.camera = scene.camera,
+                                     .toward_light = scene.lights.sun.direction,
+                                     .max_distance = options.max_distance,
+                                     .normal_offset = options.normal_offset,
+                                     .min_distance = options.min_distance};
+        if (!NativeRayScene::validate_shadow(view._size, shadow, reason))
+            throw std::runtime_error(reason);
+        if (!view._ray_scene || view._ray_budget != options.max_native_bytes) {
+            view._ray_scene.reset();
+            view._ray_scene = std::make_unique<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"),
+                                                               NativeRaySceneLimits{.bytes = options.max_native_bytes});
+            view._ray_budget = options.max_native_bytes;
+        }
+        if (!view._ray_scene->prepare(scene, reason))
+            throw std::runtime_error(reason);
+        if (!view._ray_scene->recordable(reason))
+            throw std::runtime_error(reason);
+        require(ensure_ao_targets(view, scene.ambient_occlusion.half_resolution, scene.ambient_occlusion.enabled, false,
+                                  false),
+                "ray shadow receiver attachments could not be allocated");
+        if (!view._ray_visibility || view._ray_visibility.width() != unsigned(view._size.x) ||
+            view._ray_visibility.height() != unsigned(view._size.y))
+            view._ray_visibility =
+                _device->create_target(view._size.x, view._size.y, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                       SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        ctx.ray_shadow = true;
+        ctx.contact_wanted = false; // the full RT visibility replaces the short screen-space march
+        const auto native = view._ray_scene->stats();
+        stats.ray_shadow_blas_builds = native.blas_builds;
+        stats.ray_shadow_tlas_builds = native.tlas_builds;
+        stats.ray_shadow_native_bytes = native.native_bytes;
+        stats.ray_shadow_peak_native_bytes = native.peak_native_bytes;
+    } catch (const std::exception& e) {
+        reason = e.what();
+        if (view._ray_scene)
+            view._ray_scene->clear();
+        view._ray_visibility = {};
+    }
+}
+#endif
+
 void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     _cutout_time = ctx.scene.time;
     // (The time of the view's frame before, for a moving surface's previous position: its first frame has none.)
@@ -6829,6 +6922,7 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
 }
 
 void GpuRenderer3D::fit_sun_shadow(FrameCtx& ctx) {
+    if (ctx.ray_shadow) return; // selected before culling; no raster sun map or caster draws
     const Scene3D& scene = ctx.scene;
     // The sun's shadow: an orthographic view along its light over the area.
     const Lights3D& lights = scene.lights;
@@ -14302,8 +14396,8 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                      [](const DrawRef& ref) { return ref.draw->material.shader.backend() != nullptr; });
     if (!ctx.main_velocity &&
         (ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit || ctx.fog_sun_wanted ||
-         ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted) &&
-        _ao_available && (storage || ctx.taa || stats.retained_instances) &&
+         ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.ray_shadow) &&
+        _ao_available && (storage || ctx.taa || stats.retained_instances || ctx.ray_shadow) &&
         ensure_ao_targets(*view, ao.half_resolution, ao.enabled, want_contact, ctx.taa)) {
         SDL_GPUColorTargetInfo target{};
         target.texture = view->_ao_normals.handle();
@@ -14397,6 +14491,18 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             }
             ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
             ctx.contacted = want_contact && stats.contact_dispatches > 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.ray_shadow) {
+                const auto& options = scene.lights.ray_query_shadow;
+                const NativeRayShadow shadow{.camera = scene.camera, .toward_light = lights.sun.direction,
+                    .max_distance = options.max_distance, .normal_offset = options.normal_offset,
+                    .min_distance = options.min_distance};
+                const PassMarker ray_marker{commands, _gpu_markers, "kin3d.ray_query_sun"};
+                ctx.contacted = view->_ray_scene->record(*_owner->_frame, view->_ray_visibility, view->_ao_depth,
+                    view->_ao_normals, stats.ray_shadow_fallback, shadow);
+                stats.ray_shadow_active = ctx.contacted;
+            }
+#endif
             ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
                                                        ctx.taa && !ctx.taa_reset, stats);
             // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
@@ -14753,7 +14859,13 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                      : _owner->_white.handle(),
         _owner->_sampler_linear};
     const SDL_GPUTextureSamplerBinding contact_binding{
-        ctx.contacted ? view->_contact_raw.handle() : _owner->_white.handle(), _owner->_sampler_linear};
+        ctx.contacted ?
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            (ctx.ray_shadow ? view->_ray_visibility.handle() : view->_contact_raw.handle())
+#else
+            view->_contact_raw.handle()
+#endif
+            : _owner->_white.handle(), _owner->_sampler_linear};
     const SDL_GPUTextureSamplerBinding shadow_binding{ctx.shadows ? ctx.sun_depth->handle() : _no_shadow.handle(),
                                                       _compare_sampler};
     // The light variants' two more maps: the local array and the moon's (the dummy where there is none; never read
@@ -16023,6 +16135,9 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     if (prepared && !preparation_live(prepared->frame))
         return false;
     setup_frame(ctx);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    select_ray_shadow(ctx);
+#endif
     if (!scene.decals().empty()) {
         ctx.decals = _capabilities.decals && _ao_available;
         if (!ctx.decals)
@@ -16084,6 +16199,13 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
          },
          [&] {
              prepass(ctx);
+             if (ctx.ray_shadow && !ctx.contacted) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                 if (stats.ray_shadow_fallback.empty())
+                     stats.ray_shadow_fallback = "ray shadow receiver or native recording failed";
+#endif
+                 return false;
+             }
              stats.taa_main_velocity = ctx.main_velocity;
              return true;
          },

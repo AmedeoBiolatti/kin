@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <string>
 #include <kin/core/math3d.hpp>
 #include <kin/render3d/frame_graph3d.hpp>
 #include <kin/render3d/mesh_lod3d.hpp>
@@ -14,6 +15,13 @@ namespace kin {
 // Implementation counters can change as the renderer changes. Reading this
 // snapshot never triggers a GPU readback.
 struct RenderDebugStats3D : RenderStats3D {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool ray_shadow_active = false;
+    std::string ray_shadow_fallback;
+    // Cumulative submitted AS builds observed at recording time, not planned builds.
+    u64 ray_shadow_blas_builds = 0, ray_shadow_tlas_builds = 0;
+    u64 ray_shadow_native_bytes = 0, ray_shadow_peak_native_bytes = 0;
+#endif
     // Explicit shared preparation: build counts belong to prepare(); reused
     // records and upload savings belong to a consuming operation.
     u64 preparation_records = 0, preparation_skin_bounds = 0, preparation_cpu_bytes = 0;
