@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Compare the actual streamed Blockfield route with raster and experimental RT sun shadows.
+
+Uses the existing sequential/RAM-bounded runner. Run inside an X11 display (xvfb-run
+with a 2560x1440 screen is sufficient). No terrain snapshot or alternative mesher.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import statistics
+
+from run_render_compare import bounded_run, percentile
+
+
+def load_csv(path):
+    with path.open() as stream:
+        return list(csv.DictReader(stream))
+
+
+def distribution(values):
+    return {"samples": len(values), "p50": percentile(values, 50),
+            "p95": percentile(values, 95), "mean": statistics.mean(values)}
+
+
+def verify_rows(rows, mode, label):
+    assert rows and int(rows[-1]["resident_chunks"]) <= 49, label
+    assert all(int(r["ray_active"]) == int(mode == "rt") and not r["ray_fallback"] for r in rows), label
+    if mode != "rt":
+        return 0, 0
+    stable = moving = 0
+    for index in range(2, len(rows)):
+        current, previous, before = rows[index], rows[index-1], rows[index-2]
+        # Build counters observe successful submission on the following render.
+        if all(previous[k] == before[k] for k in ("mesh_revision", "chunks_evicted")):
+            assert all(current[k] == previous[k] for k in ("blas_builds", "tlas_builds")), (label, index, "unexpected AS build")
+            stable += 1
+            moving += any(current[k] != previous[k] for k in ("camera_x", "camera_y", "camera_z"))
+    assert stable > 20, (label, "camera-only reuse coverage")
+    assert 0 <= int(rows[-1]["mesh_revision"]) - int(rows[-1]["blas_builds"]) <= 1, (label, "mesh builds not represented")
+    assert max(int(r["native_peak_bytes"]) for r in rows) <= 32*1024*1024, label
+    return stable, moving
+
+
+def compare_rows(left, right):
+    assert len(left) == len(right)
+    # Main visibility and the actual world/stream/edit state must agree. Sun shadow
+    # pixels may differ because hard ray visibility and filtered cascades differ.
+    keys = ("frame", "step", "resident_chunks", "triangles", "draws", "resident_mesh_bytes", "edits",
+            "chunks_built", "chunks_evicted", "mesh_revision", "blocks_changed", "world_hash",
+            "camera_x", "camera_y", "camera_z", "camera_yaw", "camera_pitch", "camera_fov")
+    for index, (a, b) in enumerate(zip(left, right)):
+        for key in keys:
+            assert a[key] == b[key], (index, key, a[key], b[key])
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--frames", type=int, default=900, help="measured frames after the game's 180-frame warm-up")
+    parser.add_argument("--repeats", type=int, default=2)
+    parser.add_argument("--heights", type=int, nargs="+", choices=[720, 1440], default=[720, 1440])
+    parser.add_argument("--skip-captures", action="store_true")
+    args = parser.parse_args()
+    if not 240 <= args.frames <= 4800 or not 1 <= args.repeats <= 4:
+        parser.error("use 240..4800 frames and 1..4 repeats")
+    root = args.output.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    binary = args.binary.resolve()
+    env = dict(os.environ, KIN_RENDER_BACKEND="gpu", KIN_REQUIRE_GPU_TESTS="1", SDL_VIDEO_DRIVER="x11",
+               SDL_AUDIO_DRIVER="dummy", XDG_DATA_HOME=str(root/"user-data"))
+    runs, pairs = [], []
+    for height in args.heights:
+        width = height * 16 // 9
+        for repeat in range(1, args.repeats+1):
+            paired = {}
+            modes = ["raster", "rt"] if repeat % 2 else ["rt", "raster"]
+            for mode in modes:
+                label = f"{height}p-{repeat}-{mode}"
+                metrics = root / f"{label}.csv"
+                report = root / f"{label}.json"
+                telemetry = root / f"{label}.jsonl"
+                command = [binary, "--shadow-mode", mode, "--distance", "3", "--benchmark", "--headless",
+                           "--frames", str(180+args.frames), "--seed", "1", "--width", str(width), "--height", str(height),
+                           "--metrics", metrics, "--report", report]
+                # End-of-run captures are untimed shutdown work, after the telemetry rows.
+                if repeat == 1 and not args.skip_captures:
+                    command += ["--screenshot="+str(root / f"{label}.png")]
+                process = bounded_run(command, label, root,
+                                      env=dict(env, KIN_EVAL_FRAME_LOG=str(telemetry)), rss_limit=3072)
+                rows = load_csv(metrics)
+                state = json.loads(report.read_text())["scenes"][0]["state"]
+                assert len(rows) == 180+args.frames == state["frames_rendered"], label
+                assert state["warmup_frames"] == 180 and state["shadow_comparison"] == mode, label
+                assert state["samples_used"] == 1 and not state["taa_dispatches"] and not state["contact_dispatches"], label
+                stable, moving = verify_rows(rows, mode, label)
+                if mode == "rt":
+                    assert moving > 20, (label, "moving-camera reuse coverage")
+                measured = rows[180:]
+                assert int(measured[-1]["blocks_changed"]) > int(measured[0]["blocks_changed"]), label
+                assert int(measured[-1]["chunks_evicted"]) > int(measured[0]["chunks_evicted"]), label
+                assert int(measured[-1]["mesh_revision"]) > int(measured[0]["mesh_revision"]), label
+                frames = [json.loads(line) for line in telemetry.read_text().splitlines()]
+                assert len(frames) == len(rows), label
+                changed, unchanged = [], []
+                for index in range(180, len(rows)):
+                    source_changed = any(rows[index][k] != rows[index-1][k] for k in ("mesh_revision", "chunks_evicted"))
+                    (changed if source_changed else unchanged).append(float(rows[index]["cpu_render_ms"]))
+                result = dict(label=label, mode=mode, width=width, height=height, repeat=repeat,
+                              unchanged_source_reuse_frames=stable, camera_only_reuse_frames=moving, process=process,
+                              cpu_frame_work_ms=distribution([r["cpu"]["work_ms"] for r in frames[180:]]),
+                              frame_interval_ms=distribution([r["cpu"]["interval_ms"] for r in frames[180:]]),
+                              cpu_render_ms=distribution([float(r["cpu_render_ms"]) for r in measured]),
+                              cpu_render_source_change_ms=distribution(changed),
+                              cpu_render_unchanged_source_ms=distribution(unchanged),
+                              native_peak_bytes=max(int(r["native_peak_bytes"]) for r in rows),
+                              world_hash=state["world_hash"], blocks_changed=state["blocks_changed"],
+                              chunks_evicted=state["chunks_evicted"], blas_builds=int(rows[-1]["blas_builds"]),
+                              tlas_builds=int(rows[-1]["tlas_builds"]),
+                              gpu_timing={"method":"delayed fence completion estimate", "source_frame":None,
+                                          "percentiles_valid":False,
+                                          "sample_serials_observed":len({r["gpu_sample_serial"] for r in measured})})
+                runs.append(result)
+                paired[mode] = rows
+                (root / "runs.json").write_text(json.dumps(runs, indent=2)+"\n")
+                print(f'{label}: CPU frame work p50 {result["cpu_frame_work_ms"]["p50"]:.3f} ms, '
+                      f'interval p50 {result["frame_interval_ms"]["p50"]:.3f} ms', flush=True)
+            compare_rows(paired["raster"], paired["rt"])
+            pairs.append(dict(height=height, repeat=repeat, matching_world_stream_edits_camera_and_main_visibility=True))
+            (root / "pairs.json").write_text(json.dumps(pairs, indent=2)+"\n")
+        if not args.skip_captures:
+            captures = {}
+            for mode in ["raster", "rt"]:
+                label = f"{height}p-stationary-{mode}"
+                command = [binary, "--shadow-mode", mode, "--distance", "3", "--benchmark", "--headless", "--frames", "180",
+                           "--width", str(width), "--height", str(height), "--seed", "1",
+                           "--metrics", root / f"{label}.csv", "--report", root / f"{label}.json",
+                           "--screenshot="+str(root / f"{label}.png")]
+                bounded_run(command, label, root, env=env, rss_limit=3072)
+                captures[mode] = load_csv(root / f"{label}.csv")
+                verify_rows(captures[mode], mode, label)
+            compare_rows(captures["raster"], captures["rt"])
+    metadata = dict(binary=str(binary), binary_sha256=hashlib.file_digest(binary.open("rb"),"sha256").hexdigest(),
+                    frames=args.frames, repeats=args.repeats, heights=args.heights, native_budget_bytes=32*1024*1024,
+                    captures=not args.skip_captures,
+                    timing="CPU work and real frame intervals include gameplay/meshing waits/render/present; no GPU timestamps",
+                    pairs=pairs, runs=runs)
+    (root / "summary.json").write_text(json.dumps(metadata,indent=2)+"\n")
+    print("PASS Blockfield paired route: RT admission, cache reuse, terrain edits, streaming and matched source state",flush=True)
+
+
+if __name__ == "__main__":
+    main()

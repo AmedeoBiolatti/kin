@@ -1,7 +1,8 @@
 # Native Vulkan access experiment
 
 Branch: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. This branch owns the
-bridge, its isolated proof, internal scene cache and device/ledger hooks. The
+bridge, its isolated proof, internal scene cache, device/ledger hooks, optional
+runtime device flag and Blockfield comparison adapter. The
 renderer CPU optimization edits in the original worktree are outside this experiment.
 
 The experiment tests whether Kin can add native ray-query work while retaining
@@ -318,6 +319,71 @@ and thermal behavior were not controlled. A short pilot run preceded the retaine
 240-sample runs and is excluded from the table. Aggregates, all raw samples and
 telemetry are in `out/runs/vulkan-stock-shadow-20261111/benchmark-{2,3}*` and
 `gpu-{before,after}.txt`.
+
+## Blockfield real game case
+
+The existing Blockfield executable now has `--shadow-mode raster|rt`; its ordinary
+presets keep their behavior. The comparison uses the actual seeded voxel terrain,
+mesher, chunk streaming, Jolt collision rebuilds and flight/edit route. Its bounded
+PBR sun/sky profile disables fog/TAA/MSAA/local lights, enables cached raster sun
+maps and defaults to distance three (49 resident chunks). Both modes request the
+same RT-capable device and retain the same source geometry. `WindowedAppConfig`'s
+experimental `native_ray_query` flag forwards device creation through ordinary and
+driven-server startup, before meshes are created. A requested RT frame with a
+fallback diagnostic aborts the comparison.
+
+Run [the game comparison](../../examples/README.md#experimental-vulkan-sun-comparison)
+with `examples/blockfield/run_ray_compare.py`. Two repeats alternate raster/RT order
+at 720p and 1440p, each with 180 stationary/loading warm-up and 900 measured frames.
+Paired rows check source mesh revisions, resident geometry, world hash, edits,
+streaming, main draw/triangle counts and camera position, orientation and FOV.
+RT rows check admission on every frame, 32 MiB native budget and unchanged submitted
+AS build counts across camera-only changes, allowing the documented one-render
+observation lag. The runner reuses the existing bounded sequential process helper;
+it does not build a separate terrain or renderer workload.
+
+On the RTX 4080 Laptop GPU / driver 580.178.04, all eight full-route runs matched
+source state. Every RT run completed 1,080 active frames, including 29 block edits,
+56 chunk evictions, 149 source-mesh/BLAS builds and 156 TLAS builds. Each run checked
+792 moving-camera/unchanged-source frames without extra AS builds. Peak native
+buffer usage was at most 5.57 MiB, below the 32 MiB limit. The input smoke tests also
+passed movement/jumping, mining/placement, FOV/distance controls, save/reload and
+streaming in the RT and raster profiles and the unchanged basic preset.
+
+Ranges across two repeats, milliseconds of real frame interval (the game runs
+unpaced with the existing bounded in-flight submission/timing system):
+
+| Size | Raster p50 | RT p50 | Raster p95 | RT p95 | Raster mean | RT mean |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p | 0.326–0.343 | 0.340–0.344 | 1.960–2.029 | 3.632–3.733 | 0.547–0.564 | 0.747–0.757 |
+| 1440p | 1.362–1.374 | 1.244–1.328 | 1.900–2.023 | 4.069–4.136 | 1.409–1.410 | 1.511–1.590 |
+
+The lower 1440p median is not an overall win: RT has worse means and tails at both
+sizes. Source-change frames show RT CPU render-submission medians of 1.09–2.25 ms,
+versus roughly .06–.12 ms with unchanged source. These spikes coincide with chunk
+and AS replacement. Investigating native allocation/scratch/snapshot reuse is the
+next performance target. This is an observed correlation, not isolated GPU build
+timing or proof that one allocator call explains the whole spike.
+
+Frame telemetry includes gameplay, deterministic worker waits, rendering, HUD,
+submission and presentation. It uses real wall intervals and CPU callback wall
+work; it does not insert the stock microbenchmark's per-frame `wait_idle()`. Delayed
+fence timing lacks source-frame attribution, so the comparison does not report
+GPU percentiles. Shader/sky setup is warmed; clocks and thermals are uncontrolled.
+Hard RT and filtered cascades differ at shadow edges. These results do not establish
+quality parity or general game throughput outside this controlled preset.
+
+Full-route and stationary captures at both sizes were visually checked. Four paired
+captures have matching dimensions and identical sky regions, with different terrain
+shadow pixels. Captures are qualitative evidence; no image score is treated as a
+shadow-ground-truth oracle. Local evidence is under
+`out/runs/vulkan-blockfield-20261111/final-comparison/`: raw CSV/JSONL frames, run
+reports, process commands/RSS, paired-state checks, captures and `summary.json`.
+Hardware core/synchronization validation covered 240 actual game frames; llvmpipe
+synchronization validation covered a bounded 24-frame low-resolution loading case.
+No validation errors/hazards were reported. `kin-blockfield`, `kin-runtime` and the
+complete native proof passed. Experiment-disabled runtime/server/game syntax and
+2D windowed-startup syntax checks cover the shared guarded boot flag.
 
 ## Checks
 

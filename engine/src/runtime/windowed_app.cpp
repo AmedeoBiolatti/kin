@@ -47,7 +47,11 @@ struct WindowedAppSession::Impl {
     Impl(WindowedAppConfig requested, FrameUpdate update_callback, FrameRender render_callback)
         : title(requested.title), config(std::move(requested)), app(app_config(config)),
           window(app.create_window(window_config(config))),
-          renderer(make_render_backend(window, config.vsync && !app.headless(), !app.headless())),
+          renderer(make_render_backend(window, config.vsync && !app.headless(), !app.headless()
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+              || config.native_ray_query, config.native_ray_query
+#endif
+          )),
           update(std::move(update_callback)), render(std::move(render_callback)) {
         config.title = title;
         if (config.color_space != ColorSpace::Gamma || config.hdr)

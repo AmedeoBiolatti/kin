@@ -929,6 +929,23 @@ no RT performance win. Both SDL modes passed hardware core/synchronization and s
 and eight focused existing checks. Broader caster/receiver coverage, cross-vendor hardware and quality/performance
 acceptance remain open; a synthetic hard-shadow timing comparison alone does not close V1.
 
+#### Blockfield real-game follow-up
+
+The actual Blockfield flight/edit/streaming route now has a controlled `--shadow-mode raster|rt` profile. Both modes
+use the same PBR sun/sky, one sample, no fog/TAA/local lights, distance three and optional native device features.
+RT fails on fallback. The existing scene runtime forwards a guarded device opt-in before mesh creation, including
+server startup. Two alternating repeats at 720p/1440p compare 900 measured frames after 180 warm-up frames.
+
+All eight runs matched world, edits, streaming, camera and main visibility. Each RT run stayed active for 1,080
+frames, with 29 edits, 56 evictions, 149 BLAS and 156 TLAS builds; 792 camera-only reuse checks passed. Native peak
+buffer usage stayed at or below 5.57 MiB. Input smoke tests and bounded game core/synchronization validation passed.
+RT's 1440p median interval improved, but means and tails worsened at both resolutions: p95 was 3.63–3.73 ms versus
+1.96–2.03 ms at 720p and 4.07–4.14 ms versus 1.90–2.02 ms at 1440p. CPU submission spikes coincide with source/AS
+replacement, making native allocation/scratch/snapshot reuse the next investigation. These are actual game frame
+intervals, not GPU timestamps or the serialized stock microbenchmark protocol. See the
+[real-case method, results and captures](../experimental/vulkan_native_access/README.md#blockfield-real-game-case)
+and `out/runs/vulkan-blockfield-20261111/`. Broader feature/quality acceptance remains open.
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure
