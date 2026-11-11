@@ -977,6 +977,16 @@ python3 experimental/vulkan_native_access/run_probe_compare.py \
   out/build/dev/bin/kin_vulkan_access_probe out/runs/probe-comparison
 ```
 
+The room's final optional argument selects rays per probe (16–256, default 64).
+The runner exposes the same setting as `--rays`; the fixed grid retains 1,728
+probes, so 128/256 rays schedule 221,184/442,368 primary rays per update. For example:
+
+```sh
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/probe-rays-256 \
+  --rays 256 --repeats 4 --skip-captures
+```
+
 The comparison alternates off/voxel/native order, matches geometry/probe/shadow
 schedules and source-frame timing cohorts, and checks warmed native object counts.
 It writes raw timings, telemetry, final captures and a JSON report. Extra captures
@@ -1024,3 +1034,38 @@ validation; full 360-frame native/voxel hardware rooms and a 16-frame software
 native room also produced no validation errors. SDL's existing 3D-image
 `layerCount` maintenance9 compatibility warnings remain in the logs. Three affected
 translation units also passed syntax checks with the experiment disabled.
+
+
+### Larger ray budgets (2026-11-11, provisional)
+
+`out/runs/vulkan-probe-rays-20261111/` records 36 runs: 64/128/256 rays per probe,
+four alternating-order repetitions of off/voxel/native at each count, 360 frames
+per run, with the same room/grid, raster direct shadows and movement/emission
+schedule. Counts were swept in increasing order. Each voxel/native pair retained
+261 common source-frame samples after warm-up. Each run checks its actual ray
+budget, unchanged warmed native allocation/object counts, AS build attribution and
+nonidentical GI-on/off captures. `summary.json` summarizes the raw per-count reports.
+
+Values below are the median of the four run medians, not independent GPU-exclusive
+throughput measurements:
+
+| Rays/probe | Scheduled primary rays/update | Voxel gather (ms) | Native gather (ms) | Voxel view (ms) | Native view (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 110,592 | 0.084 | 0.082 | 0.303 | 0.280 |
+| 128 | 221,184 | 0.127 | 0.136 | 0.414 | 0.411 |
+| 256 | 442,368 | 0.287 | 0.268 | 1.119 | 0.925 |
+
+At 256, gather run medians ranged 0.243–0.318 ms for voxel and 0.213–0.411 ms for
+native: native won two of four paired medians. Four times the scheduled rays cost
+about 3.4x voxel / 3.3x native gather in these summaries, with no repeatable native
+crossover established. CUDA contention persisted; telemetry snapshots showed
+87–89 C and graphics clocks of 1,080–1,290 MHz. The view interval also includes
+probe-update work whose cost rises with rays. Sleeping probes still exit before
+traversal, and native sun-visibility rays are additional to the scheduled budget.
+
+All native runs retained two 32 MiB-total buffer allocations with no warmed
+allocation/AS-object/descriptor growth. The SDL ray-result buffer does scale with
+budget: 1.69 / 3.38 / 6.75 MiB of logical payload per backing (cycling/driver storage
+is additional). Maximum-budget native/voxel runs and the 16-ray lower bound passed
+Khronos core/synchronization validation; 15/257-ray CLI inputs were rejected.
+No engine rendering algorithm or ray-count cap changed for this sweep.

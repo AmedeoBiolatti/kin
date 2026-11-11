@@ -14,18 +14,19 @@ from run_render_compare import bounded_run
 from run_scene_compare import gpu_snapshot
 
 
-def check(prefix, mode, frames):
+def check(prefix, mode, frames, rays=64):
     state = json.loads(prefix.with_suffix('.json').read_text())
     rows = load_csv(prefix.with_suffix('.csv'))
     samples = load_csv(Path(str(prefix) + '.gpu.csv'))
     assert state['mode'] == mode and state['frames'] == frames and not state['native_error']
+    assert state['rays_per_probe'] == rays
     assert len(rows) == frames
     for r in rows:
         frame = int(r['frame'])
         assert int(r['phase']) == (0 if frame < 120 else 1 if frame < 240 else 2)
         assert int(r['ray_gi_active']) == int(mode == 'rt')
         assert int(r['gi_resolved']) == int(mode != 'off')
-        assert int(r['gi_rays']) == (0 if mode == 'off' else 110592)
+        assert int(r['gi_rays']) == (0 if mode == 'off' else 1728*rays)
         if mode == 'rt':
             assert int(r['native_bytes']) == 32*1048576 and int(r['allocations']) == 2 and int(r['frees']) == 0
             if frame >= 96:
@@ -59,6 +60,7 @@ def main():
     parser.add_argument('output', type=Path)
     parser.add_argument('--repeats', type=int, default=2)
     parser.add_argument('--width', type=int, default=480)
+    parser.add_argument('--rays', type=int, default=64, choices=range(16,257), metavar='16..256')
     parser.add_argument('--skip-captures', action='store_true')
     args = parser.parse_args()
     assert 1 <= args.repeats <= 4 and 96 <= args.width <= 1280
@@ -67,7 +69,7 @@ def main():
     env = dict(os.environ, KIN_RENDER_BACKEND='gpu', KIN_REQUIRE_GPU_TESTS='1', SDL_VIDEO_DRIVER='x11', SDL_AUDIO_DRIVER='dummy')
     runs, pairs = [], []
     metadata = dict(binary=str(binary), binary_sha256=hashlib.file_digest(binary.open('rb'), 'sha256').hexdigest(),
-        width=args.width, frames=360, warmup=96, runs=runs, pairs=pairs,
+        width=args.width, rays_per_probe=args.rays, attempted_primary_rays=1728*args.rays, frames=360, warmup=96, runs=runs, pairs=pairs,
         timing_quality='GPU exclusivity unverified; inspect telemetry; contention makes timings provisional',
         scope='Triangle gather reuses voxel placement/lighting and probe update/resolve; opaque uniform diffuse materials')
     for repeat in range(args.repeats):
@@ -77,9 +79,9 @@ def main():
             name = f'r{repeat}-{mode}'
             prefix = out / name
             (out / (name+'.gpu-before.txt')).write_text(gpu_snapshot())
-            process = bounded_run([binary, '--gi-room', mode, prefix, '360', str(args.width)], name, out, env=env, rss_limit=3072)
+            process = bounded_run([binary, '--gi-room', mode, prefix, '360', str(args.width), str(args.rays)], name, out, env=env, rss_limit=3072)
             (out / (name+'.gpu-after.txt')).write_text(gpu_snapshot())
-            runs.append(dict(name=name, process=process, **check(prefix, mode, 360)))
+            runs.append(dict(name=name, process=process, **check(prefix, mode, 360, args.rays)))
             sources[mode] = load_csv(prefix.with_suffix('.csv'))
         for a, b in zip(sources['voxel'], sources['rt']):
             assert all(a[k] == b[k] for k in ('frame', 'phase', 'triangles', 'gi_rays', 'gi_probes', 'shadow_draws', 'shadow_cached'))
@@ -101,8 +103,8 @@ def main():
             for mode in ('off','voxel','rt'):
                 name = f'capture-{frames}-{mode}'
                 prefix = out/name
-                bounded_run([binary,'--gi-room',mode,prefix,str(frames),str(args.width)],name,out,env=env,rss_limit=3072)
-                check(prefix,mode,frames)
+                bounded_run([binary,'--gi-room',mode,prefix,str(frames),str(args.width),str(args.rays)],name,out,env=env,rss_limit=3072)
+                check(prefix,mode,frames,args.rays)
             assert len({(out/f'capture-{frames}-{mode}.png').read_bytes() for mode in ('off','voxel','rt')}) == 3
     print('PASS probe room: matched geometry/probes/raster shadows, native cache, movement and material updates',flush=True)
 

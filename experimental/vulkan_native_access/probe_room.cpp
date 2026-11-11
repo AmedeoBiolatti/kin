@@ -19,12 +19,12 @@ void need(bool ok, const std::string& why) {
 }
 } // namespace
 int run_probe_room(App& app, int argc, char** argv) {
-    need(argc >= 4 && argc <= 6, "--gi-room rt|voxel|off OUTPUT_PREFIX [frames=360] [width=480]");
+    need(argc >= 4 && argc <= 7, "--gi-room rt|voxel|off OUTPUT_PREFIX [frames=360] [width=480] [rays=64]");
     const std::string mode = argv[2], out = argv[3];
     const int frames = argc > 4 ? std::stoi(argv[4]) : 360, width = argc > 5 ? std::stoi(argv[5]) : 480,
-              height = width * 3 / 4;
+              height = width * 3 / 4, rays = argc > 6 ? std::stoi(argv[6]) : 64;
     need((mode == "rt" || mode == "voxel" || mode == "off") && frames >= 1 && frames <= 1200 && width >= 96 &&
-             width <= 1280,
+             width <= 1280 && rays >= 16 && rays <= 256,
          "bounded GI room options");
     auto& window = app.create_window({.title = "probe GI room", .width = width, .height = height, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
@@ -50,7 +50,7 @@ int run_probe_room(App& app, int argc, char** argv) {
     gi.side = gi.height = 48;
     gi.emitters = GiEmitters3D::Probes;
     gi.probes.spacing = 4;
-    gi.probes.rays = 64;
+    gi.probes.rays = static_cast<u32>(rays);
     gi.probes.per_render = 1728;
     gi.probes.hysteresis = .9f;
     gi.probes.native_ray_query = mode == "rt";
@@ -141,6 +141,7 @@ int run_probe_room(App& app, int argc, char** argv) {
         .field("frames", frames)
         .field("width", width)
         .field("height", height)
+        .field("rays_per_probe", rays)
         .field("probe_rays", s.gi_rays)
         .field("probes", s.gi_probes)
         .field("native_bytes", s.ray_gi_native_bytes)
