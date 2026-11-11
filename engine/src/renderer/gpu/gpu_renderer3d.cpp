@@ -22,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <kin/core/jobs.hpp>
+#include <kin/core/profile.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/render3d/frame_graph3d.hpp>
 #include <kin/render3d/shadow_cascades3d.hpp>
@@ -13616,6 +13617,7 @@ void GpuRenderer3D::begin_commands(FrameCtx& ctx) {
 }
 
 bool GpuRenderer3D::shadow_pass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.sun_shadow");
     RenderDebugStats3D& stats = ctx.stats;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     SDL_GPUBuffer* storage = ctx.storage;
@@ -14358,6 +14360,7 @@ bool GpuRenderer3D::draw_geometry(FrameCtx& ctx, SDL_GPURenderPass* prepass, SDL
 }
 
 void GpuRenderer3D::prepass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.prepass");
     GpuView3D* view = ctx.view;
     const Scene3D& scene = ctx.scene;
     RenderDebugStats3D& stats = ctx.stats;
@@ -14708,6 +14711,7 @@ void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
 }
 
 bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.main");
     GpuView3D* view = ctx.view;
     RenderDebugStats3D& stats = ctx.stats;
     SDL_GPUCommandBuffer* commands = ctx.commands;
@@ -16087,6 +16091,7 @@ bool GpuRenderer3D::render(IViewBackend3D& base, const Scene3D& scene, RenderDeb
 }
 bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, RenderDebugStats3D& stats,
                                  GpuPreparedScene3D* prepared) {
+    KIN_PROFILE_SCOPE("render3d.scene");
     struct CountWaits { // on every way out
         RenderDebugStats3D& stats;
         const GpuDevice& device;

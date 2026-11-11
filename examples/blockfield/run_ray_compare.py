@@ -64,6 +64,7 @@ def main():
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--heights", type=int, nargs="+", choices=[720, 1440], default=[720, 1440])
     parser.add_argument("--skip-captures", action="store_true")
+    parser.add_argument("--profile", action="store_true", help="record CPU source scopes (KIN_ENABLE_PROFILING=ON)")
     args = parser.parse_args()
     if not 240 <= args.frames <= 4800 or not 1 <= args.repeats <= 4:
         parser.error("use 240..4800 frames and 1..4 repeats")
@@ -86,12 +87,18 @@ def main():
                 command = [binary, "--shadow-mode", mode, "--distance", "3", "--benchmark", "--headless",
                            "--frames", str(180+args.frames), "--seed", "1", "--width", str(width), "--height", str(height),
                            "--metrics", metrics, "--report", report]
+                if args.profile:
+                    command += ["--profile-lines", "--profile-json="+str(root / f"{label}.profile.json")]
                 # End-of-run captures are untimed shutdown work, after the telemetry rows.
                 if repeat == 1 and not args.skip_captures:
                     command += ["--screenshot="+str(root / f"{label}.png")]
                 process = bounded_run(command, label, root,
                                       env=dict(env, KIN_EVAL_FRAME_LOG=str(telemetry)), rss_limit=3072)
                 rows = load_csv(metrics)
+                if args.profile:
+                    profile = json.loads((root / f"{label}.profile.json").read_text())
+                    if not any(s["name"] == "render3d.scene" for s in profile["samples"]):
+                        raise RuntimeError("CPU source scopes missing: build with KIN_ENABLE_PROFILING=ON")
                 state = json.loads(report.read_text())["scenes"][0]["state"]
                 assert len(rows) == 180+args.frames == state["frames_rendered"], label
                 assert state["warmup_frames"] == 180 and state["shadow_comparison"] == mode, label
@@ -146,6 +153,7 @@ def main():
     metadata = dict(binary=str(binary), binary_sha256=hashlib.file_digest(binary.open("rb"),"sha256").hexdigest(),
                     frames=args.frames, repeats=args.repeats, heights=args.heights, native_budget_bytes=32*1024*1024,
                     captures=not args.skip_captures,
+                    cpu_source_profiles=args.profile,
                     timing="CPU work and real frame intervals include gameplay/meshing waits/render/present; no GPU timestamps",
                     pairs=pairs, runs=runs)
     (root / "summary.json").write_text(json.dumps(metadata,indent=2)+"\n")

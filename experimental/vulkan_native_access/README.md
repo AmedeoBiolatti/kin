@@ -385,6 +385,56 @@ No validation errors/hazards were reported. `kin-blockfield`, `kin-runtime` and 
 complete native proof passed. Experiment-disabled runtime/server/game syntax and
 2D windowed-startup syntax checks cover the shared guarded boot flag.
 
+### CPU attribution of the streaming difference
+
+The follow-up reuses Kin's source profiler (`KIN_ENABLE_PROFILING=ON`, runner
+`--profile --skip-captures`) with scopes around native preparation, resource
+creation, memory allocation/free, retirement and command recording. Eight profiled
+routes and eight unprofiled controls use the same alternating pairs and source-state
+checks as above. Profiling changes wall timings; these runs attribute CPU work and
+do not replace the previous throughput results. Controls varied in presentation
+time, including one slower 1440p raster repeat. Host load/clocks were uncontrolled.
+
+At 1440p, the two profiled RT repeats spent the following CPU wall time over 900
+measured frames, after the 180-frame warm-up:
+
+| Native operation | Calls per route | Total CPU ms, two-repeat range |
+| --- | ---: | ---: |
+| `vkFreeMemory` | 618 | 213.9–219.7 |
+| `vkAllocateMemory` | 618 | 81.8–88.4 |
+| Record native commands, including CPU build/dispatch encoding | 900 | 11.3–12.1 |
+
+Those memory calls are disjoint; together they cost 295.7–308.1 ms, or
+0.329–0.342 ms per measured frame averaged across the route. There were 100 new
+BLAS and 106 new TLAS snapshots during measurement, each with three separately
+allocated buffers (input, AS storage and scratch). About 91–96% of memory-call
+time across all four RT routes occurred on a source-change frame or the next
+frame. Retirement may be recorded against the preceding runtime frame, so this
+cohort is descriptive rather than an exact GPU lifetime attribution.
+
+The 1440p median game render-submission time was 2.075–2.083 ms on source-change
+frames versus raster's 0.091–0.094 ms; unchanged-source medians were RT
+0.113–0.116 ms versus raster's 0.092–0.096 ms. Native preparation's unchanged-source
+median was only 0.019 ms. Allocation and destruction, rather than CPU command
+encoding, are the largest measured native costs. Reusing input/storage/scratch
+allocations and TLAS snapshots after their fences retire is the first optimization
+target. The inclusive prepare, retire, constructor and buffer scopes overlap;
+their totals must not be summed as independent costs. Memory destruction can also
+run outside the `render3d.scene` scope.
+
+An Nsight Systems 2025.1.3 Vulkan trace independently showed allocation/free API
+cost, but captured no GPU workload rows. It warned that the installed Vulkan 1.4
+runtime exceeds its newest supported 1.3 version. The trace therefore supplies no
+ray shader or GPU AS-build duration. CPU `vkCmd*` recording time is not GPU execution
+time. Exact GPU pass attribution remains open.
+
+Evidence is in `out/runs/vulkan-blockfield-profile-20261111/`: `source-profiles/`,
+`control/`, raw Nsight report/SQLite, `analyze.py`, `attribution.json` and
+`evidence.json`. The native proof, Blockfield suite and GPU geometry suite passed
+after the scope additions; the foreign-backend geometry case skipped because this
+test guards simultaneous live hardware devices unless explicitly enabled. No
+rendering algorithm or allocation strategy changed in this measurement follow-up.
+
 ## Checks
 
 The original triangle proof checks optional-initialization fallback using an unsupported extension,

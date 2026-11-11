@@ -2,6 +2,8 @@
 #include "bridge.h"
 #include "gpu_memory.hpp"
 
+#include <kin/core/profile.hpp>
+
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -90,6 +92,7 @@ public:
     NativeRayResources(SDL_GPUDevice* device, uint64_t max_bytes = 32 * 1024 * 1024,
                        std::shared_ptr<NativeRayBudget> shared_budget = {})
         : sdl(device), budget(shared_budget ? shared_budget : std::make_shared<NativeRayBudget>()) {
+        KIN_PROFILE_SCOPE("ray.resources.init");
         if (!shared_budget)
             budget->limit = max_bytes;
         native_require(kin_vk_context(sdl, KIN_VK_BRIDGE_ABI, &context), "RT context");
@@ -115,6 +118,7 @@ public:
     ~NativeRayResources() { cleanup(); }
     NativeRayResources(const NativeRayResources&) = delete;
     void cleanup() noexcept {
+        KIN_PROFILE_SCOPE("ray.resources.cleanup");
         if (pool)
             vkDestroyDescriptorPool(context.device, pool, nullptr);
         if (sampler)
@@ -131,7 +135,10 @@ public:
             if (b->buffer)
                 vkDestroyBuffer(context.device, b->buffer, nullptr);
             if (b->memory) {
-                vkFreeMemory(context.device, b->memory, nullptr);
+                {
+                    KIN_PROFILE_SCOPE("ray.memory.free");
+                    vkFreeMemory(context.device, b->memory, nullptr);
+                }
                 untrack_native_buffer(sdl, b.get());
                 budget->used -= b->bytes;
             }
@@ -146,6 +153,7 @@ public:
         native_bytes = 0;
     }
     Buffer& buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const void* data = nullptr) {
+        KIN_PROFILE_SCOPE("ray.buffer");
         auto& b = *buffers.emplace_back(std::make_unique<Buffer>());
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         ci.size = bytes;
@@ -170,7 +178,10 @@ public:
         ai.pNext = &af;
         ai.allocationSize = needs.size;
         ai.memoryTypeIndex = type;
-        native_vkcheck(vkAllocateMemory(context.device, &ai, nullptr, &b.memory), "allocate native memory");
+        {
+            KIN_PROFILE_SCOPE("ray.memory.allocate");
+            native_vkcheck(vkAllocateMemory(context.device, &ai, nullptr, &b.memory), "allocate native memory");
+        }
         b.bytes = needs.size;
         native_bytes += needs.size;
         budget->used += needs.size;
@@ -178,6 +189,7 @@ public:
         track_native_buffer(sdl, &b, needs.size);
         native_vkcheck(vkBindBufferMemory(context.device, b.buffer, b.memory, 0), "bind native memory");
         if (data) {
+            KIN_PROFILE_SCOPE("ray.buffer.upload");
             void* mapped = nullptr;
             native_vkcheck(vkMapMemory(context.device, b.memory, 0, bytes, 0, &mapped), "map build inputs");
             std::memcpy(mapped, data, bytes);
@@ -196,6 +208,7 @@ public:
     }
     void create_as(VkAccelerationStructureBuildGeometryInfoKHR& build, VkAccelerationStructureGeometryKHR& geometry,
                    VkAccelerationStructureTypeKHR type, VkAccelerationStructureKHR& result, uint32_t count = 1) {
+        KIN_PROFILE_SCOPE("ray.as.storage");
         build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
         build.type = type;
         build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;

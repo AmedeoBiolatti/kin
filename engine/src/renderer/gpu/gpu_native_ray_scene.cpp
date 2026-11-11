@@ -155,6 +155,7 @@ struct Dispatch {
         }
     }
     static bool callback(const KinVkContext*, const KinVkOutput* out, void* user) noexcept {
+        KIN_PROFILE_SCOPE("ray.commands");
         auto& d = *static_cast<Dispatch*>(user);
         auto& gpu = *d.pipeline.gpu;
         gpu.write_set(d.set, d.snapshot->handle, *out);
@@ -254,6 +255,7 @@ NativeRaySceneStats NativeRayScene::stats() const {
     return result;
 }
 bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
+    KIN_PROFILE_SCOPE("ray.prepare");
     auto& state = *_state;
     error.clear();
     struct Copy {
@@ -310,6 +312,7 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
                 found = state.cache.end();
             }
             if (found == state.cache.end()) {
+                KIN_PROFILE_SCOPE("ray.blas.create");
                 MeshEntry entry;
                 entry.mesh = copy.mesh;
                 entry.serial = copy.mesh->serial;
@@ -343,8 +346,11 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
         }
         state.current.reset();
         state.owner.reset();
-        auto snapshot =
-            std::make_shared<Snapshot>(*state.alive, state.budget, std::move(instances), std::move(entries));
+        std::shared_ptr<Snapshot> snapshot;
+        {
+            KIN_PROFILE_SCOPE("ray.tlas.create");
+            snapshot = std::make_shared<Snapshot>(*state.alive, state.budget, std::move(instances), std::move(entries));
+        }
         auto owner = state.device->own_native(snapshot, [](void* p) noexcept { static_cast<Snapshot*>(p)->cleanup(); });
         state.stats->instances = static_cast<u32>(snapshot->instances.size());
         state.current = std::move(snapshot);
@@ -376,6 +382,7 @@ bool NativeRayScene::recordable(std::string& error) const {
 }
 bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const GpuTexture& depth,
                             const GpuTexture& normals, std::string& error, const NativeRayShadow& shadow) {
+    KIN_PROFILE_SCOPE("ray.record");
     auto& state = *_state;
     error.clear();
     try {

@@ -4,6 +4,7 @@
 #include "gpu_memory.hpp"
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 #include "bridge.h"
+#include <kin/core/profile.hpp>
 #endif
 
 #include <algorithm>
@@ -1314,6 +1315,7 @@ std::shared_ptr<NativeGpuResource> GpuDevice::own_native(std::shared_ptr<void> r
 }
 
 void GpuDevice::retire_native(bool wait) {
+    KIN_PROFILE_SCOPE("ray.retire");
     while (!_native_submissions.empty()) {
         auto& pending = _native_submissions.front();
         if (!pending.fence) throw std::runtime_error("native submission failed without a fence; device teardown required");
