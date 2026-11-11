@@ -926,6 +926,9 @@ syntax and corrected 2D-only syntax checks passed. Shared SDL sources remain cle
 
 ## Experimental triangle-hit probe GI
 
+See [GI_FIXED.md](../../GI_FIXED.md) for the guide comparison, confirmed blend
+defect, pending fix specifications, validation criteria and measurement limits.
+
 With both experimental build options enabled, set
 `scene.global_illumination.probes.native_ray_query = true` and
 `scene.global_illumination.emitters = GiEmitters3D::Probes`. The flag defaults off.

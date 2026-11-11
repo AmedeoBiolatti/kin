@@ -1,0 +1,624 @@
+# GI_FIXED: experimental ray-query GI audit and fix specification
+
+Date: 2026-11-12. Branch: `exp/vulkan-native-access`.
+
+Implementation reviewed: `a5853b6a` (triangle-hit probe gather) and `2757ccaa`
+(larger ray-budget measurements), based on the native Vulkan experiment.
+
+**Status: the documentation and audit are complete. The fixes specified below
+are pending implementation. The filename does not mean the blend defect has
+already been fixed.** No rendering behavior changes accompany this document.
+
+## 1. Purpose and conclusion
+
+Kin can use hardware ray queries for diffuse global illumination while retaining
+raster primary rendering and raster direct sun shadows. The current prototype
+replaces the voxel ray gather inside the existing probe GI system. It is not a
+full path tracer or a production material implementation.
+
+The review found:
+
+- The basic Vulkan query pattern and probe-lighting structure are appropriate.
+- A confirmed shared probe-blending defect counts black back-face samples in
+  the irradiance normalization. This can darken probes that remain valid.
+- Native gathering retains voxel-lighting work whose radiance it does not read.
+- Probe scheduling leaves opportunities to avoid unnecessary tracing and updates.
+- The room and ray-count sweeps establish functionality and provisional costs,
+  not a stable throughput or image-quality advantage over voxel GI.
+
+The next work should correct blending, remove demonstrably unused work, and
+measure actual traversal before adding more rays or changing ray-tracing APIs.
+
+This document supplements the [experimental implementation guide](experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
+The [3D rendering guide](docs/rendering_3d.md#global-illumination) remains the
+reference for the ordinary GI system.
+
+## 2. Current implementation
+
+### 2.1 Frame flow
+
+The current sequence is:
+
+1. Update the voxel scene and its distance information.
+2. Select native gathering if the device and submitted scene are supported.
+3. Place, relocate or wake probes using the voxel distance field.
+4. Light voxel surfaces, including previous-probe feedback.
+5. Select the probe batch and generate its rotated spherical Fibonacci directions.
+6. Gather radiance and hit distance using either voxel traversal or native queries.
+7. Blend probe irradiance and distance moments; classify inside probes.
+8. Resolve the probe lighting at half resolution and use it in the stock renderer.
+
+Steps 1, 3, 4, 7 and 8 are retained in native mode. In particular, native mode
+currently retains both voxel placement and voxel lighting. Replacing gathering
+does not remove the complete voxel GI pipeline.
+
+### 2.2 Source ownership
+
+| Responsibility | Existing source |
+|---|---|
+| Public probe settings and opt-in | [scene3d.hpp](engine/include/kin/render3d/scene3d.hpp) |
+| Scene/probe scheduling, backend selection, pass recording | [gpu_gi3d.cpp](engine/src/renderer/gpu/gpu_gi3d.cpp) |
+| Native triangle gathering and hit lighting | [probe.comp.glsl](experimental/vulkan_native_access/probe.comp.glsl) |
+| Voxel gathering baseline | [gi_probe_trace.comp.glsl](engine/shaders/gi_probe_trace.comp.glsl) |
+| Probe placement | [gi_probe_place.comp.glsl](engine/shaders/gi_probe_place.comp.glsl) |
+| Irradiance/moment blending and inside classification | [gi_probe_update.comp.glsl](engine/shaders/gi_probe_update.comp.glsl) |
+| Probe lookup, filtering and visibility weighting | [kin_gi.inc.glsl](engine/shaders/kin_gi.inc.glsl) |
+| Half-resolution resolve | [gi_resolve.comp.glsl](engine/shaders/gi_resolve.comp.glsl) |
+| Native AS cache, material snapshots and dispatch | [gpu_native_ray_scene.cpp](engine/src/renderer/gpu/gpu_native_ray_scene.cpp) |
+| Fixed native arenas and fence-retired slots | [gpu_native_ray_pool.hpp](engine/src/renderer/gpu/gpu_native_ray_pool.hpp) |
+| SDL-private Vulkan access | [bridge.c](experimental/vulkan_native_access/bridge.c), [bridge.h](experimental/vulkan_native_access/bridge.h) |
+| Numeric/native integration proof | [probe_proof.cpp](experimental/vulkan_native_access/probe_proof.cpp) |
+| Asset-free room fixture | [probe_room.cpp](experimental/vulkan_native_access/probe_room.cpp) |
+| Comparison runner and assertions | [run_probe_compare.py](experimental/vulkan_native_access/run_probe_compare.py) |
+
+GI reuses the native sun implementation's AS cache/pool code. The per-view GI
+state owns its own cache and pipeline; this is not one shared live AS cache for
+every rendering effect.
+
+### 2.3 Activation and fallback
+
+Both `KIN_EXPERIMENTAL_3D` and `KIN_EXPERIMENTAL_VULKAN_ACCESS` must be enabled.
+The renderer's device must also have been created with native ray-query support
+requested and successfully enabled. A scene flag cannot enable device features
+after device creation. The existing proof executable requests them itself.
+
+For an otherwise configured, supported scene:
+
+```cpp
+scene.global_illumination.enabled = true;
+scene.global_illumination.probes.enabled = true;
+scene.global_illumination.emitters = GiEmitters3D::Probes;
+scene.global_illumination.probes.native_ray_query = true;
+scene.lights.fill.color = {0, 0, 0};
+```
+
+The scene still needs a valid GI area, cell size and volume configuration.
+The native flag defaults off. The ordinary probe defaults are 128 rays,
+2,048 probes per render and 0.97 hysteresis; the room overrides these settings.
+
+The current supported profile requires static mesh data, stock opaque solid
+nonmetallic diffuse materials, white vertex colours, and no material maps or
+custom shaders/surfaces. Uniform material colour, instance tint, emission,
+double-sided materials and rigid instance transforms are supported. Participating
+materials must cast and receive shadows and be lit. Skinning, morphing, dynamic
+mesh data and portal-conditional casters are rejected by the native collector.
+
+Lighting is restricted to sun plus ambient/ground ambient, with probe-only
+emitters. Local/fill lights, environment or sky maps, exact area-light mode,
+particles and weather select voxel fallback. The current validator also rejects
+an existing overlay object, even if it is empty; that conservative admission
+restriction is broader than rejecting only visible overlay geometry.
+
+`ray_gi_active` reports actual selection; `ray_gi_fallback` records a reason.
+Changing gather backend invalidates probe history. Unsupported scenes follow the
+ordinary voxel path. A native recording failure after admission fails the frame;
+it does not attempt to replace partially recorded work with voxel work.
+
+### 2.4 Ray and lighting contracts
+
+Each scheduled ray writes a `vec4` into the existing ray buffer:
+
+| Result | RGB | Distance component |
+|---|---|---|
+| Front-face hit | Emission plus diffuse direct and cached indirect lighting | Positive world-space hit distance |
+| One-sided back-face hit | Black | Negative hit distance |
+| Double-sided back hit | Shaded with the normal flipped | Positive distance |
+| Miss | Ambient/ground-ambient hemisphere | `1e4` sentinel |
+| Sleeping probe | Zero | Zero; the update workgroup also exits |
+
+Primary queries seek the closest opaque triangle and include back faces for
+classification. They do not terminate at the first encountered intersection.
+Secondary sun visibility queries may terminate on any blocker. Hit normals are
+computed from triangle edges and transformed with the inverse transpose.
+
+The current hit-lighting equation, using Kin's units, is:
+
+```text
+hit radiance = emission
+             + albedo * (sun colour * max(dot(normal, towardSun), 0)
+                         * sun visibility
+                         + previous probe lighting * feedback * probe intensity)
+```
+
+Sun visibility respects the scene's shadow-strength setting. The native gather
+uses geometric face normals for all hit shading. It does not interpolate mesh
+vertex normals. That is sufficient for the box fixture, but smooth meshes can
+disagree with raster lighting despite passing the material restrictions.
+
+**Do not introduce an extra division by pi as a supposed fix.** Kin light colours
+and stored probe lighting use irradiance divided by pi. The probe update's
+cosine-weighted radiance mean and subsequent multiplication by diffuse albedo
+are consistent with that convention. See [Kin's material unit contract](engine/shaders/kin_material.inc.glsl)
+and compare the different storage/lookup factors in the [RTXGI math guide](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/Math.md).
+
+### 2.5 Native ownership and memory
+
+The bridge ABI is 4. Probe recording accepts two SDL storage buffers and three
+sampled single-level 3D atlases: probe data and irradiance in RGBA16F, moments in
+RG16F. It validates device/pass state, resource ownership, usages and extents.
+It resolves current SDL backings, uses SDL's buffer cycling/tracking transitions,
+and retains the required resources through submission or cancellation. Native
+handles remain callback-local; no native queue submission is introduced.
+
+The default AS arena uses 32 MiB in two native buffer allocations. GI has its own
+pipeline/descriptors; the current scene state reports 128 descriptor sets across
+the reused sun layout and GI layout. Nine fence-retired host ranges retain
+immutable parameters/materials for queued recordings. Default scene limits are
+64 meshes and 1,024 instances; these are bounded experiment limits.
+
+Static geometry reuses BLASes. Instance changes can rebuild the TLAS; emission
+changes update material data without rebuilding either AS. The room produced
+one BLAS build and two total TLAS builds: initial and moved occluder.
+
+Zero warmed native allocation growth does not mean zero CPU allocation, zero SDL
+backing allocation, or 32 MiB total GI memory. Existing CPU vectors, voxel/probe
+textures, ray buffers and driver pipeline/descriptor storage remain additional.
+
+## 3. Guide and example comparison
+
+The closest reference is [RTXGI's probe tracing example](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/samples/test-harness/shaders/ddgi/ProbeTraceRGS.hlsl):
+our gather has the same overall roles of ray-result collection, hit lighting and
+recursive probe feedback. Its separation from probe update/resolve is appropriate.
+
+[Khronos documents compute-stage ray queries](https://docs.vulkan.org/guide/latest/extensions/ray_tracing.html#vk_khr_ray_query).
+Using a compute shader is not evidence that Kin is bypassing hardware traversal.
+Ray queries and a full ray-tracing pipeline expose different scheduling options;
+an API migration needs workload evidence.
+
+| Topic | Audit result | Consequence |
+|---|---|---|
+| Closest hit versus visibility query | Appropriate distinction | Keep closest-hit primary gathering and early-out sun visibility |
+| Radiance plus distance histories | Appropriate structure | Preserve the existing probe-data contract |
+| Lighting units | Internally consistent | Do not transplant RTXGI's pi factors without converting conventions |
+| Back-face irradiance normalization | Confirmed defect | Implement fix A below |
+| Voxel radiance in native mode | Retained, unused by native gathering | Audit consumers and implement optimization B |
+| Probe activity and convergence | Limited avoidance of unnecessary work | Measure actual activity before adaptive scheduling |
+| Surface attributes | Geometric normals and uniform materials only | Resolve smooth-normal/material parity before broader asset claims |
+| Room geometry and sampling | Useful functional fixture, weak throughput/reference-quality test | Add controlled geometry/density cases |
+
+The guide comparison identifies engineering work; it does not establish that every
+RTXGI setting should be copied into Kin or that our current images match RTXGI.
+
+## 4. Confirmed defect: back-face irradiance normalization
+
+### 4.1 Existing behavior
+
+The gather correctly tags one-sided back hits with negative distances and black
+radiance. The shared update kernel then includes every ray's cosine weight in
+the irradiance denominator:
+
+```text
+current = sum(weight * rayRadiance) / sum(weight)
+```
+
+For a negative-distance sample, the numerator receives zero while the denominator
+still grows. A probe with no more than 25% back hits remains active under Kin's
+existing classifier, so this dilution can affect visible lighting.
+
+The [RTXGI blending implementation](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/rtxgi-sdk/shaders/ddgi/ProbeBlendingCS.hlsl#L363)
+excludes back-face samples from its radiance accumulation. This audit treats the
+difference as a concrete normalization defect in the shared Kin update, inherited
+by native GI. The separate inside classifier does not eliminate it.
+
+### 4.2 Independent arithmetic example
+
+Take Kin's unrotated 16-ray Fibonacci directions and evaluate the cosine weights
+for normal `+Z`. Their positive weights sum to 4. The first ray has weight
+0.9375. Give every other sample radiance 1 and designate the first as a black,
+negative-distance back hit:
+
+```text
+Current result:  (4 - 0.9375) / 4              = 0.765625
+Excluded back:  (4 - 0.9375) / (4 - 0.9375)   = 1
+Back fraction:  1 / 16                       = 0.0625
+```
+
+The probe remains below the inside threshold. This is an arithmetic reproduction
+of the normalization issue, not a GPU capture or a measured whole-scene error.
+With the same construction, the current values are 0.938477 at 64 rays and
+0.984436 at 256. More rays can reduce this particular sample's impact without
+correcting the rule.
+
+### 4.3 Fix A: shared blending correction — pending
+
+The smallest change is in the irradiance accumulation loop of
+`gi_probe_update.comp.glsl`: exclude negative-distance samples from both the
+radiance sum and its weight sum.
+
+Keep negative-distance samples available to distance moments and inside
+classification. Preserve the existing classifier threshold and distance-clamping
+contract in this patch. When a texel has no valid positive weight, retain its
+history without dividing by zero; inside classification must still execute.
+Do not clear meaningful prior data merely because an update has no usable
+radiance samples.
+
+Extend an existing GPU test target with direct update-kernel cases. The current
+GI test target embeds the resolve shader; exercising update requires embedding
+that shader into the same target or using the existing native proof's resources.
+A new executable is not needed solely for this coverage.
+
+Acceptance criteria:
+
+- A constant-radiance field with a minority of back hits retains the expected
+  valid-sample irradiance, including the 16-ray arithmetic case.
+- A nonconstant field verifies cosine-weighted normalization rather than an
+  unweighted average or a hardcoded constant.
+- Zero, threshold-boundary and above-threshold back-hit fractions exercise the
+  unchanged classification behavior.
+- All-back and zero-valid-weight cases produce finite results and preserve the
+  defined history behavior.
+- Negative distances still affect distance moments through the existing absolute
+  distance/clamp rule; miss sentinels retain their current treatment.
+- Hysteresis and history updates remain correct over multiple submissions.
+- Both voxel and native callers are checked because this is a shared shader.
+
+The existing negative-distance gather proof does not establish these blending
+properties: it reads gather output before the update kernel.
+
+## 5. Performance and quality work
+
+### 5.1 Optimization B: skip unused voxel lighting — pending
+
+The native shader samples triangle attributes and previous probe atlases. It does
+not sample the voxel `radiance` or `radiance_back` volumes, yet `gi_probes` records
+the voxel-lighting pass before gathering.
+
+First identify every consumer, including GI debug views. Skip lighting only when
+native gathering has actually been selected and no other enabled consumer needs
+those volumes. Retain voxel distances, placement, dirty-region handling and all
+resources still required by downstream bindings. Removing the whole voxel scene
+would require a separate placement design and is outside this local optimization.
+
+Acceptance criteria:
+
+- Supported native scenes visibly and numerically retain their lighting.
+- Voxel mode and unsupported-scene fallback still perform the required lighting.
+- Switching native/voxel mode does not reuse stale radiance or probe history.
+- Debug modes that consume voxel lighting keep working.
+- GPU markers or a capture demonstrate that the unnecessary pass is absent.
+- Report inclusive GI/view cost as well as gather cost. A skipped voxel-lighting
+  pass need not change the isolated gather interval.
+
+### 5.2 Measurement C: actual traversal and probe activity — pending
+
+The recorded `gi_rays` value is scheduled batch size times rays per probe. It is
+not a hardware traversal counter. Sleeping probes exit without querying; inside
+probes still receive the full primary budget and update work; sun visibility can
+add a second query at a front-face hit.
+
+A validation run should distinguish:
+
+- Scheduled probes and ray slots.
+- Sleeping, inside and contributing probes.
+- Actual primary queries, misses, front hits and back hits.
+- Secondary sun queries.
+
+Prefer optional GPU-side instrumentation with bounded storage and an end-of-run
+readback. Do not add a per-frame CPU wait to the timed path. Measure or separate
+instrumentation overhead before comparing instrumented and uninstrumented times.
+Report primary and secondary counts separately rather than labeling scheduled
+slots as actual rays traversed.
+
+### 5.3 Optimization D: classification and convergence — later, measured work
+
+The [RTXGI volume reference](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/DDGIVolume.md#fixed-probe-rays-for-relocation-and-classification)
+uses stable diagnostic directions for probe classification/relocation and avoids
+blending those directions into lighting. Its variability mechanism can suspend
+updates once a volume settles, then resume them after a scene change.
+
+Kin currently bases placement on voxel distance, classifies from rotating gather
+rays, and continually schedules updates. First use measurement C to quantify
+the avoidable work. Then consider a bounded diagnostic budget for inside probes
+and convergence-based update scheduling with explicit wake-up conditions.
+
+Any such change needs tests for moved geometry, changed emission/sun/ambient,
+camera scrolling, sleeping-to-active transitions and inside-to-outside recovery.
+Indirect changes can propagate beyond a local dirty block; a wake-up policy must
+account for that propagation.
+
+Do not copy the SDK's default 32 diagnostic rays into Kin's existing 16-ray
+minimum without defining the budget. Specify whether diagnostic rays are
+additional or included, and preserve an explicit count of lighting samples.
+This optional redesign is not required to fix A or skip the unused pass in B.
+
+### 5.4 Fixture and image-quality controls — pending
+
+The room has a 0.5-world-unit probe spacing, 0.06-unit walls/floor/ceiling and a
+0.04-unit emitter panel. Those dimensions require deliberate testing. The
+[RTXGI geometry guidance](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/DDGIVolume.md#rules-of-thumb)
+warns about wall thickness relative to probe spacing and recommends using the
+minimum probe density that meets the intended result. Those are content-dependent
+guidelines, not a reason to adopt one universal spacing.
+
+Keep the current room as a historical fixture and add controlled comparisons:
+
+1. Thicker closed walls with the same lighting and probe settings, to isolate
+   geometry-related leakage from sampling noise.
+2. Probe-density changes with ray budget and update latency reported explicitly.
+3. Denser opaque geometry using the existing material restrictions, to exercise
+   meaningful BVH traversal rather than only the current 120 triangles.
+4. A matched reference image, with the same camera, emission, material response
+   and light units, to assess error instead of equating different images with
+   better images.
+
+The earlier room-window mistake was corrected before the final measurements:
+the volume must contain the room after grid snapping. The final fixture uses a
+fixed area from `(-3, -1, -3)` to `(3, 5, 3)`, 48 voxels per axis at cell size
+0.125, and 12 probes per axis. Keep an explicit GI-on/off image-difference check
+so a successful dispatch counter cannot hide an ineffective fixture.
+
+### 5.5 Query shader tuning and broader materials — deferred
+
+The gather currently uses 64-thread workgroups. Profile 128 threads, register
+pressure and traversal/data locality before declaring the group size wrong.
+Changing the mapping of probes and directions may trade ray coherence against
+coalesced writes; preserve the existing ray-buffer addressing and update rotation.
+NVIDIA's [RTX best-practice guide](https://developer.nvidia.com/blog/best-practices-for-using-nvidia-rtx-ray-tracing-updated/#inline-ray-tracing)
+recommends testing group size and watching inline-query state/register usage and
+divergent hit shading. These are profiling candidates, not measured Kin wins.
+
+For broader game assets, carry geometric and interpolated shading normals
+separately and establish material parity before enabling textures, alpha testing
+or complex shaders. Keep unsupported content on fallback until its behavior is
+implemented and verified. A full RT pipeline can be evaluated if material
+divergence becomes a measured constraint; it is not a prerequisite for fixing
+the current prototype. See the [NVPRO ray-query example](https://nvpro-samples.github.io/vk_raytracing_tutorial_KHR/samples/16-ray-query/).
+
+## 6. Recorded measurements
+
+All results in this section predate fix A and optimization B. They are not
+post-fix measurements and must not be labeled as such.
+
+### 6.1 Room configuration and timing method
+
+The room uses ten box instances, 120 triangles, 1,728 probes, cached raster direct
+sun shadows, one GI level and 0.9 probe hysteresis. The occluder moves at zero-based
+frame 120; the emitter changes from white to blue at frame 240. The separate GI
+sun map is disabled so the existing voxel sun march stays inside the timed graph.
+
+Runs use 480 x 360 views for 360 frames, discard the first 96 for steady-state
+timing summaries, and compare common source-frame cohorts. Each final pair has
+261 matched measured source frames. The final three source frames are not
+collected before loop exit; there is no shutdown timing drain. Captures occur
+after the timed loop, and the runner checks for no interior sample gaps or
+timestamp-pressure skips.
+
+The `Rays` timestamp interval brackets gathering. The inclusive view includes
+other graph work, including probe update/resolve and retained voxel passes.
+These are GPU boundary intervals including barriers/scheduling, not isolated
+RT-core execution time. CPU render timing is separate.
+
+### 6.2 Initial two-repeat comparison
+
+| Repeat | Interval | Voxel median / mean (ms) | Native median / mean (ms) |
+|---:|---|---:|---:|
+| 0 | Gather | 0.084 / 0.175 | 0.083 / 0.177 |
+| 1 | Gather | 0.084 / 0.159 | 0.082 / 0.100 |
+| 0 | Inclusive view | 0.296 / 0.511 | 0.284 / 0.652 |
+| 1 | Inclusive view | 0.298 / 0.507 | 0.280 / 0.404 |
+
+Evidence: [initial final report](out/runs/vulkan-probe-gi-20261111/final/results.json).
+This comparison used 64 rays per probe. Both GI modes visibly differed from GI
+off and responded to the geometry/emission changes. That establishes operation,
+not reference-renderer accuracy.
+
+### 6.3 Four-repeat ray-budget sweep
+
+The sweep records 36 runs: four repetitions of off/voxel/native at each ray count.
+Mode order alternates by repetition; ray counts themselves run in increasing
+order. Each table value is the median of four run medians.
+
+| Rays/probe | Scheduled primary slots/update | Voxel gather (ms) | Native gather (ms) | Voxel view (ms) | Native view (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 110,592 | 0.084 | 0.082 | 0.303 | 0.280 |
+| 128 | 221,184 | 0.127 | 0.136 | 0.414 | 0.411 |
+| 256 | 442,368 | 0.287 | 0.268 | 1.119 | 0.925 |
+
+At 256 rays, the individual gather medians range from 0.243 to 0.318 ms for voxel
+and 0.213 to 0.411 ms for native. Native wins two of the four paired medians.
+The summary gives about 3.4x voxel / 3.3x native gather cost for 4x scheduled rays.
+It does not establish a repeatable native crossover.
+
+Evidence: [ray sweep summary](out/runs/vulkan-probe-rays-20261111/summary.json)
+and per-count `results.json`, raw CSVs, process reports, captures and telemetry in
+[the sweep directory](out/runs/vulkan-probe-rays-20261111/).
+
+### 6.4 Measurement limits and memory
+
+The RTX 4080 Laptop shared the GPU with a CUDA workload holding roughly 9.7 GiB.
+Telemetry snapshots during the sweep showed 87–89 C and graphics clocks of
+1,080–1,290 MHz. The earlier comparison also changed ordering between repetitions.
+Treat these data as provisional. More repetitions under contention do not create
+an idle-GPU throughput measurement.
+
+The scheduled slots include sleeping probes; secondary sun queries are additional.
+Different back-face classifications can also change contributing work between
+gather backends. The current data do not provide measured active traversal counts.
+
+Native buffers remained at two allocations totaling 32 MiB, with no warmed
+allocation, AS-object or descriptor growth. Higher ray budgets still increase
+the SDL result-buffer payload:
+
+| Rays/probe | Bytes per result-buffer backing | MiB per backing |
+|---:|---:|---:|
+| 64 | 1,769,472 | 1.6875 |
+| 128 | 3,538,944 | 3.3750 |
+| 256 | 7,077,888 | 6.7500 |
+
+SDL cycling and driver storage are additional. No whole-GI memory saving has
+been established.
+
+## 7. Validation: completed versus still required
+
+### 7.1 Completed for the prototype baseline
+
+| Check | Recorded result |
+|---|---|
+| Analytic hit distance, closest hit, emission and sky miss | Passed |
+| One-sided negative distances and double-sided hits | Passed at gather-output level |
+| Sun lighting, secondary occlusion and shadow strength | Passed |
+| Previous-probe feedback and intensity | Passed |
+| Queued gathers with different material colours | Passed; snapshots remained independent |
+| Cancellation and rejected-admission recovery | Passed |
+| Static AS reuse and warmed native object/allocation counts | Passed |
+| Unsupported-lighting fallback versus ordinary voxel image | Pixel-identical in the tested fresh-history fixture |
+| GI resolve, GI surface history, GI history, geometry and runtime suites | Five focused CTest suites passed |
+| Full native proof on NVIDIA and llvmpipe | Passed under Khronos core plus synchronization/shader-access validation |
+| 360-frame native and voxel hardware rooms | No validation errors |
+| 16-frame native software room | No validation errors |
+| 256-ray native/voxel and 16-ray native boundary runs | Passed; 15/257-ray CLI inputs rejected |
+| Experiment-disabled syntax checks | Three affected translation units passed |
+
+Khronos layers were confirmed inserted. SDL's existing 3D-image `layerCount`
+maintenance9 compatibility warnings remain in the logs; these are not zero-warning
+runs. API validation does not prove the radiometric blend is correct, which is
+why the audit can find fix A after those checks passed.
+
+Recorded logs are under [the original GI run directory](out/runs/vulkan-probe-gi-20261111/)
+and [the ray sweep directory](out/runs/vulkan-probe-rays-20261111/). These generated
+artifacts are local evidence, not committed repository dependencies; another
+checkout may need to reproduce them.
+
+### 7.2 Required after the proposed changes
+
+Fix A requires the direct blend regression cases in section 4.3 and focused
+checks for both existing gather callers. Optimization B requires its consumer,
+fallback, mode-switch and debug-view checks. Any classification or scheduling
+change requires wake-up and convergence tests before performance claims.
+
+For shared C++ or shader changes, rebuild the affected executable targets before
+running CTest. Use a working Vulkan/display environment with GPU-required tests;
+do not report a dummy-video-driver skip as a GPU pass. See
+[testing](docs/testing.md) and [rendering validation](docs/rendering_validation.md).
+
+Do not label the current proof as a full platform matrix or the current room
+as a complex game-scene validation. CI and later integration work own broader
+coverage.
+
+## 8. Reproduction
+
+Run from the experimental worktree. Reuse its compatible `out/build/dev` build.
+Do not reconfigure an existing build merely to reproduce documentation results.
+For a new compatible development build, use the existing preset with the options
+required by the experiment:
+
+```sh
+cmake --preset dev -DKIN_EXPERIMENTAL_3D=ON \
+  -DKIN_EXPERIMENTAL_VULKAN_ACCESS=ON -DKIN_BUILD_EXAMPLES=ON
+cmake --build out/build/dev --target kin_vulkan_access_probe
+```
+
+The experiment requires its reviewed SDL version and shader toolchain; see the
+[experiment setup](experimental/vulkan_native_access/README.md). Use an existing
+display or `xvfb-run -a` as appropriate.
+
+Run the existing numeric/integration proof:
+
+```sh
+KIN_RENDER_BACKEND=gpu KIN_REQUIRE_GPU_TESTS=1 \
+  SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy \
+  out/build/dev/bin/kin_vulkan_access_probe --require-rt
+```
+
+Run one 256-ray room, with output directories created first:
+
+```sh
+mkdir -p out/runs/gi-fixed
+KIN_RENDER_BACKEND=gpu KIN_REQUIRE_GPU_TESTS=1 \
+  SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy \
+  out/build/dev/bin/kin_vulkan_access_probe --gi-room rt \
+    out/runs/gi-fixed/native-256 360 480 256
+```
+
+The room arguments are `MODE PREFIX [FRAMES=360] [WIDTH=480] [RAYS=64]`.
+Modes are `off`, `voxel` and `rt`; supported ray arguments are 16–256.
+
+Repeat the budget comparisons in separate output directories:
+
+```sh
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/gi-fixed/rays-64 \
+  --rays 64 --repeats 4 --skip-captures
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/gi-fixed/rays-128 \
+  --rays 128 --repeats 4 --skip-captures
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/gi-fixed/rays-256 \
+  --rays 256 --repeats 4 --skip-captures
+```
+
+The runner sets the GPU/X11 environment, bounds each process, verifies schedule
+and cache invariants, records a binary hash and writes telemetry. With
+`--skip-captures`, each timed run still writes its final capture; the flag skips
+the additional short convergence/change captures. Omit it to capture frames
+96, 128, 240 and 248 as well.
+
+Build and run the previously used focused suites when the changed behavior
+requires them:
+
+```sh
+cmake --build out/build/dev --target kin_render3d_gi_tests \
+  kin_render3d_geometry_tests kin_runtime_tests
+KIN_RENDER_BACKEND=gpu KIN_REQUIRE_GPU_TESTS=1 \
+  SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy \
+  ctest --test-dir out/build/dev --output-on-failure \
+    -R '^(kin-render3d-gi-resolve|kin-render3d-gi-surface-history|kin-render3d-gi-history|kin-render3d-geometry|kin-runtime)$'
+```
+
+Use the rendering validation guide to enable Khronos core/synchronization checks
+and the installed software ICD. Verify layer insertion and scan error markers,
+including when a test exits zero. Performance comparisons should run without
+validation and counter instrumentation, with GPU availability and thermals
+recorded. Never stop unrelated GPU jobs without authorization.
+
+## 9. Completion and decision criteria
+
+The immediate repair is complete only when:
+
+- [ ] Fix A has a failing-before/passing-after GPU regression and both callers pass.
+- [ ] Optimization B's native, fallback, mode-switch and debug consumers are verified.
+- [ ] Actual activity/traversal accounting is available without per-frame CPU waits.
+- [ ] Post-change room captures and focused hardware/software validation are saved.
+- [ ] A new benchmark report distinguishes pre-fix and post-fix binaries and data.
+
+Fixed-ray classification, convergence scheduling, broader material support and a
+full RT pipeline are later decisions, not implied prerequisites for this repair.
+Do not mark them complete because an image looks different or a single timing is
+lower. A performance decision needs controlled runs and useful image quality;
+the current evidence does not justify replacing voxel GI by default.
+
+## 10. Reference reading
+
+- [RTXGI integration guide](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/Integration.md): application and probe-update responsibilities.
+- [RTXGI probe tracing example](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/samples/test-harness/shaders/ddgi/ProbeTraceRGS.hlsl): hit handling and cached-light feedback.
+- [RTXGI blending shader](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/rtxgi-sdk/shaders/ddgi/ProbeBlendingCS.hlsl): compare radiance versus distance sample handling.
+- [RTXGI math guide](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/Math.md): estimator/storage conventions; reconcile units before translating equations.
+- [RTXGI volume reference](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/DDGIVolume.md): optional activity/convergence mechanisms and content configuration.
+- [Khronos ray-tracing guide](https://docs.vulkan.org/guide/latest/extensions/ray_tracing.html): ray queries versus pipeline-based tracing.
+- [Khronos ray traversal specification](https://docs.vulkan.org/spec/latest/chapters/raytraversal.html): intersection, culling and query semantics.
+- [NVIDIA RTX best practices](https://developer.nvidia.com/blog/best-practices-for-using-nvidia-rtx-ray-tracing-updated/): workload-specific profiling of AS and inline tracing.
+- [NVPRO ray-query tutorial](https://nvpro-samples.github.io/vk_raytracing_tutorial_KHR/samples/16-ray-query/): a compute-based example and shading/pipeline trade-offs.
+
+External links track their upstream branches/pages and may change. This document
+records the audit against the Kin commits named at the top; current Kin API and
+project guides take precedence over historical measurements and proposed work.
