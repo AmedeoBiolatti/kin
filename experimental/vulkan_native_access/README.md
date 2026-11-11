@@ -2,7 +2,7 @@
 
 Branch: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. This branch owns the
 bridge, its isolated proof, internal scene cache, device/ledger hooks, optional
-runtime device flag and Blockfield comparison adapter. The
+runtime device flag, GPU timestamp profiling and Blockfield comparison adapter. The
 renderer CPU optimization edits in the original worktree are outside this experiment.
 
 The experiment tests whether Kin can add native ray-query work while retaining
@@ -41,7 +41,8 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 2). An RGBA8, single-sample,
+and callback are internal experiment interfaces (ABI 3, including queue-family identity
+and timestamp-only recording). An RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
 [standalone geometry contract](../../docs/render_graph.md#geometry-operations-and-data-attachments).
@@ -438,7 +439,7 @@ An Nsight Systems 2025.1.3 Vulkan trace independently showed allocation/free API
 cost, but captured no GPU workload rows. It warned that the installed Vulkan 1.4
 runtime exceeds its newest supported 1.3 version. The trace therefore supplies no
 ray shader or GPU AS-build duration. CPU `vkCmd*` recording time is not GPU execution
-time. Exact GPU pass attribution remains open.
+time. The source-attributed timestamp follow-up below supplies the GPU intervals.
 
 Evidence is in `out/runs/vulkan-blockfield-profile-20261111/`: `source-profiles/`,
 `control/`, raw Nsight report/SQLite, `analyze.py`, `attribution.json` and
@@ -488,6 +489,78 @@ resolution-scaled dynamic HUD.
 Evidence: `out/runs/vulkan-blockfield-zero-alloc-20261111/` contains paired runs,
 source profiles, captures/pixel checks, `attribution.json`, validation summaries,
 smoke results, build/test logs and `evidence.json`.
+
+
+### Source-attributed GPU timestamps
+
+`Scene3D::debug.native_gpu_timestamps` opts the stock renderer into a fixed query
+pool per view on the experiment's RT-capable Vulkan device. The Blockfield runner
+selects it with `--gpu-timestamps`; the executable uses `--gpu-metrics FILE` with
+`--shadow-mode raster|rt`. Normal runs create no timestamp pool. ABI 3 adds queue
+family identity and a timestamp-only bridge entry point, retaining pass/device/
+submission guards. No native command-buffer handle is exposed to game code.
+
+Each pool holds nine slices of 16 timestamp queries. Cached ownership tickets pin
+it through the existing submission/cancellation path. A slice is reset/reused only
+when its previous frame releases ownership; query pressure skips a sample and
+increments a counter. Collection reads completed slices with 64-bit values and
+availability flags, without `WAIT_BIT` or a per-frame idle wait. Queue-family
+`timestampValidBits` and device `timestampPeriod` govern wrap masking and conversion.
+Unsupported clocks report a diagnostic. The probe checks canceled/unsubmitted
+samples, reset/reuse, 36-/64-bit wrap, active-pass rejection, all nine completed
+results in one batch and bounded pressure without spill allocation.
+
+Marks bracket raster sun maps, receiver depth/normals, BLAS builds, TLAS builds,
+ray dispatch, main terrain/sky shading, HDR output and the inclusive stock graph.
+Skipped/cached phases have no mask bit. AS counts come from the recorded callback,
+not the following frame's observed counters. `*.gpu.csv` contains zero-based source
+and observation frames. The runner joins each sample to its original CSV state
+and verifies submitted build deltas. All eight timed routes produced 897 of 900
+measured source frames: the final three were not polled after loop completion;
+no shutdown timing drain is performed. No interior
+frames were missing and no query samples dropped.
+
+These are [bottom-of-pipe timestamp boundary intervals](https://docs.vulkan.org/refpages/latest/refpages/source/vkCmdWriteTimestamp.html),
+including barriers/scheduling rather than isolated active shader cycles. Timestamp
+writes can affect overlap. The view total contains the phase intervals; do not add
+it to them. Separate untimed controls are retained, and their wall-time variation
+prevents a precise observer-overhead or overall throughput claim. Reading debug
+stats itself never polls GPU queries; collection occurs during the next render.
+
+Ranges of GPU medians across two alternating repeats, milliseconds on the same
+RTX 4080 Laptop / driver 580.178.04 (reported period 1 ns, 64 valid bits):
+
+| Phase | 720p raster | 720p RT | 1440p raster | 1440p RT |
+| --- | ---: | ---: | ---: | ---: |
+| Raster sun maps, when drawn | .055–.060 | — | .063–.071 | — |
+| Receiver depth/normal prepass | — | .035–.036 | — | .086–.094 |
+| Ray dispatch | — | .091 | — | .318–.335 |
+| Main shading, including terrain and sky | .256–.300 | .219–.220 | 2.312–2.469 | 1.982–2.044 |
+| HDR output | .022–.024 | .022 | .085–.090 | .070–.071 |
+| Inclusive stock graph | .339–.395 | .407–.420 | 2.496–2.646 | 2.511–2.621 |
+
+On the 106 measured rebuild frames per RT route, the median of the combined
+BLAS+TLAS intervals was .454–.457 ms at 720p and .462–.463 ms at 1440p. Their masks
+were absent on reuse frames. All 100 measured BLAS and 106 TLAS builds were
+attributed to their original source frames. Main shading is the largest overall
+budget. RT's lower main-pass time offsets much of the extra ray/prepass work; GPU
+AS construction still creates the rebuild spikes. A terrain BLAS fast-build/fast-trace
+A/B is the next focused RT experiment, measuring its effect on both build and ray
+intervals. General main-pass optimization needs a further terrain/sky split.
+
+All timed routes retained zero native buffer allocation/free and zero new AS /
+descriptor objects after warm-up, with one timestamp query pool per view. Hardware
+core/synchronization validation covered the full RT route, and synchronization
+validation covered the raster route too. Both modes ran bounded llvmpipe timing
+cases. The complete probe passed hardware/software synchronization validation;
+Blockfield, geometry and runtime suites and RT/unchanged-basic input smoke tests
+passed. Eight captured world regions match the pre-timestamp renderer after
+excluding the scaled dynamic HUD.
+
+Evidence: `out/runs/vulkan-blockfield-gpu-timing-20261111/` contains timestamp and
+untimed paired runs, source-joined summaries/raw GPU CSV, captures, validation and
+regression logs and `evidence.json`. The earlier delayed fence estimate remains a
+separate metric; it is not substituted for these query results.
 
 ## Checks
 

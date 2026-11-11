@@ -1,6 +1,7 @@
 #include "gpu_native_ray_resources.hpp"
 #include "gpu_native_ray_scene.hpp"
 #include "gpu_renderer2d_backend.hpp"
+#include "gpu_vulkan_timing.hpp"
 
 #include <iostream>
 #include <kin/platform/app.hpp>
@@ -271,5 +272,76 @@ void check_native_scene(App& app) {
     device.wait_idle();
     check(cache.stats().native_bytes == 0, "scene native buffers retire after clear");
     check(cache.stats().buffer_allocations == cache.stats().buffer_frees, "all arena allocations retire on clear");
+    check(NativeGpuQueries::elapsed_ticks((u64(1) << 36) - 3, 4, 36) == 7 &&
+              NativeGpuQueries::elapsed_ticks(UINT64_MAX - 2, 4, 64) == 7,
+          "timestamp subtraction handles queue-valid-bit wrap");
+    std::unique_ptr<NativeGpuTimer> timer;
+    try {
+        timer = std::make_unique<NativeGpuTimer>(device);
+    } catch (const std::exception& e) {
+        if (std::string_view(e.what()) != "Vulkan queue timestamps unsupported")
+            throw;
+        std::cout << "SKIP optional timestamp queue support\n";
+    }
+    if (timer) {
+        RenderDebugStats3D timings;
+        {
+            auto canceled = device.begin_frame();
+            auto ticket = timer->begin(canceled, 1001);
+            check(bool(ticket), "canceled timestamp ticket");
+            SDL_GPUStorageTextureReadWriteBinding binding{};
+            binding.texture = output.handle();
+            auto* pass = SDL_BeginGPUComputePass(canceled.command_buffer(), &binding, 1, nullptr, 0);
+            check(pass, "timestamp active-pass guard fixture");
+            check(!canceled.record_timestamp(ticket->query_owner, {ticket->queries->pool, ticket->base + 1, 0}),
+                  "timestamp bridge rejects active SDL pass");
+            SDL_EndGPUComputePass(pass);
+            timer->mark(canceled, ticket, NativeGpuPhase3D::View, true);
+            timer->collect(timings);
+            check(timings.native_gpu_timing_count == 0, "unsubmitted timestamps remain private");
+        }
+        timer->collect(timings);
+        check(timings.native_gpu_timing_count == 0, "canceled timestamp sample discarded");
+        for (u64 source = 1002; source < 1038; ++source) {
+            auto frame = device.begin_frame();
+            auto ticket = timer->begin(frame, source);
+            check(bool(ticket), "reusable timestamp ticket");
+            timer->mark(frame, ticket, NativeGpuPhase3D::Main, false);
+            inputs(frame, depth, normals);
+            timer->mark(frame, ticket, NativeGpuPhase3D::Main, true);
+            timer->mark(frame, ticket, NativeGpuPhase3D::View, true);
+            frame.submit();
+            device.wait_idle(); // regression readback only; the real-game runner stays asynchronous
+            timer->collect(timings);
+            check(timings.native_gpu_timing_count == 1 && timings.native_gpu_timings[0].source_render == source,
+                  "completed timestamp source attribution and slot reset");
+            const auto& sample = timings.native_gpu_timings[0];
+            check(sample.mask == ((1u << u32(NativeGpuPhase3D::Main)) | (1u << u32(NativeGpuPhase3D::View))) &&
+                      sample.ms[u32(NativeGpuPhase3D::View)] >= sample.ms[u32(NativeGpuPhase3D::Main)] &&
+                      timings.native_gpu_query_pools == 1 && !timings.native_gpu_timing_skipped &&
+                      timings.native_gpu_timing_error.empty(),
+                  "timestamp values, missing phases and fixed query pool");
+        }
+        auto pending = device.begin_frame();
+        for (u64 source = 1100; source < 1109; ++source) {
+            auto ticket = timer->begin(pending, source);
+            check(bool(ticket), "timestamp ring admits its fixed capacity");
+            timer->mark(pending, ticket, NativeGpuPhase3D::View, true);
+        }
+        check(!timer->begin(pending, 1109), "timestamp ring skips pressure without allocation or waiting");
+        pending.submit();
+        device.wait_idle();
+        timer->collect(timings);
+        check(timings.native_gpu_timing_count == 9 && timings.native_gpu_query_pools == 1 &&
+                  timings.native_gpu_timing_skipped == 1,
+              "timestamp ring publishes every completed source in a batch");
+        u32 sources = 0;
+        for (u32 i = 0; i < timings.native_gpu_timing_count; ++i) {
+            auto source = timings.native_gpu_timings[i].source_render;
+            check(source >= 1100 && source < 1109, "timestamp pressure source range");
+            sources |= 1u << (source - 1100);
+        }
+        check(sources == 511, "timestamp pressure sources remain unique");
+    }
     std::cout << "PASS scene BLAS/TLAS cache, mutations, cancellation, budgets and sidedness\n";
 }

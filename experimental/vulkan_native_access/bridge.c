@@ -60,6 +60,27 @@ bool kin_vk_context(SDL_GPUDevice* device, Uint32 abi, KinVkContext* out) {
     out->device = renderer->logicalDevice;
     out->instance_proc = vkGetInstanceProcAddr;
     out->device_proc = renderer->vkGetDeviceProcAddr;
+    out->queue_family_index = renderer->queueFamilyIndex;
+    return true;
+}
+
+bool kin_vk_timestamp(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, const KinVkTimestamp* timestamp) {
+    KinVkContext context;
+    if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
+        return false;
+    if (!commands || !timestamp || !timestamp->pool || timestamp->reset_count > 16)
+        return SDL_SetError("Kin Vulkan timestamp missing/invalid binding");
+    VulkanCommandBuffer* cmd = (VulkanCommandBuffer*)commands;
+    if (cmd->kinSubmitted || cmd->swapchainRequested || cmd->common.device != device ||
+        cmd->renderer != (VulkanRenderer*)device->driverData || cmd->kinPass != 0)
+        return SDL_SetError("Kin Vulkan timestamp invalid command state");
+    PFN_vkCmdResetQueryPool reset = (PFN_vkCmdResetQueryPool)context.device_proc(context.device, "vkCmdResetQueryPool");
+    PFN_vkCmdWriteTimestamp write = (PFN_vkCmdWriteTimestamp)context.device_proc(context.device, "vkCmdWriteTimestamp");
+    if (!reset || !write)
+        return SDL_SetError("Kin Vulkan timestamp functions unavailable");
+    if (timestamp->reset_count)
+        reset(cmd->commandBuffer, timestamp->pool, timestamp->reset_first, timestamp->reset_count);
+    write(cmd->commandBuffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamp->pool, timestamp->query);
     return true;
 }
 

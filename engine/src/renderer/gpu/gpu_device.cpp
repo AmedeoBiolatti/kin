@@ -1329,6 +1329,18 @@ void GpuDevice::retire_native(bool wait) {
     }
 }
 
+bool GpuFrame::record_timestamp(const std::shared_ptr<NativeGpuResource>& owner, const KinVkTimestamp& timestamp) {
+    if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
+        owner->_device != _device->handle())
+        return SDL_SetError("native timestamp has invalid, foreign or failed-frame owner");
+    if (std::find(_native_owners.begin(), _native_owners.end(), owner) == _native_owners.end()) {
+        if (_native_owners.size() >= 64)
+            return SDL_SetError("native timestamp owner budget exhausted");
+        _native_owners.push_back(owner);
+    }
+    return kin_vk_timestamp(_device->handle(), _command_buffer, &timestamp);
+}
+
 bool GpuFrame::record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                              const std::shared_ptr<NativeGpuResource>& owner, KinVkRecorder recorder, bool cycle) {
     if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||

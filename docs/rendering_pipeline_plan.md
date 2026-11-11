@@ -953,6 +953,15 @@ synchronization validation and unchanged-world pixel checks passed. The memory r
 5.57 MiB peak; capacity growth in other workloads is counted separately. See the
 [fixed-pool evidence and scope](../experimental/vulkan_native_access/README.md#fixed-pool-follow-up).
 
+Opt-in native timestamps now attribute GPU intervals to their source renders using a fixed query pool and the
+existing fence/cancellation owners, with no per-frame idle/query wait. Eight timed paired routes returned 897/900
+measured source frames each (three unobserved after the final poll), with build attribution and zero allocation churn intact.
+At 1440p the RT prepass median was .086–.094 ms, ray dispatch .318–.335 ms, combined AS work on rebuild frames
+.462–.463 ms, and main terrain/sky shading 1.982–2.044 ms. Main shading dominates overall; AS builds remain the
+rebuild-frame spike. A terrain BLAS fast-build/fast-trace A/B is the next RT experiment. These GPU boundary intervals
+include scheduling/barriers and can perturb overlap; untimed controls and all timing limits are in the
+[source-attributed results](../experimental/vulkan_native_access/README.md#source-attributed-gpu-timestamps).
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

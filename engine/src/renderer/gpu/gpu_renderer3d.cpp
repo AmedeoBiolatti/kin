@@ -10,6 +10,7 @@
 #include "gpu_sphere_cull4.hpp"
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 #include "native_ray_shader.hpp"
+#include "gpu_vulkan_timing.hpp"
 #endif
 
 #include <algorithm>
@@ -4954,6 +4955,9 @@ struct GpuRenderer3D::FrameCtx {
     u64 input_signature = 0;
     const Scene3D& scene;
     RenderDebugStats3D& stats;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    std::shared_ptr<NativeGpuTimestamp> gpu_timestamps;
+#endif
 
     // The camera, and the overlay's (null without one).
     f32 aspect = 1.0f;
@@ -14453,6 +14457,10 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
         const auto& geometry_plan = compiler.compile(recipe, graph_feature::attachments);
         stats.geometry_graph_reused = compilations == compiler.stats().compilations;
         const auto record = [&] {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.gpu_timestamps)
+                view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, false);
+#endif
             const PassMarker geometry_marker{commands, _gpu_markers, "kin3d.prepass_geometry"};
             auto* prepass = SDL_BeginGPURenderPass(commands, &target, 1, &prepass_depth);
             if (!prepass)
@@ -14480,6 +14488,10 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             if (!ctx.taa) {
                 ctx.main_projection = scene.camera.projection_matrix(ctx.aspect);
             }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.gpu_timestamps)
+                view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, true);
+#endif
             return complete;
         };
         const std::array<std::function<bool()>, 1> operations{[&] { return record(); }};
@@ -14511,7 +14523,7 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                     .min_distance = options.min_distance};
                 const PassMarker ray_marker{commands, _gpu_markers, "kin3d.ray_query_sun"};
                 ctx.contacted = view->_ray_scene->record(*_owner->_frame, view->_ray_visibility, view->_ao_depth,
-                    view->_ao_normals, stats.ray_shadow_fallback, shadow);
+                    view->_ao_normals, stats.ray_shadow_fallback, shadow, ctx.gpu_timestamps);
                 stats.ray_shadow_active = ctx.contacted;
             }
 #endif
@@ -16113,6 +16125,12 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         !_fragment_shader) {
         return false;
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    ++view->_gpu_render_serial;
+    stats.native_gpu_timing_count = 0;
+    stats.native_gpu_timing_supported = false;
+    stats.native_gpu_timing_error.clear();
+#endif
     // Only a completed render that resolved GI can supply the next render's lighting history. This also covers
     // failed geometry/main passes and successful renders with GI disabled, before TAA advances its own history.
     struct GiHistoryFrame {
@@ -16172,6 +16190,18 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     begin_commands(ctx);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (scene.debug.native_gpu_timestamps) {
+        try {
+            if (!view->_gpu_timer)
+                view->_gpu_timer = std::make_shared<NativeGpuTimer>(*_device);
+            view->_gpu_timer->collect(stats);
+            ctx.gpu_timestamps = view->_gpu_timer->begin(*_owner->_frame, view->_gpu_render_serial);
+        } catch (const std::exception& e) {
+            stats.native_gpu_timing_error = e.what();
+        }
+    }
+#endif
     const ResourceGraphDesc& recipe = stock_frame_graph3d(); // also what tools show
     auto& compiler = view->_graph_compiler;
     const auto before = compiler.stats().compilations;
@@ -16268,7 +16298,22 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         const u32 pass = scene.debug.graph_reference ? i : plan.order[i];
         const PassMarker marker{ctx.commands, _gpu_markers, markers[pass]};
         const auto pass_start = std::chrono::steady_clock::now();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        NativeGpuPhase3D timed_phase = NativeGpuPhase3D::Count;
+        if (pass == 4 && ctx.shadows && !ctx.sun_shadow_cached)
+            timed_phase = NativeGpuPhase3D::Sun;
+        else if (pass == 8)
+            timed_phase = NativeGpuPhase3D::Main;
+        else if (pass == 12 && (ctx.taa || view->_hdr))
+            timed_phase = NativeGpuPhase3D::Output;
+        if (ctx.gpu_timestamps && timed_phase != NativeGpuPhase3D::Count)
+            view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, timed_phase, false);
+#endif
         const bool recorded = operations[pass]();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.gpu_timestamps && timed_phase != NativeGpuPhase3D::Count)
+            view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, timed_phase, true);
+#endif
         stats.graph_pass_ms[pass] =
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - pass_start).count();
         if (!recorded) {
@@ -16278,6 +16323,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     }
     stats.graph_record_ms =
         std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - record_start).count();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (ctx.gpu_timestamps)
+        view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::View, true);
+#endif
     age_targets(ctx);
     stats.pipelines_made = static_cast<u32>(_owner->_pipelines.size() - pipelines_before);
     view->_resolved->bump_version();

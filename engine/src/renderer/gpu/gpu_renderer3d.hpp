@@ -36,6 +36,9 @@ namespace kin::gpu {
 
 class GpuDevice;
 class GpuTextureBackend;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+class NativeGpuTimer;
+#endif
 
 // A view's bounding planes (xyz the normal, inward, length 1; w the offset),
 // from its view-projection matrix; an infinite far plane is left out.
@@ -351,6 +354,8 @@ private:
     std::unique_ptr<NativeRayScene> _ray_scene;
     GpuTexture _ray_visibility;
     u64 _ray_budget = 0;
+    std::shared_ptr<NativeGpuTimer> _gpu_timer;
+    u64 _gpu_render_serial = 0;
 #endif
     // What a render fills, from the top-left (set_render_size): the whole when unset.
     Vec2i extent() const { return _extent.x > 0 ? _extent : _size; }

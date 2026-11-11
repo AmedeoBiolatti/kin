@@ -10,6 +10,16 @@
 
 namespace kin {
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+enum class NativeGpuPhase3D : u32 { Sun, Geometry, Blas, Tlas, Rays, Main, Output, View, Count };
+constexpr u32 native_gpu_phase_count3d = u32(NativeGpuPhase3D::Count);
+struct NativeGpuSample3D {
+    u64 source_render = 0; // one-based per view, not the later CPU observation frame
+    u32 mask = 0, blas_builds = 0, tlas_builds = 0;
+    std::array<f64, native_gpu_phase_count3d> ms{}; // bottom-of-pipe boundary intervals; nested View is inclusive
+};
+#endif
+
 // Detailed renderer instrumentation for tools, profilers and engine tests.
 // Inherits the same summary returned by stats(); no second counter store.
 // Implementation counters can change as the renderer changes. Reading this
@@ -24,6 +34,12 @@ struct RenderDebugStats3D : RenderStats3D {
     u64 ray_shadow_buffer_allocations = 0, ray_shadow_buffer_frees = 0;
     u64 ray_shadow_blas_creations = 0, ray_shadow_tlas_creations = 0;
     u64 ray_shadow_descriptor_sets = 0, ray_shadow_slot_reuses = 0;
+    bool native_gpu_timing_supported = false;
+    std::string native_gpu_timing_error;
+    f64 native_gpu_timestamp_period_ns = 0;
+    u32 native_gpu_timestamp_valid_bits = 0, native_gpu_timing_count = 0;
+    u64 native_gpu_query_pools = 0, native_gpu_timing_skipped = 0;
+    std::array<NativeGpuSample3D, 9> native_gpu_timings{};
 #endif
     // Explicit shared preparation: build counts belong to prepare(); reused
     // records and upload savings belong to a consuming operation.

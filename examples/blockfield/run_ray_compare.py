@@ -8,6 +8,7 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -58,6 +59,52 @@ def compare_rows(left, right):
             assert a[key] == b[key], (index, key, a[key], b[key])
 
 
+def summarize_gpu(path, rows, state, mode, label):
+    samples = load_csv(path)
+    assert state['timestamp_supported'] and not state['timestamp_error'], (label, state)
+    assert state['timestamp_query_pools'] == 1 and state['timestamp_skipped'] == 0, label
+    assert all(int(r['timestamp_query_pools']) == 1 and int(r['timestamp_skipped']) == 0 for r in rows), label
+    phases = ['sun', 'geometry', 'blas', 'tlas', 'rays', 'main', 'output', 'view']
+    seen, measured = set(), []
+    for sample in samples:
+        source, observed, mask = (int(sample[k]) for k in ['source_frame', 'observed_frame', 'mask'])
+        assert 0 <= source < observed < len(rows) and source not in seen, (label, source, observed)
+        seen.add(source)
+        assert mask & (1 << 7) and mask & (1 << 5) and mask & (1 << 6) and mask < 256, label
+        for phase in phases:
+            value = float(sample[phase+'_ms'])
+            assert math.isfinite(value) and value >= 0, (label, source, phase)
+        assert sum(float(sample[p+'_ms']) for p in phases[:-1]) <= float(sample['view_ms']) + .001, (label, source, 'overlapping phase sum')
+        if mode == 'rt':
+            assert mask & (1 << 1) and mask & (1 << 4) and not mask & 1, label
+            for phase, index in [('blas', 2), ('tlas', 3)]:
+                builds = int(sample[phase+'_builds'])
+                assert bool(mask & (1 << index)) == bool(builds), (label, source, phase)
+                assert builds == int(rows[source+1][phase+'_builds']) - int(rows[source][phase+'_builds']), (label, source, phase, 'source build attribution')
+        else:
+            assert not mask & 30 and not int(sample['blas_builds']) and not int(sample['tlas_builds']), label
+        if source >= 180:
+            measured.append(sample)
+    assert len(measured) >= len(rows)-180-16, (label, 'insufficient completed source frames', len(measured))
+    result = dict(method='Vulkan bottom-of-pipe boundary timestamps', source_frames_attributed=True, percentiles_valid=True,
+                  timestamp_period_ns=state['timestamp_period_ns'], timestamp_valid_bits=state['timestamp_valid_bits'],
+                  samples=len(measured), requested_samples=len(rows)-180, query_pools=1, skipped=0,
+                  unobserved_tail_frames=[i for i in range(180, len(rows)) if i not in seen], phases={})
+    missing = result['unobserved_tail_frames']
+    assert not missing or missing == list(range(missing[0], len(rows))), (label, 'interior source-frame gap')
+    for index, phase in enumerate(phases):
+        active = [float(s[phase+'_ms']) for s in measured if int(s['mask']) & (1 << index)]
+        result['phases'][phase] = dict(active_frames=len(active),
+            mean_over_all_source_frames_ms=sum(active)/len(measured),
+            active_frame_ms=distribution(active) if active else None)
+    for name, build in [('build_frames', True), ('reuse_frames', False)]:
+        subset = [s for s in measured if bool(int(s['blas_builds']) or int(s['tlas_builds'])) == build]
+        if subset:
+            result[name] = {phase: distribution([float(s[phase+'_ms']) for s in subset]) for phase in phases}
+            result[name]['as_builds'] = distribution([float(s['blas_ms'])+float(s['tlas_ms']) for s in subset])
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -67,6 +114,7 @@ def main():
     parser.add_argument("--heights", type=int, nargs="+", choices=[720, 1440], default=[720, 1440])
     parser.add_argument("--skip-captures", action="store_true")
     parser.add_argument("--profile", action="store_true", help="record CPU source scopes (KIN_ENABLE_PROFILING=ON)")
+    parser.add_argument("--gpu-timestamps", action="store_true", help="record source-attributed Vulkan GPU pass timings")
     args = parser.parse_args()
     if not 240 <= args.frames <= 4800 or not 1 <= args.repeats <= 4:
         parser.error("use 240..4800 frames and 1..4 repeats")
@@ -91,6 +139,8 @@ def main():
                            "--metrics", metrics, "--report", report]
                 if args.profile:
                     command += ["--profile-lines", "--profile-json="+str(root / f"{label}.profile.json")]
+                if args.gpu_timestamps:
+                    command += ['--gpu-metrics', root / f'{label}.gpu.csv']
                 # End-of-run captures are untimed shutdown work, after the telemetry rows.
                 if repeat == 1 and not args.skip_captures:
                     command += ["--screenshot="+str(root / f"{label}.png")]
@@ -138,6 +188,8 @@ def main():
                               gpu_timing={"method":"delayed fence completion estimate", "source_frame":None,
                                           "percentiles_valid":False,
                                           "sample_serials_observed":len({r["gpu_sample_serial"] for r in measured})})
+                if args.gpu_timestamps:
+                    result['gpu_timing'] = summarize_gpu(root / f'{label}.gpu.csv', rows, state, mode, label)
                 runs.append(result)
                 paired[mode] = rows
                 (root / "runs.json").write_text(json.dumps(runs, indent=2)+"\n")
@@ -162,7 +214,8 @@ def main():
                     frames=args.frames, repeats=args.repeats, heights=args.heights, native_budget_bytes=32*1024*1024,
                     captures=not args.skip_captures,
                     cpu_source_profiles=args.profile,
-                    timing="CPU work and real frame intervals include gameplay/meshing waits/render/present; no GPU timestamps",
+                    gpu_timestamps=args.gpu_timestamps,
+                    timing="CPU work/intervals include gameplay and present; optional GPU query boundaries are separately source-attributed and may perturb overlap",
                     pairs=pairs, runs=runs)
     (root / "summary.json").write_text(json.dumps(metadata,indent=2)+"\n")
     print("PASS Blockfield paired route: RT admission, cache reuse, terrain edits, streaming and matched source state",flush=True)

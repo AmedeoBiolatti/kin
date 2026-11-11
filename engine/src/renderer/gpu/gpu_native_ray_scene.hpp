@@ -6,6 +6,7 @@
 #include <string>
 
 namespace kin::gpu {
+struct NativeGpuTimestamp;
 struct NativeRaySceneLimits {
     u32 meshes = 64, instances = 1024;
     u64 bytes = 32ull * 1024 * 1024;
@@ -36,7 +37,7 @@ public:
     bool prepare(const Scene3D&, std::string& error);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
-                std::string& error, const NativeRayShadow& = {});
+                std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});
     void clear();
     NativeRaySceneStats stats() const;
 

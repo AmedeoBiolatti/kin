@@ -3,6 +3,7 @@
 #include "gpu_native_ray_pool.hpp"
 #include "gpu_native_ray_resources.hpp"
 #include "gpu_renderer3d.hpp"
+#include "gpu_vulkan_timing.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -44,11 +45,13 @@ struct Dispatch {
     std::shared_ptr<Descriptor> descriptor;
     std::shared_ptr<NativeRaySceneStats> stats;
     std::vector<std::shared_ptr<Blas>> builds;
+    std::shared_ptr<NativeGpuTimestamp> timestamps;
     u64 generation = 0;
     bool active = false, submitted = false;
     ~Dispatch() { cleanup(); }
     void cleanup() noexcept {
         builds.clear();
+        timestamps.reset();
         snapshot.reset();
         descriptor.reset();
         pool_owner.reset();
@@ -76,6 +79,12 @@ struct Dispatch {
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
         barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+        if (d.timestamps) {
+            d.timestamps->sample.blas_builds = u32(d.builds.size());
+            d.timestamps->sample.tlas_builds = !d.snapshot->built;
+            if (!d.builds.empty())
+                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Blas, false);
+        }
         for (auto& blas : d.builds) {
             VkAccelerationStructureBuildRangeInfoKHR range{};
             range.primitiveCount = blas->count;
@@ -87,6 +96,11 @@ struct Dispatch {
                                      VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR, 0, 1, &barrier, 0, nullptr,
                                      0, nullptr);
         if (!d.snapshot->built) {
+            if (d.timestamps) {
+                if (!d.builds.empty())
+                    d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Blas, true);
+                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Tlas, false);
+            }
             VkAccelerationStructureBuildRangeInfoKHR range{};
             range.primitiveCount = static_cast<u32>(d.snapshot->instances.size());
             const auto* ranges = &range;
@@ -94,11 +108,20 @@ struct Dispatch {
             gpu.vkCmdPipelineBarrier(out->commands, VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
         }
+        if (d.timestamps) {
+            if (!d.snapshot->built)
+                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Tlas, true);
+            else if (!d.builds.empty())
+                d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Blas, true);
+            d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Rays, false);
+        }
         gpu.vkCmdBindPipeline(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
         gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.descriptor->set,
                                     0, nullptr);
         gpu.vkCmdPushConstants(out->commands, gpu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(d.shadow), &d.shadow);
         gpu.vkCmdDispatch(out->commands, (out->width + 7) / 8, (out->height + 7) / 8, 1);
+        if (d.timestamps)
+            d.timestamps->mark_native(out->commands, NativeGpuPhase3D::Rays, true);
         return true;
     }
 };
@@ -352,7 +375,8 @@ bool NativeRayScene::recordable(std::string& error) const {
     }
 }
 bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const GpuTexture& depth,
-                            const GpuTexture& normals, std::string& error, const NativeRayShadow& shadow) {
+                            const GpuTexture& normals, std::string& error, const NativeRayShadow& shadow,
+                            const std::shared_ptr<NativeGpuTimestamp>& timestamps) {
     KIN_PROFILE_SCOPE("ray.record");
     auto& state = *_state;
     error.clear();
@@ -363,6 +387,7 @@ bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const Gpu
         auto& recording = state.recording();
         auto dispatch = recording.dispatch;
         dispatch->shadow = constants;
+        dispatch->timestamps = timestamps;
         dispatch->snapshot = state.current;
         dispatch->pool = state.pool;
         dispatch->pool_owner = state.pool_owner;

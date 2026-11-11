@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define KIN_VK_BRIDGE_ABI 2
+#define KIN_VK_BRIDGE_ABI 3
 typedef struct KinVkContext {
     Uint32 abi;
     VkInstance instance;
@@ -16,7 +16,15 @@ typedef struct KinVkContext {
     VkDevice device;
     PFN_vkGetInstanceProcAddr instance_proc;
     PFN_vkGetDeviceProcAddr device_proc;
+    Uint32 queue_family_index;
 } KinVkContext;
+typedef struct KinVkTimestamp {
+    VkQueryPool pool;
+    Uint32 query, reset_count, reset_first; /* Optional slice reset before its first timestamp. */
+} KinVkTimestamp;
+/* Internal timestamp-only recording, outside SDL passes and before swapchain acquisition.
+ * Caller pins the query pool through submission/cancellation using GpuFrame ownership. */
+bool kin_vk_timestamp(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, const KinVkTimestamp* timestamp);
 typedef struct KinVkOutput {
     VkCommandBuffer commands;
     VkImageView view; /* Resolved current backing; valid only during callback. GENERAL layout. */

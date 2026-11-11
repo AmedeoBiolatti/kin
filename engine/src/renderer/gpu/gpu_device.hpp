@@ -22,6 +22,7 @@
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 struct KinVkContext;
 struct KinVkOutput;
+struct KinVkTimestamp;
 using NativeGpuRecorder = bool (*)(const KinVkContext*, const KinVkOutput*, void*);
 #endif
 
@@ -331,6 +332,7 @@ public:
     SDL_GPUFence* submit_with_fence();
     void upload_buffer(GpuBuffer& buffer, const void* data, u32 size);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool record_timestamp(const std::shared_ptr<NativeGpuResource>& owner, const KinVkTimestamp&);
     bool record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                        const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
 #endif
