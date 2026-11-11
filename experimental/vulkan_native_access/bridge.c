@@ -63,33 +63,55 @@ bool kin_vk_context(SDL_GPUDevice* device, Uint32 abi, KinVkContext* out) {
     return true;
 }
 
-bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUTexture* output, bool cycle,
-                   KinVkRecorder recorder, void* user) {
+bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUTexture* output, SDL_GPUTexture* depth,
+                   SDL_GPUTexture* normals, bool cycle, KinVkRecorder recorder, void* user) {
     KinVkContext context;
     if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
         return false;
-    if (!commands || !output || !recorder)
+    if (!commands || !output || !depth || !normals || !recorder)
         return SDL_SetError("Kin Vulkan bridge missing binding");
     VulkanCommandBuffer* cmd = (VulkanCommandBuffer*)commands;
     VulkanTextureContainer* texture = (VulkanTextureContainer*)output;
     const SDL_GPUTextureCreateInfo* info = &texture->header.info;
-    if (cmd->common.submitted || cmd->common.device != device || cmd->renderer != (VulkanRenderer*)device->driverData ||
-        cmd->common.render_pass.in_progress || cmd->common.compute_pass.in_progress ||
-        cmd->common.copy_pass.in_progress || info->type != SDL_GPU_TEXTURETYPE_2D ||
-        info->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || info->num_levels != 1 ||
-        info->layer_count_or_depth != 1 || info->sample_count != SDL_GPU_SAMPLECOUNT_1 ||
+    if (cmd->common.submitted || cmd->common.swapchain_texture_acquired || cmd->common.device != device ||
+        cmd->renderer != (VulkanRenderer*)device->driverData || cmd->common.render_pass.in_progress ||
+        cmd->common.compute_pass.in_progress || cmd->common.copy_pass.in_progress ||
+        info->type != SDL_GPU_TEXTURETYPE_2D || info->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ||
+        info->num_levels != 1 || info->layer_count_or_depth != 1 || info->sample_count != SDL_GPU_SAMPLECOUNT_1 ||
         !(info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) || !(info->usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
         return SDL_SetError("Kin Vulkan bridge invalid pass or output descriptor");
     }
+    VulkanTextureContainer* inputs[2] = {(VulkanTextureContainer*)depth, (VulkanTextureContainer*)normals};
+    const SDL_GPUTextureFormat formats[2] = {SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT};
+    for (Uint32 i = 0; i < 2; ++i) {
+        const SDL_GPUTextureCreateInfo* input = &inputs[i]->header.info;
+        if ((SDL_GPUTexture*)inputs[i] == output || input->format != formats[i] ||
+            input->type != SDL_GPU_TEXTURETYPE_2D || input->num_levels != 1 || input->layer_count_or_depth != 1 ||
+            input->sample_count != SDL_GPU_SAMPLECOUNT_1 || input->width != info->width ||
+            input->height != info->height || !(input->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER))
+            return SDL_SetError("Kin Vulkan bridge invalid depth/normal input");
+    }
+    /* Raster/transfer passes return sampled images to their default shader-read layout.
+     * Resolve and pin each backing now; never cache the container's active native view. */
+    for (Uint32 i = 0; i < 2; ++i)
+        VULKAN_INTERNAL_TrackTexture(cmd, inputs[i]->activeTexture);
     /* Reuse SDL's prepare/cycle/track/transition implementation. No SDL compute pipeline is bound. */
     SDL_GPUStorageTextureReadWriteBinding binding = {0};
     binding.texture = output;
     binding.cycle = cycle;
     VULKAN_BeginComputePass(commands, &binding, 1, NULL, 0);
-    KinVkOutput resolved = {cmd->commandBuffer, cmd->readWriteComputeStorageTextureViewBindings[0], info->width,
-                            info->height};
+    KinVkOutput resolved = {cmd->commandBuffer,
+                            cmd->readWriteComputeStorageTextureViewBindings[0],
+                            info->width,
+                            info->height,
+                            inputs[0]->activeTexture->fullView,
+                            inputs[1]->activeTexture->fullView};
     bool result = recorder(&context, &resolved, user);
     /* This also clears SDL's compute pipeline/descriptor caches. The next raster pass rebinds state. */
     VULKAN_EndComputePass(commands);
     return result;
+}
+
+void kin_vk_retain_fence(SDL_GPUFence* fence) {
+    SDL_AtomicIncRef(&((VulkanFenceHandle*)fence)->referenceCount);
 }

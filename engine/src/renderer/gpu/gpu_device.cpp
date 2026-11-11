@@ -218,6 +218,14 @@ GpuDevice::~GpuDevice() {
     // destroyed device; they see a null handle from here on.
     *_shared = nullptr;
     SDL_WaitForGPUIdle(_device);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    for (auto& pending : _native_submissions)
+        if (pending.fence) SDL_ReleaseGPUFence(_device, pending.fence);
+    _native_submissions.clear();
+    for (auto& resource : _native_resources)
+        if (auto owner = resource.lock())
+            owner->close();
+#endif
     release_upload_ring();
     release_device_allocations(_device);
     if (_window) {
@@ -247,6 +255,10 @@ GpuDevice::GpuDevice(GpuDevice&& other) noexcept
       _uploads_staged(std::exchange(other._uploads_staged, 0)),
       _upload_batches(std::exchange(other._upload_batches, 0)), _idle_waits(std::exchange(other._idle_waits, 0)) {
     _texture_pool = std::move(other._texture_pool);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    _native_submissions = std::move(other._native_submissions);
+    _native_resources = std::move(other._native_resources);
+#endif
 }
 
 GpuFrame GpuDevice::begin_frame(bool acquire_swapchain) {
@@ -1273,13 +1285,88 @@ void GpuDevice::wait_idle() {
     if (_device && !SDL_WaitForGPUIdle(_device)) {
         throw sdl_error("SDL_WaitForGPUIdle failed");
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    retire_native();
+#endif
 }
 
 const char* GpuDevice::driver_name() const {
     return _device ? SDL_GetGPUDeviceDriver(_device) : "";
 }
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+std::shared_ptr<NativeGpuResource> GpuDevice::own_native(std::shared_ptr<void> resource,
+                                                         void (*release)(void*) noexcept) {
+    if (!resource || !release)
+        throw std::invalid_argument("native resource needs an owner and cleanup function");
+    std::erase_if(_native_resources, [](const auto& resource) { return resource.expired(); });
+    for (auto& weak : _native_resources)
+        if (auto existing = weak.lock(); existing && existing->get() == resource.get()) {
+            if (existing->_release != release)
+                throw std::invalid_argument("native resource already has another cleanup function");
+            return existing;
+        }
+    if (_native_resources.size() >= 128)
+        throw std::runtime_error("native resource owner budget exhausted");
+    auto owner = std::shared_ptr<NativeGpuResource>(new NativeGpuResource(_device, std::move(resource), release));
+    _native_resources.push_back(owner);
+    return owner;
+}
+
+void GpuDevice::retire_native(bool wait) {
+    while (!_native_submissions.empty()) {
+        auto& pending = _native_submissions.front();
+        if (!pending.fence) throw std::runtime_error("native submission failed without a fence; device teardown required");
+        if (wait) {
+            if (!SDL_WaitForGPUFences(_device, true, &pending.fence, 1))
+                throw sdl_error("native GPU fence wait failed");
+        } else if (!SDL_QueryGPUFence(_device, pending.fence))
+            break;
+        SDL_ReleaseGPUFence(_device, pending.fence);
+        _native_submissions.erase(_native_submissions.begin()); // Native cleanup runs while the device and ledger are valid.
+    }
+}
+
+bool GpuFrame::record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
+                             const std::shared_ptr<NativeGpuResource>& owner, KinVkRecorder recorder, bool cycle) {
+    if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
+        owner->_device != _device->handle() || !recorder || !output.belongs_to(_device->handle()) ||
+        !depth.belongs_to(_device->handle()) || !normals.belongs_to(_device->handle()))
+        return SDL_SetError("native pass has invalid, foreign or failed-frame bindings");
+    const bool added = std::find(_native_owners.begin(), _native_owners.end(), owner) == _native_owners.end();
+    if (added) {
+        if (_native_owners.size() >= 64)
+            return SDL_SetError("native frame owner budget exhausted");
+        _native_owners.push_back(owner); // Retain before the callback can record anything, including partial failure.
+    }
+    struct Call {
+        KinVkRecorder recorder;
+        void* user;
+        bool invoked = false;
+    } call{recorder, owner->get()};
+    auto invoke = [](const KinVkContext* context, const KinVkOutput* output, void* user) -> bool {
+        auto& call = *static_cast<Call*>(user);
+        call.invoked = true;
+        try {
+            return call.recorder(context, output, call.user);
+        } catch (...) {
+            return SDL_SetError("native callback threw an exception");
+        }
+    };
+    const bool result = kin_vk_record(_device->handle(), _command_buffer, output.handle(), depth.handle(),
+                                      normals.handle(), cycle, invoke, &call);
+    if (!call.invoked && added)
+        _native_owners.pop_back();
+    if (call.invoked && !result)
+        _native_failed = true;
+    return result;
+}
+#endif
+
 GpuFrame::GpuFrame(GpuDevice& device, bool should_acquire_swapchain) : _device(&device) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    device.retire_native();
+#endif
     _command_buffer = SDL_AcquireGPUCommandBuffer(device._device);
     if (!_command_buffer) {
         throw sdl_error("SDL_AcquireGPUCommandBuffer failed");
@@ -1299,9 +1386,17 @@ GpuFrame::GpuFrame(GpuFrame&& other) noexcept
     : _device(std::exchange(other._device, nullptr)), _command_buffer(std::exchange(other._command_buffer, nullptr)),
       _swapchain_texture(std::exchange(other._swapchain_texture, nullptr)),
       _swapchain_width(std::exchange(other._swapchain_width, 0)),
-      _swapchain_height(std::exchange(other._swapchain_height, 0)), _submitted(std::exchange(other._submitted, true)) {}
+      _swapchain_height(std::exchange(other._swapchain_height, 0)), _submitted(std::exchange(other._submitted, true)) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    _native_owners = std::move(other._native_owners);
+    _native_failed = other._native_failed;
+#endif
+}
 
 bool GpuFrame::acquire_swapchain() {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (_native_failed) return SDL_SetError("failed native frame cannot acquire a swapchain image");
+#endif
     if (_swapchain_texture) {
         return true;
     }
@@ -1329,6 +1424,15 @@ void GpuFrame::submit() {
     if (!_command_buffer || _submitted) {
         return;
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (_native_failed)
+        throw std::runtime_error("native pass failed; cancel this GPU frame");
+    if (!_native_owners.empty()) {
+        SDL_GPUFence* fence = submit_with_fence();
+        SDL_ReleaseGPUFence(_device->_device, fence); // The device retains its independent reference.
+        return;
+    }
+#endif
     _device->flush_uploads(); // ahead of this frame, which may draw what they fill
     if (_device->_first_submit_ns == 0) {
         _device->_first_submit_ns = SDL_GetTicksNS();
@@ -1344,17 +1448,47 @@ SDL_GPUFence* GpuFrame::submit_with_fence() {
     if (!_command_buffer || _submitted) {
         return nullptr;
     }
-    _device->flush_uploads();
-    if (_device->_first_submit_ns == 0) {
-        _device->_first_submit_ns = SDL_GetTicksNS();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (_native_failed)
+        throw std::runtime_error("native pass failed; cancel this GPU frame");
+    const bool native = !_native_owners.empty();
+    if (native) {
+        _device->retire_native();
+        if (_device->_native_submissions.size() >= 8)
+            _device->retire_native(true);
+        _device->_native_submissions.emplace_back(); // Allocate before submission can consume commands.
     }
-    SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(_command_buffer);
-    if (!fence) {
-        throw sdl_error("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+#endif
+    try {
+        _device->flush_uploads();
+        if (_device->_first_submit_ns == 0) {
+            _device->_first_submit_ns = SDL_GetTicksNS();
+        }
+        SDL_GPUFence* fence = SDL_SubmitGPUCommandBufferAndAcquireFence(_command_buffer);
+        _submitted = true; // SDL consumes the command buffer on attempted submission, including failure.
+        _command_buffer = nullptr;
+        if (!fence) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (native) _device->_native_submissions.back().owners.swap(_native_owners);
+#endif
+            throw sdl_error("SDL_SubmitGPUCommandBufferAndAcquireFence failed");
+        }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (native) {
+            kin_vk_retain_fence(fence); // One reference for the caller, one for device retirement.
+            auto& pending = _device->_native_submissions.back();
+            pending.fence = fence;
+            pending.owners.swap(_native_owners);
+        }
+#endif
+        return fence;
+    } catch (...) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (native && _device->_native_submissions.back().owners.empty())
+            _device->_native_submissions.pop_back();
+#endif
+        throw;
     }
-    _submitted = true;
-    _command_buffer = nullptr;
-    return fence;
 }
 
 void GpuFrame::upload_buffer(GpuBuffer& buffer, const void* data, u32 size) {

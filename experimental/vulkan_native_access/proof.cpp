@@ -61,10 +61,12 @@ void vkcheck(VkResult result, const char* operation) {
     X(vkUpdateDescriptorSets) \
     X(vkCmdBindPipeline) \
     X(vkCmdBindDescriptorSets) \
-    X(vkCmdDispatch)
+    X(vkCmdDispatch) \
+    X(vkCreateSampler) \
+    X(vkDestroySampler)
 // clang-format on
 
-// A deliberately bounded native owner. PendingSubmission retains it until a real SDL fence completes.
+// A bounded native payload. GpuFrame and GpuDevice retain its ownership token through completion.
 class Triangle {
 public:
     KinVkContext context{};
@@ -84,6 +86,7 @@ public:
     VkDescriptorSetLayout set_layout{};
     VkDescriptorPool pool{};
     VkShaderModule shader{};
+    VkSampler sampler{};
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR properties{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -111,9 +114,11 @@ public:
     }
     ~Triangle() { cleanup(); }
     Triangle(const Triangle&) = delete;
-    void cleanup() {
+    void cleanup() noexcept {
         if (pool)
             vkDestroyDescriptorPool(context.device, pool, nullptr);
+        if (sampler)
+            vkDestroySampler(context.device, sampler, nullptr);
         if (pipeline)
             vkDestroyPipeline(context.device, pipeline, nullptr);
         if (shader)
@@ -134,6 +139,15 @@ public:
                 untrack_native_buffer(sdl, b.get());
             }
         }
+        buffers.clear();
+        pool = VK_NULL_HANDLE;
+        sampler = VK_NULL_HANDLE;
+        pipeline = VK_NULL_HANDLE;
+        shader = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        set_layout = VK_NULL_HANDLE;
+        tlas = blas = VK_NULL_HANDLE;
+        native_bytes = 0;
     }
     Buffer& buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const void* data = nullptr) {
         auto& b = *buffers.emplace_back(std::make_unique<Buffer>());
@@ -245,11 +259,13 @@ public:
         instances.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
         instances.geometry.instances.data.deviceAddress = ib.address;
         create_as(tlas_build, instances, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, tlas);
-        VkDescriptorSetLayoutBinding bindings[2] = {
+        VkDescriptorSetLayoutBinding bindings[4] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
         VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        si.bindingCount = 2;
+        si.bindingCount = 4;
         si.pBindings = bindings;
         vkcheck(vkCreateDescriptorSetLayout(context.device, &si, nullptr, &set_layout), "create descriptor layout");
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
@@ -277,12 +293,19 @@ public:
         vkcheck(vkCreateComputePipelines(context.device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline),
                 "create ray-query pipeline");
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32}};
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}};
         VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         pool_info.maxSets = 32;
-        pool_info.poolSizeCount = 2;
+        pool_info.poolSizeCount = 3;
         pool_info.pPoolSizes = sizes;
         vkcheck(vkCreateDescriptorPool(context.device, &pool_info, nullptr, &pool), "create descriptor pool");
+        VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sampler_info.magFilter = sampler_info.minFilter = VK_FILTER_NEAREST;
+        sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        vkcheck(vkCreateSampler(context.device, &sampler_info, nullptr, &sampler), "create input sampler");
     }
     void record(const KinVkOutput& out) {
         require(recorded < 32, "bounded descriptor budget");
@@ -300,7 +323,9 @@ public:
         VkDescriptorImageInfo image{};
         image.imageView = out.view;
         image.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
-        VkWriteDescriptorSet writes[2]{};
+        VkDescriptorImageInfo inputs[2] = {{sampler, out.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {sampler, out.normals_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet writes[4]{};
         for (auto& w : writes) {
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
             w.dstSet = set;
@@ -311,7 +336,12 @@ public:
         writes[1].dstBinding = 1;
         writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
         writes[1].pImageInfo = &image;
-        vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
+        for (unsigned i = 0; i < 2; ++i) {
+            writes[i + 2].dstBinding = i + 2;
+            writes[i + 2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i + 2].pImageInfo = &inputs[i];
+        }
+        vkUpdateDescriptorSets(context.device, 4, writes, 0, nullptr);
         if (!built) {
             VkAccelerationStructureBuildRangeInfoKHR range{};
             range.primitiveCount = 1;
@@ -344,24 +374,28 @@ public:
     }
 };
 
-struct PendingSubmission {
-    SDL_GPUDevice* device;
-    SDL_GPUFence* fence;
-    std::shared_ptr<Triangle> owner;
-    PendingSubmission(SDL_GPUDevice* d, SDL_GPUFence* f, std::shared_ptr<Triangle> o)
-        : device(d), fence(f), owner(std::move(o)) {
-        require(fence, "submission fence");
-    }
-    ~PendingSubmission() {
-        if (fence) {
-            SDL_WaitForGPUFences(device, true, &fence, 1);
-            SDL_ReleaseGPUFence(device, fence);
-        }
-    }
-    PendingSubmission(const PendingSubmission&) = delete;
-};
+void render_inputs(GpuFrame& commands, const GpuTexture& depth, const GpuTexture& normals, unsigned mode) {
+    // Render reverse-Z depth and signed octahedral world normals without CPU uploads.
+    SDL_GPUColorTargetInfo color{};
+    color.texture = normals.handle();
+    color.load_op = SDL_GPU_LOADOP_CLEAR;
+    color.store_op = SDL_GPU_STOREOP_STORE;
+    color.clear_color = {mode == 2 ? -1.f : 0.f, 0, 0, 0};
+    color.cycle = true;
+    SDL_GPUDepthStencilTargetInfo z{};
+    z.texture = depth.handle();
+    z.clear_depth = mode == 1 ? 0.f : .5f;
+    z.load_op = SDL_GPU_LOADOP_CLEAR;
+    z.store_op = SDL_GPU_STOREOP_STORE;
+    z.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
+    z.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
+    z.cycle = true;
+    auto* geometry = SDL_BeginGPURenderPass(commands.command_buffer(), &color, 1, &z);
+    require(geometry, "render native depth/normal inputs");
+    SDL_EndGPURenderPass(geometry);
+}
 
-void check_image(GpuDevice& device, const GpuTexture& texture, unsigned size) {
+void check_image(GpuDevice& device, const GpuTexture& texture, unsigned size, bool receiver) {
     std::vector<u8> pixels;
     require(device.read_texture_rgba(texture, pixels), "read composited pixels");
     unsigned hit = 0, miss = 0;
@@ -372,17 +406,16 @@ void check_image(GpuDevice& device, const GpuTexture& texture, unsigned size) {
             float edge = std::min({py + .75f, .75f - py, (.75f - py) * .5f - std::abs(px)});
             if (std::abs(edge) < .025f)
                 continue;
-            bool expected = edge > 0;
+            bool expected = receiver && edge > 0;
             auto i = (y * size + x) * 4;
             require(pixels[i + (expected ? 0 : 2)] > 250 && pixels[i + (expected ? 2 : 0)] < 5 && pixels[i + 3] > 250,
                     "analytic hit/miss image");
             (expected ? hit : miss)++;
         }
-    require(hit > 0 && miss > 0, "both hit and miss coverage");
+    require(miss > 0 && (!receiver || hit > 0), "receiver/background and normal coverage");
 }
 
-int run(bool required) {
-    App app{{.mode = AppMode::Windowed}};
+int run(bool required, App& app) {
     auto& window = app.create_window({.title = "Kin native Vulkan proof", .width = 96, .height = 96, .hidden = true});
     // Optional initialization failure is injected through an unsupported extension, not a fake capability bit.
     auto* fallback = kin_vk_create_device(true, true, "VK_KIN_nonexistent_test_extension");
@@ -414,9 +447,11 @@ int run(bool required) {
         ~SamplerCleanup() { SDL_ReleaseGPUSampler(d, s); }
     } sampler_cleanup{device.handle(), sampler};
     const auto baseline = gpu_memory_stats(device.handle()).buffer_bytes;
-    std::deque<std::unique_ptr<PendingSubmission>> pending;
+
     auto state = std::make_shared<Triangle>(device.handle());
     auto native_bytes = state->native_bytes;
+    auto release = [](void* p) noexcept { static_cast<Triangle*>(p)->cleanup(); };
+    auto owner = device.own_native(state, release);
     require(gpu_memory_stats(device.handle()).buffer_bytes >= baseline + native_bytes, "native allocations in ledger");
     {
         bool refused = false;
@@ -431,6 +466,7 @@ int run(bool required) {
     }
     GpuTexture output;
     GpuTexture composed;
+    GpuTexture depth, normals;
     const auto start = std::chrono::steady_clock::now();
     for (unsigned frame = 0; frame < 8; ++frame) {
         if (frame % 2 == 0) {
@@ -438,11 +474,16 @@ int run(bool required) {
             output = device.create_target(size, size, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
                                           SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
             composed = device.create_render_texture(size, size, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM);
+            depth = device.create_target(size, size, SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                                         SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+            normals = device.create_target(size, size, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
+                                           SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
         }
         auto size = output.width();
         auto commands = device.begin_frame();
-        require(kin_vk_record(device.handle(), commands.command_buffer(), output.handle(), true, Triangle::callback,
-                              state.get()),
+        const unsigned mode = frame / 2 % 3;
+        render_inputs(commands, depth, normals, mode);
+        require(commands.record_native(output, depth, normals, owner, Triangle::callback),
                 state->failure.empty() ? "native record" : state->failure.c_str());
         // Real Kin 2D batch: sample the RT output using the stock shader/pipeline path.
         GpuGeometryBatch batch;
@@ -458,37 +499,51 @@ int run(bool required) {
         ctx.target_format = composed.format();
         ctx.view.scale[0] = ctx.view.scale[1] = 2.f / n;
         batch.flush(commands, device, cache, ctx);
-        pending.emplace_back(std::make_unique<PendingSubmission>(device.handle(), commands.submit_with_fence(), state));
-        if (pending.size() > 2)
-            pending.pop_front();
-        if (frame % 2 == 1)
-            check_image(device, composed, size);
+        if (frame % 2) {
+            auto* fence = commands.submit_with_fence();
+            SDL_ReleaseGPUFence(device.handle(), fence); // Caller release must not release backend retention.
+            check_image(device, composed, size, mode == 0);
+        } else
+            commands.submit();
     }
     state.reset();
-    pending.clear();
+    owner.reset();
+    device.wait_idle();
     require(gpu_memory_stats(device.handle()).buffer_bytes == baseline, "native retirement returns ledger to baseline");
     // Cancellation after native recording: command buffer dies before native resources.
     {
         auto canceled = std::make_shared<Triangle>(device.handle());
+        auto canceled_owner = device.own_native(canceled, release);
         {
             auto commands = device.begin_frame();
-            require(kin_vk_record(device.handle(), commands.command_buffer(), output.handle(), true, Triangle::callback,
-                                  canceled.get()),
+            require(commands.record_native(output, depth, normals, canceled_owner, Triangle::callback),
                     "cancelable native record");
+            canceled_owner.reset();
+            canceled.reset();
         }
     }
     require(gpu_memory_stats(device.handle()).buffer_bytes == baseline, "canceled native ledger baseline");
     {
         auto failed = std::make_shared<Triangle>(device.handle());
+        auto failed_owner = device.own_native(failed, release);
         auto fail_after_record = [](const KinVkContext* context, const KinVkOutput* output, void* user) -> bool {
             Triangle::callback(context, output, user);
             return false;
         };
         {
             auto commands = device.begin_frame();
-            require(!kin_vk_record(device.handle(), commands.command_buffer(), output.handle(), true, fail_after_record,
-                                   failed.get()),
+            require(!commands.record_native(output, depth, normals, failed_owner, fail_after_record),
                     "partial recording failure");
+            bool refused = false;
+            try {
+                commands.submit();
+            } catch (const std::exception&) {
+                refused = true;
+            }
+            require(refused, "failed native frame cannot submit");
+            require(!commands.acquire_swapchain(), "failed native frame must remain cancelable");
+            failed_owner.reset();
+            failed.reset();
         }
     }
     require(gpu_memory_stats(device.handle()).buffer_bytes == baseline, "failed recording ledger baseline");
@@ -496,23 +551,97 @@ int run(bool required) {
     {
         auto wrong = device.create_render_texture(32, 32);
         auto commands = device.begin_frame();
-        require(!kin_vk_record(device.handle(), commands.command_buffer(), wrong.handle(), true, Triangle::callback,
-                               nullptr),
+        require(!kin_vk_record(device.handle(), commands.command_buffer(), wrong.handle(), depth.handle(),
+                               normals.handle(), true, Triangle::callback, nullptr),
                 "non-storage output rejection");
     }
     {
         auto commands = device.begin_frame();
         auto* pass = SDL_BeginGPUCopyPass(commands.command_buffer());
         require(pass != nullptr, "begin active copy pass");
-        require(!kin_vk_record(device.handle(), commands.command_buffer(), output.handle(), true, Triangle::callback,
-                               nullptr),
+        require(!kin_vk_record(device.handle(), commands.command_buffer(), output.handle(), depth.handle(),
+                               normals.handle(), true, Triangle::callback, nullptr),
                 "active pass rejection");
         SDL_EndGPUCopyPass(pass);
     }
+    {
+        auto payload = std::make_shared<Triangle>(device.handle());
+        auto token = device.own_native(payload, release);
+        std::weak_ptr<NativeGpuResource> retained = token;
+        auto commands = device.begin_frame();
+        {
+            auto transient_output =
+                device.create_target(32, 32, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                     SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+            auto transient_depth =
+                device.create_target(32, 32, SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                                     SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
+            auto transient_normals =
+                device.create_target(32, 32, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
+                                     SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+            render_inputs(commands, transient_depth, transient_normals, 0);
+            require(
+                commands.record_native(transient_output, transient_depth, transient_normals, token, Triangle::callback),
+                "retained native record");
+        } // SDL backing references must survive release of all three texture wrappers before submission.
+        token.reset();
+        payload.reset();
+        require(!retained.expired(), "frame retains caller-released native resource");
+        auto moved = std::move(commands);
+        moved.submit();
+        require(!retained.expired(), "device retains submitted native resource");
+        device.wait_idle();
+        require(retained.expired(), "native owner retires after completion");
+    }
+    {
+        auto payload = std::make_shared<Triangle>(device.handle());
+        auto token = device.own_native(payload, release);
+        auto commands = device.begin_frame();
+        auto wrong_size = device.create_target(17, 17, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
+                                               SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        require(!commands.record_native(output, depth, wrong_size, token, Triangle::callback),
+                "mismatched normal extent rejection");
+        require(!commands.record_native(output, output, normals, token, Triangle::callback),
+                "input/output alias rejection");
+        require(!commands.record_native(output, GpuTexture{}, normals, token, Triangle::callback),
+                "missing input rejection");
+        require(payload->recorded == 0, "invalid native inputs rejected before callback");
+        // Rejection does not poison an otherwise usable frame.
+        require(commands.record_native(output, depth, normals, token, Triangle::callback),
+                "valid record after admission rejection");
+        commands.submit();
+    }
+    device.wait_idle();
     auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
     std::cout << "PASS frames=8 resize_checks=4 native_bytes=" << native_bytes << " elapsed_ms=" << elapsed
               << " (includes test readback; not GPU throughput)\n";
     return 0;
+}
+void check_device_teardown(App& app) {
+    auto& window = app.create_window({.title = "native teardown", .width = 32, .height = 32, .hidden = true});
+    std::shared_ptr<Triangle> payload;
+    std::shared_ptr<NativeGpuResource> token;
+    {
+        GpuDevice device(window, GpuDeviceOptions{.debug = true, .native_ray_query = true});
+        payload = std::make_shared<Triangle>(device.handle());
+        token = device.own_native(payload, [](void* p) noexcept { static_cast<Triangle*>(p)->cleanup(); });
+        auto output = device.create_target(32, 32, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                           SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        auto depth = device.create_target(32, 32, SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
+        auto normals = device.create_target(32, 32, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT,
+                                            SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET);
+        {
+            auto frame = device.begin_frame();
+            render_inputs(frame, depth, normals, 0);
+            require(frame.record_native(output, depth, normals, token, Triangle::callback), "teardown native record");
+            frame.submit();
+        }
+        auto moved = std::move(device); // Pending native owners and fences move with the real device.
+    }
+    require(token->get() == nullptr && payload->native_bytes == 0,
+            "device teardown closes externally retained native owners");
+    std::cout << "PASS backend lifetime and device teardown\n";
 }
 } // namespace
 int main(int argc, char** argv) {
@@ -525,7 +654,11 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
-        return run(required);
+        App app{{.mode = AppMode::Windowed}};
+        const int result = run(required, app);
+        if (result == 0)
+            check_device_teardown(app);
+        return result;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
         return 1;

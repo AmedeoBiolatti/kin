@@ -31,14 +31,22 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces. An RGBA8, single-sample, one-level
-2D storage/sampler texture is the only supported output. The caller must supply
-textures from the same device and record on the renderer thread, outside SDL passes.
+and callback are internal experiment interfaces (ABI 2). An RGBA8, single-sample,
+one-level 2D storage/sampler texture is the only supported output. Inputs are matching
+sampled D32F depth and signed RG16F octahedral world normals, following the
+[standalone geometry contract](../../docs/render_graph.md#geometry-operations-and-data-attachments).
+All three textures must have the same extent, one layer/level and one sample. Inputs
+cannot alias the output. `GpuFrame::record_native` validates device ownership before
+entering the bridge. Record on the renderer thread, outside SDL passes and before
+acquiring a swapchain image, so a failed frame remains cancelable.
 There is no game-facing native-handle API, generic resource import or native queue submission.
 
-The bridge resolves the current texture backing for each recording, invokes SDL's
-prepare/cycle/track logic, records native compute work and restores SDL's default
-resource usage and compute state. Resolved image views cannot escape the callback.
+The bridge resolves and pins all three current texture backings for each recording,
+invokes SDL's prepare/cycle/track logic for the output, records native compute work
+and restores SDL's default resource usage and compute state. Inputs use SDL's default
+sampled layout after their raster/upload passes end. Resolved image views cannot
+escape the callback. Releasing texture wrappers after recording is safe because SDL
+retains the actual backings through completion.
 The following Kin raster pass rebinds its own pipeline and descriptors.
 
 The proof owns its BLAS/TLAS, build-input buffers, scratch, pipeline and descriptors.
@@ -49,12 +57,31 @@ sizes enter Kin's ledger under `buffer_bytes`. They are tracked until the fence
 owner releases them; they are not SDL descriptor payload or measured physical residency.
 Driver allocations for native pipelines/descriptors remain outside this estimate.
 
-Pending submissions retain native owners through a real SDL fence, with at most
-two retained submissions after each frame. Cancellation completes before native
-owners are destroyed. Native owners must be released before the device. A failed
-callback may leave recorded commands: cancel that command buffer and discard the
-affected proof owner rather than reuse its build state. No CPU readback is needed
-between tracing and raster sampling; readback is used only for pixel verification.
+`GpuDevice::own_native` registers an internal ownership token with an idempotent,
+`noexcept` cleanup function. `GpuFrame::record_native` retains that token before
+calling native code. Successful `submit()` and `submit_with_fence()` transfer owners
+to the device's completion queue. Caller-held fences have independent references;
+releasing one does not release backend retention. Completed submissions retire on
+frame creation or `wait_idle()`. Eight pending native submissions are the limit;
+pressure waits for completion before admitting another. A frame admits at most 64
+owners and a device at most 128 live registered owners. Registration of the same
+payload/cleanup pair reuses its token.
+
+Cancellation completes before frame-held owners are released. A callback failure or
+exception poisons the frame: submission and swapchain acquisition are refused, and
+normal frame destruction cancels it. Admission rejection leaves the frame usable.
+A failed fence-producing submission consumes its command buffer and keeps uncertain
+native resources until device teardown; later retirement reports that teardown is
+required. Actual device-loss/fence-allocation failure has not been injected in tests.
+
+Device and frame moves transfer ownership. Device teardown waits for outstanding
+GPU work and closes all registered native resources while Vulkan and the memory
+ledger are still valid, even when callers retain tokens. Closed tokens return null.
+Use and release tokens on the renderer thread. Payload destructors must tolerate
+cleanup having run already; the triangle payload clears its native handles.
+Discard a payload whose acceleration-structure build was canceled rather than
+reuse its build state. No CPU readback is needed between tracing and raster
+sampling; readback is used only for pixel verification.
 
 SDL's dynamic API can remain enabled, but runtime `SDL_DYNAMIC_API` replacement
 is rejected because another library would have a different private ABI. The direct
@@ -66,7 +93,13 @@ The proof checks optional-initialization fallback using an unsupported extension
 ABI mismatch, bounded allocation failure, analytic triangle hit/miss pixels after
 sampling through Kin's stock `GpuGeometryBatch`, repeated frames, output resizing
 and cycling, native retirement, command cancellation, partial-recording failure and
-invalid output admission. Eight frames use one static BLAS/TLAS owner.
+invalid output admission. Eight frames use one static BLAS/TLAS owner. Raster clears
+alternate receiver depth, background depth and a signed world normal pointing along
+-X; the sampled output must change accordingly. This is a controlled input-binding
+fixture, not general camera-depth unprojection or a scene-shadow implementation.
+Additional checks release all texture wrappers and caller owners before submission,
+move frames/devices, reject invalid input formats/extents/aliasing, refuse submission
+of failed frames and retain a token beyond device teardown.
 
 On 11 November 2026, both dynamic-API-enabled and direct SDL builds passed hardware
 core validation, hardware synchronization validation and software synchronization
@@ -78,7 +111,10 @@ also passed in the focused native configuration. This is not full 3D/platform co
 Native buffer allocations for the static owner were 9,472 bytes on the RTX and
 83,000 bytes on llvmpipe. Runtime replacement and unreviewed dependency-source
 rejection were checked separately. The current local `out/build/dev` configuration
-uses direct SDL calls and disables unrelated optional engine components.
+disables unrelated optional engine components. The ownership/input follow-up is
+validated in both SDL configurations; its local evidence is under
+`out/runs/vulkan-native-inputs-20261111/`, including the existing renderer checks,
+backend lifetime/input checks and experiment-disabled source checks.
 
 For validation, use an installed Khronos layer or a separately unpacked layer package:
 
@@ -95,6 +131,6 @@ synchronization hazards even if the process exits successfully. Retain logs and
 effective environment settings under `out/runs/vulkan-native-access/`.
 
 This does not implement scene shadows, mesh sharing, alpha-tested/skinned geometry,
-native input texture bindings, graph acceleration-structure resources, automatic
-native lifetime integration into the stock renderer or hardware performance signoff.
+graph acceleration-structure resources, scene acceleration-structure caching,
+stock-renderer shadow integration or hardware performance signoff.
 Those need separate changes after the V0 proof and its limitations are reviewed.

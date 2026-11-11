@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define KIN_VK_BRIDGE_ABI 1
+#define KIN_VK_BRIDGE_ABI 2
 typedef struct KinVkContext {
     Uint32 abi;
     VkInstance instance;
@@ -21,6 +21,7 @@ typedef struct KinVkOutput {
     VkCommandBuffer commands;
     VkImageView view; /* Resolved current backing; valid only during callback. GENERAL layout. */
     Uint32 width, height;
+    VkImageView depth_view, normals_view; /* SHADER_READ_ONLY_OPTIMAL; current backings. */
 } KinVkOutput;
 typedef bool (*KinVkRecorder)(const KinVkContext*, const KinVkOutput*, void*);
 /* Try RT, then baseline; no RT capability is published on fallback. */
@@ -28,10 +29,13 @@ SDL_GPUDevice* kin_vk_create_device(bool debug, bool request_rt, const char* add
 bool kin_vk_context(SDL_GPUDevice* device, Uint32 abi, KinVkContext* out);
 /* Caller owns native resources through the submission fence, or completed cancellation.
  * Output must belong to device. This bounded proof accepts one RGBA8 2D storage/sampler output.
- * No active SDL pass. False after callback invocation may leave partial commands recorded.
+ * Depth/normals are matching sampled D32F/RG16F, single-level 2D inputs; no aliasing.
+ * No active SDL pass or acquired swapchain image. False after callback invocation may leave partial commands recorded.
  * Callback must not throw, submit, mutate SDL state, or retain resolved backing handles. */
-bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUTexture* output, bool cycle,
-                   KinVkRecorder recorder, void* user);
+bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUTexture* output, SDL_GPUTexture* depth,
+                   SDL_GPUTexture* normals, bool cycle, KinVkRecorder recorder, void* user);
+/* Internal: additional caller reference to a fence produced by this bridge device. */
+void kin_vk_retain_fence(SDL_GPUFence* fence);
 #ifdef __cplusplus
 }
 #endif

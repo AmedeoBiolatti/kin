@@ -842,6 +842,31 @@ This makes the small bridge viable for further investigation; production native 
 native texture inputs, scene/material coverage, cross-vendor hardware checks and isolated overhead measurements
 remain open. V1 scene shadows are not implemented by this proof.
 
+#### Native ownership and sampled-input follow-up
+
+The experimental backend now registers native payloads through `GpuDevice::own_native` and records them through
+`GpuFrame::record_native`. Frames retain owners before callbacks; submissions move them into a bounded device queue
+with independent SDL fence references. Cancellation releases owners only after command cancellation. Device teardown
+closes registered resources before destroying Vulkan, even if a caller retains an ownership token. The internal token
+solves the concrete problem of native resources surviving frame submission or a caller surviving the renderer.
+
+Bridge ABI 2 accepts matching single-sample, single-level D32F depth and signed RG16F octahedral world normals as
+sampled inputs to its RGBA8 output. Device ownership, formats, extents, missing inputs and output feedback are checked
+before the callback. SDL pins the actual current texture backings. The proof releases all three texture wrappers
+before submission, changes background depth and signed normals between images, and checks the resulting raster-sampled
+query output. These are controlled raster-clear fixtures, not a full scene-geometry or camera-unprojection test.
+
+Native passes must precede swapchain acquisition so callback failure can leave the frame cancelable. A failed callback
+poisons the frame and prevents submission/acquisition; admission failure leaves it usable. A failed fence-producing
+submission retains uncertain resources until teardown, following SDL's consumed-command-buffer contract. Actual device
+loss and failed fence allocation have not been injected. Limits are 64 owners per frame, 128 live owners per device
+and eight pending native submissions; pressure waits for completion. Tokens and cleanup are renderer-thread operations.
+
+Focused evidence is retained in `out/runs/vulkan-native-inputs-20261111/` in the experimental worktree. Hardware and
+software core/synchronization coverage, the existing renderer suite, startup policy, and experiment-disabled source
+checks are recorded there. Scene BLAS/TLAS caching, geometry/material coverage, graph/stock shadow integration,
+cross-vendor hardware validation and isolated overhead measurements remain later work.
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure
