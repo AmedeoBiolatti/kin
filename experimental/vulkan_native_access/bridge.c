@@ -1,0 +1,95 @@
+/* Modified by Kin: appended to the guarded SDL Vulkan translation unit.
+ * Experimental internal entry points, deliberately outside SDL's dynamic API table. */
+#include "bridge.h"
+
+SDL_GPUDevice* kin_vk_create_device(bool debug, bool request_rt, const char* additional_extension) {
+    /* A replacement SDL would have a different private ABI. Reject before accessing it. */
+    const char* replacement = SDL_getenv("SDL_DYNAMIC_API");
+    if (replacement && replacement[0]) {
+        SDL_SetError("Kin Vulkan bridge cannot use SDL_DYNAMIC_API replacement");
+        return NULL;
+    }
+    if (request_rt) {
+        VkPhysicalDeviceVulkan12Features core = {0};
+        VkPhysicalDeviceAccelerationStructureFeaturesKHR accel = {0};
+        VkPhysicalDeviceRayQueryFeaturesKHR query = {0};
+        core.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        core.bufferDeviceAddress = VK_TRUE;
+        core.pNext = &accel;
+        accel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
+        accel.accelerationStructure = VK_TRUE;
+        accel.pNext = &query;
+        query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
+        query.rayQuery = VK_TRUE;
+        const char* extensions[] = {"VK_KHR_acceleration_structure", "VK_KHR_ray_query",
+                                    "VK_KHR_deferred_host_operations", additional_extension};
+        SDL_GPUVulkanOptions options = {0};
+        options.vulkan_api_version = VK_API_VERSION_1_2;
+        options.feature_list = &core;
+        options.device_extension_count = additional_extension ? 4 : 3;
+        options.device_extension_names = extensions;
+        SDL_PropertiesID props = SDL_CreateProperties();
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+        SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
+        SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
+        SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &options);
+        SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
+        SDL_DestroyProperties(props);
+        if (device)
+            return device;
+        SDL_Log("Kin optional Vulkan RT initialization failed: %s; using baseline", SDL_GetError());
+        SDL_ClearError();
+    }
+    return SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, debug, "vulkan");
+}
+
+bool kin_vk_context(SDL_GPUDevice* device, Uint32 abi, KinVkContext* out) {
+    if (out)
+        SDL_zero(*out);
+    const char* replacement = SDL_getenv("SDL_DYNAMIC_API");
+    if (replacement && replacement[0])
+        return SDL_SetError("Kin Vulkan bridge cannot use SDL_DYNAMIC_API replacement");
+    if (!device || !out || abi != KIN_VK_BRIDGE_ABI || SDL_strcmp(SDL_GetGPUDeviceDriver(device), "vulkan") != 0 ||
+        !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device), "kin.vulkan.rt.enabled", false)) {
+        return SDL_SetError("Kin Vulkan bridge unavailable or ABI mismatch");
+    }
+    VulkanRenderer* renderer = (VulkanRenderer*)device->driverData;
+    out->abi = abi;
+    out->instance = renderer->instance;
+    out->physical_device = renderer->physicalDevice;
+    out->device = renderer->logicalDevice;
+    out->instance_proc = vkGetInstanceProcAddr;
+    out->device_proc = renderer->vkGetDeviceProcAddr;
+    return true;
+}
+
+bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUTexture* output, bool cycle,
+                   KinVkRecorder recorder, void* user) {
+    KinVkContext context;
+    if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
+        return false;
+    if (!commands || !output || !recorder)
+        return SDL_SetError("Kin Vulkan bridge missing binding");
+    VulkanCommandBuffer* cmd = (VulkanCommandBuffer*)commands;
+    VulkanTextureContainer* texture = (VulkanTextureContainer*)output;
+    const SDL_GPUTextureCreateInfo* info = &texture->header.info;
+    if (cmd->common.submitted || cmd->common.device != device || cmd->renderer != (VulkanRenderer*)device->driverData ||
+        cmd->common.render_pass.in_progress || cmd->common.compute_pass.in_progress ||
+        cmd->common.copy_pass.in_progress || info->type != SDL_GPU_TEXTURETYPE_2D ||
+        info->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM || info->num_levels != 1 ||
+        info->layer_count_or_depth != 1 || info->sample_count != SDL_GPU_SAMPLECOUNT_1 ||
+        !(info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) || !(info->usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
+        return SDL_SetError("Kin Vulkan bridge invalid pass or output descriptor");
+    }
+    /* Reuse SDL's prepare/cycle/track/transition implementation. No SDL compute pipeline is bound. */
+    SDL_GPUStorageTextureReadWriteBinding binding = {0};
+    binding.texture = output;
+    binding.cycle = cycle;
+    VULKAN_BeginComputePass(commands, &binding, 1, NULL, 0);
+    KinVkOutput resolved = {cmd->commandBuffer, cmd->readWriteComputeStorageTextureViewBindings[0], info->width,
+                            info->height};
+    bool result = recorder(&context, &resolved, user);
+    /* This also clears SDL's compute pipeline/descriptor caches. The next raster pass rebinds state. */
+    VULKAN_EndComputePass(commands);
+    return result;
+}

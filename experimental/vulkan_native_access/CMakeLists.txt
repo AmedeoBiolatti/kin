@@ -1,0 +1,17 @@
+# Isolated executable: Vulkan headers, private GPU APIs and optional device requirements.
+set(bridge_headers "${sdl3_SOURCE_DIR}/src/video/khronos")
+target_compile_definitions(kin_engine PUBLIC KIN_EXPERIMENTAL_VULKAN_ACCESS=1)
+target_include_directories(kin_engine PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}" "${bridge_headers}")
+find_program(KIN_VK_GLSLC glslc REQUIRED)
+set(shader "${CMAKE_CURRENT_BINARY_DIR}/triangle.comp.spv")
+add_custom_command(OUTPUT "${shader}"
+    COMMAND "${KIN_VK_GLSLC}" --target-env=vulkan1.2 -fshader-stage=compute -o "${shader}" "${CMAKE_CURRENT_SOURCE_DIR}/triangle.comp.glsl"
+    DEPENDS triangle.comp.glsl VERBATIM)
+add_executable(kin_vulkan_access_probe EXCLUDE_FROM_ALL proof.cpp "${shader}")
+target_link_libraries(kin_vulkan_access_probe PRIVATE kin::engine)
+target_include_directories(kin_vulkan_access_probe PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu" "${bridge_headers}")
+target_compile_definitions(kin_vulkan_access_probe PRIVATE KIN_VK_SHADER="${shader}")
+if(BUILD_TESTING AND KIN_BUILD_TESTS)
+    add_test(NAME kin-vulkan-access COMMAND kin_vulkan_access_probe)
+    set_tests_properties(kin-vulkan-access PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+endif()

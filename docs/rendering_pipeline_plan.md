@@ -24,7 +24,7 @@ The concurrent `exp/realtime-lighting` work was inspected at `77b76c8`, with add
 
 The generic graph belongs to rendering and must remain usable in 2D-only builds. Geometry and material nodes that require experimental 3D remain optional. Existing SDL_Renderer operation and CPU-only scene testing must continue to work. WebGL2 supports an explicitly smaller set of operations; unsupported required passes must be diagnosed before execution.
 
-Hardware ray tracing, a visual graph editor, arbitrary multi-queue scheduling and a wholesale physics replacement are later choices. The interfaces should allow alternative tracers and simulations, while the first implementation uses the current backend seam and command submission model.
+Hardware ray tracing is an optional follow-on investigation, described in [additional Vulkan features](#additional-vulkan-features-and-hardware-ray-tracing). A visual graph editor, arbitrary multi-queue scheduling and a wholesale physics replacement remain later choices. The interfaces should allow alternative tracers and simulations, while the first implementation uses the current backend seam and command submission model.
 
 ## Design decisions
 
@@ -655,6 +655,257 @@ Run native tests under the real selected backend and require GPU execution for r
 - [ ] Budget exhaustion keeps complete geometry and reports effective choices without a synchronous frame wait.
 - [ ] Quality presets pass still, moving, dark-scene, memory and performance checks on the declared target tiers.
 - [ ] Required backend tests actually execute, and migration/packaging workflows are complete.
+
+## Additional Vulkan features and hardware ray tracing
+
+Status: proposed, 11 November 2026. This track does not change the E0–E8 acceptance gates or claim new runtime
+support. Start with a bounded feasibility investigation; schedule implementation after its backend decision.
+
+### Current integration boundary
+
+Kin already selects Vulkan through SPIR-V in `engine/src/renderer/gpu/gpu_device.cpp`, but records commands and
+owns resources through SDL_GPU. `cmake/dependencies.cmake` pins SDL 3.4.10. This is not a native Vulkan renderer
+that can acquire ray tracing merely by compiling a different shader. `ComputeBindings` has no acceleration-structure
+binding, and ordinary mesh buffers have not been established as suitable acceleration-structure build inputs.
+
+SDL exposes [Vulkan device creation options](https://wiki.libsdl.org/SDL3/SDL_GPUVulkanOptions), including feature
+chains and extension lists. Enabling device features alone does not provide acceleration-structure allocation,
+descriptors, native command recording or synchronization with SDL's resource cycling. SDL's
+[GPU documentation](https://wiki.libsdl.org/SDL3/CategoryGPU) currently places ray tracing and mesh shaders outside
+its near-term public feature set. Verify the pinned headers/source during the investigation; current web documentation
+does not establish the exact interoperability available in Kin's dependency version.
+
+Reuse the existing `RendererCapabilities3D`/`Backend3D` seam, mesh revisions and retirement rules, memory ledger,
+prepared scene data, graph compiler, geometry/surface operations and image fixtures. `tools/outline3d` is the closest
+depth/normal consumer; `tools/surface3d` demonstrates explicit lighting and composition. These are starting points,
+not evidence that either currently accepts ray-traced visibility. Keep Vulkan handles inside the implementation.
+
+### Feature priorities
+
+Treat each feature as a separate measured proposal rather than a Vulkan version upgrade bundle.
+
+| Candidate | Problem to solve | Proposed order and admission gate |
+| --- | --- | --- |
+| Native timing and debug instrumentation | Separate acceleration-structure builds, tracing and filtering from CPU recording and fence-based whole-frame estimates. | Establish the measurements needed by the first prototype; use existing tools where sufficient. |
+| Hardware ray queries | Visibility against off-screen triangle geometry for shadows, then potentially GI. | First visual experiment after native integration is proven. |
+| Descriptor indexing / bindless materials | Reduce material binding overhead when measured scene diversity makes it significant. | Independent benchmark; not a prerequisite for an opaque shadow query. |
+| Subgroup operations | Reduce a demonstrated compute bottleneck in culling or lighting. | Per-kernel comparison with a portable reference and supported subgroup sizes. |
+| Mesh/task shaders | Replace costly geometry submission or cluster processing where measurements justify it. | Later; compare with existing indexed/indirect cluster paths and preserve complete geometry. |
+| Variable rate shading | Reduce shading cost in an appropriate visual mode. | Later; establish quality limits for fine detail, cutouts and UI. |
+| Ray-tracing pipelines | Support workloads that benefit from separate ray generation/hit/miss stages. | Reconsider after ray-query results; shader binding tables and new shader stages are additional work. |
+
+No candidate should become a new minimum device requirement for ordinary Kin rendering. Report supported, enabled
+and effective features separately, including why a requested optional feature fell back. A graph requiring a missing
+feature must fail admission before recording, following the existing graph contract.
+
+### V0: decide native access before changing rendering contracts
+
+Compare three concrete routes: supported SDL interoperation, a narrowly maintained SDL extension, and a separate
+native Vulkan backend behind Kin's existing seam. Prefer supported interoperation only if it covers the actual
+ownership and synchronization requirements. A source patch is a maintenance commitment: Kin already has a guarded
+compute-sampler barrier patch in `cmake/kin_sdl_gpu.cmake`, which is not a general native command interface.
+Do not grow that patch into an implicit renderer fork or build a second backend before evaluating the cost.
+
+The investigation must demonstrate:
+
+- Device feature/extension negotiation, complete dependencies and limits, and safe baseline-device fallback when
+  optional initialization fails. Start by evaluating Vulkan 1.2 plus the required extensions; do not require 1.4
+  without a feature that needs it. Probe feature bits, not GPU names or Vulkan version alone.
+- Legal access to the selected device, queue, command recording and required buffers/images; explicit ownership of
+  memory, descriptors and native object destruction. Do not cast opaque SDL objects or rely on undocumented layouts.
+- GPU-produced output consumed by an ordinary Kin pass, with explicit image layout/access transitions, queue ordering,
+  resource-cycle handling and fence-based retirement. A second device or CPU readback is not the intended frame path.
+- A tiny triangle acceleration structure and ray-query output, plus repeated execution, resize and teardown under
+  core and synchronization validation with shader-access analysis enabled. Account for all added allocations.
+
+Completion: record the working route, required dependency changes, limitations, measured submission/copy overhead
+and estimated maintenance scope. If none of the routes is acceptable, retain the investigation result and defer RT.
+Keep any disposable proof inside an existing suitable tool/test target; add an executable only if isolation requires it.
+
+#### V0 investigation results — 11 November 2026
+
+The initial source audit and device-negotiation probes are complete. **Unmodified SDL 3.4.10 has no supported route
+for this integration.** A Kin-owned SDL bridge is the recommended next experiment; it has not yet been implemented
+or proven. V0's triangle traversal, SDL-consumed output, synchronization and lifetime acceptance gates remain open.
+Do not start V1 or claim RT capability from the device-negotiation result.
+
+Examined Kin `f3e66e1d92498e28a3823286f9bffc0bc8a3103d` with existing local edits, and the clean SDL
+`release-3.4.10` checkout at `8e37db5e797b6167f3a00d697d816a684bd259c7`. Findings refer to that pinned source:
+
+| Requirement | Evidence and consequence |
+| --- | --- |
+| Enable RT feature bits | `VULKAN_INTERNAL_TryAddDeviceFeatures_Vulkan_11` and `_Vulkan_12_Or_Later` accept a fixed set of core feature structures. Ray-query and acceleration-structure structs fall through without being copied. Device creation reconstructs a core-only chain. Passing the RT chain through `SDL_GPUVulkanOptions` therefore does not enable it. |
+| Enable RT device extensions | Additional device extensions are checked by device selection, but `GetDeviceExtensionCount`, `CreateDeviceExtensionArray` and `VULKAN_INTERNAL_CreateLogicalDevice` do not append them to `vkCreateDevice`. Instance-extension forwarding is separate and does not repair this omission. |
+| Access native objects | `SDL_gpu.h` provides opaque device/resource/command handles. Device properties expose identifying strings, with no native Vulkan handles. `SDL_render.h` has Vulkan properties for the separate SDL_Renderer API; they do not apply to SDL_GPU or Kin's GPU resources. |
+| Reuse mesh build inputs | `VULKAN_INTERNAL_CreateBuffer` does not set acceleration-structure build-input or shader-device-address usage. The allocator has no `VkMemoryAllocateFlagsInfo` device-address path. Existing SDL mesh allocations cannot simply become addressable RT inputs. |
+| Resolve and retain resources | Buffer/texture containers can change their active backing through cycling and defragmentation. `VULKAN_INTERNAL_TrackBuffer`/`TrackTexture` retain the actual backing per command buffer. A cached native image/buffer handle would bypass these rules. |
+| Record and synchronize | SDL owns the native command buffer, compute descriptor/pipeline state, resource usage transitions, queue submission lock and retirement fences. Native queue access alone would leave ordering, barriers and lifetimes unresolved. |
+
+Source references: pinned [feature filtering and option processing](https://github.com/libsdl-org/SDL/blob/release-3.4.10/src/gpu/vulkan/SDL_gpu_vulkan.c#L11763),
+[extension builders](https://github.com/libsdl-org/SDL/blob/release-3.4.10/src/gpu/vulkan/SDL_gpu_vulkan.c#L11275),
+[device creation](https://github.com/libsdl-org/SDL/blob/release-3.4.10/src/gpu/vulkan/SDL_gpu_vulkan.c#L12540),
+[buffer creation](https://github.com/libsdl-org/SDL/blob/release-3.4.10/src/gpu/vulkan/SDL_gpu_vulkan.c#L4204),
+[cycling](https://github.com/libsdl-org/SDL/blob/release-3.4.10/src/gpu/vulkan/SDL_gpu_vulkan.c#L5960) and
+[compute pass resource preparation](https://github.com/libsdl-org/SDL/blob/release-3.4.10/src/gpu/vulkan/SDL_gpu_vulkan.c#L8267).
+
+The executable probe compiled the actual extracted SDL feature-filter and extension-builder functions, without
+modifying the dependency checkout. Both RT feature structures were rejected; a `VkPhysicalDeviceVulkan12Features`
+request successfully copied `bufferDeviceAddress`. The extension builder emits only its fixed recognized set;
+the omission of additional extension names from its caller was established by source inspection.
+
+An independent native Vulkan probe enumerated only `llvmpipe (LLVM 21.1.8, 256 bits)`, Vulkan 1.4.335. It reports
+buffer-device-address, acceleration-structure and ray-query features. Both baseline device creation and RT-enabled
+device creation succeeded. For the Vulkan 1.2 prototype baseline, request `bufferDeviceAddress`,
+`accelerationStructure` and `rayQuery`, plus the device extensions `VK_KHR_acceleration_structure`,
+`VK_KHR_ray_query` and `VK_KHR_deferred_host_operations`. Core 1.2 satisfies the promoted extension dependencies;
+this does not require enabling arbitrary bindless-material features. See the Khronos
+[acceleration-structure dependencies](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_acceleration_structure.html)
+and [ray-query dependencies](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_ray_query.html).
+
+This is software device negotiation only: no triangles were built/traced, no native result was consumed by SDL,
+and no hardware speed or submission/copy overhead was measured. The Khronos validation layer is absent from this
+environment's installed layer inventory, so this run provides no core/synchronization validation evidence.
+Local evidence is retained in `out/runs/vulkan-native-access-20261111/`: `probe.cpp`, `probe.json`, `probe.stderr`,
+`source_identity.json` and `summary.json`. The summary records source hashes, compiler, commits, driver identifiers
+and loader overrides. The probe binary is in the existing `build/` tree; no build was configured or dependency changed.
+
+Reproduce the bounded probe with the retained source and pinned SDL headers:
+
+```sh
+c++ -std=c++17 -O0 -I build/_deps/sdl3-src/src/video/khronos \
+  out/runs/vulkan-native-access-20261111/probe.cpp -ldl -o build/vulkan_native_access_probe
+build/vulkan_native_access_probe
+```
+
+The route comparison is now concrete:
+
+| Route | Decision |
+| --- | --- |
+| Public SDL_GPU interoperation on the current pin | Rejected for V0: missing feature forwarding and native command/resource access. |
+| Kin-owned SDL bridge | Investigate next. It preserves the existing renderer and allows same-device, same-command-buffer work, but requires an explicit maintained extension and dependency upgrade review. |
+| Separate native Vulkan backend | Retain as the alternative if the bridge grows too broad. It would require device/swapchain/resource/pipeline/descriptor/upload/retirement services and parity with Kin's 2D composition and 3D callers; this investigation does not justify that migration yet. |
+
+The smallest bridge proof should own native BLAS/TLAS, build-input buffers, scratch and descriptors separately from
+SDL's allocator. Initially duplicating a tiny mesh avoids changing every SDL buffer allocation. Reassess GPU-only
+copies or shared addressable mesh storage after measuring the cost. The bridge itself must:
+
+1. Correct extra-extension forwarding and explicitly query/enable the RT feature chain, with baseline initialization
+   preserved when optional negotiation fails. Verify the selected device's support before publishing capability.
+2. Supply a version-checked internal device context and native recording callback between SDL passes. Keep private
+   SDL structures inside the patched translation unit and Vulkan objects inside Kin's GPU implementation. Do not add
+   a public game-facing native-handle API. Handle direct SDL calls and the optional SDL dynamic API deliberately.
+3. Resolve declared SDL inputs/outputs at recording time; prepare usage transitions, pin the actual cycled backings,
+   and restore SDL's expected usage and pipeline/descriptor state. Initially support only the texture shapes/formats
+   needed by the proof. Native work records into SDL's command buffer and SDL remains the sole queue submitter.
+4. Retain native resources/descriptors and build scratch through submission completion, including canceled/failed
+   recording and renderer teardown. Use bounded ownership tied to real SDL submission fences; do not assume frame
+   count alone proves completion. Include native allocations in Kin's ledger.
+5. Build one triangle, query hit/miss into an SDL storage texture, then sample it in an ordinary Kin pass without CPU
+   readback in the frame path. Check repeat, resize, cycling, resource release with work in flight, and optional-feature
+   fallback under core and shader-access synchronization validation. Test readback is acceptable for verifying pixels.
+
+Keep the bridge source transformation isolated from the existing sampler-barrier fix, with explicit source identity
+guards. Its maintenance scope spans negotiation, command/resource access and lifetime/state integration; it is not
+a one-line extension toggle. Stop and reconsider the native backend if the proof requires pervasive changes to SDL's
+allocator, descriptor system or normal draw paths. Until this proof passes, the selected route remains provisional.
+
+#### V0 bridge proof — experimental branch
+
+`exp/vulkan-native-access` now contains an opt-in implementation and isolated executable under
+[`experimental/vulkan_native_access`](../experimental/vulkan_native_access/README.md). The bridge forwards the
+required device extensions, queries/enables RT features and records native compute work into SDL's command buffer.
+It uses SDL's current-backing resolution, cycling, resource tracking and usage transitions for one RGBA8 output.
+The proof owns addressable triangle/instance buffers, BLAS/TLAS, build scratch and immutable per-record descriptors.
+Real SDL submission fences retain native owners; their buffer allocation sizes participate in Kin's memory ledger.
+
+On 11 November 2026, the proof passed analytic hit/miss pixel checks after Kin's stock 2D geometry batch sampled the
+ray-query output. Eight frames cover four resize/image checks, with cancellation, partial-record failure, allocation
+budget refusal, output/pass admission and unavailable-feature fallback checks. Hardware was an NVIDIA GeForce RTX
+4080 Laptop GPU, driver 580.178.04. The earlier restricted probe exposed only software Vulkan; these native runs
+used the host GPU through a virtual X11 display.
+
+Both `KIN_ENABLE_SDL_DYNAMIC_API=ON` and `OFF` builds passed hardware core validation, hardware synchronization
+validation and llvmpipe synchronization validation with Khronos layer 1.4.341.0. Shader-access analysis was explicitly
+enabled for synchronization runs, and loader logs confirmed layer insertion. No validation errors or synchronization
+hazards were reported. Runtime SDL library replacement is rejected before private-ABI access. The existing renderer
+suite and renderer startup-policy checks passed in the focused native configuration; this is not full 3D or platform
+matrix validation. The source upgrade guard also rejected an altered dependency without modifying generated output.
+
+The static owner's native buffer allocations total 9,472 bytes on this GPU and 83,000 bytes on llvmpipe. These sizes
+include native buffer memory requirements, not driver pipeline/descriptor allocations or total physical residency.
+The proof demonstrates GPU-only tracing-to-raster composition; CPU readback is used only for validation. Its reported
+elapsed time includes test setup/readback and is not a GPU throughput or submission-overhead measurement.
+
+Evidence is retained under `out/runs/vulkan-native-access/` in the experimental worktree. The README documents the
+commands, dependency guard, format limits and ownership rules. The shared SDL source checkout remains unchanged.
+This makes the small bridge viable for further investigation; production native lifetime integration, declared
+native texture inputs, scene/material coverage, cross-vendor hardware checks and isolated overhead measurements
+remain open. V1 scene shadows are not implemented by this proof.
+
+### V1: a bounded ray-query shadow experiment
+
+Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure
+(BLAS) per reusable mesh and a top-level structure (TLAS) for scene instances. Reuse stable mesh/instance identity and
+revisions; camera motion alone must not rebuild static mesh structures. Transform edits update or rebuild the TLAS
+according to Vulkan's update constraints. Geometry replacement/removal invalidates structures and retires them only
+after pending consumers finish. Do not assume current pooled SDL mesh buffers have the required usage/address flags;
+measure additional build-input copies if native sharing is unavailable.
+
+Use hardware ray queries in a compute pass to produce directional-light visibility from the existing standalone
+depth/world-normal contract. Unlike a full ray-tracing pipeline, this needs no shader binding table or new raygen/hit
+shader stages. The Vulkan feature set includes `VK_KHR_acceleration_structure`, `VK_KHR_ray_query`, buffer device
+addresses and their version-dependent dependencies; resolve the full list during V0. See the
+[Khronos ray tracing guide](https://docs.vulkan.org/guide/latest/extensions/ray_tracing.html).
+
+First export the visibility image through a custom graph for inspection. Then add the smallest explicit surface
+input needed to replace the selected light's shadow-map visibility. Apply it to that light's direct illumination;
+multiplying final scene colour would also darken ambient, emission and unrelated lights. Keep the stock renderer as
+the comparison path. One ray per receiver toward a point-like directional light gives a deterministic hard-shadow
+baseline before soft-light sampling, temporal accumulation or denoising.
+
+Visibility must include relevant off-camera casters, independent of raster camera culling and cluster cuts. Define
+the supported scene coverage and a bounded RT distance. Unsupported skinned, cutout, displaced or transparent casters
+must cause an explicit fallback or prototype refusal; never silently drop them. Handle background depth, mirrored and
+nonuniform transforms, winding/two-sided policy, ray origin offsets and self-intersection consistently.
+
+Keep capability names and new public types provisional until V0 succeeds. Initially backend-owned acceleration
+structures can use graph dependency tokens with real barriers in their recorder; do not pretend a token allocates
+or synchronizes native memory. Introduce typed graph resources/accesses when multiple public operations need to
+exchange acceleration structures. Declare the visibility image as an ordinary graph resource.
+
+Completion: correct visibility and direct-light composition, unchanged supported raster fallback, no steady-state
+BLAS builds for an unchanged scene, bounded allocations, no validation errors, and recorded whole-frame cost at 720p
+and 1440p. Demonstrate a useful off-screen visibility case; no performance improvement is assumed in advance.
+
+### V2 and later: broaden only after measuring V1
+
+Add alpha-tested material coverage and two-sided semantics before claiming foliage support. Handle deformed/skinned
+geometry with explicit posed build inputs and measured BLAS update/rebuild costs. Static BLAS compaction, scratch
+reuse and bounded scheduling can then address measured memory/build pressure. Reuse an RT scene between views, but
+retain per-view visibility images and temporal histories.
+
+Choose the next effect from evidence: local/soft shadows, AO, probe-GI visibility or reflections. Probe visibility
+could replace distance-field traversal while retaining the existing irradiance representation; it would not by
+itself solve radiance injection or GI convergence. Reflections additionally need hit-material evaluation and a
+defined lighting model. Noisy effects need motion-aware history rejection, filtering and disocclusion tests before
+becoming quality presets. A full path tracer remains a separate proposal.
+
+### Validation and budgeting
+
+Extend existing renderer suites for capability/fallback behavior and deterministic triangle visibility. Native
+required-RT jobs must execute on a device reporting the required features; software Vulkan only proves baseline
+fallback unless it actually exposes and executes them. Record GPU, driver, enabled features, commit, shaders and
+content. Add a second hardware vendor before describing support as cross-vendor validated.
+
+Exercise off-screen casters, instance motion/removal, mesh replacement, resize, multiple views and destruction with
+work in flight. Test budget exhaustion: keep the complete raster shadow path or refuse a required custom operation
+before recording rather than render an incomplete caster set. Compare deterministic hard-shadow images separately
+from stochastic quality tests; use existing reference images and moving clips for later noisy effects.
+
+Report BLAS/TLAS/build-input/scratch/filter-history bytes, retained and in-flight peaks, build/update counts, rays,
+fallback counts, CPU recording time, GPU pass time and total frame p50/p95/p99. Set the target GPU tier, millisecond
+budget and memory cap before promoting the experiment. Keep captures under `out/runs/<task>/`. This planning change
+requires document/link checks only; it does not require a new build or GPU run.
 
 ## Optional adaptive voxel GI experiment
 

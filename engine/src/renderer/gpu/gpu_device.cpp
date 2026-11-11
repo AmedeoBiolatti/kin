@@ -2,6 +2,9 @@
 #include <kin/platform/window.hpp>
 
 #include "gpu_memory.hpp"
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "bridge.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -146,7 +149,12 @@ GpuDevice::GpuDevice(Window& window, bool debug) : GpuDevice(window, GpuDeviceOp
 
 GpuDevice::GpuDevice(Window& window, GpuDeviceOptions options)
     : _window(static_cast<SDL_Window*>(window.native_handle())), _present_mode(options.present_mode) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    _device = options.native_ray_query ? kin_vk_create_device(options.debug, true, nullptr)
+                                      : SDL_CreateGPUDevice(SupportedShaderFormats, options.debug, nullptr);
+#else
     _device = SDL_CreateGPUDevice(SupportedShaderFormats, options.debug, nullptr);
+#endif
     if (!_device) {
         std::string message = "SDL_CreateGPUDevice(SPIRV) failed: ";
         message += SDL_GetError();

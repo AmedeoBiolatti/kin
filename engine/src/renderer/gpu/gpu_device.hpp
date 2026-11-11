@@ -37,6 +37,9 @@ struct ClearColor {
 struct GpuDeviceOptions {
     bool debug = false;
     SDL_GPUPresentMode present_mode = SDL_GPU_PRESENTMODE_VSYNC;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool native_ray_query = false;
+#endif
 };
 
 std::string gpu_support_report();
