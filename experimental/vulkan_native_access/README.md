@@ -119,8 +119,8 @@ address usage, duplicate the CPU triangle array or read geometry back from the G
 instance batches and directly exposed instance edits. Camera, frustum, cluster and
 group bounds do not remove casters. Each live mesh backend/revision has one BLAS;
 exact serialized instances reuse the TLAS. Transform, membership and sidedness
-changes create a fresh TLAS rather than refitting storage in place. Pending frames
-retain immutable old snapshots and their BLAS owners through fences. Removal or
+changes rebuild into a fence-retired TLAS slot. Pending frames retain immutable
+old snapshots and their BLAS slots through fences. Removal or
 replacement evicts the cached mesh; in-flight consumers can finish safely.
 Camera motion alone creates no acceleration-structure build.
 
@@ -135,13 +135,25 @@ A failed preparation invalidates readiness, preventing accidental tracing of the
 previous scene.
 
 Default limits are 64 cached meshes, 1,024 instances and 32 MiB of native buffers.
-The shared byte budget covers cached and in-flight AS storage, scratch and input
-buffers, including temporary old/new snapshot overlap. It excludes raster/GI CPU
-data and driver pipeline/descriptor memory. Counts and current/peak bytes are
-available through `stats()`. `clear()` drops cache references; submitted consumers
-retire normally. There is one descriptor pool/set per dispatch, retired by its
-fence, so repeated use does not exhaust the original proof's 32-recording pool.
-This is not an allocation-free frame path.
+The byte budget reserves two buffers on first preparation: one quarter for
+persistently mapped coherent host inputs, and the remainder for device AS storage
+and scratch. The default reservation is 32 MiB; the pool never spills into another
+native allocation. Aligned ranges coalesce when unused slots grow. Exhaustion
+invalidates readiness and reports a diagnostic. Raster/GI CPU data and driver
+pipeline/descriptor memory are outside this buffer budget.
+
+AS objects use capacity classes and can be overwritten only when the pool is their
+sole owner. Snapshots retain all referenced BLAS slots. Submitted/canceled recording
+tokens keep slots and descriptors pinned until the existing fence/cancellation path
+releases them. Nine TLAS slots are precreated at the configured instance limit;
+loading opportunistically warms eight BLAS spares at the largest observed capacity.
+A 64-set descriptor pool covers concurrent recordings; sets are updated only after
+their prior owner retires. Recording payloads and collector scratch retain capacity.
+Generations distinguish canceled recordings from later uses of the same payload.
+`clear()` releases the pool after pending consumers retire; device teardown closes
+AS/descriptors before freeing the arena. Counts, allocation/free calls, AS object
+creations, descriptor sets and current/peak reserved bytes are exposed by `stats()`.
+See the fixed-pool measurement below for the precise zero-allocation scope.
 
 Builds become reusable only on successful submission. Another recording that would
 use an unsubmitted build is refused until the first frame submits or cancels;
@@ -434,6 +446,48 @@ Evidence is in `out/runs/vulkan-blockfield-profile-20261111/`: `source-profiles/
 after the scope additions; the foreign-backend geometry case skipped because this
 test guards simultaneous live hardware devices unless explicitly enabled. No
 rendering algorithm or allocation strategy changed in this measurement follow-up.
+
+
+### Fixed-pool follow-up
+
+The fixed pool replaces the allocation/free hotspot measured above. Across eight
+new paired routes (four RT) and eight profiled routes (four RT), all source-state,
+edit/stream, cache-reuse and RT-admission checks passed. Each RT run used two native
+memory allocations during startup and zero frees during rendering. After 180 warm-up
+frames, all 900 measured frames had **zero `vkAllocateMemory`, `vkFreeMemory`, new
+BLAS/TLAS objects and descriptor allocations**. The source profiler independently
+recorded no native memory-allocation/free events in those intervals. Every route
+still submitted 149 BLAS and 156 TLAS builds, including loading, so this reuses
+storage while retaining required geometry updates. Native reservation stays fixed
+at 32 MiB, versus the earlier grow/destroy path's roughly 5.57 MiB peak.
+
+The zero-allocation claim covers native Vulkan memory during rendering and the
+measured game's warmed AS/descriptor objects. A different workload can require new
+AS objects or CPU bookkeeping up to pool limits when capacities grow; it still
+cannot allocate additional native buffer memory. Game, SDL and profiler host
+allocations are outside this claim. Disabling/clearing the cache releases its two
+allocations after fences complete; re-enabling starts another pool.
+
+At 1440p, profiled RT source-change render-submission medians were 0.243–0.252 ms,
+versus the earlier capture's 2.075–2.083 ms. Native preparation totaled 17.6–19.7 ms
+across 900 frames, versus 208.2–238.8 ms before. Allocation/free calls fell from
+618 each to zero in that window. These wall-time observations came from separate
+captures with uncontrolled host load/clocks; allocation counts are the direct
+acceptance check, and no overall FPS or isolated GPU speedup is claimed.
+
+The extended scene proof verifies 96 replacement meshes with varying geometry
+capacity, canceled slot retries, queued old/new geometry visibility, fixed-arena
+exhaustion/recovery, warmed object reuse and complete arena retirement. Native,
+Blockfield and geometry suites passed. The full native proof passed hardware and
+llvmpipe synchronization validation; hardware core and synchronization validation
+also covered each full 1,080-frame game route. A bounded llvmpipe game case and RT /
+unchanged-basic input smoke tests passed. Eight world captures (stationary/end route,
+both modes and sizes) match the pre-pool images pixel for pixel after excluding the
+resolution-scaled dynamic HUD.
+
+Evidence: `out/runs/vulkan-blockfield-zero-alloc-20261111/` contains paired runs,
+source profiles, captures/pixel checks, `attribution.json`, validation summaries,
+smoke results, build/test logs and `evidence.json`.
 
 ## Checks
 

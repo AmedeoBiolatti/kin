@@ -2,11 +2,10 @@
 #include "bridge.h"
 #include "gpu_memory.hpp"
 
-#include <kin/core/profile.hpp>
-
 #include <algorithm>
 #include <cstring>
 #include <fstream>
+#include <kin/core/profile.hpp>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -24,6 +23,7 @@ inline void native_vkcheck(VkResult result, const char* operation) {
 }
 struct NativeRayBudget {
     uint64_t limit = 32 * 1024 * 1024, used = 0, peak = 0;
+    uint64_t allocations = 0, frees = 0;
 };
 // clang-format off
 #define VK_FUNCTIONS(X) \
@@ -138,6 +138,7 @@ public:
                 {
                     KIN_PROFILE_SCOPE("ray.memory.free");
                     vkFreeMemory(context.device, b->memory, nullptr);
+                    ++budget->frees;
                 }
                 untrack_native_buffer(sdl, b.get());
                 budget->used -= b->bytes;
@@ -152,7 +153,8 @@ public:
         set_layout = VK_NULL_HANDLE;
         native_bytes = 0;
     }
-    Buffer& buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const void* data = nullptr) {
+    Buffer& buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const void* data = nullptr,
+                   bool host_visible = false) {
         KIN_PROFILE_SCOPE("ray.buffer");
         auto& b = *buffers.emplace_back(std::make_unique<Buffer>());
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -163,8 +165,8 @@ public:
         vkGetBufferMemoryRequirements(context.device, b.buffer, &needs);
         native_require(needs.size <= budget->limit && budget->used <= budget->limit - needs.size,
                        "native allocation budget");
-        auto flags = data ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                          : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        auto flags = (data || host_visible) ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
         uint32_t type = memory.memoryTypeCount;
         for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
             if ((needs.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) {
@@ -181,6 +183,7 @@ public:
         {
             KIN_PROFILE_SCOPE("ray.memory.allocate");
             native_vkcheck(vkAllocateMemory(context.device, &ai, nullptr, &b.memory), "allocate native memory");
+            ++budget->allocations;
         }
         b.bytes = needs.size;
         native_bytes += needs.size;
@@ -296,12 +299,12 @@ public:
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         native_vkcheck(vkCreateSampler(context.device, &sampler_info, nullptr, &sampler), "create input sampler");
     }
-    VkDescriptorPool make_pool() {
-        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
-                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
-                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
+    VkDescriptorPool make_pool(uint32_t sets = 1) {
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, sets},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * sets}};
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-        info.maxSets = 1;
+        info.maxSets = sets;
         info.poolSizeCount = 3;
         info.pPoolSizes = sizes;
         VkDescriptorPool result{};

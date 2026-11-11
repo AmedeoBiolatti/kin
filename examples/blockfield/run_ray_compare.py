@@ -41,6 +41,8 @@ def verify_rows(rows, mode, label):
     assert stable > 20, (label, "camera-only reuse coverage")
     assert 0 <= int(rows[-1]["mesh_revision"]) - int(rows[-1]["blas_builds"]) <= 1, (label, "mesh builds not represented")
     assert max(int(r["native_peak_bytes"]) for r in rows) <= 32*1024*1024, label
+    assert all(int(r["native_allocations"]) == 2 and int(r["native_frees"]) == 0 for r in rows), (label, "native memory churn")
+    assert all(int(r["descriptor_sets"]) == 64 for r in rows), (label, "descriptor churn")
     return stable, moving
 
 
@@ -127,6 +129,12 @@ def main():
                               world_hash=state["world_hash"], blocks_changed=state["blocks_changed"],
                               chunks_evicted=state["chunks_evicted"], blas_builds=int(rows[-1]["blas_builds"]),
                               tlas_builds=int(rows[-1]["tlas_builds"]),
+                              native_allocations=int(rows[-1]["native_allocations"]),
+                              native_frees=int(rows[-1]["native_frees"]),
+                              measured_blas_creations=int(rows[-1]["blas_creations"])-int(rows[179]["blas_creations"]),
+                              measured_tlas_creations=int(rows[-1]["tlas_creations"])-int(rows[179]["tlas_creations"]),
+                              descriptor_sets=int(rows[-1]["descriptor_sets"]),
+                              slot_reuses=int(rows[-1]["slot_reuses"]),
                               gpu_timing={"method":"delayed fence completion estimate", "source_frame":None,
                                           "percentiles_valid":False,
                                           "sample_serials_observed":len({r["gpu_sample_serial"] for r in measured})})

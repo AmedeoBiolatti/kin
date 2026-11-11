@@ -21,6 +21,9 @@ struct RenderDebugStats3D : RenderStats3D {
     // Cumulative submitted AS builds observed at recording time, not planned builds.
     u64 ray_shadow_blas_builds = 0, ray_shadow_tlas_builds = 0;
     u64 ray_shadow_native_bytes = 0, ray_shadow_peak_native_bytes = 0;
+    u64 ray_shadow_buffer_allocations = 0, ray_shadow_buffer_frees = 0;
+    u64 ray_shadow_blas_creations = 0, ray_shadow_tlas_creations = 0;
+    u64 ray_shadow_descriptor_sets = 0, ray_shadow_slot_reuses = 0;
 #endif
     // Explicit shared preparation: build counts belong to prepare(); reused
     // records and upload savings belong to a consuming operation.

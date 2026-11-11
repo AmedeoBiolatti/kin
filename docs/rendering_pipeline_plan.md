@@ -946,6 +946,13 @@ intervals, not GPU timestamps or the serialized stock microbenchmark protocol. S
 [real-case method, results and captures](../experimental/vulkan_native_access/README.md#blockfield-real-game-case)
 and `out/runs/vulkan-blockfield-20261111/`. Broader feature/quality acceptance remains open.
 
+The fixed-pool follow-up now reserves 32 MiB in two native allocations and reuses fence-retired AS/descriptor slots.
+All eight new RT routes (including profiled repeats) had zero native memory allocation/free calls and zero new AS
+or descriptor objects in their 900-frame measured windows, with edits/streaming still active. Hardware/software
+synchronization validation and unchanged-world pixel checks passed. The memory reservation replaces the previous
+5.57 MiB peak; capacity growth in other workloads is counted separately. See the
+[fixed-pool evidence and scope](../experimental/vulkan_native_access/README.md#fixed-pool-follow-up).
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

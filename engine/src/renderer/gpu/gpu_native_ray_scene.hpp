@@ -13,6 +13,8 @@ struct NativeRaySceneLimits {
 struct NativeRaySceneStats {
     u64 blas_builds = 0, tlas_builds = 0, cache_hits = 0;
     u64 native_bytes = 0, peak_native_bytes = 0;
+    u64 buffer_allocations = 0, buffer_frees = 0;
+    u64 blas_creations = 0, tlas_creations = 0, descriptor_sets = 0, slot_reuses = 0;
     u32 cached_meshes = 0, instances = 0;
 };
 // Must match the camera that produced the unjittered geometry attachments.
@@ -23,7 +25,7 @@ struct NativeRayShadow {
     f32 max_distance = 100, normal_offset = .002f, min_distance = .001f;
 };
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
-// No camera/cluster culling. Changes create fresh TLAS storage; old submissions retain their snapshot.
+// No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
 public:
     NativeRayScene(GpuDevice&, const char* shader_path, NativeRaySceneLimits = {});

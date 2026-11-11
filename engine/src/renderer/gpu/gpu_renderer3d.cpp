@@ -6697,6 +6697,9 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
     stats.ray_shadow_fallback.clear();
     stats.ray_shadow_blas_builds = stats.ray_shadow_tlas_builds = 0;
     stats.ray_shadow_native_bytes = stats.ray_shadow_peak_native_bytes = 0;
+    stats.ray_shadow_buffer_allocations = stats.ray_shadow_buffer_frees = 0;
+    stats.ray_shadow_blas_creations = stats.ray_shadow_tlas_creations = 0;
+    stats.ray_shadow_descriptor_sets = stats.ray_shadow_slot_reuses = 0;
     if (!options.enabled) {
         if (view._ray_scene)
             view._ray_scene->clear();
@@ -6761,6 +6764,12 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
         stats.ray_shadow_tlas_builds = native.tlas_builds;
         stats.ray_shadow_native_bytes = native.native_bytes;
         stats.ray_shadow_peak_native_bytes = native.peak_native_bytes;
+        stats.ray_shadow_buffer_allocations = native.buffer_allocations;
+        stats.ray_shadow_buffer_frees = native.buffer_frees;
+        stats.ray_shadow_blas_creations = native.blas_creations;
+        stats.ray_shadow_tlas_creations = native.tlas_creations;
+        stats.ray_shadow_descriptor_sets = native.descriptor_sets;
+        stats.ray_shadow_slot_reuses = native.slot_reuses;
     } catch (const std::exception& e) {
         reason = e.what();
         if (view._ray_scene)

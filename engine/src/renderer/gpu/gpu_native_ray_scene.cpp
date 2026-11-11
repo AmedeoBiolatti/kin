@@ -1,15 +1,14 @@
 #include "gpu_native_ray_scene.hpp"
 
+#include "gpu_native_ray_pool.hpp"
 #include "gpu_native_ray_resources.hpp"
 #include "gpu_renderer3d.hpp"
 
 #include <cmath>
 #include <cstring>
-#include <unordered_map>
-#include <unordered_set>
 
 namespace kin::gpu {
-namespace {
+namespace native_ray {
 struct Dispatch;
 struct ShadowConstants {
     Mat4f inverse_view_projection;
@@ -37,109 +36,24 @@ ShadowConstants shadow_constants(Vec2i extent, const NativeRayShadow& shadow) {
             {toward.x, toward.y, toward.z, shadow.max_distance},
             {shadow.normal_offset, shadow.min_distance, 0, 0}};
 }
-struct Blas : NativeRayResources {
-    VkAccelerationStructureKHR handle{};
-    VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-    VkAccelerationStructureBuildGeometryInfoKHR build{};
-    u32 count = 0;
-    bool built = false;
-    std::weak_ptr<Dispatch> pending;
-    Blas(SDL_GPUDevice* device, std::shared_ptr<NativeRayBudget> budget, const GpuMesh3D& mesh)
-        : NativeRayResources(device, 0, std::move(budget)) {
-        try {
-            count = static_cast<u32>(mesh.gi_triangles.size() / 3);
-            native_require(count && count <= properties.maxPrimitiveCount, "native mesh primitive limit");
-            auto& input =
-                buffer(mesh.gi_triangles.size() * sizeof(Vec3f),
-                       VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR, mesh.gi_triangles.data());
-            geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-            geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-            auto& triangles = geometry.geometry.triangles;
-            triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-            triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-            triangles.vertexStride = sizeof(Vec3f);
-            triangles.vertexData.deviceAddress = input.address;
-            triangles.maxVertex = count * 3 - 1;
-            triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
-            create_as(build, geometry, VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, handle, count);
-        } catch (...) {
-            cleanup();
-            throw;
-        }
-    }
-    ~Blas() { cleanup(); }
-    void cleanup() noexcept {
-        if (handle)
-            vkDestroyAccelerationStructureKHR(context.device, handle, nullptr);
-        handle = VK_NULL_HANDLE;
-        NativeRayResources::cleanup();
-    }
-};
-struct MeshEntry {
-    std::weak_ptr<IMeshBackend3D> mesh;
-    u64 serial = 0, content = 0;
-    std::shared_ptr<Blas> blas;
-    std::shared_ptr<NativeGpuResource> owner;
-};
-struct Snapshot : NativeRayResources {
-    VkAccelerationStructureKHR handle{};
-    VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-    VkAccelerationStructureBuildGeometryInfoKHR build{};
-    std::vector<VkAccelerationStructureInstanceKHR> instances;
-    std::vector<MeshEntry> meshes;
-    std::weak_ptr<Dispatch> pending;
-    bool built = false;
-    Snapshot(SDL_GPUDevice* device, std::shared_ptr<NativeRayBudget> budget,
-             std::vector<VkAccelerationStructureInstanceKHR> copies, std::vector<MeshEntry> sources)
-        : NativeRayResources(device, 0, std::move(budget)), instances(std::move(copies)), meshes(std::move(sources)) {
-        try {
-            native_require(instances.size() <= properties.maxInstanceCount, "native TLAS instance limit");
-            VkAccelerationStructureInstanceKHR empty{};
-            auto& input = buffer(std::max<std::size_t>(1, instances.size()) * sizeof(empty),
-                                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-                                 instances.empty() ? static_cast<const void*>(&empty) : instances.data());
-            geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-            geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-            geometry.geometry.instances.data.deviceAddress = input.address;
-            create_as(build, geometry, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, handle,
-                      static_cast<u32>(instances.size()));
-        } catch (...) {
-            cleanup();
-            throw;
-        }
-    }
-    ~Snapshot() { cleanup(); }
-    void cleanup() noexcept {
-        if (handle)
-            vkDestroyAccelerationStructureKHR(context.device, handle, nullptr);
-        handle = VK_NULL_HANDLE;
-        NativeRayResources::cleanup();
-        meshes.clear();
-    }
-};
-struct Pipeline {
-    std::shared_ptr<NativeRayResources> gpu;
-    std::shared_ptr<NativeGpuResource> owner;
-};
 struct Dispatch {
     ShadowConstants shadow;
     std::shared_ptr<Snapshot> snapshot;
-    std::shared_ptr<NativeGpuResource> snapshot_owner;
-    Pipeline pipeline;
+    std::shared_ptr<Pool> pool;
+    std::shared_ptr<NativeGpuResource> pool_owner;
+    std::shared_ptr<Descriptor> descriptor;
     std::shared_ptr<NativeRaySceneStats> stats;
     std::vector<std::shared_ptr<Blas>> builds;
-    VkDescriptorPool pool{};
-    VkDescriptorSet set{};
-    bool submitted = false;
+    u64 generation = 0;
+    bool active = false, submitted = false;
     ~Dispatch() { cleanup(); }
     void cleanup() noexcept {
-        if (pool)
-            pipeline.gpu->vkDestroyDescriptorPool(pipeline.gpu->context.device, pool, nullptr);
-        pool = VK_NULL_HANDLE;
         builds.clear();
         snapshot.reset();
-        snapshot_owner.reset();
-        pipeline.owner.reset();
+        descriptor.reset();
+        pool_owner.reset();
+        pool.reset();
+        active = false;
     }
     static void release(void* p) noexcept { static_cast<Dispatch*>(p)->cleanup(); }
     static void publish(void* p) noexcept {
@@ -157,8 +71,8 @@ struct Dispatch {
     static bool callback(const KinVkContext*, const KinVkOutput* out, void* user) noexcept {
         KIN_PROFILE_SCOPE("ray.commands");
         auto& d = *static_cast<Dispatch*>(user);
-        auto& gpu = *d.pipeline.gpu;
-        gpu.write_set(d.set, d.snapshot->handle, *out);
+        auto& gpu = *d.pool->pipeline.gpu;
+        gpu.write_set(d.descriptor->set, d.snapshot->handle, *out);
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
         barrier.dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
@@ -181,16 +95,16 @@ struct Dispatch {
                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
         }
         gpu.vkCmdBindPipeline(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
-        gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.set, 0,
-                                    nullptr);
+        gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.descriptor->set,
+                                    0, nullptr);
         gpu.vkCmdPushConstants(out->commands, gpu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(d.shadow), &d.shadow);
         gpu.vkCmdDispatch(out->commands, (out->width + 7) / 8, (out->height + 7) / 8, 1);
         return true;
     }
 };
-bool unsubmitted(const std::weak_ptr<Dispatch>& pending) {
-    auto d = pending.lock();
-    return d && !d->submitted;
+bool unsubmitted(const Pending& pending) {
+    auto d = pending.dispatch.lock();
+    return d && d->active && d->generation == pending.generation && !d->submitted;
 }
 double determinant(const Mat4f& m) {
     for (float value : m.m)
@@ -203,7 +117,8 @@ double determinant(const Mat4f& m) {
     native_require(det != 0 && std::isfinite(det), "singular native instance transform");
     return det;
 }
-} // namespace
+} // namespace native_ray
+using namespace native_ray;
 struct NativeRayScene::State {
     GpuDevice* device;
     SharedDevice alive;
@@ -211,9 +126,24 @@ struct NativeRayScene::State {
     std::shared_ptr<NativeRayBudget> budget = std::make_shared<NativeRayBudget>();
     std::shared_ptr<NativeRaySceneStats> stats = std::make_shared<NativeRaySceneStats>();
     Pipeline pipeline;
-    std::unordered_map<const GpuMesh3D*, MeshEntry> cache;
+    std::vector<MeshEntry> cache, entries;
+    struct Copy {
+        std::shared_ptr<GpuMesh3D> mesh;
+        Mat4f transform;
+        bool double_sided;
+        double det;
+    };
+    std::vector<Copy> copies;
+    std::vector<const GpuMesh3D*> wanted;
+    std::vector<VkAccelerationStructureInstanceKHR> instances;
     std::shared_ptr<Snapshot> current;
-    std::shared_ptr<NativeGpuResource> owner;
+    std::shared_ptr<Pool> pool;
+    std::shared_ptr<NativeGpuResource> pool_owner;
+    struct Recording {
+        std::shared_ptr<Dispatch> dispatch;
+        std::shared_ptr<NativeGpuResource> owner;
+    };
+    std::vector<Recording> recordings;
     State(GpuDevice& d, std::span<const u8> shader, NativeRaySceneLimits options)
         : device(&d), alive(d.shared()), limits(options) {
         native_require(options.meshes && options.instances && options.instances <= 0xffffff && options.bytes,
@@ -223,8 +153,38 @@ struct NativeRayScene::State {
         pipeline.gpu->init_pipeline(shader, false, sizeof(ShadowConstants));
         pipeline.owner =
             d.own_native(pipeline.gpu, [](void* p) noexcept { static_cast<NativeRayResources*>(p)->cleanup(); });
+        cache.reserve(options.meshes);
+        entries.reserve(options.meshes);
+        wanted.reserve(options.meshes);
+        copies.reserve(options.instances);
+        instances.reserve(options.instances);
+        recordings.reserve(Pool::recordings);
     }
     bool valid() const { return alive && *alive && device->handle() == *alive && pipeline.owner->get(); }
+    void collect() {
+        // The frame/retirement queue retains this owner until completion or cancellation.
+        for (auto& recording : recordings)
+            if (recording.owner.use_count() == 1)
+                recording.dispatch->cleanup();
+        if (pool)
+            pool->collect();
+    }
+    Recording& add_recording() {
+        native_require(recordings.size() < Pool::recordings, "native recording slot budget exhausted");
+        auto dispatch = std::make_shared<Dispatch>();
+        dispatch->builds.reserve(limits.meshes);
+        dispatch->stats = stats;
+        auto owner = device->own_native(dispatch, Dispatch::release, Dispatch::publish);
+        return recordings.emplace_back(std::move(dispatch), std::move(owner));
+    }
+    Recording& recording() {
+        for (auto& recording : recordings)
+            if (recording.owner.use_count() == 1) {
+                recording.dispatch->cleanup();
+                return recording;
+            }
+        return add_recording();
+    }
 };
 NativeRayScene::NativeRayScene(GpuDevice& device, const char* shader, NativeRaySceneLimits limits)
     : NativeRayScene(device, NativeRayResources::read_shader(shader), limits) {}
@@ -242,15 +202,23 @@ bool NativeRayScene::validate_shadow(Vec2i extent, const NativeRayShadow& shadow
     }
 }
 void NativeRayScene::clear() {
-    _state->current.reset();
-    _state->owner.reset();
-    _state->cache.clear();
-    _state->stats->instances = 0;
+    auto& state = *_state;
+    state.current.reset();
+    state.cache.clear();
+    state.copies.clear();
+    state.entries.clear();
+    state.instances.clear();
+    state.recordings.clear();
+    state.pool_owner.reset();
+    state.pool.reset();
+    state.stats->instances = 0;
 }
 NativeRaySceneStats NativeRayScene::stats() const {
     auto result = *_state->stats;
     result.native_bytes = _state->budget->used;
     result.peak_native_bytes = _state->budget->peak;
+    result.buffer_allocations = _state->budget->allocations;
+    result.buffer_frees = _state->budget->frees;
     result.cached_meshes = static_cast<u32>(_state->cache.size());
     return result;
 }
@@ -258,17 +226,18 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
     KIN_PROFILE_SCOPE("ray.prepare");
     auto& state = *_state;
     error.clear();
-    struct Copy {
-        std::shared_ptr<GpuMesh3D> mesh;
-        Mat4f transform;
-        bool double_sided;
-        double det;
-    };
-    std::vector<Copy> copies;
-    std::unordered_set<const GpuMesh3D*> wanted;
+    auto& copies = state.copies;
+    auto& wanted = state.wanted;
+    auto& entries = state.entries;
+    auto& instances = state.instances;
+    copies.clear();
+    wanted.clear();
+    entries.clear();
+    instances.clear();
     try {
         native_require(state.valid(), "native scene device is unavailable or moved");
         state.device->retire_native();
+        state.collect();
         native_require(scene.diagnostics().empty(), "native scene has rejected source submissions");
         for (const auto& particles : scene.particle_draws())
             native_require(!particles.count || !particles.look.casts_shadow, "native particle casters unsupported");
@@ -292,7 +261,8 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
             native_require(draw.first <= rows.size() && draw.count <= rows.size() - draw.first,
                            "native instance range");
             native_require(draw.count <= state.limits.instances - copies.size(), "native instance budget exhausted");
-            wanted.insert(mesh.get());
+            if (std::find(wanted.begin(), wanted.end(), mesh.get()) == wanted.end())
+                wanted.push_back(mesh.get());
             native_require(wanted.size() <= state.limits.meshes, "native mesh budget exhausted");
             for (u32 i = 0; i < draw.count; ++i) {
                 const auto& m = rows[draw.first + i].transform;
@@ -300,29 +270,37 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
             }
         }
         // No camera/frustum/group bounds enter this collector: off-screen casters stay present.
-        std::erase_if(state.cache,
-                      [&](const auto& item) { return !wanted.contains(item.first) || item.second.mesh.expired(); });
-        std::vector<MeshEntry> entries;
-        std::vector<VkAccelerationStructureInstanceKHR> instances;
+        std::erase_if(state.cache, [&](const MeshEntry& entry) {
+            return entry.mesh.expired() || std::find(wanted.begin(), wanted.end(), entry.key) == wanted.end();
+        });
+        if (!state.pool) {
+            auto pool = std::make_shared<Pool>(*state.alive, state.budget, state.pipeline, state.limits, state.stats);
+            state.pool_owner =
+                state.device->own_native(pool, [](void* p) noexcept { static_cast<Pool*>(p)->cleanup(); });
+            state.pool = std::move(pool);
+            // Eight pending native submissions plus the recording currently being prepared.
+            while (state.recordings.size() < 9)
+                state.add_recording();
+        }
         for (const auto& copy : copies) {
-            auto found = state.cache.find(copy.mesh.get());
+            auto found = std::find_if(state.cache.begin(), state.cache.end(),
+                                      [&](const MeshEntry& entry) { return entry.key == copy.mesh.get(); });
             if (found != state.cache.end() &&
-                (found->second.serial != copy.mesh->serial || found->second.content != copy.mesh->content)) {
+                (found->serial != copy.mesh->serial || found->content != copy.mesh->content)) {
                 state.cache.erase(found);
                 found = state.cache.end();
             }
             if (found == state.cache.end()) {
-                KIN_PROFILE_SCOPE("ray.blas.create");
                 MeshEntry entry;
+                entry.key = copy.mesh.get();
                 entry.mesh = copy.mesh;
                 entry.serial = copy.mesh->serial;
                 entry.content = copy.mesh->content;
-                entry.blas = std::make_shared<Blas>(*state.alive, state.budget, *copy.mesh);
-                entry.owner =
-                    state.device->own_native(entry.blas, [](void* p) noexcept { static_cast<Blas*>(p)->cleanup(); });
-                found = state.cache.emplace(copy.mesh.get(), std::move(entry)).first;
+                entry.blas = state.pool->mesh(*copy.mesh);
+                state.cache.push_back(std::move(entry));
+                found = std::prev(state.cache.end());
             }
-            const auto& entry = found->second;
+            const auto& entry = *found;
             if (std::none_of(entries.begin(), entries.end(), [&](const MeshEntry& e) { return e.blas == entry.blas; }))
                 entries.push_back(entry);
             VkAccelerationStructureInstanceKHR instance{};
@@ -335,7 +313,7 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
             instance.flags = copy.double_sided ? VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
                              : copy.det < 0    ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR
                                                : 0;
-            instance.accelerationStructureReference = entry.blas->as_address(entry.blas->handle);
+            instance.accelerationStructureReference = entry.blas->address;
             instances.push_back(instance);
         }
         if (state.current && state.current->instances.size() == instances.size() &&
@@ -345,30 +323,23 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
             return true;
         }
         state.current.reset();
-        state.owner.reset();
-        std::shared_ptr<Snapshot> snapshot;
-        {
-            KIN_PROFILE_SCOPE("ray.tlas.create");
-            snapshot = std::make_shared<Snapshot>(*state.alive, state.budget, std::move(instances), std::move(entries));
-        }
-        auto owner = state.device->own_native(snapshot, [](void* p) noexcept { static_cast<Snapshot*>(p)->cleanup(); });
-        state.stats->instances = static_cast<u32>(snapshot->instances.size());
-        state.current = std::move(snapshot);
-        state.owner = std::move(owner);
+        state.current = state.pool->scene(instances, entries);
+        state.stats->instances = static_cast<u32>(instances.size());
+        state.pool->warm_meshes(state.cache.size());
         return true;
     } catch (const std::exception& e) {
         error = e.what();
         state.current.reset();
-        state.owner.reset();
         state.stats->instances = 0;
         return false;
     }
 }
 bool NativeRayScene::recordable(std::string& error) const {
     error.clear();
+    _state->collect();
     const auto& state = *_state;
     try {
-        native_require(state.valid() && state.current && state.owner->get(),
+        native_require(state.valid() && state.current && state.pool_owner && state.pool_owner->get(),
                        "native scene must be prepared before recording");
         native_require(!unsubmitted(state.current->pending), "native TLAS has an unsubmitted recording");
         for (const auto& entry : state.current->meshes)
@@ -389,26 +360,28 @@ bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const Gpu
         if (!recordable(error))
             return false;
         const auto constants = shadow_constants({int(output.width()), int(output.height())}, shadow);
-        auto dispatch = std::make_shared<Dispatch>();
+        auto& recording = state.recording();
+        auto dispatch = recording.dispatch;
         dispatch->shadow = constants;
         dispatch->snapshot = state.current;
-        dispatch->snapshot_owner = state.owner;
-        dispatch->pipeline = state.pipeline;
-        dispatch->stats = state.stats;
-        dispatch->pool = state.pipeline.gpu->make_pool();
-        dispatch->set = state.pipeline.gpu->allocate_set(dispatch->pool);
+        dispatch->pool = state.pool;
+        dispatch->pool_owner = state.pool_owner;
+        dispatch->descriptor = state.pool->descriptor();
+        dispatch->submitted = false;
+        dispatch->active = true;
+        ++dispatch->generation;
         for (auto& entry : state.current->meshes)
             if (!entry.blas->built)
                 dispatch->builds.push_back(entry.blas);
-        auto owner = state.device->own_native(dispatch, Dispatch::release, Dispatch::publish);
+        auto owner = recording.owner;
         if (!frame.record_native(output, depth, normals, owner, Dispatch::callback)) {
             error = SDL_GetError();
             return false;
         }
         if (!state.current->built)
-            state.current->pending = dispatch;
+            state.current->pending = {dispatch, dispatch->generation};
         for (auto& blas : dispatch->builds)
-            blas->pending = dispatch;
+            blas->pending = {dispatch, dispatch->generation};
         return true;
     } catch (const std::exception& e) {
         error = e.what();
