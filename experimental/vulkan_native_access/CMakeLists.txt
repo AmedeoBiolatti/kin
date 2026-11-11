@@ -17,6 +17,9 @@ if(BUILD_TESTING AND KIN_BUILD_TESTS)
 endif()
 
 if(KIN_EXPERIMENTAL_3D)
+    # Separate process/CLI: bounded external-asset performance workload, never a CTest dependency/download.
+    add_executable(kin_vulkan_scene_bench EXCLUDE_FROM_ALL scene_bench.cpp)
+    target_link_libraries(kin_vulkan_scene_bench PRIVATE kin::engine)
     target_sources(kin_engine PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu/gpu_native_ray_scene.cpp")
     target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp)
     kin_compile_glsl(shadow_shaders OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"

@@ -630,6 +630,112 @@ Evidence is in `out/runs/vulkan-blockfield-blas-20261111/`: raw paired CSV/GPU
 samples, per-source/cohort deltas in `pairs.json`, reports/captures, pixel checks,
 validation summaries, regression logs, `attribution.json` and `evidence.json`.
 
+### Larger opaque Bistro geometry benchmark
+
+`kin_vulkan_scene_bench` isolates larger BLAS construction and traversal using
+the same stock sun ray-query path, pool and GPU timestamps as Blockfield. Its
+separate process/CLI accepts bounded external geometry without adding benchmark
+controls to a game or changing renderer contracts. `prepare_bistro.py` reads the
+existing Bistro port's baked content; it downloads nothing and commits no assets.
+
+```sh
+cmake --build --preset dev --target kin_vulkan_scene_bench
+python3 -B experimental/vulkan_native_access/prepare_bistro.py \
+  --content /path/to/baked/bistro/content --out out/runs/bistro-blas/geometry
+xvfb-run -a python3 -B experimental/vulkan_native_access/run_scene_compare.py \
+  out/build/dev/bin/kin_vulkan_scene_bench out/runs/bistro-blas/geometry \
+  out/runs/bistro-blas/comparison
+python3 -B experimental/vulkan_native_access/test_prepare_bistro.py
+```
+
+Use the existing experiment-enabled 3D configuration above. The default sweep is
+100k, 500k and 1M actual input triangles, four equally sized meshes, and static
+reuse or one mesh replaced every 1, 4, 16 or 60 frames. Parts are selected by
+distance from Bistro's fixed start camera, retaining complete opaque parts where
+possible; a final clipped part reaches the requested triangle count. Placements
+are baked into world-space geometry, not extra instances of a shared stress mesh.
+The four BLASes therefore contain 25k, 125k or 250k triangles each. The subsets
+change scene coverage as well as complexity; this is not a fixed-image LOD study.
+
+Cutout, transparent and additive surfaces, moving bodies, textures, custom
+materials, GI, fog, TAA and MSAA are excluded. A neutral double-sided material,
+single HDR view, fixed camera and directional sun keep the comparison within the
+supported RT profile. This uses real scene geometry but is not the full Bistro
+game or an image-quality comparison with its authored materials.
+
+Each replacement uploads identical geometry into a new mesh identity, cycling
+through one quarter of the scene. This forces a full BLAS build plus a TLAS build;
+it does not exercise refitting or claim a particular game's update frequency.
+CPU mesh creation/upload time is recorded separately. Native buffer memory uses
+the same fixed 512 MiB arena for both policies, including input/storage/scratch
+and spare slots. The renderer's ordinary 32 MiB default is unchanged. Warmed
+native buffer allocation/free, AS creation and descriptor creation must stay
+zero; replacing raster meshes still allocates CPU/SDL mesh resources.
+
+The runner reuses Blockfield's sequential process/RAM guard and source-frame
+policy comparison, with 180 warm-up and 600 measured frames, three alternating
+pairs per case at 720p. It checks the exact requested rebuild schedule against
+GPU build counts and next-frame cumulative counters, completed-sample coverage,
+matching masks/source frames, fixed allocation counters and byte-identical policy
+captures. Captures run after timing. It adds no timing-only GPU waits or per-frame
+readbacks; the last few unresolved samples remain explicitly excluded.
+
+`provenance.json` hashes the source level/models and every generated buffer;
+`results.json`, `summary.json`, CSVs, captures, process commands/RSS and per-run
+NVIDIA telemetry retain the comparison. Pass `--provisional` when concurrent GPU
+work is known. Telemetry is evidence of load, not a guarantee of GPU exclusivity;
+boundary timestamps include scheduling and can change with contention/thermals.
+
+On 11 November 2026, the RTX 4080 Laptop / 580.178.04 completed all 90 runs
+(45 pairs, 54,000 measured frames). The source contained 1,998,278 opaque static
+triangles; 337,971 cutout/transparent/additive triangles were excluded. The
+100k/500k/1M subsets retained 99,999/500,000/999,999 triangles from complete parts,
+plus 1/0/1 triangles from one final partial part respectively. Every
+measured frame retained two native buffer allocations, zero frees, 64 descriptor
+sets and no warmed native AS/descriptor creation. Peak process RSS was 811.5 MiB.
+All 15 decoded capture pairs were identical. Completed GPU samples were matched
+by source frame, with only the unresolved tail excluded.
+
+These timings are **provisional**: a concurrent CUDA training process occupied
+about 9.5 GiB VRAM, another renderer was active during part of the work, and GPU
+telemetry showed load/thermal pressure. The user explicitly selected collection
+under this load. Unchanged raster phases also varied; this is not an idle-device
+throughput result or a reliable crossover threshold.
+
+At 1M input triangles, the mean combined BLAS + TLAS + ray boundary interval had
+the following paired differences. Positive means fast-build took longer; each
+column is a separate alternating pair, not a confidence interval:
+
+| Replace one quarter of geometry | Pair 1, build minus trace ms/frame | Pair 2 | Pair 3 |
+| --- | ---: | ---: | ---: |
+| Never, after initial build | +0.948 | +0.548 | +0.270 |
+| Every frame | -2.398 | +0.428 | -1.328 |
+| Every 4 frames | +1.560 | -0.322 | -0.113 |
+| Every 16 frames | +0.282 | +0.925 | +0.478 |
+| Every 60 frames | +1.335 | +1.247 | +0.200 |
+
+With a rebuild every frame, the BLAS interval shortened by 2.814/0.083/1.800 ms
+per frame across the three pairs, while the ray interval grew by
+0.412/0.495/0.457 ms. The unchanged main raster interval moved by
+-0.310/+0.541/+0.122 ms. Larger geometry exposes construction/traversal costs,
+but the combined result changes sign between repeats. Keep fast-trace as the
+default and repeat the same cases on an idle GPU before choosing a rebuild policy.
+CPU mesh replacement/upload costs are separate and prevent treating these GPU
+interval deltas as complete game frame-time savings.
+
+Evidence is under `out/runs/vulkan-bistro-blas-20261111/`: geometry provenance,
+`sweep/` raw samples/captures/telemetry and paired summaries, `analysis.txt`,
+`analyze.py` and `evidence.json`. The asset-free preparation checks and existing
+native-access/GPU-geometry suites passed. Large-scene validation logs and effective
+commands are retained alongside the timing evidence.
+Hardware core validation covered 420 renders of the 1M-triangle every-frame
+replacement case; hardware synchronization validation covered the same case under
+both policies. Both policies also passed bounded llvmpipe synchronization checks
+(32 renders, 100k triangles, 320 x 180). The Khronos 1.4.341 layer was confirmed
+inserted, with synchronization shader-access analysis enabled; no validation
+errors or synchronization hazards were reported. These are focused checks, not
+full platform or complete Bistro game coverage.
+
 ## Checks
 
 The original triangle proof checks optional-initialization fallback using an unsupported extension,
