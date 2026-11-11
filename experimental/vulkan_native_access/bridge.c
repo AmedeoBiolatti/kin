@@ -73,9 +73,8 @@ bool kin_vk_record(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GP
     VulkanCommandBuffer* cmd = (VulkanCommandBuffer*)commands;
     VulkanTextureContainer* texture = (VulkanTextureContainer*)output;
     const SDL_GPUTextureCreateInfo* info = &texture->header.info;
-    if (cmd->common.submitted || cmd->common.swapchain_texture_acquired || cmd->common.device != device ||
-        cmd->renderer != (VulkanRenderer*)device->driverData || cmd->common.render_pass.in_progress ||
-        cmd->common.compute_pass.in_progress || cmd->common.copy_pass.in_progress ||
+    if (cmd->kinSubmitted || cmd->swapchainRequested || cmd->common.device != device ||
+        cmd->renderer != (VulkanRenderer*)device->driverData || cmd->kinPass != 0 ||
         info->type != SDL_GPU_TEXTURETYPE_2D || info->format != SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ||
         info->num_levels != 1 || info->layer_count_or_depth != 1 || info->sample_count != SDL_GPU_SAMPLECOUNT_1 ||
         !(info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) || !(info->usage & SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {

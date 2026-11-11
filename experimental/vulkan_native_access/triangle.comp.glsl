@@ -19,7 +19,7 @@ void main() {
     if (depth == 0.0) { imageStore(output_image, pixel, vec4(0,0,1,1)); return; }
     vec3 normal = decode_normal(texelFetch(normal_image, pixel, 0).rg);
     rayQueryEXT ray;
-    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT,
+    rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
                          255, vec3(p, -2.0 * depth), 0.001, normal, 2.0);
     while (rayQueryProceedEXT(ray)) {}
     bool hit = rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT;

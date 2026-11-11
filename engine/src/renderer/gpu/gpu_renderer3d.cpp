@@ -2862,6 +2862,14 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                 }
                 mesh->gi_runs[r] = box;
             }
+        }
+        bool retain_triangles = _capabilities.global_illumination;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        retain_triangles = retain_triangles || (!source.skinned() && !source.morphed() &&
+            SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false));
+#endif
+        if (retain_triangles) {
+            const std::size_t triangles = level0_count / 3;
             mesh->gi_triangles.reserve(triangles * 3);
             for (std::size_t i = 0; i < triangles * 3; ++i) {
                 const std::size_t v = data.indices.empty() ? i : data.indices[i];

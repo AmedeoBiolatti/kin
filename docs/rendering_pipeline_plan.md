@@ -867,6 +867,27 @@ software core/synchronization coverage, the existing renderer suite, startup pol
 checks are recorded there. Scene BLAS/TLAS caching, geometry/material coverage, graph/stock shadow integration,
 cross-vendor hardware validation and isolated overhead measurements remain later work.
 
+#### Static scene BLAS/TLAS follow-up
+
+The experimental branch now has an internal `NativeRayScene` cache using the existing mesh level-zero triangle
+soup. It supports static stock opaque casters, exact scene/retained instance rows, nonuniform and mirrored transforms,
+and one-/two-sided materials. It scans submissions independently of camera, cluster and group culling. Unsupported
+caster kinds fail preparation explicitly; failed preparation cannot trace the previous scene.
+
+Each mesh backend/revision reuses one BLAS. Unchanged instance bytes reuse a TLAS; changes allocate a fresh snapshot,
+while fences retain old snapshots and mesh owners. Successful submission publishes build state, so cancellation retries
+missing builds safely. Default limits are 64 meshes, 1,024 instances and 32 MiB for cached plus in-flight native buffers.
+Per-dispatch descriptors retire with their submission. This implements TLAS rebuilds, not in-place refits.
+
+The guarded SDL patch tracks pass/submission state without debug mode and repairs a canceled fresh backing's initial
+layout before reuse. The 3D proof covers indexed/soup meshes, 36 stable camera-motion frames without new builds,
+instance mutation, queued snapshots, replacement/removal, facing, cancellation/retry and budget/refusal cases.
+The depth/normal inputs remain raster-clear fixtures: camera-correct receivers and selected directional-light
+visibility/composition are the next V1 work. See the [experiment's limits and checks](../experimental/vulkan_native_access/README.md).
+Both SDL API modes passed hardware core/synchronization and llvmpipe synchronization validation, plus the focused
+renderer, startup-policy, 3D direct-cache and attachment-graph suites. Evidence is under
+`out/runs/vulkan-native-scene-20261111/` in the experimental worktree.
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

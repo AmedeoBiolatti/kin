@@ -1,0 +1,323 @@
+#pragma once
+#include "bridge.h"
+#include "gpu_memory.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace kin::gpu {
+inline void native_require(bool ok, const char* message) {
+    if (!ok)
+        throw std::runtime_error(message);
+}
+inline void native_vkcheck(VkResult result, const char* operation) {
+    if (result != VK_SUCCESS)
+        throw std::runtime_error(std::string(operation) + " returned " + std::to_string(result));
+}
+struct NativeRayBudget {
+    uint64_t limit = 32 * 1024 * 1024, used = 0, peak = 0;
+};
+// clang-format off
+#define VK_FUNCTIONS(X) \
+    X(vkCreateBuffer) \
+    X(vkDestroyBuffer) \
+    X(vkGetBufferMemoryRequirements) \
+    X(vkAllocateMemory) \
+    X(vkFreeMemory) \
+    X(vkBindBufferMemory) \
+    X(vkMapMemory) \
+    X(vkUnmapMemory) \
+    X(vkGetBufferDeviceAddress) \
+    X(vkCreateAccelerationStructureKHR) \
+    X(vkDestroyAccelerationStructureKHR) \
+    X(vkGetAccelerationStructureBuildSizesKHR) \
+    X(vkGetAccelerationStructureDeviceAddressKHR) \
+    X(vkCmdBuildAccelerationStructuresKHR) \
+    X(vkCmdPipelineBarrier) \
+    X(vkCreateDescriptorSetLayout) \
+    X(vkDestroyDescriptorSetLayout) \
+    X(vkCreatePipelineLayout) \
+    X(vkDestroyPipelineLayout) \
+    X(vkCreateShaderModule) \
+    X(vkDestroyShaderModule) \
+    X(vkCreateComputePipelines) \
+    X(vkDestroyPipeline) \
+    X(vkCreateDescriptorPool) \
+    X(vkDestroyDescriptorPool) \
+    X(vkAllocateDescriptorSets) \
+    X(vkUpdateDescriptorSets) \
+    X(vkCmdBindPipeline) \
+    X(vkCmdBindDescriptorSets) \
+    X(vkCmdDispatch) \
+    X(vkCreateSampler) \
+    X(vkDestroySampler)
+// clang-format on
+
+// Concrete Vulkan resource set shared by the standalone proof and scene acceleration structures.
+class NativeRayResources {
+public:
+    KinVkContext context{};
+    SDL_GPUDevice* sdl;
+    struct Buffer {
+        VkBuffer buffer{};
+        VkDeviceMemory memory{};
+        VkDeviceAddress address{};
+        VkDeviceSize bytes{};
+    };
+    std::vector<std::unique_ptr<Buffer>> buffers;
+    VkPipeline pipeline{};
+    VkPipelineLayout layout{};
+    VkDescriptorSetLayout set_layout{};
+    VkDescriptorPool pool{};
+    VkShaderModule shader{};
+    VkSampler sampler{};
+    VkPhysicalDeviceMemoryProperties memory{};
+    VkPhysicalDeviceAccelerationStructurePropertiesKHR properties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
+    uint64_t native_bytes = 0;
+    std::shared_ptr<NativeRayBudget> budget;
+    VkPhysicalDeviceProperties device_properties{};
+#define FIELD(name) PFN_##name name{};
+    VK_FUNCTIONS(FIELD)
+#undef FIELD
+    NativeRayResources(SDL_GPUDevice* device, uint64_t max_bytes = 32 * 1024 * 1024,
+                       std::shared_ptr<NativeRayBudget> shared_budget = {})
+        : sdl(device), budget(shared_budget ? shared_budget : std::make_shared<NativeRayBudget>()) {
+        if (!shared_budget)
+            budget->limit = max_bytes;
+        native_require(kin_vk_context(sdl, KIN_VK_BRIDGE_ABI, &context), "RT context");
+#define LOAD(name)                                                                                                     \
+    name = reinterpret_cast<PFN_##name>(context.device_proc(context.device, #name));                                   \
+    native_require(name != nullptr, #name);
+        VK_FUNCTIONS(LOAD)
+#undef LOAD
+        auto get_memory = reinterpret_cast<PFN_vkGetPhysicalDeviceMemoryProperties>(
+            context.instance_proc(context.instance, "vkGetPhysicalDeviceMemoryProperties"));
+        auto get_properties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+            context.instance_proc(context.instance, "vkGetPhysicalDeviceProperties2"));
+        native_require(get_memory && get_properties, "physical device queries");
+        get_memory(context.physical_device, &memory);
+        VkPhysicalDeviceProperties2 p{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p.pNext = &properties;
+        get_properties(context.physical_device, &p);
+        native_require(properties.maxGeometryCount >= 1 && properties.maxPrimitiveCount >= 1 &&
+                           properties.maxInstanceCount >= 1,
+                       "AS limits");
+        device_properties = p.properties;
+    }
+    ~NativeRayResources() { cleanup(); }
+    NativeRayResources(const NativeRayResources&) = delete;
+    void cleanup() noexcept {
+        if (pool)
+            vkDestroyDescriptorPool(context.device, pool, nullptr);
+        if (sampler)
+            vkDestroySampler(context.device, sampler, nullptr);
+        if (pipeline)
+            vkDestroyPipeline(context.device, pipeline, nullptr);
+        if (shader)
+            vkDestroyShaderModule(context.device, shader, nullptr);
+        if (layout)
+            vkDestroyPipelineLayout(context.device, layout, nullptr);
+        if (set_layout)
+            vkDestroyDescriptorSetLayout(context.device, set_layout, nullptr);
+        for (auto& b : buffers) {
+            if (b->buffer)
+                vkDestroyBuffer(context.device, b->buffer, nullptr);
+            if (b->memory) {
+                vkFreeMemory(context.device, b->memory, nullptr);
+                untrack_native_buffer(sdl, b.get());
+                budget->used -= b->bytes;
+            }
+        }
+        buffers.clear();
+        pool = VK_NULL_HANDLE;
+        sampler = VK_NULL_HANDLE;
+        pipeline = VK_NULL_HANDLE;
+        shader = VK_NULL_HANDLE;
+        layout = VK_NULL_HANDLE;
+        set_layout = VK_NULL_HANDLE;
+        native_bytes = 0;
+    }
+    Buffer& buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const void* data = nullptr) {
+        auto& b = *buffers.emplace_back(std::make_unique<Buffer>());
+        VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+        ci.size = bytes;
+        ci.usage = usage | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        native_vkcheck(vkCreateBuffer(context.device, &ci, nullptr, &b.buffer), "create native buffer");
+        VkMemoryRequirements needs{};
+        vkGetBufferMemoryRequirements(context.device, b.buffer, &needs);
+        native_require(needs.size <= budget->limit && budget->used <= budget->limit - needs.size,
+                       "native allocation budget");
+        auto flags = data ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                          : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        uint32_t type = memory.memoryTypeCount;
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
+            if ((needs.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) {
+                type = i;
+                break;
+            }
+        native_require(type < memory.memoryTypeCount, "native memory type");
+        VkMemoryAllocateFlagsInfo af{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+        af.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        ai.pNext = &af;
+        ai.allocationSize = needs.size;
+        ai.memoryTypeIndex = type;
+        native_vkcheck(vkAllocateMemory(context.device, &ai, nullptr, &b.memory), "allocate native memory");
+        b.bytes = needs.size;
+        native_bytes += needs.size;
+        budget->used += needs.size;
+        budget->peak = std::max(budget->peak, budget->used);
+        track_native_buffer(sdl, &b, needs.size);
+        native_vkcheck(vkBindBufferMemory(context.device, b.buffer, b.memory, 0), "bind native memory");
+        if (data) {
+            void* mapped = nullptr;
+            native_vkcheck(vkMapMemory(context.device, b.memory, 0, bytes, 0, &mapped), "map build inputs");
+            std::memcpy(mapped, data, bytes);
+            vkUnmapMemory(context.device, b.memory);
+        }
+        VkBufferDeviceAddressInfo address{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+        address.buffer = b.buffer;
+        b.address = vkGetBufferDeviceAddress(context.device, &address);
+        native_require(b.address != 0, "buffer device address");
+        return b;
+    }
+    VkDeviceAddress as_address(VkAccelerationStructureKHR as) {
+        VkAccelerationStructureDeviceAddressInfoKHR i{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR};
+        i.accelerationStructure = as;
+        return vkGetAccelerationStructureDeviceAddressKHR(context.device, &i);
+    }
+    void create_as(VkAccelerationStructureBuildGeometryInfoKHR& build, VkAccelerationStructureGeometryKHR& geometry,
+                   VkAccelerationStructureTypeKHR type, VkAccelerationStructureKHR& result, uint32_t count = 1) {
+        build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+        build.type = type;
+        build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        build.geometryCount = 1;
+        build.pGeometries = &geometry;
+
+        VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        vkGetAccelerationStructureBuildSizesKHR(context.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build,
+                                                &count, &sizes);
+        auto& storage = buffer(sizes.accelerationStructureSize, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR);
+        VkAccelerationStructureCreateInfoKHR ci{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
+        ci.buffer = storage.buffer;
+        ci.size = sizes.accelerationStructureSize;
+        ci.type = type;
+        native_vkcheck(vkCreateAccelerationStructureKHR(context.device, &ci, nullptr, &result),
+                       "create acceleration structure");
+        build.dstAccelerationStructure = result;
+        auto alignment = properties.minAccelerationStructureScratchOffsetAlignment;
+        auto& scratch = buffer(sizes.buildScratchSize + alignment, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        build.scratchData.deviceAddress = (scratch.address + alignment - 1) & ~VkDeviceAddress(alignment - 1);
+    }
+    void init_pipeline(const char* shader_path, bool legacy_pool = true) {
+        VkDescriptorSetLayoutBinding bindings[4] = {
+            {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+        si.bindingCount = 4;
+        si.pBindings = bindings;
+        native_vkcheck(vkCreateDescriptorSetLayout(context.device, &si, nullptr, &set_layout),
+                       "create descriptor layout");
+        VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+        li.setLayoutCount = 1;
+        li.pSetLayouts = &set_layout;
+        native_vkcheck(vkCreatePipelineLayout(context.device, &li, nullptr, &layout), "create pipeline layout");
+        std::ifstream file(shader_path, std::ios::binary | std::ios::ate);
+        native_require(bool(file), "open ray-query SPIR-V");
+        auto bytes = file.tellg();
+        native_require(bytes > 0 && bytes % 4 == 0, "SPIR-V size");
+        std::vector<uint32_t> code(static_cast<size_t>(bytes) / 4);
+        file.seekg(0);
+        file.read(reinterpret_cast<char*>(code.data()), bytes);
+        native_require(bool(file), "read SPIR-V");
+        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        mi.codeSize = code.size() * 4;
+        mi.pCode = code.data();
+        native_vkcheck(vkCreateShaderModule(context.device, &mi, nullptr, &shader), "create ray-query shader");
+        VkComputePipelineCreateInfo pi{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        pi.layout = layout;
+        pi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        pi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        pi.stage.module = shader;
+        pi.stage.pName = "main";
+        native_vkcheck(vkCreateComputePipelines(context.device, VK_NULL_HANDLE, 1, &pi, nullptr, &pipeline),
+                       "create ray-query pipeline");
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 32},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64}};
+        VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pool_info.maxSets = 32;
+        pool_info.poolSizeCount = 3;
+        pool_info.pPoolSizes = sizes;
+        if (legacy_pool)
+            native_vkcheck(vkCreateDescriptorPool(context.device, &pool_info, nullptr, &pool),
+                           "create descriptor pool");
+        VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sampler_info.magFilter = sampler_info.minFilter = VK_FILTER_NEAREST;
+        sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+        sampler_info.addressModeU = sampler_info.addressModeV = sampler_info.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        native_vkcheck(vkCreateSampler(context.device, &sampler_info, nullptr, &sampler), "create input sampler");
+    }
+    VkDescriptorPool make_pool() {
+        VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1},
+                                        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1},
+                                        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2}};
+        VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        info.maxSets = 1;
+        info.poolSizeCount = 3;
+        info.pPoolSizes = sizes;
+        VkDescriptorPool result{};
+        native_vkcheck(vkCreateDescriptorPool(context.device, &info, nullptr, &result),
+                       "native dispatch descriptor pool");
+        return result;
+    }
+    VkDescriptorSet allocate_set(VkDescriptorPool descriptor_pool) {
+        VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        info.descriptorPool = descriptor_pool;
+        info.descriptorSetCount = 1;
+        info.pSetLayouts = &set_layout;
+        VkDescriptorSet set{};
+        native_vkcheck(vkAllocateDescriptorSets(context.device, &info, &set), "native dispatch descriptor set");
+        return set;
+    }
+    void write_set(VkDescriptorSet set, VkAccelerationStructureKHR acceleration, const KinVkOutput& out) {
+        VkWriteDescriptorSetAccelerationStructureKHR as{
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR};
+        as.accelerationStructureCount = 1;
+        as.pAccelerationStructures = &acceleration;
+        VkDescriptorImageInfo image{};
+        image.imageView = out.view;
+        image.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        VkDescriptorImageInfo inputs[2] = {{sampler, out.depth_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+                                           {sampler, out.normals_view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+        VkWriteDescriptorSet writes[4]{};
+        for (auto& w : writes) {
+            w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w.dstSet = set;
+            w.descriptorCount = 1;
+        }
+        writes[0].pNext = &as;
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[1].pImageInfo = &image;
+        for (unsigned i = 0; i < 2; ++i) {
+            writes[i + 2].dstBinding = i + 2;
+            writes[i + 2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[i + 2].pImageInfo = &inputs[i];
+        }
+        vkUpdateDescriptorSets(context.device, 4, writes, 0, nullptr);
+    }
+};
+#undef VK_FUNCTIONS
+} // namespace kin::gpu

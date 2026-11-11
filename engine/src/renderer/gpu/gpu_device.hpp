@@ -62,8 +62,9 @@ public:
 private:
     friend class GpuDevice;
     friend class GpuFrame;
-    NativeGpuResource(SDL_GPUDevice* device, std::shared_ptr<void> resource, void (*release)(void*) noexcept)
-        : _device(device), _resource(std::move(resource)), _release(release) {}
+    NativeGpuResource(SDL_GPUDevice* device, std::shared_ptr<void> resource, void (*release)(void*) noexcept,
+                      void (*submitted)(void*) noexcept)
+        : _device(device), _resource(std::move(resource)), _release(release), _submitted(submitted) {}
     SDL_GPUDevice* _device;
     void close() noexcept {
         if (_resource) {
@@ -73,6 +74,7 @@ private:
     }
     std::shared_ptr<void> _resource;
     void (*_release)(void*) noexcept;
+    void (*_submitted)(void*) noexcept;
 };
 #endif
 
@@ -215,7 +217,8 @@ public:
     bool read_buffer(SDL_GPUBuffer* src, u32 offset, u32 bytes, std::vector<u8>& out);
 
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    std::shared_ptr<NativeGpuResource> own_native(std::shared_ptr<void> resource, void (*release)(void*) noexcept);
+    std::shared_ptr<NativeGpuResource> own_native(std::shared_ptr<void> resource, void (*release)(void*) noexcept,
+                                                  void (*submitted)(void*) noexcept = nullptr);
     void retire_native(bool wait = false);
 #endif
     GpuFrame begin_frame(bool acquire_swapchain = false);

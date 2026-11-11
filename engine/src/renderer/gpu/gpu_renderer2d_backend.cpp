@@ -148,8 +148,18 @@ void append_loop_ring(std::vector<gpu::GpuVertex>& out, const std::vector<Vec2f>
 
 } // namespace
 
-GpuRenderer2DBackend::GpuRenderer2DBackend(Window& window, bool vsync)
-    : _window(&window), _device(window, device_options(vsync)) {
+GpuRenderer2DBackend::GpuRenderer2DBackend(Window& window, bool vsync
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                         , bool native_ray_query
+#endif
+)
+    : _window(&window), _device(window, [&] {
+          auto options = device_options(vsync);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+          options.native_ray_query = native_ray_query;
+#endif
+          return options;
+      }()) {
     _vertex_shader = gpu::GpuShader::from_embedded(_device, SDL_GPU_SHADERSTAGE_VERTEX,
                                                "textured_quad.vert.spv",
                                                /*uniform_buffers=*/1, /*samplers=*/0);

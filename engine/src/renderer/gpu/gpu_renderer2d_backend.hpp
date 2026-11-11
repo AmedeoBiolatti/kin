@@ -103,7 +103,14 @@ private:
 
 class GpuRenderer2DBackend final : public IRenderer2DBackend {
 public:
-    explicit GpuRenderer2DBackend(Window& window, bool vsync = true);
+    explicit GpuRenderer2DBackend(Window& window, bool vsync = true
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                  , bool native_ray_query = false
+#endif
+    );
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    gpu::GpuDevice& native_device() { return _device; }
+#endif
     ~GpuRenderer2DBackend() override;
 
     GpuRenderer2DBackend(const GpuRenderer2DBackend&) = delete;

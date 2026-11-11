@@ -1296,19 +1296,19 @@ const char* GpuDevice::driver_name() const {
 
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 std::shared_ptr<NativeGpuResource> GpuDevice::own_native(std::shared_ptr<void> resource,
-                                                         void (*release)(void*) noexcept) {
+                                                         void (*release)(void*) noexcept, void (*submitted)(void*) noexcept) {
     if (!resource || !release)
         throw std::invalid_argument("native resource needs an owner and cleanup function");
     std::erase_if(_native_resources, [](const auto& resource) { return resource.expired(); });
     for (auto& weak : _native_resources)
         if (auto existing = weak.lock(); existing && existing->get() == resource.get()) {
-            if (existing->_release != release)
+            if (existing->_release != release || existing->_submitted != submitted)
                 throw std::invalid_argument("native resource already has another cleanup function");
             return existing;
         }
     if (_native_resources.size() >= 128)
         throw std::runtime_error("native resource owner budget exhausted");
-    auto owner = std::shared_ptr<NativeGpuResource>(new NativeGpuResource(_device, std::move(resource), release));
+    auto owner = std::shared_ptr<NativeGpuResource>(new NativeGpuResource(_device, std::move(resource), release, submitted));
     _native_resources.push_back(owner);
     return owner;
 }
@@ -1479,6 +1479,8 @@ SDL_GPUFence* GpuFrame::submit_with_fence() {
             auto& pending = _device->_native_submissions.back();
             pending.fence = fence;
             pending.owners.swap(_native_owners);
+            for (const auto& owner : pending.owners)
+                if (owner->_submitted) owner->_submitted(owner->get());
         }
 #endif
         return fence;
