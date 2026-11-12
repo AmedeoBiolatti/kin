@@ -1251,7 +1251,9 @@ the plan's G5b results.
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
   Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). One whose rays meet more
-  than a quarter backs of one-sided surfaces is inside something and gives nothing.
+  than a quarter backs of one-sided surfaces is inside something and gives nothing. Back hits count toward that
+  classification and the distance moments, but are excluded from both the irradiance sum and its cosine-weight
+  normalization. A texel with no valid positive weight keeps its previous irradiance and update count.
   With `KIN_EXPERIMENTAL_VULKAN_ACCESS`, `probes.native_ray_query` optionally replaces
   only the gather with triangle-hit radiance/distance for a restricted opaque diffuse
   profile. Unsupported scenes retain voxel gathering. See the

@@ -1,4 +1,4 @@
-// Raw GI resolve checks use controlled probe fields so beauty shading cannot hide leakage.
+// Raw GI update/resolve checks use controlled fields so beauty shading cannot hide errors.
 #include "../engine/src/renderer/gpu/gpu_device.hpp"
 #include "gi_test_shaders.hpp"
 
@@ -13,6 +13,7 @@
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -46,6 +47,241 @@ float half(u16 v) {
     return std::ldexp(e ? 1.f + (v & 1023) / 1024.f : (v & 1023) / 1024.f, e ? e - 15 : -14) *
            ((v & 0x8000) ? -1.f : 1.f);
 }
+
+// Dispatch the production update kernel with synthetic ray answers, independently of either gather backend.
+struct UpdateFixture {
+    struct Uniforms {
+        Probes probes;
+        u32 batch[4]{0, 1, 16, 0};
+        Mat4f rotation = Mat4f::identity();
+        float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings
+    } params;
+    static_assert(sizeof(Uniforms) == 208);
+    gpu::GpuDevice& device;
+    SDL_GPUComputePipeline* pipeline = nullptr;
+    std::array<gpu::GpuTexture, 3> textures;
+    gpu::GpuBuffer list;
+    std::vector<Vec4f> rays;
+    std::vector<float> irradiance, moments, data;
+
+    explicit UpdateFixture(gpu::GpuDevice& dev) : device(dev) {
+        constexpr auto use = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
+                             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
+        textures[0] = dev.create_volume(8, 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        textures[1] = dev.create_volume(16, 16, 1, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, use);
+        textures[2] = dev.create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        const u32 index = 0;
+        list = dev.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, &index, sizeof(index));
+        params.probes.counts[0] = params.probes.counts[1] = params.probes.counts[2] = 1;
+        params.probes.bias[3] = params.probes.level[0][3] = 1;
+        const auto code = gi_test_shaders("gi_probe_update.comp.spv");
+        SDL_GPUComputePipelineCreateInfo info{};
+        info.code = code.data();
+        info.code_size = code.size();
+        info.entrypoint = "main";
+        info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+        info.num_readonly_storage_buffers = 2;
+        info.num_readwrite_storage_textures = 3;
+        info.num_uniform_buffers = 1;
+        info.threadcount_x = info.threadcount_y = 16;
+        info.threadcount_z = 1;
+        pipeline = SDL_CreateGPUComputePipeline(dev.handle(), &info);
+        need(pipeline, "update pipeline unavailable");
+    }
+    ~UpdateFixture() { SDL_ReleaseGPUComputePipeline(device.handle(), pipeline); }
+    void seed(int texture, int side, std::span<const u16> value) {
+        std::vector<u16> pixels(side * side * value.size());
+        for (size_t i = 0; i < pixels.size(); i += value.size())
+            std::copy(value.begin(), value.end(), pixels.begin() + i);
+        SDL_GPUTransferBufferCreateInfo info{.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                             .size = u32(pixels.size() * sizeof(u16))};
+        auto* transfer = SDL_CreateGPUTransferBuffer(device.handle(), &info);
+        need(transfer, "update seed transfer unavailable");
+        auto* mapped = SDL_MapGPUTransferBuffer(device.handle(), transfer, false);
+        need(mapped, "update seed mapping unavailable");
+        std::memcpy(mapped, pixels.data(), info.size);
+        SDL_UnmapGPUTransferBuffer(device.handle(), transfer);
+        auto* cmd = SDL_AcquireGPUCommandBuffer(device.handle());
+        need(cmd, "update seed command unavailable");
+        auto* copy = SDL_BeginGPUCopyPass(cmd);
+        need(copy, "update seed copy unavailable");
+        SDL_GPUTextureTransferInfo source{.transfer_buffer = transfer};
+        SDL_GPUTextureRegion target{.texture = textures[texture].handle(), .w = u32(side), .h = u32(side), .d = 1};
+        SDL_UploadToGPUTexture(copy, &source, &target, false);
+        SDL_EndGPUCopyPass(copy);
+        complete(device.handle(), cmd);
+        SDL_ReleaseGPUTransferBuffer(device.handle(), transfer);
+    }
+    void reset(std::array<u16, 4> history = {}, u16 state = 0x3c00) {
+        seed(0, 8, history);
+        seed(1, 16, std::array<u16, 2>{0x3800, 0x3400}); // mean .5, second moment .25
+        seed(2, 1, std::array<u16, 4>{0, 0, 0, state});
+    }
+    void run() {
+        auto answers = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, rays.data(),
+                                            u32(rays.size() * sizeof(Vec4f)));
+        device.flush_uploads();
+        auto* cmd = SDL_AcquireGPUCommandBuffer(device.handle());
+        need(cmd, "update command unavailable");
+        const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> targets{
+            {{.texture = textures[0].handle()}, {.texture = textures[1].handle()}, {.texture = textures[2].handle()}}};
+        auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, nullptr, 0);
+        need(pass, "update pass unavailable");
+        const std::array<SDL_GPUBuffer*, 2> buffers{answers.handle(), list.handle()};
+        params.batch[2] = u32(rays.size());
+        SDL_BindGPUComputePipeline(pass, pipeline);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), 2);
+        SDL_PushGPUComputeUniformData(cmd, 0, &params, sizeof(params));
+        SDL_DispatchGPUCompute(pass, 1, 1, 1);
+        SDL_EndGPUComputePass(pass);
+        complete(device.handle(), cmd);
+        std::array<std::vector<float>*, 3> outputs{&irradiance, &moments, &data};
+        for (int i = 0; i < 3; ++i) {
+            std::vector<u8> bytes;
+            need(device.read_volume(textures[i], 1, i == 1 ? 4 : 8, bytes), "update readback failed");
+            auto& values = *outputs[i];
+            values.resize(bytes.size() / 2);
+            for (size_t j = 0; j < values.size(); ++j) {
+                u16 bits;
+                std::memcpy(&bits, bytes.data() + j * 2, 2);
+                values[j] = half(bits);
+                need(std::isfinite(values[j]), "nonfinite update output");
+            }
+        }
+    }
+    float texel(int x, int y, int c = 0) const { return irradiance[(y * 8 + x) * 4 + c]; }
+};
+
+void update_contracts(Window& window) {
+    gpu::GpuDevice device(window);
+    gpu_ready = true;
+    UpdateFixture f(device);
+    const auto near = [](float actual, float expected, const std::string& name) {
+        need(std::abs(actual - expected) <= .002f * std::max(1.f, std::abs(expected)),
+             name + ": expected " + std::to_string(expected) + ", got " + std::to_string(actual));
+    };
+    const auto constant = [&](Vec4f expected) {
+        const std::array<float, 4> channels{expected.x, expected.y, expected.z, expected.w};
+        for (size_t i = 0; i < f.irradiance.size(); ++i)
+            near(f.irradiance[i], channels[i % 4], "constant field including borders");
+    };
+    // A rotation maps Fibonacci +Z onto the actual atlas direction of interior texel (3,3).
+    const Vec3f normal = normalize(Vec3f{-1, -1, 4});
+    const Vec3f right = normalize(cross(Vec3f{0, 1, 0}, normal)), up = cross(normal, right);
+    const std::array<Vec3f, 3> axes{right, up, normal};
+    for (int c = 0; c < 3; ++c) {
+        f.params.rotation.at(0, c) = axes[c].x;
+        f.params.rotation.at(1, c) = axes[c].y;
+        f.params.rotation.at(2, c) = axes[c].z;
+    }
+    for (u32 n : {16u, 64u, 128u, 256u}) {
+        f.rays.assign(n, {1, 2, 4, 1});
+        f.reset();
+        f.run();
+        constant({1, 2, 4, 1}); // constant incident radiance is stored as E/pi, without an extra pi factor
+        for (u32 i = 0; i < n / 16; ++i)
+            f.rays[i] = {0, 0, 0, -1};
+        f.reset();
+        f.run();
+        near(f.texel(3, 3), 1, "negative-distance hits must not dilute irradiance");
+        constant({1, 2, 4, 1});
+        need(f.data[3] == 1, "minority back hits must remain active");
+        // Keep the same angular region black but valid: it MUST remain in the denominator.
+        for (u32 i = 0; i < n / 16; ++i)
+            f.rays[i].w = 1;
+        f.reset();
+        f.run();
+        near(f.texel(3, 3), .765625f, "valid black front hits at fixed back-region fraction");
+    }
+    const auto direction = [&](u32 i, u32 n) {
+        const double z = 1.0 - (2.0 * i + 1.0) / n, r = std::sqrt(1.0 - z * z), phi = 2.399963229728653 * i;
+        return f.params.rotation.apply_vector({float(std::cos(phi) * r), float(std::sin(phi) * r), float(z)});
+    };
+    f.params.rotation = Mat4f::rotation_y(37) * Mat4f::rotation_x(-23);
+    f.rays.resize(64);
+    double total = 0;
+    std::array<double, 3> weighted{};
+    for (u32 i = 0; i < f.rays.size(); ++i) {
+        auto& v = f.rays[i];
+        v = {float(i % 7) / 4, .5f + float(i % 5) / 4, 1.f + float(i % 3), 1};
+        if (i % 11 == 0) {
+            v = {8, 4, 2, -1}; // invalid samples cannot contribute even if RGB isn't black
+            continue;
+        }
+        const double w = std::max(0.f, dot(normal, direction(i, u32(f.rays.size()))));
+        total += w;
+        weighted[0] += w * v.x;
+        weighted[1] += w * v.y;
+        weighted[2] += w * v.z;
+    }
+    f.reset();
+    f.run();
+    for (int c = 0; c < 3; ++c)
+        near(f.texel(3, 3, c), float(weighted[c] / total), "rotated nonconstant cosine-weighted field");
+
+    f.params.rotation = Mat4f::identity();
+    for (u32 backs : {0u, 4u, 5u, 16u}) {
+        f.rays.assign(16, {1, 2, 4, 1});
+        for (u32 i = 0; i < backs; ++i)
+            f.rays[i] = {0, 0, 0, -1};
+        f.reset();
+        f.run();
+        need(f.data[3] == (backs > 4 ? -1 : 1), "classification must use strictly more than 25% backs");
+        if (backs == 16)
+            constant({0, 0, 0, 0}); // no usable rays must not age a fresh probe
+    }
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200}); // RGB 2,4,8; three earlier updates
+    f.run(); // all back: preserve history while marking inside, but still update distance moments
+    constant({2, 4, 8, 3});
+    for (float v : f.moments)
+        near(v, 1, "back hits still update moments");
+    need(f.data[3] == -1, "all-back classification must still run");
+    f.rays.assign(16, {1, 2, 4, 1});
+    f.params.misc[0] = .9f;
+    f.run();
+    constant({1.75f, 3.5f, 7, 4}); // keep=min(.9,3/4), including recovery from inside
+    need(f.data[3] == 1, "inside probe must recover on front hits");
+    f.params.misc[0] = .5f;
+    f.run();
+    constant({1.375f, 2.75f, 5.5f, 5}); // mature history uses configured hysteresis
+
+    f.params.misc[0] = 0;
+    f.reset();
+    f.run();
+    constant({1, 2, 4, 1});
+    f.rays.assign(16, {3, 6, 12, 1});
+    f.params.misc[0] = .9f;
+    f.run();
+    constant({2, 4, 8, 2}); // second update averages rather than taking 90% history
+    f.params.misc[0] = 0;
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200}, 0); // asleep
+    f.run();
+    constant({2, 4, 8, 3});
+    need(f.data[3] == 0 && f.moments[0] == .5f && f.moments[1] == .25f, "asleep probe must be untouched");
+
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    for (u32 i = 0; i < 16; ++i)
+        f.rays[i] = dot(normal, direction(i, 16)) > 0 ? Vec4f{0, 0, 0, -1} : Vec4f{1, 2, 4, 1};
+    f.run();
+    for (int c = 0; c < 4; ++c)
+        near(f.texel(3, 3, c), std::array<float, 4>{2, 4, 8, 3}[c], "zero valid hemisphere weight keeps history");
+    need(f.data[3] == -1, "zero-weight irradiance must not skip classification");
+
+    // Moments depend on abs/clamped distance, independently of irradiance validity.
+    f.rays.assign(64, {1, 2, 4, 1});
+    for (u32 i = 0; i < 64; ++i)
+        f.rays[i].w = i % 3 == 0 ? 1e4f : (i % 3 == 1 ? .5f : 1.f);
+    f.reset();
+    f.run();
+    const auto expected_moments = f.moments;
+    for (auto& ray : f.rays)
+        ray.w = -std::min(ray.w, 2.f);
+    f.reset();
+    f.run();
+    need(f.moments == expected_moments, "back distances and clamped misses must preserve moment tiles/borders");
+    std::cout << "GI update: valid/invalid radiance, rotation, classification, moments, borders and history pass\n";
+}
+
 struct Fixture {
     gpu::GpuDevice& device;
     SDL_GPUDevice* d;
@@ -546,6 +782,8 @@ int main(int argc, char** argv) {
         auto& window = app.create_window({.title = "GI regression checks", .width = 96, .height = 72, .hidden = true});
         if (argc == 1)
             resolve_contracts(window);
+        else if (std::string(argv[1]) == "update")
+            update_contracts(window);
         else if (std::string(argv[1]) == "surface-history")
             surface_history_contracts(window);
 #ifdef KIN_TEST_GI_HISTORY_WRAP

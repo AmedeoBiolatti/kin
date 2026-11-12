@@ -148,6 +148,11 @@ void main() {
         vec3 sum = vec3(0.0);
         float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
+            // A one-sided back hit is invalid lighting, not a black surface. Keep it in moments/classification,
+            // but exclude its weight here so it cannot darken a probe that remains active.
+            if (found[r].w < 0.0) {
+                continue;
+            }
             const float w = max(0.0, dot(dir, ways[r]));
             sum += w * found[r].rgb;
             total += w;
