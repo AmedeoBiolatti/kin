@@ -39,7 +39,8 @@ int run_probe_room(App& app, int argc, char** argv) {
         options = std::move(*parsed.value);
         for (const auto& [key, value] : options.members()) {
             need(key == "fixture" || key == "spacing" || key == "per_render" || key == "phase" ||
-                     key == "emission_only" || key == "sun_map" || key == "timestamps",
+                     key == "emission_only" || key == "sun_map" || key == "timestamps" || key == "adaptive" ||
+                     key == "force_updates",
                  "unknown GI room case key");
             if (key == "fixture")
                 need(value.is_string(), "GI room fixture string");
@@ -110,6 +111,8 @@ int run_probe_room(App& app, int argc, char** argv) {
     gi.probes.per_render = u32(per_render);
     gi.probes.hysteresis = .9f;
     gi.probes.native_ray_query = mode == "rt";
+    gi.probes.native_adaptive_updates = options.bool_at("adaptive");
+    scene.debug.native_gi_force_updates = options.bool_at("force_updates");
     // Keep all GI work inside the timed stock graph; its voxel sun uses the existing march.
     scene.debug.gi_sun_map = options.bool_at("sun_map");
     scene.debug.native_gpu_timestamps = timestamps;
@@ -125,7 +128,7 @@ int run_probe_room(App& app, int argc, char** argv) {
         << "frame,phase,cpu_render_ms,triangles,gi_rays,gi_probes,gi_resolved,ray_gi_active,blas_builds,tlas_builds,"
            "native_bytes,allocations,frees,as_creations,descriptors,shadow_draws,shadow_cached,feature_bytes,gpu_"
            "payload_bytes,frame_work_ms,gi_sun_map,gi_dispatches,gi_blocks,gi_triangles,gi_probes_updated,"
-           "previous_frame_interval_ms\n";
+           "previous_frame_interval_ms,adaptive,wake_epoch,classification_slots\n";
     gpu << std::setprecision(12)
         << "source_frame,observed_frame,mask,blas_builds,tlas_builds,sun_ms,geometry_ms,blas_ms,tlas_ms,gather_ms,main_"
            "ms,output_ms,view_ms\n";
@@ -136,7 +139,7 @@ int run_probe_room(App& app, int argc, char** argv) {
         need(queries.is_open(), "GI room query report");
         queries << "source_frame,observed_frame,scheduled_probes,scheduled_slots,sleeping_probes,inside_probes,"
                    "active_probes,invalid_probes,primary_queries,misses,front_hits,back_hits,double_sided_back_hits,"
-                   "secondary_sun_queries,invalid_hits\n";
+                   "secondary_sun_queries,invalid_hits,classification_queries,settled_probes,lighting_probes\n";
     }
     const auto record_queries = [&](const RenderDebugStats3D& s, int observed) {
         need(s.ray_gi_query_dropped == 0, "GI room query completion overflow");
@@ -148,7 +151,10 @@ int run_probe_room(App& app, int argc, char** argv) {
                  "GI room query source render");
             need(q.scheduled_probes == q.sleeping_probes + q.inside_probes + q.active_probes + q.invalid_probes &&
                      q.scheduled_slots == q.scheduled_probes * u32(rays) &&
-                     q.primary_queries == (q.inside_probes + q.active_probes) * u32(rays) &&
+                     q.primary_queries == q.lighting_probes * u32(rays) &&
+                     q.lighting_probes <= q.inside_probes + q.active_probes &&
+                     q.classification_queries <= (q.inside_probes + q.active_probes) * 16u &&
+                     q.classification_queries % 16u == 0 && q.settled_probes <= q.active_probes &&
                      q.primary_queries == q.misses + q.front_hits + q.back_hits + q.invalid_hits &&
                      q.double_sided_back_hits <= q.back_hits &&
                      q.secondary_sun_queries <= q.front_hits + q.double_sided_back_hits && q.invalid_probes == 0 &&
@@ -158,7 +164,8 @@ int run_probe_room(App& app, int argc, char** argv) {
                     << q.scheduled_slots << ',' << q.sleeping_probes << ',' << q.inside_probes << ',' << q.active_probes
                     << ',' << q.invalid_probes << ',' << q.primary_queries << ',' << q.misses << ',' << q.front_hits
                     << ',' << q.back_hits << ',' << q.double_sided_back_hits << ',' << q.secondary_sun_queries << ','
-                    << q.invalid_hits << '\n';
+                    << q.invalid_hits << ',' << q.classification_queries << ',' << q.settled_probes << ','
+                    << q.lighting_probes << '\n';
             ++query_samples;
         }
     };
@@ -215,10 +222,12 @@ int run_probe_room(App& app, int argc, char** argv) {
         need(bool(r3d.render(view, scene)), "GI room render");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         const auto& s = r3d.debug_stats();
-        need(s.device_waits == 0 && s.ray_gi_counting_active == bool(counts), "GI room asynchronous query mode");
-        record_queries(s, frame);
         need(s.ray_gi_active == (mode == "rt") && s.ray_gi_fallback.empty(),
              "GI room native selection: " + s.ray_gi_fallback);
+        need(s.device_waits == 0 && s.ray_gi_counting_active == bool(counts), "GI room asynchronous query mode");
+        need(s.ray_gi_adaptive_active == (mode == "rt" && gi.probes.native_adaptive_updates),
+             "GI room adaptive backend selection");
+        record_queries(s, frame);
         need(mode == "off" || (s.gi_lit && s.gi_resolved && s.gi_rays > 0), "GI room probe update/resolve");
         need(!timestamps || (s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() &&
                              s.native_gpu_timing_skipped == 0),
@@ -239,7 +248,8 @@ int run_probe_room(App& app, int argc, char** argv) {
             << s.ray_gi_as_creations << ',' << s.ray_gi_descriptor_sets << ',' << s.shadow_draws << ','
             << s.shadow_cached << ',' << s.feature_bytes << ',' << renderer.backend_stats().gpu_memory.payload_bytes()
             << ',' << frame_ms << ',' << s.gi_sun_map << ',' << s.gi_dispatches << ',' << s.gi_blocks << ','
-            << s.gi_triangles << ',' << s.gi_probes_updated << ',' << interval_ms << '\n';
+            << s.gi_triangles << ',' << s.gi_probes_updated << ',' << interval_ms << ',' << s.ray_gi_adaptive_active
+            << ',' << s.ray_gi_wake_epoch << ',' << s.ray_gi_classification_slots << '\n';
         for (u32 i = 0; i < s.native_gpu_timing_count; ++i) {
             const auto& t = s.native_gpu_timings[i];
             gpu << t.source_render - 1 << ',' << frame << ',' << t.mask << ',' << t.blas_builds << ',' << t.tlas_builds;
@@ -334,6 +344,9 @@ int run_probe_room(App& app, int argc, char** argv) {
         .field("emission_only", emission_only)
         .field("sun_map", scene.debug.gi_sun_map)
         .field("timestamps", timestamps)
+        .field("adaptive", gi.probes.native_adaptive_updates)
+        .field("adaptive_active", s.ray_gi_adaptive_active)
+        .field("force_updates", scene.debug.native_gi_force_updates)
         .field("query_counts", bool(counts))
         .field("query_samples", query_samples)
         .field("query_drain_renders", counts ? 1 : 0)

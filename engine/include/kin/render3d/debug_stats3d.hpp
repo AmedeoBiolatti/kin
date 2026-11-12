@@ -25,7 +25,7 @@ struct NativeGiQueries3D {
         invalid_probes = 0;
     u32 primary_queries = 0, misses = 0, front_hits = 0, back_hits = 0, double_sided_back_hits = 0,
         secondary_sun_queries = 0, invalid_hits = 0;
-    std::array<u32, 3> reserved{};
+    u32 classification_queries = 0, settled_probes = 0, lighting_probes = 0;
 };
 static_assert(sizeof(NativeGiQueries3D) == 64);
 struct NativeGiQuerySample3D {
@@ -60,6 +60,8 @@ struct RenderDebugStats3D : RenderStats3D {
     u64 native_gpu_query_pools = 0, native_gpu_timing_skipped = 0;
     std::array<NativeGpuSample3D, 9> native_gpu_timings{};
     bool ray_gi_counting_active = false; // this render uses the instrumented shader
+    bool ray_gi_adaptive_active = false;
+    u32 ray_gi_wake_epoch = 0, ray_gi_classification_slots = 0; // current epoch; scheduled extra diagnostic slots
     u32 ray_gi_query_count = 0;          // completed samples only, possibly from an earlier backend/flag setting
     u64 ray_gi_query_dropped = 0;        // cumulative per view; bounded completed-sample queue overflow
     std::array<NativeGiQuerySample3D, 9> ray_gi_queries{};
@@ -179,7 +181,7 @@ struct RenderDebugStats3D : RenderStats3D {
     // their light was in the picture, and whether it was read once a texel on what the pre-pass drew (else each
     // fragment read the probes).
     u32 gi_probes = 0, gi_probes_updated = 0;
-    u32 gi_rays = 0; // scheduled slots: includes sleepers, excludes secondary native sun queries
+    u32 gi_rays = 0; // scheduled lighting slots: includes sleepers/settled candidates, excludes native diagnostics/sun
     bool gi_lit = false;
     bool gi_sun_map = false; // the GI's voxels took the sun's light through its own sun map (else their march)
     bool gi_resolved = false;

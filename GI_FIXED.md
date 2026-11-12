@@ -365,7 +365,7 @@ only after submission-fence retirement. Cancellation publishes no sample. Neithe
 the bridge ABI nor the two-allocation default arena budget changes. Each shader
 variant lazily owns its own pipeline and descriptor sets.
 
-The default gather's compiled SPIR-V is unchanged. Counting adds atomics, a clear,
+Counting uses a separate shader variant. It adds atomics, a clear,
 copy and barriers, all included in the instrumented gather's timestamp interval.
 Keep instrumented timings separate from ordinary throughput measurements. The
 room accepts a final `counts=1` argument and writes source-attributed
@@ -395,27 +395,56 @@ and uncontrolled thermals/clocks make that an overhead observation, not a stable
 performance claim. Raw counts, timings, binary hashes and telemetry are retained
 in the task artifacts.
 
-### 5.3 Optimization D: classification and convergence — later, measured work
+### 5.3 Optimization D: classification and convergence — opt-in implementation
 
 The [RTXGI volume reference](https://github.com/NVIDIAGameWorks/RTXGI-DDGI/blob/main/docs/DDGIVolume.md#fixed-probe-rays-for-relocation-and-classification)
 uses stable diagnostic directions for probe classification/relocation and avoids
 blending those directions into lighting. Its variability mechanism can suspend
 updates once a volume settles, then resume them after a scene change.
 
-Kin currently bases placement on voxel distance, classifies from rotating gather
-rays, and continually schedules updates. First use measurement C to quantify
-the avoidable work. Then consider a bounded diagnostic budget for inside probes
-and convergence-based update scheduling with explicit wake-up conditions.
+The default path retains voxel-distance placement, rotating-ray classification
+and continuous updates. Native GI can opt into
+`probes.native_adaptive_updates`; unsupported scenes still use the ordinary voxel
+fallback. Performance validation is deferred at the user's request; this flag
+stays off by default.
 
-Any such change needs tests for moved geometry, changed emission/sun/ambient,
+The opt-in path traces 16 additional, unrotated Fibonacci diagnostic directions
+before lighting. More than four one-sided backs marks a probe inside; double-sided
+backs do not. Diagnostic rays never enter irradiance or distance moments and issue
+no secondary sun or bounce queries. An inside probe traces diagnostics only and
+can recover its full lighting budget in the same visit. Recovery, relocation and
+sleeping-to-active placement clear inaccessible history before blending.
+
+`rays` remains 16–256 lighting samples per eligible probe. The million-slot cap
+includes the extra 16 diagnostics, so it can reduce the candidate batch size.
+The existing CPU round-robin candidate list is retained. A 16-byte GPU state per
+stored probe shares the existing ray buffer; preserving that backing requires
+bridge ABI 5. There is no per-frame CPU readback or wait for scheduling.
+
+After at least 64 lighting updates in the current wake epoch, eight consecutive
+quiet checks permit skipping seven of eight visits. Every irradiance interior
+texel must agree with its current raw sample estimate within
+`0.0001 + 1% * max(abs(old), abs(estimate))` per channel. A refresh exceeding that
+tolerance resumes ordinary updates. This conservative rule can leave noisy or
+changing probes continuously active; it does not guarantee a saving in every scene.
+Moments are retained during skips, rather than independently converged.
+
+Geometry/material revisions, lighting changes, probe layout/settings, camera
+movement and replaced placement regions wake the entire volume. Global wake-up
+allows indirect changes to propagate beyond their dirty blocks. Epoch changes
+restart the warm-up period. `scene.debug.native_gi_force_updates` keeps fixed-ray
+classification but disables convergence skips, providing a matched control.
+Query accounting separates lighting, diagnostic and settled-probe work;
+`gi_rays` still reports scheduled lighting slots, including skipped candidates.
+
+Validation covers moved geometry, changed emission/sun/ambient,
 camera scrolling, sleeping-to-active transitions and inside-to-outside recovery.
 Indirect changes can propagate beyond a local dirty block; a wake-up policy must
 account for that propagation.
 
-Do not copy the SDK's default 32 diagnostic rays into Kin's existing 16-ray
-minimum without defining the budget. Specify whether diagnostic rays are
-additional or included, and preserve an explicit count of lighting samples.
 This optional redesign is not required to fix A or skip the unused pass in B.
+The focused validation and image evidence are recorded below; timing remains an
+open gate and no speedup is claimed.
 
 ### 5.4 Fixture and image-quality controls — implemented for bounded cases
 
@@ -653,6 +682,57 @@ core, synchronization and shader-access validation, with layer insertion
 confirmed and no errors/hazards. Four software closed-room cases also pass
 runtime validation and image thresholds. Existing compatibility warnings remain.
 
+### 6.7 D correctness and quality validation, 2026-11-12
+
+D remains opt-in; performance measurement is deferred. The
+[adaptive validation report](out/runs/gi-adaptive-20261112/report.md) retains
+capture commands, binary hashes, source-attributed query CSVs and quality scores.
+
+The native proof and four focused GI suites pass on NVIDIA and lavapipe under
+Khronos core, synchronization and shader-access validation, with layer insertion
+confirmed and no validation errors/hazards. Existing maintenance9 compatibility
+warnings remain. Tests cover stable diagnostic directions; separate 16/256-ray
+lighting budgets; one-/double-sided backs; classification-only inside probes;
+same-visit recovery; convergence warm-up, interruption and periodic refresh;
+ordered queued state; cancellation; geometry, emission, albedo, sun/ambient and
+camera wake-up; sleeping-to-active placement; scrolling two-level windows;
+volume recreation; mode switches and unsupported-scene fallback. Production
+render counters show zero device-idle waits and zero completion drops.
+
+320 × 240 captures reuse the previous two-seed 512-spp Cycles references and the
+same 36,633 eroded interior diffuse pixels. The matched scheduling control uses
+fixed classification with convergence skips disabled.
+
+| Capture | Adaptive versus continuous fixed classifier: MAE, RGB levels |
+|---|---:|
+| Thin room, 512 renders | 0.0032 |
+| Thick room, 512 renders | 0.0000 |
+| Eight renders after geometry move | 0.0170 |
+| Eight renders after emission change | 0.0122 |
+| 32 renders after emission change | 0.0021 |
+| 120 renders after emission change | 0.0105 |
+
+All pass the bounded scheduling gate (MAE ≤1 level, p99 ≤8). Cycles MAE remains
+2.174/2.123 levels for thin/thick rooms; changing only the classifier yields
+pixel-identical room captures here. The separate analytic tests establish the
+classification contract. The legacy/default room and counted/uncounted adaptive
+captures are pixel-identical to their respective controls. Furnace images equal
+GI-off exactly. Closed-room estimated right/left radiance is 0.1035% for thin
+walls and zero for thick walls, passing the existing leakage gates.
+
+After the 96-frame warm-up, thin-room lighting queries average 54,782 versus
+90,688 for continuous fixed classification; additional diagnostics average
+13,743 versus 22,720. Thick-room lighting queries average 43,123 versus 62,208,
+with 19,933 versus 24,704 diagnostics. Counts include remaining active/inside
+probes and are issued-query evidence, not a timing result. The geometry/emission
+change renders immediately report zero convergence skips across all candidates.
+
+At 1,728 probes/64 lighting rays the extra ray answers and state add 470,016
+Kin-owned bytes; the native arena remains 32 MiB. The classifier adds work to
+unconverged/outside probes, moments are held during skips, and the conservative
+rule can fail to converge noisy probes. These bounded results do not establish
+complex-scene quality, shimmer limits or a performance gain.
+
 ## 7. Validation: completed versus still required
 
 ### 7.1 Completed for the prototype baseline
@@ -823,8 +903,8 @@ The immediate repair is complete only when:
 - [x] A diagnostic quality/performance report identifies isolated baseline/candidate binaries and data.
 - [ ] An uncontended performance comparison clears the timing gate.
 
-Fixed-ray classification, convergence scheduling, broader material support and a
-full RT pipeline are later decisions, not implied prerequisites for this repair.
+Fixed-ray classification and convergence scheduling are opt-in experiments.
+Broader material support and a full RT pipeline remain later decisions.
 Do not mark them complete because an image looks different or a single timing is
 lower. A performance decision needs controlled runs and useful image quality;
 the current evidence does not justify replacing voxel GI by default.

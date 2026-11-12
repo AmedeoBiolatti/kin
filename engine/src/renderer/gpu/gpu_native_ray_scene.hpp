@@ -42,6 +42,7 @@ struct NativeRaySceneStats {
     u64 buffer_allocations = 0, buffer_frees = 0;
     u64 blas_creations = 0, tlas_creations = 0, descriptor_sets = 0, slot_reuses = 0;
     u32 cached_meshes = 0, instances = 0;
+    u64 probe_revision = 0; // geometry/material changes detected during adaptive preparation, before submission
 };
 // Must match the camera that produced the unjittered geometry attachments.
 // Distances and normal offset are world units; direction points toward the selected light.
@@ -57,8 +58,9 @@ struct NativeRayProbes {
     Mat4f rotation;
     Vec4f sun_direction{}, sun_colour{}, ambient{}, ground{};
     Vec4f tuning{100, .002f, .001f, 1}; // max distance, normal offset, minimum t, bounce feedback
+    std::array<u32, 4> adaptive{};      // state offset (vec4s), wake epoch, force updates, reserved; zero for legacy
 };
-static_assert(sizeof(NativeRayProbes) == 272);
+static_assert(sizeof(NativeRayProbes) == 288);
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
@@ -70,7 +72,8 @@ public:
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
     static bool validate_probe_scene(const Scene3D&, std::string& error);
-    bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false);
+    bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false,
+                        bool adaptive = false);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});

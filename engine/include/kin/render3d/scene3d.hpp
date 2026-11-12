@@ -674,6 +674,9 @@ struct GiProbes3D {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // Experimental triangle-hit gather; unsupported scenes retain voxel gathering.
     bool native_ray_query = false;
+    // Opt-in stable 16-ray classification plus conservative GPU convergence/periodic refresh.
+    // `rays` remains the lighting budget; classification rays are additional and share the total ray cap.
+    bool native_adaptive_updates = false;
 #endif
 };
 

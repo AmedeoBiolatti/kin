@@ -339,7 +339,7 @@ public:
                        const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
     bool record_native_probes(const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
                               const GpuTexture& irradiance, const GpuTexture& moments,
-                              const std::shared_ptr<NativeGpuResource>& owner, NativeProbeRecorder);
+                              const std::shared_ptr<NativeGpuResource>& owner, NativeProbeRecorder, bool cycle = true);
 #endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }

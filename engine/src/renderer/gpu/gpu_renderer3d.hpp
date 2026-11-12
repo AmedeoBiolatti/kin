@@ -501,6 +501,9 @@ private:
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         std::shared_ptr<NativeRayScene> ray_scene;
         bool ray_selected = false;
+        bool adaptive_on = false;
+        u32 adaptive_epoch = 0, adaptive_offset = 0, adaptive_count = 0;
+        u64 adaptive_key = 0;
 #endif
         GpuTexture distance, albedo, normal, emission, radiance, radiance_back;
         std::shared_ptr<GpuBuffer> owners, seeds;
@@ -998,6 +1001,9 @@ private:
     SDL_GPUComputePipeline* _gi_place = nullptr;      // gi_probe_place.comp
     SDL_GPUComputePipeline* _gi_trace = nullptr;      // gi_probe_trace.comp
     SDL_GPUComputePipeline* _gi_update = nullptr;     // gi_probe_update.comp
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    SDL_GPUComputePipeline* _gi_update_adaptive = nullptr;
+#endif
     SDL_GPUComputePipeline* _gi_resolve = nullptr;    // gi_resolve.comp
     SDL_GPUComputePipeline* _gi_area = nullptr;       // gi_area.comp
     SDL_GPUComputePipeline* _gi_area_fill = nullptr;  // gi_area_fill.comp

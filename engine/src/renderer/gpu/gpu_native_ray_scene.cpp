@@ -161,7 +161,7 @@ struct Dispatch {
         const auto& c = d.probes.probes[0];
         const auto levels = d.probes.probes[1].w;
         if (out->probe_width != u32(c.x) || out->probe_height != u32(c.y) || out->probe_depth != u32(c.z * levels) ||
-            out->ray_bytes < u64(d.probes.batch[1]) * d.probes.batch[2] * 16 ||
+            out->ray_bytes < u64(d.probes.batch[1]) * (d.probes.batch[2] + (d.probes.adaptive[0] ? 16 : 0)) * 16 ||
             out->list_bytes < u64(d.probes.batch[1]) * 4)
             return SDL_SetError("native probe resolved binding size mismatch");
         VkWriteDescriptorSetAccelerationStructureKHR as{
@@ -221,7 +221,12 @@ struct Dispatch {
         gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.probe_set, 0,
                                     nullptr);
         const u32 count = d.probes.batch[1] * d.probes.batch[2];
-        gpu.vkCmdDispatch(out->commands, (count + 63) / 64, 1, 1);
+        if (d.probes.adaptive[0]) {
+            const u32 across = std::min(d.probes.batch[1], 32768u);
+            gpu.vkCmdDispatch(out->commands, across, (d.probes.batch[1] + across - 1) / across, 1);
+        } else {
+            gpu.vkCmdDispatch(out->commands, (count + 63) / 64, 1, 1);
+        }
         if (counted) {
             // The input/vertex descriptor spans the host arena, including the otherwise unused result gap.
             // Order all compute reads before writing that gap, as well as counter writes before the copy.
@@ -283,10 +288,12 @@ struct NativeRayScene::State {
     std::shared_ptr<Snapshot> current;
     std::shared_ptr<Pool> pool;
     std::shared_ptr<NativeGpuResource> pool_owner;
-    std::array<Pipeline, 2> probe_pipelines;
-    std::array<std::array<VkDescriptorSet, 64>, 2> probe_sets{};
-    bool probe_counted = false;
+    std::array<Pipeline, 4> probe_pipelines;
+    std::array<std::array<VkDescriptorSet, 64>, 4> probe_sets{};
+    bool probe_counted = false, probe_adaptive = false;
+    u64 geometry_revision = 0, probed_geometry_revision = 0;
     std::vector<ProbeMaterial> materials;
+    std::vector<ProbeMaterial> prior_probe_materials;
     struct Recording {
         std::shared_ptr<Dispatch> dispatch;
         std::shared_ptr<NativeGpuResource> owner;
@@ -477,6 +484,7 @@ bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
         }
         state.current.reset();
         state.current = state.pool->scene(instances, entries);
+        ++state.geometry_revision;
         state.stats->instances = static_cast<u32>(instances.size());
         state.pool->warm_meshes(state.cache.size());
         return true;
@@ -575,8 +583,8 @@ bool NativeRayScene::validate_probe_scene(const Scene3D& scene, std::string& err
         return false;
     }
 }
-bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> shader, std::string& error,
-                                    bool counted) {
+bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> shader, std::string& error, bool counted,
+                                    bool adaptive) {
     auto& state = *_state;
     error.clear();
     try {
@@ -615,14 +623,15 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                 state.materials.push_back(material);
             }
         }
-        auto& pipeline = state.probe_pipelines[counted];
+        const u32 mode = u32(counted) | (u32(adaptive) << 1);
+        auto& pipeline = state.probe_pipelines[mode];
         if (!pipeline.gpu) {
             auto gpu = std::make_shared<NativeRayResources>(*state.alive, 0, state.budget);
             gpu->init_pipeline(shader, false, 0, true, counted);
             gpu->pool = gpu->make_pool(64);
             auto owner =
                 state.device->own_native(gpu, [](void* p) noexcept { static_cast<NativeRayResources*>(p)->cleanup(); });
-            for (auto& set : state.probe_sets[counted])
+            for (auto& set : state.probe_sets[mode])
                 set = gpu->allocate_set(gpu->pool);
             pipeline = {gpu, owner};
             state.stats->descriptor_sets += 64;
@@ -631,6 +640,16 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                        "native GI input arena exceeds storage binding limit");
         state.pool->warm_probes(probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances, counted);
         state.probe_counted = counted;
+        state.probe_adaptive = adaptive;
+        if (adaptive &&
+            (state.probed_geometry_revision != state.geometry_revision ||
+             state.prior_probe_materials.size() != state.materials.size() ||
+             (!state.materials.empty() && std::memcmp(state.prior_probe_materials.data(), state.materials.data(),
+                                                      state.materials.size() * sizeof(ProbeMaterial)) != 0))) {
+            ++state.stats->probe_revision;
+            state.probed_geometry_revision = state.geometry_revision;
+            state.prior_probe_materials = state.materials;
+        }
         return recordable(error);
     } catch (const std::exception& e) {
         error = e.what();
@@ -648,16 +667,19 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
     try {
         if (!recordable(error))
             return false;
-        const auto& pipeline = state.probe_pipelines[state.probe_counted];
+        const u32 mode = u32(state.probe_counted) | (u32(state.probe_adaptive) << 1);
+        const auto& pipeline = state.probe_pipelines[mode];
         native_require(pipeline.owner && pipeline.owner->get() &&
                            state.materials.size() == state.current->instances.size(),
                        "native GI not prepared");
         native_require(state.probe_counted == bool(query_log), "native GI query-count shader/sink mismatch");
-        native_require(params.batch[1] && params.batch[1] <= (1u << 16) && params.batch[2] >= 16 &&
-                           params.batch[2] <= 256 && u64(params.batch[1]) * params.batch[2] <= (1u << 20) &&
-                           rays.size() >= u64(params.batch[1]) * params.batch[2] * 16 &&
-                           list.size() >= u64(params.batch[1]) * 4,
-                       "native GI batch binding budget");
+        native_require(state.probe_adaptive == (params.adaptive[0] != 0), "native GI adaptive shader/params mismatch");
+        native_require(
+            params.batch[1] && params.batch[1] <= (1u << 16) && params.batch[2] >= 16 && params.batch[2] <= 256 &&
+                u64(params.batch[1]) * (params.batch[2] + (state.probe_adaptive ? 16 : 0)) <= (1u << 20) &&
+                rays.size() >= u64(params.batch[1]) * (params.batch[2] + (state.probe_adaptive ? 16 : 0)) * 16 &&
+                list.size() >= u64(params.batch[1]) * 4,
+            "native GI batch binding budget");
         for (const auto& v : params.probes)
             native_require(std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) && std::isfinite(v.w),
                            "native GI non-finite probe layout");
@@ -671,6 +693,13 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
                            std::isfinite(params.tuning.z) && std::isfinite(params.tuning.w) && params.tuning.y >= 0 &&
                            params.tuning.w >= 0 && params.tuning.w <= 1,
                        "native GI invalid layout/distances");
+        if (state.probe_adaptive) {
+            const u64 probes_count = u64(counts.x * counts.y * counts.z) * u32(params.probes[1].w);
+            native_require(params.adaptive[1] && params.adaptive[2] <= 1 && params.adaptive[3] == 0 &&
+                               params.adaptive[0] >= u64(params.batch[1]) * (params.batch[2] + 16) &&
+                               (u64(params.adaptive[0]) + probes_count) * 16 <= rays.size(),
+                           "native GI adaptive state range/epoch");
+        }
         for (u32 k = 0; k < u32(params.probes[1].w); ++k)
             native_require(params.probes[k + 2].w > 0, "native GI invalid probe spacing");
         (void)determinant(params.rotation);
@@ -703,7 +732,7 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         d->pool_owner = state.pool_owner;
         d->probe_gpu = pipeline.gpu;
         d->probe_owner = pipeline.owner;
-        d->probe_set = state.probe_sets[state.probe_counted][slot];
+        d->probe_set = state.probe_sets[mode][slot];
         d->submitted = false;
         d->active = true;
         ++d->generation;
@@ -711,7 +740,7 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
             if (!entry.blas->built)
                 d->builds.push_back(entry.blas);
         if (!frame.record_native_probes(rays, list, probes, irradiance, moments, recording.owner,
-                                        Dispatch::probe_callback)) {
+                                        Dispatch::probe_callback, !state.probe_adaptive)) {
             error = SDL_GetError();
             return false;
         }

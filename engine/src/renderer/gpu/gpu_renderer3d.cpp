@@ -16141,6 +16141,8 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     stats.native_gpu_timing_count = 0;
     stats.ray_gi_active = false;
     stats.ray_gi_counting_active = false;
+    stats.ray_gi_adaptive_active = false;
+    stats.ray_gi_wake_epoch = stats.ray_gi_classification_slots = 0;
     stats.ray_gi_query_count = 0;
     stats.ray_gi_query_dropped = 0;
     if (view->_gi_query_log) {

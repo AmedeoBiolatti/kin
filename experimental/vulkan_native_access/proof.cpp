@@ -25,6 +25,7 @@ void check_native_scene(kin::App&, bool fast_build = false);
 void check_native_shadow(kin::App&);
 void check_native_stock(kin::App&, bool);
 void check_native_probes(kin::App&);
+void check_native_adaptive_probes(kin::App&);
 int run_probe_room(kin::App&, int, char**);
 #endif
 using namespace kin;
@@ -436,6 +437,7 @@ int main(int argc, char** argv) {
             check_native_scene(app, true);
             check_native_shadow(app);
             check_native_probes(app);
+            check_native_adaptive_probes(app);
             check_native_stock(app, false);
         }
 #endif

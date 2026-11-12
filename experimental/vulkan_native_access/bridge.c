@@ -138,7 +138,7 @@ void kin_vk_retain_fence(SDL_GPUFence* fence) {
 
 bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUBuffer* rays,
                           SDL_GPUBuffer* list, SDL_GPUTexture* probes, SDL_GPUTexture* irradiance,
-                          SDL_GPUTexture* moments, KinVkProbeRecorder recorder, void* user) {
+                          SDL_GPUTexture* moments, bool cycle, KinVkProbeRecorder recorder, void* user) {
     KinVkContext context;
     if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
         return false;
@@ -151,6 +151,7 @@ bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands,
     VulkanBufferContainer* output = (VulkanBufferContainer*)rays;
     VulkanBufferContainer* input = (VulkanBufferContainer*)list;
     if (!(output->activeBuffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE) ||
+        (!cycle && !(output->activeBuffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ)) ||
         !(input->activeBuffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ))
         return SDL_SetError("Kin probe bridge invalid buffer usage");
     VulkanTextureContainer* textures[3] = {(VulkanTextureContainer*)probes, (VulkanTextureContainer*)irradiance,
@@ -172,7 +173,7 @@ bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands,
     }
     for (Uint32 i = 0; i < 3; ++i)
         VULKAN_INTERNAL_TrackTexture(cmd, textures[i]->activeTexture);
-    const SDL_GPUStorageBufferReadWriteBinding binding = {rays, true};
+    const SDL_GPUStorageBufferReadWriteBinding binding = {rays, cycle};
     VULKAN_BeginComputePass(commands, NULL, 0, &binding, 1);
     VULKAN_BindComputeStorageBuffers(commands, 0, &list, 1);
     const KinVkProbeOutput resolved = {cmd->commandBuffer,

@@ -42,7 +42,7 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 4, including queue-family identity, timestamp-only recording and probe-buffer recording).
+and callback are internal experiment interfaces (ABI 5, including queue-family identity, timestamp-only recording and optional persistent probe-buffer recording).
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -959,9 +959,10 @@ overlay geometry fall back to the ordinary voxel gather, with a reason in
 history. Native recording failures after admission fail the frame rather than
 switching an already recorded frame to another backend.
 
-ABI 4 adds a narrow probe entry point: two SDL storage buffers and three sampled
+The probe entry point takes two SDL storage buffers and three sampled
 single-level 3D atlases (probe data RGBA16F, irradiance RGBA16F, moments RG16F).
-The bridge resolves current buffer/texture backings, uses SDL's compute prepare/
+ABI 5 permits preserving the writable ray buffer between recordings for adaptive
+state; ordinary gather still cycles it. The bridge resolves current buffer/texture backings, uses SDL's compute prepare/
 cycle/track transitions, and restores default usage. Views and buffers cannot escape
 the callback. GI reuses the sun implementation's AS cache/pool code; each view's GI state owns
 its own cache, pipeline and descriptors. Nine fence-retired host ranges retain immutable
@@ -977,7 +978,7 @@ still includes voxel geometry/distance passes, probe update and resolve. Attempt
 include sleeping probes, which exit before tracing; secondary sun rays are additional.
 
 For actual shader-level query counts, opt into `scene.debug.native_gi_query_counts`.
-This selects a separate counted shader; the normal shader's compiled SPIR-V is unchanged.
+This selects a separate counted shader; uncounted gathering has no counter atomics/readback.
 `ray_gi_counting_active` describes the current dispatch, while
 `ray_gi_queries[0..ray_gi_query_count)` contains fence-completed samples with a
 one-based, per-view `source_render`. Results can arrive after counting is disabled
@@ -985,13 +986,41 @@ or native gathering falls back, and completion order is not guaranteed: join by
 `source_render`. The counters separate scheduled probes/slots,
 sleeping/inside/active states at gather entry, invalid entries, primary queries,
 misses, geometric front/back hits, double-sided back hits, secondary sun queries
-and invalid hit metadata. Inside probes still trace. Double-sided backs are a
+and invalid hit metadata. In ordinary mode, inside probes still trace. Double-sided backs are a
 subset of back hits; active does not assert a later lighting contribution.
 These counters measure query calls, not hardware node visits or intersection instructions.
 
+The [D validation record](../../GI_FIXED.md#67-d-correctness-and-quality-validation-2026-11-12)
+covers hardware/software correctness and bounded image comparisons; timing is deferred.
+
+Opt into `probes.native_adaptive_updates` only with native gathering. It adds 16
+fixed diagnostic rays to the configured 16–256 lighting rays; the total million-slot
+cap includes both. Diagnostics do not enter lighting/moments or issue sun queries.
+Inside probes trace diagnostics alone and recover lighting in the same visit.
+After 64 lighting updates and eight quiet irradiance checks, settled probes refresh
+once every eight candidate visits. A significant refresh resumes continuous updates.
+Noisy probes can remain active indefinitely. Moments are held during skips.
+
+Geometry, materials, lighting, camera, layout or placement changes wake the entire
+volume and restart the warm-up period. The existing candidate list stays on the
+CPU; 16 bytes per stored probe retain epoch/convergence state on the GPU in the
+ray buffer, without scheduling readback/waits. Newly active, relocated and recovered
+inside probes reset their histories. The flag defaults off and voxel fallback is
+unchanged. `scene.debug.native_gi_force_updates` bypasses skips while retaining the
+same fixed classifier for image comparisons.
+
+`classification_queries` counts additional diagnostic queries; `primary_queries`
+and its hit outcomes count lighting queries only. `lighting_probes * rays` equals
+`primary_queries`; `settled_probes` counts candidates skipped by convergence.
+These are separate from sleeping probes and entry-state `inside_probes`.
+`ray_gi_adaptive_active`, `ray_gi_wake_epoch` and
+`ray_gi_classification_slots` describe the current dispatch. `gi_probes_updated`
+and `gi_rays` retain candidate/scheduled-lighting-slot semantics, including sleepers
+and settled candidates. Actual work needs the asynchronous counters.
+
 Nine aligned counter ranges reuse the existing device arena; each counted dispatch
 clears its counters, performs atomics and copies 64 bytes to its fence-retired
-host-input slot. No extra native buffer allocations or bridge ABI change are needed.
+host-input slot. No extra native buffer allocations are needed for counting.
 Completion storage is bounded to nine samples per view; `ray_gi_query_dropped`
 reports cumulative overflow. CPU collection only polls existing fences. The counted
 gather's timestamp includes this instrumentation, so measure its overhead separately
@@ -1045,6 +1074,10 @@ closes the exterior and divides the rooms; only the left room contains an emitte
 `spacing` is 2/4/8 voxels and `per_render` is 1–16,384 requested probe updates,
 subject to the engine's ray cap. Unknown keys, invalid types and out-of-range
 values are refused. Report JSON/CSV records effective budgets and actual work.
+`"adaptive":true` selects D for native room runs; add `"force_updates":true`
+for the same fixed classification with continuous lighting updates. Both default
+false. Counting also exports diagnostic queries, settled candidates and actual
+lighting probes; ordinary timing runs should keep counters disabled.
 
 Case runs write `PREFIX.scene.json` containing the actual meshes, camera and
 linear material/light values. `probe_truth.py` reuses the reference tool's

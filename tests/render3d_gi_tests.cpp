@@ -55,16 +55,18 @@ struct UpdateFixture {
         u32 batch[4]{0, 1, 16, 0};
         Mat4f rotation = Mat4f::identity();
         float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings
+        u32 adaptive[4]{};
     } params;
-    static_assert(sizeof(Uniforms) == 208);
+    static_assert(sizeof(Uniforms) == 224);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;
     gpu::GpuBuffer list;
     std::vector<Vec4f> rays;
     std::vector<float> irradiance, moments, data;
+    bool adaptive;
 
-    explicit UpdateFixture(gpu::GpuDevice& dev) : device(dev) {
+    explicit UpdateFixture(gpu::GpuDevice& dev, bool scheduled = false) : device(dev), adaptive(scheduled) {
         constexpr auto use = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
                              SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
         textures[0] = dev.create_volume(8, 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
@@ -74,13 +76,14 @@ struct UpdateFixture {
         list = dev.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, &index, sizeof(index));
         params.probes.counts[0] = params.probes.counts[1] = params.probes.counts[2] = 1;
         params.probes.bias[3] = params.probes.level[0][3] = 1;
-        const auto code = gi_test_shaders("gi_probe_update.comp.spv");
+        const auto code = gi_test_shaders(adaptive ? "gi_probe_update_adaptive.comp.spv" : "gi_probe_update.comp.spv");
         SDL_GPUComputePipelineCreateInfo info{};
         info.code = code.data();
         info.code_size = code.size();
         info.entrypoint = "main";
         info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-        info.num_readonly_storage_buffers = 2;
+        info.num_readonly_storage_buffers = adaptive ? 1 : 2;
+        info.num_readwrite_storage_buffers = adaptive ? 1 : 0;
         info.num_readwrite_storage_textures = 3;
         info.num_uniform_buffers = 1;
         info.threadcount_x = info.threadcount_y = 16;
@@ -118,23 +121,31 @@ struct UpdateFixture {
         seed(2, 1, std::array<u16, 4>{0, 0, 0, state});
     }
     void run() {
-        auto answers = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, rays.data(),
-                                            u32(rays.size() * sizeof(Vec4f)));
+        auto answers = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
+                                                (adaptive ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE : 0),
+                                            rays.data(), u32(rays.size() * sizeof(Vec4f)));
         device.flush_uploads();
         auto* cmd = SDL_AcquireGPUCommandBuffer(device.handle());
         need(cmd, "update command unavailable");
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> targets{
             {{.texture = textures[0].handle()}, {.texture = textures[1].handle()}, {.texture = textures[2].handle()}}};
-        auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, nullptr, 0);
+        const SDL_GPUStorageBufferReadWriteBinding state{.buffer = answers.handle(), .cycle = false};
+        auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, adaptive ? &state : nullptr, adaptive ? 1 : 0);
         need(pass, "update pass unavailable");
-        const std::array<SDL_GPUBuffer*, 2> buffers{answers.handle(), list.handle()};
-        params.batch[2] = u32(rays.size());
+        const std::array<SDL_GPUBuffer*, 2> buffers{adaptive ? list.handle() : answers.handle(), list.handle()};
+        if (!adaptive)
+            params.batch[2] = u32(rays.size());
         SDL_BindGPUComputePipeline(pass, pipeline);
-        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), 2);
-        SDL_PushGPUComputeUniformData(cmd, 0, &params, sizeof(params));
+        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), adaptive ? 1 : 2);
+        SDL_PushGPUComputeUniformData(cmd, 0, &params, adaptive ? sizeof(params) : 208);
         SDL_DispatchGPUCompute(pass, 1, 1, 1);
         SDL_EndGPUComputePass(pass);
         complete(device.handle(), cmd);
+        if (adaptive) {
+            std::vector<u8> bytes;
+            need(device.read_buffer(answers.handle(), 0, u32(rays.size() * 16), bytes), "adaptive state readback");
+            std::memcpy(rays.data(), bytes.data(), bytes.size());
+        }
         std::array<std::vector<float>*, 3> outputs{&irradiance, &moments, &data};
         for (int i = 0; i < 3; ++i) {
             std::vector<u8> bytes;
@@ -279,6 +290,86 @@ void update_contracts(Window& window) {
     f.reset();
     f.run();
     need(f.moments == expected_moments, "back distances and clamped misses must preserve moment tiles/borders");
+    {
+        UpdateFixture a(device, true);
+        a.params.batch[2] = 16;
+        a.params.adaptive[0] = 32;
+        a.params.adaptive[1] = 1;
+        const auto seed_answers = [&] {
+            a.rays.assign(33, {100, 100, 100, 9}); // fixed classification answers must never enter lighting/moments
+            for (u32 i = 16; i < 32; ++i)
+                a.rays[i] = {1, 2, 3, .5f};
+            const std::array<u32, 4> state{1, 0, 63, 0};
+            std::memcpy(&a.rays[32], state.data(), 16);
+        };
+        const auto state = [&] {
+            std::array<u32, 4> value;
+            std::memcpy(value.data(), &a.rays[32], 16);
+            return value;
+        };
+        const auto field = [&](Vec4f expected) {
+            const std::array<float, 4> c{expected.x, expected.y, expected.z, expected.w};
+            for (size_t i = 0; i < a.irradiance.size(); ++i)
+                near(a.irradiance[i], c[i % 4], "adaptive lighting and copied borders");
+        };
+        seed_answers();
+        a.reset({0x3c00, 0x4000, 0x4200, 0x5400}); // matching RGB, 64 prior lighting updates
+        for (int i = 0; i < 8; ++i)
+            a.run();
+        need(state()[1] == 8 && state()[2] == 71, "eight quiet checks after warmup converge");
+        field({1, 2, 3, 72});
+        for (size_t i = 0; i < a.moments.size(); ++i)
+            near(a.moments[i], i % 2 ? .25f : .5f, "classification distances excluded from moments");
+        // A changed signal immediately clears convergence, even with a long history.
+        a.rays[16] = {100, 1, 1, .5f};
+        a.run();
+        need(state()[1] == 0, "radiance variability reactivates a converged probe");
+        seed_answers();
+        std::array<u32, 4> young{1, 7, 10, 0};
+        std::memcpy(&a.rays[32], young.data(), 16);
+        a.reset({0x3c00, 0x4000, 0x4200, 0x5400});
+        a.run();
+        need(state()[1] == 0 && state()[2] == 11, "young probes cannot converge early");
+        seed_answers();
+        for (u32 i = 0; i < 5; ++i)
+            a.rays[i].w = -1;
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200});
+        a.run();
+        field({2, 4, 8, 3});
+        need(a.data[3] == -1 && state()[1] == 0 && state()[2] == 0,
+             "diagnostic backs classify inside without lighting/history updates");
+        // At exactly 25% diagnostic backs the probe remains outside, irrespective of rotating lighting backs.
+        seed_answers();
+        for (u32 i = 0; i < 4; ++i)
+            a.rays[i].w = -1;
+        for (u32 i = 16; i < 32; ++i)
+            a.rays[i] = {0, 0, 0, -.5f};
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200});
+        a.run();
+        need(a.data[3] == 1 && state()[1] == 0, "only fixed diagnostics classify adaptive probes");
+        field({2, 4, 8, 3});
+        // Recovery discards the inaccessible old position/history, in the same visit as the new lighting.
+        seed_answers();
+        a.params.misc[0] = .99f;
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200}, 0xbc00);
+        a.run();
+        need(a.data[3] == 1, "inside-to-outside recovery");
+        field({1, 2, 3, 1});
+        // A skipped candidate must not touch any atlas; an epoch change overrides that skip.
+        seed_answers();
+        const std::array<u32, 4> asleep{1, 8, 100, 0x80000007u};
+        std::memcpy(&a.rays[32], asleep.data(), 16);
+        for (u32 i = 0; i < 16; ++i)
+            a.rays[i].w = -1;
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200});
+        a.run();
+        need(a.data[3] == 1 && state() == asleep, "settled skip preserves state and lighting");
+        field({2, 4, 8, 3});
+        a.params.adaptive[1] = 2;
+        a.run();
+        need(a.data[3] == -1 && state()[0] == 2, "wake epoch overrides stale skip flags");
+    }
+    std::cout << "GI update: adaptive diagnostics, convergence, history preservation and recovery pass\n";
     std::cout << "GI update: valid/invalid radiance, rotation, classification, moments, borders and history pass\n";
 }
 

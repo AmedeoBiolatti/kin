@@ -147,6 +147,11 @@ struct GiUpdateUniforms {
     f32 rotation[16];
     f32 misc[4]; // hysteresis, the farthest distance kept (in spacings)
 };
+struct GiAdaptiveUpdateUniforms {
+    GiUpdateUniforms update;
+    u32 adaptive[4];
+};
+static_assert(sizeof(GiAdaptiveUpdateUniforms) == 224);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -507,6 +512,9 @@ void GpuRenderer3D::release_gi_pipelines() {
     SDL_GPUDevice* handle = _device->handle();
     for (SDL_GPUComputePipeline** compute :
          {&_gi_clear, &_gi_voxelize, &_gi_attributes, &_gi_flood, &_gi_light, &_gi_place, &_gi_trace, &_gi_update,
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+          &_gi_update_adaptive,
+#endif
           &_gi_resolve, &_gi_area, &_gi_area_fill}) {
         if (*compute) {
             SDL_ReleaseGPUComputePipeline(handle, *compute);
@@ -2284,9 +2292,18 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
             if (!g.ray_scene)
                 g.ray_scene = std::make_shared<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"));
             const bool counted = scene.debug.native_gi_query_counts;
+            const bool adaptive = settings.native_adaptive_updates;
+            if (adaptive && !_gi_update_adaptive) {
+                _gi_update_adaptive =
+                    make_gi_compute(_device->handle(), "gi_probe_update_adaptive.comp.spv", 0, 1, 3, 1, 16, 16);
+                if (!_gi_update_adaptive)
+                    throw std::runtime_error("native adaptive probe update pipeline unavailable");
+            }
             g.ray_selected = g.ray_scene->prepare_probes(
-                scene, native_probe_shader(counted ? "probe_counted.comp.spv" : "probe.comp.spv"),
-                stats.ray_gi_fallback, counted);
+                scene,
+                native_probe_shader(adaptive ? (counted ? "probe_adaptive_counted.comp.spv" : "probe_adaptive.comp.spv")
+                                             : (counted ? "probe_counted.comp.spv" : "probe.comp.spv")),
+                stats.ray_gi_fallback, counted, adaptive);
             if (g.ray_selected && counted && !view._gi_query_log)
                 view._gi_query_log = std::make_shared<NativeProbeQueryLog>();
         } catch (const std::exception& e) {
@@ -2311,6 +2328,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
 ) {
     GpuView3D::Gi& g = view._gi;
     const GiProbes3D& settings = scene.global_illumination.probes;
+    bool adaptive = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    adaptive = g.ray_selected && settings.native_adaptive_updates;
+#endif
     if (!g.valid || !settings.enabled) {
         g.lit = false;
         return false;
@@ -2474,6 +2495,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.probes = probes_u;
         u.count[0] = static_cast<u32>(placing.size());
         put4(u.misc, 0.0f, std::min(1.8f * static_cast<f32>(spacing), 7.9f), 0.0f, 0.0f);
+        u.misc[2] = adaptive ? 1.f : 0.f;
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.probe_data.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.irradiance.handle()},
@@ -2659,7 +2681,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // more often than the far, coarse ones, whose light changes less across the view (none twice in a batch: they would
     // race for their tiles).
     const u32 rays = std::clamp(settings.rays, 16u, 256u);
-    const u32 most = std::max(1u, max_gi_rays / rays);
+    const u32 stride = rays + (adaptive ? 16u : 0u);
+    const u32 most = std::max(1u, max_gi_rays / stride);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
     std::vector<u32> batch;
     batch.reserve(batch_size);
@@ -2702,9 +2725,46 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         ensure_buffer(g.batch_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(g.batch_list->handle(), 0, bytes, batch.data(), /*cycle=*/true);
     }
-    ensure_buffer(g.rays, static_cast<u32>(batch.size()) * rays * 16u, 4096,
+    const u32 state_offset = (adaptive ? batch_size : u32(batch.size())) * stride;
+    ensure_buffer(g.rays, (state_offset + (adaptive ? total : 0u)) * 16u, 4096,
                   SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (adaptive) {
+        bool initialize = fresh || !g.adaptive_on || g.adaptive_offset != state_offset || g.adaptive_count != total;
+        GiKey key;
+        key.add(probes_u);
+        key.add(scene.camera.position);
+        key.add(scene.camera.rotation);
+        key.add(scene.lights.sun.direction);
+        key.add(scene.lights.sun.color);
+        key.add(scene.lights.sun_shadow_strength);
+        key.add(scene.lights.ambient);
+        key.add(scene.lights.ground_ambient.enabled);
+        if (scene.lights.ground_ambient.enabled)
+            key.add(scene.lights.ground_ambient.color);
+        key.add(settings.hysteresis);
+        key.add(rays);
+        key.add(g.ray_scene->stats().probe_revision);
+        key.add(scene.debug.native_gi_force_updates);
+        if (initialize || key.value != g.adaptive_key || !g.rewritten.empty()) {
+            if (++g.adaptive_epoch == 0) {
+                g.adaptive_epoch = 1;
+                initialize = true;
+            }
+            g.adaptive_key = key.value;
+        }
+        if (initialize) {
+            const std::vector<u32> zero(std::size_t(total) * 4, 0);
+            _device->upload_storage_buffer(g.rays->handle(), state_offset * 16u, total * 16u, zero.data(),
+                                           /*cycle=*/true);
+        }
+        g.adaptive_offset = state_offset;
+        g.adaptive_count = total;
+        stats.ray_gi_adaptive_active = true;
+        stats.ray_gi_wake_epoch = g.adaptive_epoch;
+        stats.ray_gi_classification_slots = u32(batch.size()) * 16u;
+    }
+    g.adaptive_on = adaptive;
     if (g.ray_selected) {
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_trace_native"};
         NativeRayProbes params;
@@ -2720,6 +2780,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         params.ambient = {up.r, up.g, up.b, 0};
         params.ground = {down.r, down.g, down.b, 0};
         params.tuning.x = std::max(1.f, length(scene.global_illumination.area.size()) * 2);
+        if (adaptive)
+            params.adaptive = {state_offset, g.adaptive_epoch, scene.debug.native_gi_force_updates ? 1u : 0u, 0};
         if (!g.ray_scene->record_probes(*_owner->_frame, *g.rays, *g.batch_list, g.probe_data, g.irradiance, g.moments,
                                         params, stats.ray_gi_fallback, timestamps,
                                         scene.debug.native_gi_query_counts ? view._gi_query_log : nullptr,
@@ -2789,7 +2851,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // 4. And takes them in.
     {
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_update"};
-        GiUpdateUniforms u{};
+        GiAdaptiveUpdateUniforms uniforms{};
+        GiUpdateUniforms& u = uniforms.update;
         u.probes = probes_u;
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
@@ -2799,14 +2862,26 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.irradiance.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.moments.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.probe_data.handle()}};
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, textures.data(), 3, nullptr, 0);
+        const SDL_GPUStorageBufferReadWriteBinding state{.buffer = g.rays->handle(), .cycle = false};
+        SDL_GPUComputePass* pass =
+            SDL_BeginGPUComputePass(commands, textures.data(), 3, adaptive ? &state : nullptr, adaptive ? 1 : 0);
         if (!pass) {
             return false;
         }
-        const std::array<SDL_GPUBuffer*, 2> buffers{g.rays->handle(), g.batch_list->handle()};
-        SDL_BindGPUComputePipeline(pass, _gi_update);
-        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), 2);
-        SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
+        const std::array<SDL_GPUBuffer*, 2> buffers{adaptive ? g.batch_list->handle() : g.rays->handle(),
+                                                    g.batch_list->handle()};
+        auto* pipeline = _gi_update;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (adaptive) {
+            pipeline = _gi_update_adaptive;
+            const std::array<u32, 4> a{state_offset, g.adaptive_epoch, scene.debug.native_gi_force_updates ? 1u : 0u,
+                                       0};
+            std::memcpy(uniforms.adaptive, a.data(), sizeof(uniforms.adaptive));
+        }
+#endif
+        SDL_BindGPUComputePipeline(pass, pipeline);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), adaptive ? 1 : 2);
+        SDL_PushGPUComputeUniformData(commands, 0, &uniforms, adaptive ? sizeof(uniforms) : sizeof(u));
         const u32 count = static_cast<u32>(batch.size());
         const u32 across = std::min(count, 32768u);
         SDL_DispatchGPUCompute(pass, across, (count + across - 1) / across, 1);

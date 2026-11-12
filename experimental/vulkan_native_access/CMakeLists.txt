@@ -21,27 +21,31 @@ if(KIN_EXPERIMENTAL_3D)
     add_executable(kin_vulkan_scene_bench EXCLUDE_FROM_ALL scene_bench.cpp)
     target_link_libraries(kin_vulkan_scene_bench PRIVATE kin::engine)
     target_sources(kin_engine PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu/gpu_native_ray_scene.cpp")
-    target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp probe_proof.cpp probe_room.cpp)
+    target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp probe_proof.cpp adaptive_proof.cpp probe_room.cpp)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_link_options(kin_vulkan_access_probe PRIVATE "-Wl,--wrap=SDL_PushGPUDebugGroup"
             "-Wl,--wrap=SDL_CreateGPUTexture" "-Wl,--wrap=SDL_BeginGPURenderPass")
         target_compile_definitions(kin_vulkan_access_probe PRIVATE KIN_TEST_GI_MARKERS)
     endif()
     kin_compile_glsl(shadow_shaders OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
-        SOURCES shadow.comp.glsl shadow.frag.glsl probe.comp.glsl)
-    set(counted_shader "${CMAKE_CURRENT_BINARY_DIR}/probe_counted.comp.spv")
-    set(counted_depfile "${counted_shader}.d")
-    set(depfile_tool "${PROJECT_SOURCE_DIR}/cmake/kin_shader_depfile.cmake")
-    add_custom_command(OUTPUT "${counted_shader}"
-        COMMAND "${KIN_VK_GLSLC}" -fshader-stage=compute -DKIN_PROBE_COUNTS -I "${KIN_SHADER_INCLUDE_DIR}"
-            -MD -MF "${counted_depfile}" -MT "${counted_shader}" -o "${counted_shader}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/probe.comp.glsl"
-        COMMAND "${CMAKE_COMMAND}" "-DDEPFILE=${counted_depfile}" "-DOUTPUT=${counted_shader}" -P "${depfile_tool}"
-        DEPENDS probe.comp.glsl "${depfile_tool}" DEPFILE "${counted_depfile}" VERBATIM)
-    list(APPEND shadow_shaders "${counted_shader}")
+        SOURCES shadow.comp.glsl shadow.frag.glsl probe.comp.glsl probe_adaptive.comp.glsl)
+    foreach(probe IN ITEMS probe probe_adaptive)
+        set(counted_shader "${CMAKE_CURRENT_BINARY_DIR}/${probe}_counted.comp.spv")
+        set(counted_depfile "${counted_shader}.d")
+        set(depfile_tool "${PROJECT_SOURCE_DIR}/cmake/kin_shader_depfile.cmake")
+        add_custom_command(OUTPUT "${counted_shader}"
+            COMMAND "${KIN_VK_GLSLC}" -fshader-stage=compute -DKIN_PROBE_COUNTS -I "${KIN_SHADER_INCLUDE_DIR}"
+                -MD -MF "${counted_depfile}" -MT "${counted_shader}" -o "${counted_shader}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/${probe}.comp.glsl"
+            COMMAND "${CMAKE_COMMAND}" "-DDEPFILE=${counted_depfile}" "-DOUTPUT=${counted_shader}" -P "${depfile_tool}"
+            DEPENDS "${probe}.comp.glsl" "${depfile_tool}" DEPFILE "${counted_depfile}" VERBATIM)
+        list(APPEND shadow_shaders "${counted_shader}")
+    endforeach()
     target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders})
     kin_embed_files(kin_engine NAME native_ray_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv")
-    kin_embed_files(kin_engine NAME native_probe_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv" "${counted_shader}")
+    kin_embed_files(kin_engine NAME native_probe_shader FILES
+        "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv" "${CMAKE_CURRENT_BINARY_DIR}/probe_counted.comp.spv"
+        "${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive.comp.spv" "${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive_counted.comp.spv")
     # The engine target lives in another CMake directory; give its generated source an explicit producer.
     add_custom_target(kin_native_ray_embed DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_engine/native_ray_shader.cpp")
     add_dependencies(kin_engine kin_native_ray_embed)
@@ -50,6 +54,8 @@ if(KIN_EXPERIMENTAL_3D)
     target_compile_definitions(kin_vulkan_access_probe PRIVATE
         KIN_VK_SHADOW_SHADER="${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv"
         KIN_VK_PROBE_SHADER="${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv"
-        KIN_VK_PROBE_COUNTED_SHADER="${counted_shader}"
+        KIN_VK_PROBE_COUNTED_SHADER="${CMAKE_CURRENT_BINARY_DIR}/probe_counted.comp.spv"
+        KIN_VK_PROBE_ADAPTIVE_SHADER="${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive.comp.spv"
+        KIN_VK_PROBE_ADAPTIVE_COUNTED_SHADER="${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive_counted.comp.spv"
         KIN_VK_SHADOW_MATERIAL="${CMAKE_CURRENT_BINARY_DIR}/shadow.frag.spv")
 endif()

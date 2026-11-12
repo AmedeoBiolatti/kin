@@ -1258,6 +1258,10 @@ the plan's G5b results.
   only the gather with triangle-hit radiance/distance for a restricted opaque diffuse
   profile. Native gathering skips unused voxel lighting and its GI sun map; the Radiance debug view retains both.
   Unsupported scenes retain voxel gathering, including its first-frame sun map.
+  Optional `probes.native_adaptive_updates` adds 16 fixed classification rays per
+  eligible native probe, preserves the configured lighting-ray budget and periodically
+  refreshes converged probes. Scene/camera/lighting changes wake the entire volume.
+  It defaults off; voxel fallback retains continuous updates.
   Optional `scene.debug.native_gi_query_counts` diagnostics report asynchronous,
   source-render-attributed primary/secondary query counts; `gi_rays` remains scheduled slots. See the
   [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
