@@ -9,8 +9,11 @@ Implementation reviewed: `a5853b6a` (triangle-hit probe gather) and `2757ccaa`
 `fix/gi-native-lighting`, including the shared blending fix from
 `fix/gi-backface-blending`. The unused GI sun-map follow-up is also implemented.**
 Optional query/activity accounting (C) is also implemented. Bounded independent
-quality/reference checks are recorded in section 6.6. Adaptive scheduling (D),
-uncontended performance signoff and broader game-scene validation remain pending.
+quality/reference checks are recorded in section 6.6. Adaptive scheduling (D) is
+implemented as an opt-in experiment (sections 5.3/6.7). Section 6.8 records the
+subsequent timing follow-up: settled fixtures improve, changing workloads do not
+clear a general nonregression gate, and thermal/clock variation affects controls.
+Broad performance signoff and game-scene validation remain pending.
 The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
@@ -405,8 +408,8 @@ updates once a volume settles, then resume them after a scene change.
 The default path retains voxel-distance placement, rotating-ray classification
 and continuous updates. Native GI can opt into
 `probes.native_adaptive_updates`; unsupported scenes still use the ordinary voxel
-fallback. Performance validation is deferred at the user's request; this flag
-stays off by default.
+fallback. The performance follow-up in section 6.8 finds scene-dependent results;
+this flag stays off by default.
 
 The opt-in path traces 16 additional, unrotated Fibonacci diagnostic directions
 before lighting. More than four one-sided backs marks a probe inside; double-sided
@@ -684,7 +687,8 @@ runtime validation and image thresholds. Existing compatibility warnings remain.
 
 ### 6.7 D correctness and quality validation, 2026-11-12
 
-D remains opt-in; performance measurement is deferred. The
+D remains opt-in. This initial validation deferred timing; section 6.8 records the
+subsequent performance follow-up. The
 [adaptive validation report](out/runs/gi-adaptive-20261112/report.md) retains
 capture commands, binary hashes, source-attributed query CSVs and quality scores.
 
@@ -731,7 +735,60 @@ At 1,728 probes/64 lighting rays the extra ray answers and state add 470,016
 Kin-owned bytes; the native arena remains 32 MiB. The classifier adds work to
 unconverged/outside probes, moments are held during skips, and the conservative
 rule can fail to converge noisy probes. These bounded results do not establish
-complex-scene quality, shimmer limits or a performance gain.
+complex-scene quality, shimmer limits or a performance gain by themselves.
+
+### 6.8 Performance follow-up without competing compute, 2026-11-12
+
+The GPU was idle before testing (0% utilization, no compute processes; small
+desktop/Steam allocations remained). New telemetry contains only the benchmark's
+compute processes. The [performance report](out/runs/gi-perf-20261112/report.md)
+retains commands, binary hashes, raw timing/capture data and all controls. No
+engine code was changed for this measurement.
+
+D compares ordinary native gathering, fixed diagnostics with continuous updates,
+and adaptive scheduling in the same `9cab66ab` binary. Four main cases use six
+order-balanced process triplets; two stress cases use three. Static cases run
+1,200 frames with 256 warm-up; the original geometry/emission timeline runs 360
+with 96 warm-up. There are 90 normal processes and 30 separate GPU-timestamp
+processes, with no counted shaders or validation layers. Timestamp cohorts match
+by source frame (941 static/261 changing); captures occur after timing.
+
+| D versus ordinary native | Paired frame-interval median change | Pair range |
+|---|---:|---:|
+| Settled room, 64 rays, width 480 | −12.1% | −14.0% to −11.5% |
+| Settled dense geometry, 64 rays, width 480 | −8.5% | −10.0% to −8.0% |
+| Changing room, 64 rays, width 480 | +5.9% | −1.8% to +21.1% |
+| Changing dense geometry, 64 rays, width 480 | +10.7% | +2.2% to +31.7% |
+
+Negative is faster. These are medians/ranges of independent process-pair changes,
+not pooled frame samples or general speedup claims. All settled-case pairs
+improve. Fixed classification alone costs about 3.5%/3.2% in the two settled
+64-ray cases; adaptive scheduling beats that control by 15.1%/11.5%. The changing
+room also worsens in both separate GPU-view pairs (+23.5%/+7.2%). Unconverged
+probes pay the diagnostic cost; scene/camera changes restart the warm-up. Large
+volumes with smaller update budgets and continuously moving cameras are not
+represented by the fixture's full 1,728-candidate sweep each render.
+
+All 30 new D image triplets pass the scheduling-control gate: maximum eroded
+foreground MAE 0.006865 encoded levels, maximum p99 zero. Repeats of each profile
+produce identical RGB pixels. The default-off comparison with the pre-D candidate
+and all frozen pass-removal comparisons preserve images exactly.
+
+The frozen pass-removal comparison was replayed exactly, then repeated with
+longer static runs. The latter's 64-ray native frame-interval paired medians
+improve about 5.8%/6.0% for room/dense; all three native GPU-view pairs improve
+for both fixtures. Cold owned-payload savings remain 64.083 MiB. However the
+unchanged voxel control varies from −11.6% to +10.2% in normal pairs and
++10.8%/+14.5%/−2.6% in GPU-view pairs. No general timing signoff follows.
+
+D telemetry spans 74–92 °C and 210–2,460 MHz including process gaps; software
+thermal slowdown appears in 331/453 samples and power-cap reasons in 324.
+Clock-event masks were verified against the installed NVML header. Unchanged
+raster phases in a default-off control shift alongside gather (about 9–19%),
+consistent with shared device-rate variation. No other applications, clocks or power
+limits were changed. Removing external contention did not remove these limits.
+The measurement is complete, but changing-scene nonregression and the broad
+controlled timing gate are not established. D remains off by default.
 
 ## 7. Validation: completed versus still required
 
@@ -901,7 +958,7 @@ The immediate repair is complete only when:
 - [x] Issued-query and probe-activity accounting is available without per-frame CPU waits.
 - [x] Post-change room captures and focused hardware/software validation are saved.
 - [x] A diagnostic quality/performance report identifies isolated baseline/candidate binaries and data.
-- [ ] An uncontended performance comparison clears the timing gate.
+- [ ] A repeatable performance comparison clears the general timing gate.
 
 Fixed-ray classification and convergence scheduling are opt-in experiments.
 Broader material support and a full RT pipeline remain later decisions.

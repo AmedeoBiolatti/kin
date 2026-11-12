@@ -991,7 +991,11 @@ subset of back hits; active does not assert a later lighting contribution.
 These counters measure query calls, not hardware node visits or intersection instructions.
 
 The [D validation record](../../GI_FIXED.md#67-d-correctness-and-quality-validation-2026-11-12)
-covers hardware/software correctness and bounded image comparisons; timing is deferred.
+covers hardware/software correctness and bounded image comparisons. The subsequent
+[performance follow-up](../../GI_FIXED.md#68-performance-follow-up-without-competing-compute-2026-11-12)
+finds improvements in settled fixtures and unfavorable changing-scene medians.
+All new image gates pass, but thermal/clock variation also affects unchanged
+controls, so the general timing gate remains open and D stays off by default.
 
 Opt into `probes.native_adaptive_updates` only with native gathering. It adds 16
 fixed diagnostic rays to the configured 16–256 lighting rays; the total million-slot
