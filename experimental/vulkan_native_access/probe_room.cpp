@@ -2,13 +2,17 @@
 #include "gpu_renderer2d_backend.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <fstream>
 #include <iomanip>
+#include <iterator>
 #include <kin/assets/image.hpp>
 #include <kin/core/json.hpp>
+#include <kin/core/json_value.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <vector>
 
 using namespace kin;
 using namespace kin::gpu;
@@ -19,28 +23,78 @@ void need(bool ok, const std::string& why) {
 }
 } // namespace
 int run_probe_room(App& app, int argc, char** argv) {
-    need(argc >= 4 && argc <= 8, "--gi-room rt|voxel|off OUTPUT_PREFIX [frames=360] [width=480] [rays=64] [counts=0]");
+    need(argc >= 4 && argc <= 9,
+         "--gi-room rt|voxel|off OUTPUT_PREFIX [frames=360] [width=480] [rays=64] [counts=0] [case.json]");
     const std::string mode = argv[2], out = argv[3];
     const int frames = argc > 4 ? std::stoi(argv[4]) : 360, width = argc > 5 ? std::stoi(argv[5]) : 480,
               height = width * 3 / 4, rays = argc > 6 ? std::stoi(argv[6]) : 64;
     const int counts = argc > 7 ? std::stoi(argv[7]) : 0;
-    need((mode == "rt" || mode == "voxel" || mode == "off") && frames >= 1 && frames <= 1200 && width >= 96 &&
-             width <= 1280 && rays >= 16 && rays <= 256 && (counts == 0 || (counts == 1 && mode == "rt")),
-         "bounded GI room options");
+    JsonValue options;
+    if (argc > 8) {
+        std::ifstream input(argv[8]);
+        need(input.is_open(), "GI room case file");
+        const std::string text{std::istreambuf_iterator<char>(input), {}};
+        auto parsed = parse_json(text);
+        need(parsed.value && parsed.value->is_object(), "GI room case JSON object");
+        options = std::move(*parsed.value);
+        for (const auto& [key, value] : options.members()) {
+            need(key == "fixture" || key == "spacing" || key == "per_render" || key == "phase" ||
+                     key == "emission_only" || key == "sun_map" || key == "timestamps",
+                 "unknown GI room case key");
+            if (key == "fixture")
+                need(value.is_string(), "GI room fixture string");
+            else if (key == "spacing" || key == "per_render" || key == "phase") {
+                const auto n = value.as_number();
+                need(value.is_number() && std::isfinite(n) && n == std::floor(n) && n >= -1 && n <= 16384,
+                     "bounded GI room integer");
+            } else
+                need(value.is_bool(), "GI room boolean option");
+        }
+    }
+    const auto fixture = options.string_at("fixture", "historical");
+    const bool isolated = fixture == "isolation-left" || fixture == "isolation-right" ||
+                          fixture == "isolation-left-thick" || fixture == "isolation-right-thick";
+    const int spacing = int(options.int_at("spacing", 4)), per_render = int(options.int_at("per_render", 1728)),
+              fixed_phase = int(options.int_at("phase", -1));
+    const bool timestamps = options.bool_at("timestamps", true), emission_only = options.bool_at("emission_only");
+    need(
+        (mode == "rt" || mode == "voxel" || mode == "off") && frames >= 1 && frames <= 1200 && width >= 96 &&
+            width <= 1280 && rays >= 16 && rays <= 256 && (counts == 0 || (counts == 1 && mode == "rt")) &&
+            (fixture == "historical" || fixture == "thick" || fixture == "dense" || fixture == "furnace" || isolated) &&
+            (spacing == 2 || spacing == 4 || spacing == 8) && per_render >= 1 && per_render <= 16384 &&
+            fixed_phase >= -1 && fixed_phase <= 2,
+        "bounded GI room options");
     auto& window = app.create_window({.title = "probe GI room", .width = width, .height = height, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
     auto& device = backend->native_device();
     Renderer2D renderer(std::move(backend));
     Renderer3D r3d(renderer);
-    auto box = r3d.create_mesh(meshes::box({1, 1, 1})).value_or({});
+    const auto box_data = meshes::box({1, 1, 1});
+    const bool has_sphere = fixture == "dense" || fixture == "furnace";
+    const auto sphere_data = has_sphere ? meshes::sphere(1, 32, 16) : MeshData3D{};
+    auto box = r3d.create_mesh(box_data).value_or({});
+    auto sphere = has_sphere ? r3d.create_mesh(sphere_data).value_or({}) : Mesh3D{};
     auto view = r3d.create_view({width, height}, {.samples = 1, .hdr = true}).value_or({});
-    need(bool(box) && bool(view), "GI room resources");
+    need(bool(box) && bool(view) && (!has_sphere || bool(sphere)), "GI room resources");
     Scene3D scene;
     scene.camera = Camera3D::look_at({0, 2.1f, 7}, {0, 1.8f, -.4f}, 48);
     scene.camera.z_far = 30;
+    if (isolated) {
+        const float x = fixture.starts_with("isolation-right") ? 1.f : -1.f;
+        scene.camera = Camera3D::look_at({x, 2, 1.5f}, {x, 0, -.5f}, 65);
+        scene.camera.z_far = 30;
+    }
     scene.lights.sun = {.direction = {.1f, .7f, -.5f}, .color = {3, 2.8f, 2.6f}};
     scene.lights.fill.color = {0, 0, 0};
     scene.lights.ambient = {.05f, .065f, .085f};
+    if (emission_only) {
+        scene.lights.sun.color = {0, 0, 0};
+        scene.lights.ambient = {0, 0, 0};
+    }
+    if (fixture == "furnace") {
+        scene.lights.sun.color = {0, 0, 0};
+        scene.lights.ambient = {.5f, .5f, .5f};
+    }
     scene.lights.shadow_area = {{-3, -1, -3}, {3, 5, 3}};
     scene.lights.shadow_resolution = 1024;
     scene.lights.cache_shadows = true;
@@ -51,14 +105,14 @@ int run_probe_room(App& app, int argc, char** argv) {
     gi.levels = 1;
     gi.side = gi.height = 48;
     gi.emitters = GiEmitters3D::Probes;
-    gi.probes.spacing = 4;
+    gi.probes.spacing = u32(spacing);
     gi.probes.rays = static_cast<u32>(rays);
-    gi.probes.per_render = 1728;
+    gi.probes.per_render = u32(per_render);
     gi.probes.hysteresis = .9f;
     gi.probes.native_ray_query = mode == "rt";
     // Keep all GI work inside the timed stock graph; its voxel sun uses the existing march.
-    scene.debug.gi_sun_map = false;
-    scene.debug.native_gpu_timestamps = true;
+    scene.debug.gi_sun_map = options.bool_at("sun_map");
+    scene.debug.native_gpu_timestamps = timestamps;
     scene.debug.native_gi_query_counts = counts != 0;
     Material3D white, red, green, emitter;
     white.color = Color::rgb(205, 205, 205);
@@ -70,7 +124,8 @@ int run_probe_room(App& app, int argc, char** argv) {
     cpu << std::setprecision(12)
         << "frame,phase,cpu_render_ms,triangles,gi_rays,gi_probes,gi_resolved,ray_gi_active,blas_builds,tlas_builds,"
            "native_bytes,allocations,frees,as_creations,descriptors,shadow_draws,shadow_cached,feature_bytes,gpu_"
-           "payload_bytes\n";
+           "payload_bytes,frame_work_ms,gi_sun_map,gi_dispatches,gi_blocks,gi_triangles,gi_probes_updated,"
+           "previous_frame_interval_ms\n";
     gpu << std::setprecision(12)
         << "source_frame,observed_frame,mask,blas_builds,tlas_builds,sun_ms,geometry_ms,blas_ms,tlas_ms,gather_ms,main_"
            "ms,output_ms,view_ms\n";
@@ -107,23 +162,55 @@ int run_probe_room(App& app, int argc, char** argv) {
             ++query_samples;
         }
     };
-    const auto draw = [&](Vec3f at, Vec3f size, const Material3D& material) {
-        need(bool(scene.draw(box, Mat4f::translation(at) * Mat4f::scaling(size), material)), "GI room submission");
+    struct Part {
+        Vec3f at, size;
+        Material3D material;
+        bool sphere;
+    };
+    std::vector<Part> parts;
+    parts.reserve(fixture == "dense" ? 266 : 10);
+    const auto draw = [&](Vec3f at, Vec3f size, const Material3D& material, bool round = false) {
+        need(bool(scene.draw(round ? sphere : box, Mat4f::translation(at) * Mat4f::scaling(size), material)),
+             "GI room submission");
+        if (argc > 8)
+            parts.push_back({at, size, material, round});
     };
     RenderDebugStats3D warm;
+    auto previous_frame_start = std::chrono::steady_clock::now();
     for (int frame = 0; frame < frames; ++frame) {
+        const auto frame_start = std::chrono::steady_clock::now();
+        const double interval_ms =
+            std::chrono::duration<double, std::milli>(frame_start - previous_frame_start).count();
+        previous_frame_start = frame_start;
+        const int phase = fixed_phase >= 0 ? fixed_phase : frame < 120 ? 0 : frame < 240 ? 1 : 2;
+        const float thickness = fixture == "thick" || fixture.ends_with("-thick") ? .6f : .06f;
         scene.clear();
-        draw({0, -.03f, 0}, {4.2f, .06f, 4.2f}, white);
-        draw({0, 4.03f, 0}, {4.2f, .06f, 4.2f}, white);
-        draw({-2.03f, 2, 0}, {.06f, 4, 4.2f}, red);
-        draw({2.03f, 2, 0}, {.06f, 4, 4.2f}, green);
-        draw({-1.325f, 2, -2.03f}, {1.35f, 4, .06f}, white);
-        draw({1.325f, 2, -2.03f}, {1.35f, 4, .06f}, white);
-        draw({0, .85f, -2.03f}, {1.3f, 1.7f, .06f}, white);
-        draw({0, 3.55f, -2.03f}, {1.3f, .9f, .06f}, white);
-        draw({frame < 120 ? -.6f : 1.0f, .75f, -.2f}, {.6f, 1.5f, .6f}, white);
-        emitter.set_emission(frame < 240 ? LinearRgb{2.5f, 2.5f, 2.5f} : LinearRgb{.2f, .2f, 2.5f});
-        draw({.5f, 3.2f, -1.4f}, {1.2f, .04f, .7f}, emitter);
+        parts.clear();
+        if (fixture == "furnace") {
+            draw({0, 2, 0}, {1, 1, 1}, Material3D{}, true);
+        } else {
+            draw({0, -thickness / 2, 0}, {4.2f, thickness, 4.2f}, white);
+            draw({0, 4 + thickness / 2, 0}, {4.2f, thickness, 4.2f}, white);
+            draw({-2 - thickness / 2, 2, 0}, {thickness, 4, 4.2f}, red);
+            draw({2 + thickness / 2, 2, 0}, {thickness, 4, 4.2f}, green);
+            draw({-1.325f, 2, -2 - thickness / 2}, {1.35f, 4, thickness}, white);
+            draw({1.325f, 2, -2 - thickness / 2}, {1.35f, 4, thickness}, white);
+            draw({0, .85f, -2 - thickness / 2}, {1.3f, 1.7f, thickness}, white);
+            draw({0, 3.55f, -2 - thickness / 2}, {1.3f, .9f, thickness}, white);
+            draw({phase == 0 ? -.6f : 1.0f, .75f, -.2f}, {.6f, 1.5f, .6f}, white);
+            emitter.set_emission(phase < 2 ? LinearRgb{2.5f, 2.5f, 2.5f} : LinearRgb{.2f, .2f, 2.5f});
+            draw({isolated ? -1.f : .5f, 3.2f, -1.4f}, {1.2f, .04f, .7f}, emitter);
+            if (isolated) {
+                draw({0, 2, 2 + thickness / 2}, {4.2f, 4, thickness}, white);
+                draw({0, 2.4f, -2 - thickness / 2}, {1.3f, 1.4f, thickness}, white);
+                draw({0, 2, 0}, {thickness, 4, 4.2f}, white);
+            }
+            if (fixture == "dense")
+                for (int y = 0; y < 4; ++y)
+                    for (int z = 0; z < 8; ++z)
+                        for (int x = 0; x < 8; ++x)
+                            draw({-1.75f + .5f * x, .25f + .5f * y, -1.75f + .5f * z}, {.16f, .16f, .16f}, white, true);
+        }
         const auto start = std::chrono::steady_clock::now();
         need(bool(r3d.render(view, scene)), "GI room render");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -133,7 +220,8 @@ int run_probe_room(App& app, int argc, char** argv) {
         need(s.ray_gi_active == (mode == "rt") && s.ray_gi_fallback.empty(),
              "GI room native selection: " + s.ray_gi_fallback);
         need(mode == "off" || (s.gi_lit && s.gi_resolved && s.gi_rays > 0), "GI room probe update/resolve");
-        need(s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() && s.native_gpu_timing_skipped == 0,
+        need(!timestamps || (s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() &&
+                             s.native_gpu_timing_skipped == 0),
              "GI room timestamps: " + s.native_gpu_timing_error);
         if (frame == 95)
             warm = s;
@@ -142,16 +230,16 @@ int run_probe_room(App& app, int argc, char** argv) {
                      s.ray_gi_as_creations == warm.ray_gi_as_creations &&
                      s.ray_gi_descriptor_sets == warm.ray_gi_descriptor_sets,
                  "warmed GI native allocation/object growth");
-        cpu << frame << ','
-            << (frame < 120   ? 0
-                : frame < 240 ? 1
-                              : 2)
-            << ',' << ms << ',' << s.triangles << ',' << s.gi_rays << ',' << s.gi_probes << ',' << s.gi_resolved << ','
-            << s.ray_gi_active << ',' << s.ray_gi_blas_builds << ',' << s.ray_gi_tlas_builds << ','
-            << s.ray_gi_native_bytes << ',' << s.ray_gi_allocations << ',' << s.ray_gi_frees << ','
+        renderer.present();
+        const double frame_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - frame_start).count();
+        cpu << frame << ',' << phase << ',' << ms << ',' << s.triangles << ',' << s.gi_rays << ',' << s.gi_probes << ','
+            << s.gi_resolved << ',' << s.ray_gi_active << ',' << s.ray_gi_blas_builds << ',' << s.ray_gi_tlas_builds
+            << ',' << s.ray_gi_native_bytes << ',' << s.ray_gi_allocations << ',' << s.ray_gi_frees << ','
             << s.ray_gi_as_creations << ',' << s.ray_gi_descriptor_sets << ',' << s.shadow_draws << ','
             << s.shadow_cached << ',' << s.feature_bytes << ',' << renderer.backend_stats().gpu_memory.payload_bytes()
-            << '\n';
+            << ',' << frame_ms << ',' << s.gi_sun_map << ',' << s.gi_dispatches << ',' << s.gi_blocks << ','
+            << s.gi_triangles << ',' << s.gi_probes_updated << ',' << interval_ms << '\n';
         for (u32 i = 0; i < s.native_gpu_timing_count; ++i) {
             const auto& t = s.native_gpu_timings[i];
             gpu << t.source_render - 1 << ',' << frame << ',' << t.mask << ',' << t.blas_builds << ',' << t.tlas_builds;
@@ -159,7 +247,6 @@ int run_probe_room(App& app, int argc, char** argv) {
                 gpu << ',' << value;
             gpu << '\n';
         }
-        renderer.present();
     }
     auto target = renderer.create_render_target({width, height});
     Image image;
@@ -171,6 +258,57 @@ int run_probe_room(App& app, int argc, char** argv) {
     }
     renderer.present();
     need(save_image(image, out + ".png"), "GI room save capture");
+    if (argc > 8) {
+        // Export the actual fixture, including Kin's generated triangle mesh, for independent reference rendering.
+        std::ofstream file(out + ".scene.json");
+        JsonWriter json(file);
+        const auto vec = [&](Vec3f v) { json.begin_array().value(v.x).value(v.y).value(v.z).end_array(); };
+        json.begin_object().field("schema", "kin.probe-room/1").field("width", width).field("height", height);
+        json.key("eye");
+        vec(scene.camera.position);
+        json.key("target");
+        vec(scene.camera.position + scene.camera.forward());
+        json.field("fov", scene.camera.fov).field("exposure", 1.0).field("output", "aces-srgb");
+        json.key("sun_direction");
+        vec(scene.lights.sun.direction);
+        json.key("sun_colour");
+        vec({scene.lights.sun.color.r, scene.lights.sun.color.g, scene.lights.sun.color.b});
+        json.key("ambient");
+        vec({scene.lights.ambient.r, scene.lights.ambient.g, scene.lights.ambient.b});
+        json.key("meshes").begin_array();
+        for (const auto* mesh : {&box_data, &sphere_data}) {
+            json.begin_object().key("positions").begin_array();
+            for (const auto& vertex : mesh->vertices)
+                vec(vertex.position);
+            json.end_array().key("normals").begin_array();
+            for (const auto& vertex : mesh->vertices)
+                vec(vertex.normal);
+            json.end_array().key("indices").begin_array();
+            for (u32 index : mesh->indices)
+                json.value(index);
+            json.end_array().end_object();
+        }
+        json.end_array().key("parts").begin_array();
+        for (const auto& part : parts) {
+            const auto& m = part.material;
+            const Vec3f albedo{srgb_to_linear(m.color.r / 255.f), srgb_to_linear(m.color.g / 255.f),
+                               srgb_to_linear(m.color.b / 255.f)};
+            const Vec3f emission = m.emission_mode == EmissionMode3D::Independent
+                                       ? Vec3f{m.emission_color.r, m.emission_color.g, m.emission_color.b} * m.emissive
+                                       : albedo * m.emissive;
+            json.begin_object().field("mesh", part.sphere ? 1 : 0).key("at");
+            vec(part.at);
+            json.key("size");
+            vec(part.size);
+            json.key("albedo");
+            vec(albedo);
+            json.key("emission");
+            vec(emission);
+            json.field("roughness", m.roughness).field("metallic", m.metallic).end_object();
+        }
+        json.end_array().end_object();
+        need(bool(file), "GI room scene export");
+    }
     const auto s = r3d.debug_stats();
     if (counts) {
         // Outside both timing loops, after the requested final image is captured. No new counted dispatch.
@@ -189,6 +327,13 @@ int run_probe_room(App& app, int argc, char** argv) {
         .field("width", width)
         .field("height", height)
         .field("rays_per_probe", rays)
+        .field("fixture", fixture)
+        .field("spacing", spacing)
+        .field("per_render", per_render)
+        .field("fixed_phase", fixed_phase)
+        .field("emission_only", emission_only)
+        .field("sun_map", scene.debug.gi_sun_map)
+        .field("timestamps", timestamps)
         .field("query_counts", bool(counts))
         .field("query_samples", query_samples)
         .field("query_drain_renders", counts ? 1 : 0)

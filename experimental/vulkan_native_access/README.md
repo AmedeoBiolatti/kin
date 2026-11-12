@@ -1030,7 +1030,56 @@ python3 experimental/vulkan_native_access/run_probe_compare.py \
   --rays 256 --repeats 4 --skip-captures
 ```
 
-The comparison alternates off/voxel/native order, matches geometry/probe/shadow
+An optional final `case.json` after `counts` supplies bounded validation controls:
+
+```json
+{"fixture":"thick","spacing":4,"per_render":1728,"phase":2,
+ "emission_only":true,"sun_map":false,"timestamps":false}
+```
+
+Fixtures are `historical` (unchanged defaults), `thick` (0.6-unit solid walls,
+same interior faces), `dense` (256 additional 960-triangle spheres), `furnace`,
+and `isolation-left`/`isolation-right` with optional `-thick` suffixes. Isolation
+closes the exterior and divides the rooms; only the left room contains an emitter.
+`phase` is -1 for the historical timeline or 0/1/2 for a fixed scene state;
+`spacing` is 2/4/8 voxels and `per_render` is 1–16,384 requested probe updates,
+subject to the engine's ray cap. Unknown keys, invalid types and out-of-range
+values are refused. Report JSON/CSV records effective budgets and actual work.
+
+Case runs write `PREFIX.scene.json` containing the actual meshes, camera and
+linear material/light values. `probe_truth.py` reuses the reference tool's
+coordinate/camera/light mapping, renders CPU Cycles, and writes raw EXR/NPZ plus
+Kin ACES/sRGB PNG. For a case capture at `out/runs/gi-case`, for example:
+
+```sh
+mkdir -p out/runs
+out/build/dev/bin/kin_vulkan_access_probe --gi-room rt out/runs/gi-case 512 320 64 0 case.json
+blender -b -t 8 --python experimental/vulkan_native_access/probe_truth.py -- \
+  out/runs/gi-case.scene.json out/runs/gi-truth-seed0 512 0
+```
+
+Use a second seed for noise measurement. The final optional truth argument sets
+diffuse bounces (default 8); increasing to 16 provides a reference convergence
+check. Emission-only rooms avoid the known ambient mapping difference. This is
+an approximate Principled-to-diffuse-gather comparison, not full BRDF parity.
+Compare eroded common interior masks so black backgrounds/exterior faces cannot
+dilute error. Keep reference noise separate from candidate error.
+
+For normal frame measurements, set `timestamps:false`, keep `counts=0` and
+disable validation layers. CSV additionally records CPU work through present
+and start-to-start intervals for the **preceding** frame, including logging.
+Collect GPU timestamp attribution in a separate run; the view interval does not
+include every operation outside the stock graph, such as GI sun-map preparation.
+Captures/scene export occur after timing. Keep binaries, settings and telemetry
+with results and require an idle GPU window for performance signoff.
+
+The [2026-11-12 validation](../../GI_FIXED.md#66-performance-and-quality-validation-2026-11-12)
+records two-seed reference errors, density/ray controls, energy/isolation gates,
+lighting-change response and the dense geometry case. Quality controls pass with
+measurable approximation error; the shared, unstable GPU prevents a clean timing
+verdict. No GI algorithm or backend default changed in this validation step.
+
+The standard `run_probe_compare.py` comparison alternates off/voxel/native order, matches geometry/probe/shadow
 schedules and source-frame timing cohorts, and checks warmed native object counts.
 It writes raw timings, telemetry, final captures and a JSON report. Extra captures
 at frames 96/128/240/248 show convergence and changes without readbacks in timed

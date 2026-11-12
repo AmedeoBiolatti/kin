@@ -8,8 +8,9 @@ Implementation reviewed: `a5853b6a` (triangle-hit probe gather) and `2757ccaa`
 **Status update (2026-11-12): fix A and optimization B are implemented on
 `fix/gi-native-lighting`, including the shared blending fix from
 `fix/gi-backface-blending`. The unused GI sun-map follow-up is also implemented.**
-Optional query/activity accounting (C) is also implemented. Adaptive scheduling
-(D) and the broader quality/performance study remain pending.
+Optional query/activity accounting (C) is also implemented. Bounded independent
+quality/reference checks are recorded in section 6.6. Adaptive scheduling (D),
+uncontended performance signoff and broader game-scene validation remain pending.
 The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
@@ -416,7 +417,7 @@ minimum without defining the budget. Specify whether diagnostic rays are
 additional or included, and preserve an explicit count of lighting samples.
 This optional redesign is not required to fix A or skip the unused pass in B.
 
-### 5.4 Fixture and image-quality controls — pending
+### 5.4 Fixture and image-quality controls — implemented for bounded cases
 
 The room has a 0.5-world-unit probe spacing, 0.06-unit walls/floor/ceiling and a
 0.04-unit emitter panel. Those dimensions require deliberate testing. The
@@ -425,7 +426,7 @@ warns about wall thickness relative to probe spacing and recommends using the
 minimum probe density that meets the intended result. Those are content-dependent
 guidelines, not a reason to adopt one universal spacing.
 
-Keep the current room as a historical fixture and add controlled comparisons:
+The validation harness retains the historical room and now supports these controls:
 
 1. Thicker closed walls with the same lighting and probe settings, to isolate
    geometry-related leakage from sampling noise.
@@ -435,6 +436,14 @@ Keep the current room as a historical fixture and add controlled comparisons:
 4. A matched reference image, with the same camera, emission, material response
    and light units, to assess error instead of equating different images with
    better images.
+
+The room exports its actual meshes/camera/material values for the CPU Cycles
+reference tool. Emission-only cases remove the known ambient-light mapping
+difference. Separate closed two-room fixtures provide a zero-light leakage
+oracle, and a white furnace checks energy preservation. See section 6.6 for
+measured errors, reference noise, update/memory tradeoffs and remaining limits.
+The dense geometry case checks pass-removal image preservation and timing work;
+it is not a complex-scene Cycles/material-parity signoff.
 
 The earlier room-window mistake was corrected before the final measurements:
 the volume must contain the room after grid snapping. The final fixture uses a
@@ -566,6 +575,83 @@ pairs, without matched thermal/load telemetry; they establish neither speedup
 nor a repeatable regression. Pass removal and image preservation are verified;
 a controlled alternating benchmark remains pending. No whole-GI memory reduction
 or default-backend change is claimed.
+
+### 6.6 Performance and quality validation, 2026-11-12
+
+[The validation report](out/runs/gi-validation-20261112/report.md) retains input
+cases, binary/source identities, raw CSVs, images, reference settings, scoring
+scripts, a reference/error comparison image and telemetry. The engine remains at
+`d3b25067`; only the validation harness/tools changed. No scheduling or shading
+optimization followed these tests.
+
+Quality uses actual exported geometry/cameras at 320 x 240, two independent
+512-sample CPU Cycles seeds, no denoising, and Kin's ACES/sRGB display mapping.
+Scores use the same 36,633 interior diffuse pixels for thin/thick rooms, eroded
+three pixels from boundaries, with background/exterior faces and the emitter
+excluded. Reference disagreement is retained separately, not subtracted.
+The material mapping is approximate: Kin's gather does not reproduce the full
+Cycles Principled BRDF. These are bounded reference comparisons, not production
+material parity.
+
+The unmasked comparison also retains visible residuals near window/occlusion
+boundaries. Boundary-band and full-foreground scores are retained separately;
+they include raster/Cycles antialiasing differences. Neither a small interior
+mean error nor a near-zero mean radiance bias establishes whole-image parity.
+
+| Case, 512 renders | RGB MAE (0–255 levels) | Estimated mean radiance / reference |
+|---|---:|---:|
+| Thin, native, 64 rays, 0.5 probe spacing | 2.174 | 0.912 |
+| Thin, voxel, 64 rays, 0.5 spacing | 1.974 | 1.178 |
+| Thin, native, 256 rays, 0.5 spacing | 2.189 | 0.920 |
+| Thick, native, 64 rays, 0.5 spacing | 2.123 | 0.919 |
+| Thick, voxel, 64 rays, 0.5 spacing | 2.011 | 1.185 |
+| Thick, native, 64 rays, 0.25 spacing, same update budget | 1.447 | 1.019 |
+
+Two-seed disagreement is 0.735/0.743 levels for thin/thick interiors. Increasing
+the thin reference from 8 to 16 diffuse bounces changes its image by far less than
+that noise. Increasing rays alone establishes no quality gain here. Finer probe
+spacing matters more, but increases probes from 1,728 to 13,824: at the same
+1,728 updates/110,592 slots per render, a full sweep takes eight renders and
+owned feature payload rises from about 9.88 to 27.74 MiB. Updating all probes
+raises scheduled slots eightfold and feature payload to about 39.60 MiB. Native
+AS arenas remain 32 MiB. Radiance ratios are estimates recovered from 8-bit
+display output; quantization bounds are in the report.
+
+The furnace matches GI-off pixels exactly for both gather backends. Closed
+two-room tests pass positive-signal/dark-room gates: native thin-wall leakage is
+about 0.104% of the lit floor's mean radiance, voxel about 0.019%; thick-wall
+results are zero. Pass-removal captures remain byte-identical for thin/thick
+rooms and a 245,880-triangle scene. The blend fix does not visibly change these
+8-bit room captures; its dedicated mixed-back-face update regression remains
+the evidence for A.
+
+At hysteresis 0.9, an emission change still has substantial residual lighting
+after eight renders, falling near the rotating-ray sampling floor by 120.
+Static 512-to-1,024-render drift is below one mean encoded level for both
+backends. This is a checkpoint response study, not a consecutive-frame shimmer
+or video-quality assessment. Scheduling changes still need explicit response
+targets and wake-up tests.
+
+Performance is **inconclusive**. Thirty-two normal timing processes disable
+query counting, GPU timestamps and validation, alternate before/after order,
+and cover both geometry sizes, 64/256 rays and 480 x 360/960 x 720 views. Four
+separate timestamp runs retain source attribution. An unchanged voxel control
+swings by about 63%; a native pair swings by about 99%. CUDA, MTGA and other
+renderer tests share the GPU, with large clock/load changes. Those observations
+establish neither speedup nor a performance regression. More contended repeats
+would not clear the performance gate.
+
+All cold-native pairs consistently avoid the 64 MiB GI depth texture (64.083
+MiB less total Kin-owned payload); voxel controls save zero. Previously created
+maps remain cached during backend switches. This is neither a physical-VRAM
+claim nor a claim that every existing native view immediately releases a map.
+An idle GPU window with stable observed conditions is still required before
+performance signoff or further optimization decisions.
+
+The final native proof and four focused GI suites pass on NVIDIA/lavapipe under
+core, synchronization and shader-access validation, with layer insertion
+confirmed and no errors/hazards. Four software closed-room cases also pass
+runtime validation and image thresholds. Existing compatibility warnings remain.
 
 ## 7. Validation: completed versus still required
 
@@ -734,7 +820,8 @@ The immediate repair is complete only when:
 - [x] Optimization B's native, fallback, mode-switch and debug consumers are verified.
 - [x] Issued-query and probe-activity accounting is available without per-frame CPU waits.
 - [x] Post-change room captures and focused hardware/software validation are saved.
-- [ ] A new benchmark report distinguishes pre-fix and post-fix binaries and data.
+- [x] A diagnostic quality/performance report identifies isolated baseline/candidate binaries and data.
+- [ ] An uncontended performance comparison clears the timing gate.
 
 Fixed-ray classification, convergence scheduling, broader material support and a
 full RT pipeline are later decisions, not implied prerequisites for this repair.
