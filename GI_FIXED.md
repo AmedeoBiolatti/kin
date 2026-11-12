@@ -854,7 +854,7 @@ are 96 normal timed processes, with counters/timestamps/layers disabled. The
 two current references' geometric-mean p50 is used for the D/rebase comparisons;
 the reference-to-reference ratio supplies the A/A control.
 
-| Case | Identical-binary A/A range | CPU-rebase paired median | D paired median |
+| Case | Identical-binary A/A range | Rebase frame-interval median | D frame-interval median |
 |---|---:|---:|---:|
 | Changing room | −19.19% to +33.45% | +4.10% | +7.61% |
 | Changing dense geometry | −14.39% to +2.99% | +0.15% | +4.54% |
@@ -880,6 +880,19 @@ RGBA images match exactly, and D matches its earlier validated output. The D
 image gates pass (maximum MAE 0.004333 levels, p99 zero). This calibration supports
 leaving the broad timing gate open; it does not establish that the CPU branch
 made GI slower. D remains off by default.
+
+**Metric/baseline clarification:** the rebase column is a frame-interval change,
+not a measured CPU-execution cost. The GI harness's `cpu_render_ms` is also wall
+time around `render()`. Industrial Yard's approximately 90% result instead uses
+caller/process CPU clocks: Hard caller CPU falls from 23.584 to 2.773 ms
+(88.3% paired reduction), while its frame-interval paired gain is about 16%.
+That comparison is `6aadd75e` to `32f387ea`; the pre-rebase GI branch already
+starts at `f3e66e1d`, eight CPU-work-series commits after `6aadd75e`. Our rebase
+measures only the subsequent changes. The workloads also differ: Yard exercises
+large draw/light/shadow lists, whereas the GI room has ten or 266 instances and
+rejects local/fill lights. These frame measurements identify no added CPU
+function cost. Attributing such a cost requires matched CPU-clock scopes and
+CPU samples from the measured render window.
 
 ## 7. Validation: completed versus still required
 
