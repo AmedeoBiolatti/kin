@@ -14,6 +14,8 @@ implemented as an opt-in experiment (sections 5.3/6.7). Section 6.8 records the
 subsequent timing follow-up: settled fixtures improve, changing workloads do not
 clear a general nonregression gate, and thermal/clock variation affects controls.
 Broad performance signoff and game-scene validation remain pending.
+The GI branch is now rebased onto `perf/render3d-cpu-parity` at `53a07924`;
+section 6.9 records the integration checks and timing rerun on that base.
 The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
@@ -408,7 +410,7 @@ updates once a volume settles, then resume them after a scene change.
 The default path retains voxel-distance placement, rotating-ray classification
 and continuous updates. Native GI can opt into
 `probes.native_adaptive_updates`; unsupported scenes still use the ordinary voxel
-fallback. The performance follow-up in section 6.8 finds scene-dependent results;
+fallback. The performance follow-ups in sections 6.8–6.9 find scene-dependent results;
 this flag stays off by default.
 
 The opt-in path traces 16 additional, unrotated Fibonacci diagnostic directions
@@ -789,6 +791,58 @@ consistent with shared device-rate variation. No other applications, clocks or p
 limits were changed. Removing external contention did not remove these limits.
 The measurement is complete, but changing-scene nonregression and the broad
 controlled timing gate are not established. D remains off by default.
+
+### 6.9 CPU-parity rebase and rerun, 2026-11-12
+
+`fix/gi-native-lighting` was rebased from `c8248c01` onto
+`perf/render3d-cpu-parity` at `53a07924`. The rebuilt engine tip is `93b91592`
+(D maps to `ed1e46c5`). All 22 commits replayed without conflicts;
+`git range-diff` marks every patch unchanged. The old tip remains at
+`backup/gi-native-lighting-before-cpu-parity-20261112`. Historical results retain
+their original hashes. The [rebase report](out/runs/gi-cpu-parity-20261112/report.md)
+records exact old/new binaries, mappings, commands and results.
+
+This branch owns the native/GI overlay; CPU batching, dense view outputs,
+culling/light-grid and local-shadow implementations are inherited from the
+target. No additional runtime fix or competing helper was required. The target
+branch/worktree was not modified. The compatible development build was reused.
+
+The native proof and seven focused suites pass on NVIDIA and lavapipe under
+core, synchronization and shader-access validation, with verified layer insertion
+and zero errors/hazards/skips. Coverage includes four GI suites plus the updated
+direct-cache, draw-command and local-graph suites. The three affected device/GI/
+renderer translation units also pass experiment-disabled syntax checks.
+Existing maintenance9 compatibility warnings remain.
+
+All 21 quality captures and their scores/query averages are exactly unchanged;
+all twelve gates pass. All 18 performance-profile outputs match their earlier
+decoded RGBA pixels, as do all sixteen paired old/new binary captures. The
+thirty D image-triplet gates pass again (maximum MAE 0.006865 levels, p99 zero).
+
+The direct old/new comparison uses four alternating pairs per case: 32 normal
+processes plus eight separate GPU-timestamp processes. Paired frame-interval
+median changes are −1.19%/0.00% for settled/changing room and −0.69%/+1.89% for
+settled/changing dense geometry. Render-span wall medians change −1.82% to
++0.96%; this metric is not isolated caller-thread CPU time. The small GI scenes
+do not exercise the many-light/maps and large independent draw lists behind the
+CPU branch's Industrial Yard gains; no comparable CPU speedup is established here.
+
+The full D matrix was rerun with the earlier parameters, balanced order and
+warm-up: 90 normal processes plus 30 separate timestamp processes.
+
+| D versus ordinary native on CPU-parity base | Paired frame-interval median change | Pair range |
+|---|---:|---:|
+| Settled room, 64 rays, width 480 | −12.65% | −14.68% to −12.04% |
+| Settled dense geometry, 64 rays, width 480 | −9.62% | −15.49% to −8.51% |
+| Changing room, 64 rays, width 480 | +8.05% | −1.91% to +41.38% |
+| Changing dense geometry, 64 rays, width 480 | +11.70% | −6.77% to +38.13% |
+
+Negative is faster. These are observed process-pair medians/ranges; separate
+GPU intervals are mixed and sometimes differ in direction. D telemetry spans
+78–91 °C and 210–2,460 MHz including gaps, with thermal limiting in 412/512
+samples. No competing compute process was observed. The rebase preserves the
+GI behavior and does not establish changing-scene nonregression or a general
+timing signoff. D remains off by default.
 
 ## 7. Validation: completed versus still required
 

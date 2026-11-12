@@ -996,6 +996,11 @@ covers hardware/software correctness and bounded image comparisons. The subseque
 finds improvements in settled fixtures and unfavorable changing-scene medians.
 All new image gates pass, but thermal/clock variation also affects unchanged
 controls, so the general timing gate remains open and D stays off by default.
+The [CPU-parity rebase rerun](../../GI_FIXED.md#69-cpu-parity-rebase-and-rerun-2026-11-12)
+includes all changes through `perf/render3d-cpu-parity` at `53a07924`. Native and
+shared-renderer validation pass with unchanged images. The small GI fixtures
+show little direct timing change from that rebase; D's settled/changing pattern
+and the thermal measurement limits remain.
 
 Opt into `probes.native_adaptive_updates` only with native gathering. It adds 16
 fixed diagnostic rays to the configured 16–256 lighting rays; the total million-slot
