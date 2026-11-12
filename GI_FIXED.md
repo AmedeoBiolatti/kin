@@ -844,6 +844,43 @@ samples. No competing compute process was observed. The rebase preserves the
 GI behavior and does not establish changing-scene nonregression or a general
 timing signoff. D remains off by default.
 
+### 6.10 Interleaved A/A and A/B calibration, 2026-11-12
+
+The [A/A-calibrated rerun](out/runs/gi-ab-20261112/report.md) uses the same frozen
+pre/post CPU-rebase binaries, with four conditions per block: two identical
+current ordinary-native references, current adaptive GI, and pre-rebase ordinary
+native. Eight order-balanced blocks per case rotate case order as well. There
+are 96 normal timed processes, with counters/timestamps/layers disabled. The
+two current references' geometric-mean p50 is used for the D/rebase comparisons;
+the reference-to-reference ratio supplies the A/A control.
+
+| Case | Identical-binary A/A range | CPU-rebase paired median | D paired median |
+|---|---:|---:|---:|
+| Changing room | −19.19% to +33.45% | +4.10% | +7.61% |
+| Changing dense geometry | −14.39% to +2.99% | +0.15% | +4.54% |
+| Settled dense geometry | −12.84% to +1.85% | +0.81% | −8.74% |
+
+Negative means lower frame cost. The large identical-binary variation prevents
+treating small rebase effects as demonstrated regressions. D is slower in seven
+of eight changing-case blocks, but wide control/D variation prevents assigning
+a reliable causal penalty. Settled dense D is lower in all eight blocks
+(−12.67% to −5.39%). A/A ranges are observations, not a formal acceptance band;
+no noise floor is subtracted or outlier discarded.
+
+This run adds interval CPU/per-core/top-process telemetry. Total host busy time,
+including the benchmark/monitor, spans 6.3–19.5% across 32 logical CPUs. The
+Python/FFmpeg jobs seen in the initial inspection were not observed active in
+retained top-process samples, so they cannot be named as the cause. No competing
+compute process appears in GPU samples. Thermal limiting occurs in 94/153 samples
+at 76–89 °C. Sampling includes startup/capture/gaps and cannot attribute individual
+timed frames to another process. Other applications and system policy were unchanged.
+
+All 24 block/case image/work checks pass: identical-reference and CPU-rebase
+RGBA images match exactly, and D matches its earlier validated output. The D
+image gates pass (maximum MAE 0.004333 levels, p99 zero). This calibration supports
+leaving the broad timing gate open; it does not establish that the CPU branch
+made GI slower. D remains off by default.
+
 ## 7. Validation: completed versus still required
 
 ### 7.1 Completed for the prototype baseline

@@ -1001,6 +1001,9 @@ includes all changes through `perf/render3d-cpu-parity` at `53a07924`. Native an
 shared-renderer validation pass with unchanged images. The small GI fixtures
 show little direct timing change from that rebase; D's settled/changing pattern
 and the thermal measurement limits remain.
+The subsequent [interleaved A/A and A/B calibration](../../GI_FIXED.md#610-interleaved-aa-and-ab-calibration-2026-11-12)
+records CPU activity and substantial identical-binary timing variation. Small
+CPU-rebase effects and the changing-scene D penalty remain unresolved.
 
 Opt into `probes.native_adaptive_updates` only with native gathering. It adds 16
 fixed diagnostic rays to the configured 16–256 lighting rays; the total million-slot
