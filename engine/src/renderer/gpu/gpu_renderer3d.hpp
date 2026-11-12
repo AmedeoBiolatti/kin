@@ -838,6 +838,7 @@ private:
     struct DrawRef;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     void select_ray_shadow(FrameCtx& ctx);
+    void select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderDebugStats3D& stats);
 #endif
     void setup_frame(FrameCtx& ctx);     // cameras, temporal anti-aliasing and its jitter
     void fit_sun_shadow(FrameCtx& ctx);  // the shadow map and its cascades or box

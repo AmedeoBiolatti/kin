@@ -935,11 +935,16 @@ With both experimental build options enabled, set
 This replaces the voxel ray gather with closest triangle hits; it keeps the existing
 voxel placement, probe scheduling, irradiance/distance histories,
 classification and half-resolution resolve. Direct sun shadows remain raster maps.
-Native gathering skips voxel lighting unless the Radiance debug view needs it; that
+Native gathering skips voxel lighting and its dedicated GI sun map unless the Radiance debug view needs them; that
 debug view refreshes the whole volume, including strength-only emission edits made
 while lighting was skipped. Voxel gathering and unsupported-scene fallback retain
 voxel lighting. Fresh probe histories initialize the whole radiance volume before
 voxel gathering, including the first render after switching back from native mode.
+Native admission now runs before shadow-map planning. Failed native preparation
+therefore still gets a voxel sun map in the same render. Cold native-only views
+do not allocate that map; a map created by an earlier voxel/debug consumer stays
+cached, and is refreshed on demand after caster or sun changes. Raster direct sun
+shadows are unchanged.
 It is a correctness/performance prototype, with no production material parity claim.
 
 The first supported profile is static stock opaque, uniform-colour, nonmetallic

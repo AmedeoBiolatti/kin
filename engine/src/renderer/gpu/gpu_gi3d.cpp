@@ -898,7 +898,16 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     try {
         if (whole && (g.size != size || g.levels != levels || !g.distance)) {
             const std::vector<std::pair<u64, Bounds3D>> none;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            // Admission already ran before the shadow passes. Preserve it while recreating the voxel volumes.
+            auto ray_scene = std::move(g.ray_scene);
+            const bool ray_selected = g.ray_selected;
+#endif
             g = {};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            g.ray_scene = std::move(ray_scene);
+            g.ray_selected = ray_selected;
+#endif
             const SDL_GPUTextureUsageFlags usage =
                 SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
             const u32 depth = size[2] * levels;
@@ -2253,24 +2262,22 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     return true;
 }
 
-bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
-                              const GpuEnvironment3D* environment, const Mat4f& to_environment,
-                              RenderDebugStats3D& stats
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-                              ,
-                              const std::shared_ptr<NativeGpuTimestamp>& timestamps
-#endif
-) {
-    GpuView3D::Gi& g = view._gi;
-    const GiProbes3D& settings = scene.global_illumination.probes;
-    if (!g.valid || !settings.enabled) {
-        g.lit = false;
-        return false;
-    }
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+// Resolve native admission before shadow-map planning so failed preparation still gets the voxel sun map.
+void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderDebugStats3D& stats) {
+    auto& g = view._gi;
+    const auto& gi = scene.global_illumination;
+    const auto& settings = gi.probes;
+    const Vec3f extent = gi.area.size();
+    const bool valid_area =
+        extent.x > 0 && extent.y > 0 && extent.z > 0 && std::isfinite(extent.x + extent.y + extent.z) &&
+        std::isfinite(gi.area.min.x + gi.area.min.y + gi.area.min.z) && gi.cell > 0 && std::isfinite(gi.cell);
+    const bool wanted =
+        gi.enabled && settings.enabled && _gi_available && _lights_available && !_gi_off && !_gi_borrowed;
     const bool previous_backend = g.ray_selected;
     g.ray_selected = false;
-    if (settings.native_ray_query && NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback)) {
+    if (wanted && valid_area && settings.native_ray_query &&
+        NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback)) {
         try {
             if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
                 throw std::runtime_error("native GI ray queries were not enabled on this device");
@@ -2286,7 +2293,23 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         g.probes_valid = false;
     if (!g.ray_selected)
         g.ray_scene.reset();
+}
 #endif
+
+bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
+                              const GpuEnvironment3D* environment, const Mat4f& to_environment,
+                              RenderDebugStats3D& stats
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                              ,
+                              const std::shared_ptr<NativeGpuTimestamp>& timestamps
+#endif
+) {
+    GpuView3D::Gi& g = view._gi;
+    const GiProbes3D& settings = scene.global_illumination.probes;
+    if (!g.valid || !settings.enabled) {
+        g.lit = false;
+        return false;
+    }
     const u32 levels = g.levels;
     const std::array<u32, 3> size = g.size;
     // The probes' windows: a probe every `spacing` voxels (2, 4 or 8; further apart where a level would have more than

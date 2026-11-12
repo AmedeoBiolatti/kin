@@ -1256,7 +1256,8 @@ the plan's G5b results.
   normalization. A texel with no valid positive weight keeps its previous irradiance and update count.
   With `KIN_EXPERIMENTAL_VULKAN_ACCESS`, `probes.native_ray_query` optionally replaces
   only the gather with triangle-hit radiance/distance for a restricted opaque diffuse
-  profile. Unsupported scenes retain voxel gathering. See the
+  profile. Native gathering skips unused voxel lighting and its GI sun map; the Radiance debug view retains both.
+  Unsupported scenes retain voxel gathering, including its first-frame sun map. See the
   [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
 - **What a surface reads:** the probes of the finest level whose window holds it: the eight round it, each weighted by
   distance, by whether it is in front of the surface, and by whether it can see it (Chebyshev's inequality on its

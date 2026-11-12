@@ -7,8 +7,9 @@ Implementation reviewed: `a5853b6a` (triangle-hit probe gather) and `2757ccaa`
 
 **Status update (2026-11-12): fix A and optimization B are implemented on
 `fix/gi-native-lighting`, including the shared blending fix from
-`fix/gi-backface-blending`.** Actual query/activity accounting (C), adaptive
-scheduling (D) and the broader quality/performance study remain pending.
+`fix/gi-backface-blending`. The unused GI sun-map follow-up is also implemented.**
+Actual query/activity accounting (C), adaptive scheduling (D) and the broader
+quality/performance study remain pending.
 The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
@@ -28,8 +29,8 @@ The review found:
 - The room and ray-count sweeps establish functionality and provisional costs,
   not a stable throughput or image-quality advantage over voxel GI.
 
-The next work should correct blending, remove demonstrably unused work, and
-measure actual traversal before adding more rays or changing ray-tracing APIs.
+The blending and unused voxel-lighting/sun-map fixes are implemented. The next
+work is to measure actual queries before adding more rays or changing ray-tracing APIs.
 
 This document supplements the [experimental implementation guide](experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
 The [3D rendering guide](docs/rendering_3d.md#global-illumination) remains the
@@ -41,8 +42,9 @@ reference for the ordinary GI system.
 
 The current sequence is:
 
-1. Update the voxel scene and its distance information.
-2. Select native gathering if the device and submitted scene are supported.
+1. Select native gathering if the device and submitted scene are supported,
+   before planning the GI sun map for voxel-lighting consumers.
+2. Update the voxel scene and its distance information.
 3. Place, relocate or wake probes using the voxel distance field.
 4. Light voxel surfaces, including previous-probe feedback, when voxel gathering
    or the Radiance debug view needs them.
@@ -51,8 +53,8 @@ The current sequence is:
 7. Blend probe irradiance and distance moments; classify inside probes.
 8. Resolve the probe lighting at half resolution and use it in the stock renderer.
 
-Steps 1, 3, 7 and 8 are retained in native mode; step 4 runs for its Radiance
-debug view. Voxel geometry, distances and placement remain necessary. Replacing
+Voxel geometry, distances, placement, probe update and resolve are retained in
+native mode; voxel lighting and its sun map run for its Radiance debug view. Replacing
 gathering does not remove the complete voxel GI pipeline or its allocated volumes.
 
 ### 2.2 Source ownership
@@ -312,6 +314,13 @@ Acceptance criteria:
 - Report inclusive GI/view cost as well as gather cost. A skipped voxel-lighting
   pass need not change the isolated gather interval.
 
+The sun-map follow-up resolves native admission before planning auxiliary shadow
+maps. It skips both allocation and recording of the dedicated GI sun map for
+native beauty; ordinary raster direct sun shadows remain active. A failed native
+preparation still plans the voxel map in that same render. GI volume recreation
+preserves the already selected native cache/backend. Previously allocated maps
+remain cached for later consumers, whose caster/light changes trigger a redraw.
+
 ### 5.2 Measurement C: actual traversal and probe activity — pending
 
 The recorded `gi_rays` value is scheduled batch size times rays per probe. It is
@@ -566,6 +575,26 @@ Existing furnace, two-room isolation, colour bleeding and area-light scene tests
 also pass on both devices. The GPU GI translation unit passes an
 experiment-disabled syntax check. This is focused Linux coverage, not the full
 platform matrix or a new reference-renderer accuracy study.
+
+### 7.4 Sun-map follow-up validation
+
+The [sun-map run directory](out/runs/gi-native-sun-map-20261112/) retains the
+failing-before consumer regression, final binary identity and passing logs. The
+proof observes SDL depth-texture creation and actual render passes: cold native
+beauty allocates no GI sun map and records no pass into it. Native beauty matches
+the explicit sun-map-off reference, while ordinary raster sun shadows remain on.
+
+The same proof checks cold/grid-resized GI, live backend changes, eligible-profile
+native preparation failure, sun/caster changes while the map is unused, debug
+consumption and the sun-march/zero-shadow-strength controls. The retained map is
+actually redrawn when a voxel consumer returns after caster/light changes.
+
+The native proof and four focused GI suites pass on NVIDIA and software Vulkan
+under core, synchronization and shader-access validation, with confirmed layer
+insertion and no validation-error markers. Existing compatibility warnings remain.
+Ordinary voxel sun-map, furnace, two-room and area-light scene tests pass on both
+devices. Both affected renderer translation units also pass experiment-disabled
+syntax checks. No throughput or physical-VRAM saving is inferred from these checks.
 
 ## 8. Reproduction
 

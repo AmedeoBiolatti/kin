@@ -7489,9 +7489,13 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     _gi_sun_on = false;
     const GlobalIllumination3D& gi = scene.global_illumination;
     const Bounds3D& gi_area = gi.area;
-    if (maps_possible && scene.debug.gi_sun_map && gi.enabled && gi.probes.enabled && _gi_available && ctx.sun_shines &&
-        lights.sun_shadow_strength > 0.0f && length_squared(lights.sun.direction) > 0.0f && gi_area.size().x > 0 &&
-        gi_area.size().y > 0 && gi_area.size().z > 0 && ensure_gi_sun_map()) {
+    bool voxel_lighting = true;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    voxel_lighting = !ctx.view->_gi.ray_selected || scene.debug.gi_view == GiView3D::Radiance;
+#endif
+    if (voxel_lighting && maps_possible && scene.debug.gi_sun_map && gi.enabled && gi.probes.enabled && _gi_available &&
+        ctx.sun_shines && lights.sun_shadow_strength > 0.0f && length_squared(lights.sun.direction) > 0.0f &&
+        gi_area.size().x > 0 && gi_area.size().y > 0 && gi_area.size().z > 0 && ensure_gi_sun_map()) {
         const Vec3f to_sun = normalize(lights.sun.direction);
         const SunBox3D box = fit_sun_box(gi_area, to_sun);
         const Mat4f vp =
@@ -16187,6 +16191,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     setup_frame(ctx);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     select_ray_shadow(ctx);
+    select_ray_gi(*view, scene, stats);
 #endif
     if (!scene.decals().empty()) {
         ctx.decals = _capabilities.decals && _ao_available;

@@ -18,7 +18,9 @@ namespace {
 struct ProbeMarkers {
     bool active = false;
     u32 light = 0, place = 0, trace = 0, update = 0, resolve = 0;
+    u32 sun_allocations = 0, sun_draws = 0;
 } probe_markers;
+SDL_GPUTexture* observed_gi_sun = nullptr;
 #endif
 void need(bool ok, const std::string& why) {
     if (!ok)
@@ -44,6 +46,28 @@ void upload(GpuDevice& device, const GpuTexture& texture, u32 w, u32 h, u32 dept
 }
 } // namespace
 #ifdef KIN_TEST_GI_MARKERS
+extern "C" SDL_GPUTexture* SDLCALL __real_SDL_CreateGPUTexture(SDL_GPUDevice*, const SDL_GPUTextureCreateInfo*);
+extern "C" SDL_GPUTexture* SDLCALL __wrap_SDL_CreateGPUTexture(SDL_GPUDevice* device,
+                                                               const SDL_GPUTextureCreateInfo* info) {
+    auto* texture = __real_SDL_CreateGPUTexture(device, info);
+    if (texture && probe_markers.active && info->width == 4096 && info->height == 4096 &&
+        (info->usage & SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET)) {
+        observed_gi_sun = texture; // the fixture's raster sun maps are only 64 square
+        ++probe_markers.sun_allocations;
+    }
+    return texture;
+}
+extern "C" SDL_GPURenderPass* SDLCALL __real_SDL_BeginGPURenderPass(SDL_GPUCommandBuffer*,
+                                                                    const SDL_GPUColorTargetInfo*, Uint32,
+                                                                    const SDL_GPUDepthStencilTargetInfo*);
+extern "C" SDL_GPURenderPass* SDLCALL __wrap_SDL_BeginGPURenderPass(SDL_GPUCommandBuffer* commands,
+                                                                    const SDL_GPUColorTargetInfo* colours, Uint32 count,
+                                                                    const SDL_GPUDepthStencilTargetInfo* depth) {
+    auto* pass = __real_SDL_BeginGPURenderPass(commands, colours, count, depth);
+    if (pass && probe_markers.active && depth && observed_gi_sun && depth->texture == observed_gi_sun)
+        ++probe_markers.sun_draws;
+    return pass;
+}
 extern "C" void SDLCALL __real_SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer*, const char*);
 extern "C" void SDLCALL __wrap_SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer* commands, const char* name) {
     if (probe_markers.active && name) {
@@ -319,17 +343,23 @@ void check_native_probes(App& app) {
     // Exercise the same live view through skipped lighting, fallback and debug consumers. A black emissive
     // surface has no reflected bounce, so its voxel-radiance debug image has an independent fresh-view reference.
     stock.lights.points.clear();
+    stock.lights.sun = {.direction = {1, 2, 1}, .color = {2, 1.5f, 1}};
+    stock.lights.shadow_resolution = 64;
     stock.debug.gpu_pass_markers = true;
     glow.color = colors::black;
     glow.set_emission({.25f, .125f, .0625f}, 4);
     const auto floor = raster.create_mesh(meshes::plane({4, 4})).value_or({});
     bool receiver = true;
+    bool refuse_native = false;
     auto submit = [&](Vec3f at = {}) {
         stock.clear();
         need(bool(stock.draw(cube, Mat4f::translation(at), glow)), "lighting-pass test geometry");
         if (receiver)
             need(bool(stock.draw(floor, Mat4f::translation({0, -.75f, 0}), {.roughness = 1})),
                  "lighting-pass diffuse receiver");
+        if (refuse_native)
+            need(bool(stock.draw(cube, Mat4f::translation({100, 0, 0}) * Mat4f::scaling({0, 1, 1}), {})),
+                 "off-camera singular instance for native admission failure");
     };
     submit();
     auto live = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
@@ -348,10 +378,21 @@ void check_native_probes(App& app) {
 #endif
             const auto& stats = raster.debug_stats();
             const bool native = stock.global_illumination.probes.native_ray_query && stock.lights.points.empty() &&
-                                stock.global_illumination.emitters == GiEmitters3D::Probes;
+                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native;
             need(stats.gi_lit && stats.gi_resolved && stats.ray_gi_active == native, "lighting-pass backend selection");
             need(stats.ray_gi_fallback.empty() == (!stock.global_illumination.probes.native_ray_query || native),
                  "lighting-pass fallback reason");
+            const bool sun_map = (!native || stock.debug.gi_view == GiView3D::Radiance) && stock.debug.gi_sun_map &&
+                                 stock.lights.sun_shadow_strength > 0;
+            need(stats.gi_sun_map == sun_map, "GI sun map must run only for a voxel-lighting consumer");
+            need((stats.shadow_cascades > 0) == (stock.lights.sun_shadow_strength > 0),
+                 "native GI must retain raster direct sun shadows and respect their strength");
+#ifdef KIN_TEST_GI_MARKERS
+            need(sun_map || (probe_markers.sun_allocations == 0 && probe_markers.sun_draws == 0),
+                 "unused GI sun map must neither allocate nor record a depth pass");
+            if (probe_markers.sun_allocations)
+                need(probe_markers.sun_draws == 1, "new GI sun map must be drawn before its first consumer");
+#endif
 #ifdef KIN_TEST_GI_MARKERS
             const bool lighting = !native || stock.debug.gi_view == GiView3D::Radiance;
             // A small voxel volume can have empty turns at the end of its eight-render lighting cycle.
@@ -387,7 +428,15 @@ void check_native_probes(App& app) {
         return draw(fresh, frames);
     };
     stock.global_illumination.probes.native_ray_query = true;
-    draw(live, 12);
+    const auto native_sun = draw(live, 12);
+    stock.debug.gi_sun_map = false;
+    need(native_sun == fresh_picture(12), "native beauty must not depend on the voxel sun map");
+    stock.debug.gi_sun_map = true;
+    stock.global_illumination.cell = .125f;
+    stock.global_illumination.side = stock.global_illumination.height = 48;
+    draw(live, 1); // GI storage recreation must preserve the backend selected before shadow planning
+    stock.global_illumination.cell = .25f;
+    stock.global_illumination.side = stock.global_illumination.height = 32;
     placed = false;
     submit({.5f, 0, 0});
     draw(live, 4);
@@ -407,6 +456,28 @@ void check_native_probes(App& app) {
     need(draw(live, 1) == fresh_picture(1), "exact-area fallback initializes radiance and its area cache");
     stock.global_illumination.emitters = GiEmitters3D::Probes;
     need(draw(live, 1) == fresh_picture(1), "probe-only lighting resumes native gathering");
+    refuse_native = true;
+    submit({.5f, 0, 0});
+    std::string admission;
+    need(NativeRayScene::validate_probe_scene(stock, admission), "admission-failure fixture has an eligible profile");
+    need(draw(live, 1) == fresh_picture(1), "failed native preparation gets a first-frame voxel sun map");
+    need(raster.debug_stats().ray_gi_fallback.find("singular") != std::string::npos,
+         "native preparation failure reason is retained");
+    refuse_native = false;
+    submit({.5f, 0, 0});
+    draw(live, 1);
+    // Native renders must not refresh a retained voxel sun map; the next consumer must update it on demand.
+    stock.lights.sun.direction = {-1, 2, 1};
+    submit({-.5f, 0, 0});
+    draw(live, 2);
+    stock.global_illumination.probes.native_ray_query = false;
+    const auto relit_sun = draw(live, 1);
+#ifdef KIN_TEST_GI_MARKERS
+    need(probe_markers.sun_draws == 1, "fallback must redraw the retained sun map after geometry/light changes");
+#endif
+    need(relit_sun == fresh_picture(1), "fallback refreshes the sun map after native geometry/light changes");
+    stock.global_illumination.probes.native_ray_query = true;
+    draw(live, 1);
     receiver = false;
     submit({.5f, 0, 0});
     draw(live, 4);
@@ -425,6 +496,13 @@ void check_native_probes(App& app) {
          "radiance debug sees current emission strength after skipped lighting");
     stock.debug.gi_view = GiView3D::Off;
     draw(live, 1);
+    stock.debug.gi_sun_map = false;
+    stock.global_illumination.probes.native_ray_query = false;
+    need(draw(live, 1) == fresh_picture(1), "explicit voxel sun-march override is preserved");
+    stock.debug.gi_sun_map = true;
+    stock.lights.sun_shadow_strength = 0;
+    draw(live, 1);
+    std::cout << "PASS native GI sun-map allocation, depth-pass consumers, admission failure and raster sun shadows\n";
     std::cout << "PASS native GI lighting consumers, live backend switches, placement and debug refresh\n";
     std::cout << "PASS native GI radiance/distance, closest hits, back faces, cache and bounds\n";
 }
