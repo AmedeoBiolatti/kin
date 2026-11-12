@@ -42,6 +42,8 @@ struct NativeRayBudget {
     X(vkGetAccelerationStructureDeviceAddressKHR) \
     X(vkCmdBuildAccelerationStructuresKHR) \
     X(vkCmdPipelineBarrier) \
+    X(vkCmdFillBuffer) \
+    X(vkCmdCopyBuffer) \
     X(vkCreateDescriptorSetLayout) \
     X(vkDestroyDescriptorSetLayout) \
     X(vkCreatePipelineLayout) \
@@ -81,7 +83,7 @@ public:
     VkShaderModule shader{};
     VkSampler sampler{};
     VkSampler linear_sampler{};
-    bool probe_layout = false;
+    bool probe_layout = false, probe_counts = false;
     VkPhysicalDeviceMemoryProperties memory{};
     VkPhysicalDeviceAccelerationStructurePropertiesKHR properties{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR};
@@ -254,9 +256,10 @@ public:
         init_pipeline(read_shader(path), legacy_pool, push_bytes);
     }
     void init_pipeline(std::span<const uint8_t> bytes, bool legacy_pool = true, uint32_t push_bytes = 0,
-                       bool probes = false) {
+                       bool probes = false, bool counted = false) {
         probe_layout = probes;
-        VkDescriptorSetLayoutBinding bindings[9] = {
+        probe_counts = counted;
+        VkDescriptorSetLayoutBinding bindings[10] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -274,8 +277,10 @@ public:
             for (uint32_t i = 0; i < 9; ++i)
                 bindings[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
+        if (counted)
+            bindings[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        si.bindingCount = probes ? 9 : 4;
+        si.bindingCount = probes ? (counted ? 10 : 9) : 4;
         si.pBindings = bindings;
         native_vkcheck(vkCreateDescriptorSetLayout(context.device, &si, nullptr, &set_layout),
                        "create descriptor layout");
@@ -321,7 +326,7 @@ public:
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * sets}};
         if (probe_layout) {
-            sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * sets};
+            sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (probe_counts ? 6u : 5u) * sets};
             sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3 * sets};
         }
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};

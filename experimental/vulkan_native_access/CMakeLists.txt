@@ -29,9 +29,19 @@ if(KIN_EXPERIMENTAL_3D)
     endif()
     kin_compile_glsl(shadow_shaders OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
         SOURCES shadow.comp.glsl shadow.frag.glsl probe.comp.glsl)
+    set(counted_shader "${CMAKE_CURRENT_BINARY_DIR}/probe_counted.comp.spv")
+    set(counted_depfile "${counted_shader}.d")
+    set(depfile_tool "${PROJECT_SOURCE_DIR}/cmake/kin_shader_depfile.cmake")
+    add_custom_command(OUTPUT "${counted_shader}"
+        COMMAND "${KIN_VK_GLSLC}" -fshader-stage=compute -DKIN_PROBE_COUNTS -I "${KIN_SHADER_INCLUDE_DIR}"
+            -MD -MF "${counted_depfile}" -MT "${counted_shader}" -o "${counted_shader}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/probe.comp.glsl"
+        COMMAND "${CMAKE_COMMAND}" "-DDEPFILE=${counted_depfile}" "-DOUTPUT=${counted_shader}" -P "${depfile_tool}"
+        DEPENDS probe.comp.glsl "${depfile_tool}" DEPFILE "${counted_depfile}" VERBATIM)
+    list(APPEND shadow_shaders "${counted_shader}")
     target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders})
     kin_embed_files(kin_engine NAME native_ray_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv")
-    kin_embed_files(kin_engine NAME native_probe_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv")
+    kin_embed_files(kin_engine NAME native_probe_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv" "${counted_shader}")
     # The engine target lives in another CMake directory; give its generated source an explicit producer.
     add_custom_target(kin_native_ray_embed DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_engine/native_ray_shader.cpp")
     add_dependencies(kin_engine kin_native_ray_embed)
@@ -40,5 +50,6 @@ if(KIN_EXPERIMENTAL_3D)
     target_compile_definitions(kin_vulkan_access_probe PRIVATE
         KIN_VK_SHADOW_SHADER="${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv"
         KIN_VK_PROBE_SHADER="${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv"
+        KIN_VK_PROBE_COUNTED_SHADER="${counted_shader}"
         KIN_VK_SHADOW_MATERIAL="${CMAKE_CURRENT_BINARY_DIR}/shadow.frag.spv")
 endif()

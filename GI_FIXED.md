@@ -8,8 +8,8 @@ Implementation reviewed: `a5853b6a` (triangle-hit probe gather) and `2757ccaa`
 **Status update (2026-11-12): fix A and optimization B are implemented on
 `fix/gi-native-lighting`, including the shared blending fix from
 `fix/gi-backface-blending`. The unused GI sun-map follow-up is also implemented.**
-Actual query/activity accounting (C), adaptive scheduling (D) and the broader
-quality/performance study remain pending.
+Optional query/activity accounting (C) is also implemented. Adaptive scheduling
+(D) and the broader quality/performance study remain pending.
 The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
@@ -29,8 +29,8 @@ The review found:
 - The room and ray-count sweeps establish functionality and provisional costs,
   not a stable throughput or image-quality advantage over voxel GI.
 
-The blending and unused voxel-lighting/sun-map fixes are implemented. The next
-work is to measure actual queries before adding more rays or changing ray-tracing APIs.
+The blending and unused voxel-lighting/sun-map fixes are implemented. Optional
+query accounting now provides evidence for the next scheduling decisions.
 
 This document supplements the [experimental implementation guide](experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
 The [3D rendering guide](docs/rendering_3d.md#global-illumination) remains the
@@ -321,7 +321,7 @@ preparation still plans the voxel map in that same render. GI volume recreation
 preserves the already selected native cache/backend. Previously allocated maps
 remain cached for later consumers, whose caster/light changes trigger a redraw.
 
-### 5.2 Measurement C: actual traversal and probe activity — pending
+### 5.2 Measurement C: issued queries and probe activity — implemented
 
 The recorded `gi_rays` value is scheduled batch size times rays per probe. It is
 not a hardware traversal counter. Sleeping probes exit without querying; inside
@@ -340,6 +340,59 @@ readback. Do not add a per-frame CPU wait to the timed path. Measure or separate
 instrumentation overhead before comparing instrumented and uninstrumented times.
 Report primary and secondary counts separately rather than labeling scheduled
 slots as actual rays traversed.
+
+Set `scene.debug.native_gi_query_counts = true` to select a separately compiled
+counted gather. Its counters describe probe state at gather entry: zero is
+sleeping, negative is inside, positive is active. Active does not mean that every
+sample contributes to a later irradiance texel. Inside probes still trace their
+full primary budget. Back hits include both one-sided and double-sided geometric
+backs; `double_sided_back_hits` is a subset. Invalid probe indices and invalid
+hit metadata are counted separately and should remain zero in stock rendering.
+Secondary queries count calls to the sun-visibility query, including the existing
+calls at zero sun-shadow strength. These are shader-level query counts, not
+hardware traversal, node-visit or intersection-instruction counters.
+
+`RenderDebugStats3D::ray_gi_counting_active` describes this render's dispatch.
+`ray_gi_queries[0..ray_gi_query_count)` contains completed samples, each with its
+one-based per-view `source_render`. A completion can arrive after counting is
+disabled or the view switches to voxel gathering. Completion order is not
+guaranteed; join samples by `source_render`. Each view has a nine-sample
+completion queue; `ray_gi_query_dropped` reports cumulative overflow. Reading the
+stats never waits. Counters use nine aligned ranges in the existing native device
+arena and a 64-byte copy into each dispatch's host-input gap. CPU collection runs
+only after submission-fence retirement. Cancellation publishes no sample. Neither
+the bridge ABI nor the two-allocation default arena budget changes. Each shader
+variant lazily owns its own pipeline and descriptor sets.
+
+The default gather's compiled SPIR-V is unchanged. Counting adds atomics, a clear,
+copy and barriers, all included in the instrumented gather's timestamp interval.
+Keep instrumented timings separate from ordinary throughput measurements. The
+room accepts a final `counts=1` argument and writes source-attributed
+`*.queries.csv`. After capturing the requested final frame, it disables counting,
+waits once and performs one untimed drain render; that render is excluded from
+the ordinary CPU/GPU CSVs and identified in the JSON report.
+
+The existing native proof now checks analytic front/back/miss and secondary-query
+totals, mixed active/inside/sleeping/invalid entries, bit-identical gather results,
+cancellation, queued immutable results, bounded overflow, per-view attribution,
+flag/backend changes and cache destruction before submission. Stock counted and
+uncounted captures match. Focused NVIDIA/lavapipe validation and measurement
+artifacts are under `out/runs/gi-native-query-counts-20261112/` in the integration
+worktree.
+
+The two 360-render counted room runs produced complete, identical source-query
+totals with no dropped completions. In the stable pre-move cohort (renders
+96–119), 302 of 1,728 probes slept and three were inside: 110,592 scheduled slots
+became 91,264 primary queries plus about 15,830 sun queries per render. After
+movement, 308 slept and about three remained inside, yielding 90,880 primaries
+plus about 15,571–15,580 sun queries. This fixture gives little scope for savings
+from the inside-probe budget alone; convergence scheduling still needs its own
+quality/reactivation tests. Counted/default room PNGs matched byte for byte.
+Two alternating pairs observed about 4.1–4.3% higher median gather intervals with
+counting, on 261 common measured source frames each. Concurrent GPU workloads
+and uncontrolled thermals/clocks make that an overhead observation, not a stable
+performance claim. Raw counts, timings, binary hashes and telemetry are retained
+in the task artifacts.
 
 ### 5.3 Optimization D: classification and convergence — later, measured work
 
@@ -475,7 +528,8 @@ an idle-GPU throughput measurement.
 
 The scheduled slots include sleeping probes; secondary sun queries are additional.
 Different back-face classifications can also change contributing work between
-gather backends. The current data do not provide measured active traversal counts.
+gather backends. These pre-fix sweeps did not measure issued queries. Section 5.2
+records the later counted room runs separately.
 
 Native buffers remained at two allocations totaling 32 MiB, with no warmed
 allocation, AS-object or descriptor growth. Higher ray budgets still increase
@@ -678,7 +732,7 @@ The immediate repair is complete only when:
 
 - [x] Fix A has a failing-before/passing-after GPU regression and both callers pass.
 - [x] Optimization B's native, fallback, mode-switch and debug consumers are verified.
-- [ ] Actual activity/traversal accounting is available without per-frame CPU waits.
+- [x] Issued-query and probe-activity accounting is available without per-frame CPU waits.
 - [x] Post-change room captures and focused hardware/software validation are saved.
 - [ ] A new benchmark report distinguishes pre-fix and post-fix binaries and data.
 

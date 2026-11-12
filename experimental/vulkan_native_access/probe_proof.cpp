@@ -110,6 +110,7 @@ void check_native_probes(App& app) {
     params.sun_direction = {0, 0, -1, 0};
     params.ambient = params.ground = {.05f, .1f, .2f, 0};
     params.tuning = {200, .002f, .001f, 0};
+    const auto base_params = params;
     NativeRayScene cache(device, KIN_VK_SHADOW_SHADER);
     const auto shader = NativeRayResources::read_shader(KIN_VK_PROBE_SHADER);
     Scene3D scene;
@@ -282,6 +283,134 @@ void check_native_probes(App& app) {
     const auto reduced = gather();
     need(std::abs(reduced[3].x - bounced[3].x * .5f) < .0002f && std::abs(reduced[3].y - bounced[3].y * .5f) < .0002f,
          "native GI feedback respects probe intensity");
+    // Count issued queries independently of the scheduler's requested slots. Keep the normal shader's output.
+    {
+        params = base_params;
+        material = Material3D{};
+        material.set_emission({.4f, .2f, .1f});
+        source(2);
+        std::fill(data.begin(), data.end(), 0);
+        data[3] = 0x3c00;
+        upload(device, probes, 2, 2, 2, data);
+        const auto normal = gather();
+        const auto counted_shader = NativeRayResources::read_shader(KIN_VK_PROBE_COUNTED_SHADER);
+        auto log = std::make_shared<NativeProbeQueryLog>();
+        auto prepare_counted = [&] { need(cache.prepare_probes(scene, counted_shader, error, true), error); };
+        auto drain = [&](u64 source_render) {
+            cache.collect_probe_queries();
+            std::array<NativeGiQuerySample3D, 9> samples;
+            need(log->take(samples) == 1 && samples[0].source_render == source_render && !log->dropped,
+                 "query completion has exact source render");
+            cache.collect_probe_queries();
+            need(log->count == 0, "query completion is published once");
+            return samples[0].queries;
+        };
+        auto counted = [&](u64 source_render) {
+            prepare_counted();
+            auto frame = device.begin_frame();
+            need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error, {}, log,
+                                     source_render),
+                 error);
+            need(log->count == 0, "unsubmitted dispatch has no query completion");
+            frame.submit();
+            std::vector<u8> bytes;
+            need(device.read_buffer(rays.handle(), 0, 256, bytes), "counted probe ray readback");
+            return std::pair{bytes, drain(source_render)};
+        };
+        prepare_counted();
+        {
+            auto cancelled = device.begin_frame();
+            need(cache.record_probes(cancelled, rays, list, probes, irradiance, moments, params, error, {}, log, 99),
+                 error);
+            cache.collect_probe_queries();
+            need(log->count == 0, "recorded query counts are unavailable before submission");
+        }
+        cache.collect_probe_queries();
+        need(log->count == 0, "cancelled dispatch publishes no query counts");
+        auto [bytes, q] = counted(100);
+        need(std::memcmp(bytes.data(), normal.data(), bytes.size()) == 0,
+             "counted and normal gather are bit identical");
+        need(q.scheduled_probes == 1 && q.scheduled_slots == 16 && q.active_probes == 1 && q.primary_queries == 16 &&
+                 q.misses == 8 && q.front_hits == 8 && q.back_hits == 0 && q.secondary_sun_queries == 0 &&
+                 q.sleeping_probes == 0 && q.inside_probes == 0 && q.invalid_probes == 0 && q.invalid_hits == 0,
+             "analytic active, miss and front-hit query counts");
+        source(-2);
+        q = counted(101).second;
+        need(q.back_hits == 8 && q.front_hits == 0 && q.double_sided_back_hits == 0 && q.primary_queries == 16 &&
+                 q.secondary_sun_queries == 0,
+             "one-sided back hits do not issue sun queries");
+        material.double_sided = true;
+        params.sun_direction = {0, 0, 1, 1};
+        params.sun_colour = {1, 1, 1, 0};
+        source(-2);
+        q = counted(102).second;
+        need(q.back_hits == 8 && q.double_sided_back_hits == 8 && q.secondary_sun_queries == 8,
+             "double-sided back hits flip the shading normal and issue sun queries");
+        params.sun_direction.w = 0;
+        q = counted(103).second;
+        need(q.secondary_sun_queries == 8, "zero shadow strength still counts the sun queries actually issued");
+        material.double_sided = false;
+        params.sun_direction = {0, 0, -1, 1};
+        source(2);
+        // Four scheduled probes: active, inside (still traces), sleeping and invalid list index.
+        data[7] = 0xbc00;
+        upload(device, probes, 2, 2, 2, data);
+        const std::array<u32, 4> ids{0, 1, 2, 8};
+        auto batch_list = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, ids.data(), sizeof(ids));
+        auto batch_rays = device.create_buffer(
+            SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 1024);
+        params.batch[1] = 4;
+        prepare_counted();
+        {
+            auto frame = device.begin_frame();
+            need(cache.record_probes(frame, batch_rays, batch_list, probes, irradiance, moments, params, error, {}, log,
+                                     104),
+                 error);
+            frame.submit();
+            device.wait_idle();
+        }
+        q = drain(104);
+        need(q.scheduled_probes == 4 && q.scheduled_slots == 64 && q.sleeping_probes == 1 && q.inside_probes == 1 &&
+                 q.active_probes == 1 && q.invalid_probes == 1 && q.primary_queries == 32 && q.misses == 16 &&
+                 q.front_hits == 16 && q.back_hits == 0 && q.secondary_sun_queries == 16 && q.invalid_hits == 0,
+             "mixed probe-entry states conserve scheduled slots and actual queries");
+        params.batch[1] = 1;
+        // Concurrent recordings have independent device counters, immutable params and source labels.
+        prepare_counted();
+        auto first = device.begin_frame();
+        need(cache.record_probes(first, rays, list, probes, irradiance, moments, params, error, {}, log, 105), error);
+        params.sun_colour = {};
+        prepare_counted();
+        auto second = device.begin_frame();
+        need(cache.record_probes(second, batch_rays, list, probes, irradiance, moments, params, error, {}, log, 106),
+             error);
+        first.submit();
+        second.submit();
+        device.wait_idle();
+        cache.collect_probe_queries();
+        std::array<NativeGiQuerySample3D, 9> samples;
+        need(log->take(samples) == 2 && samples[0].source_render == 105 && samples[1].source_render == 106 &&
+                 samples[0].queries.secondary_sun_queries == 8 && samples[1].queries.secondary_sun_queries == 0,
+             "queued counted gathers retain independent results");
+        // Completed samples are bounded even when a consumer stops draining.
+        for (u32 i = 0; i < 10; ++i) {
+            prepare_counted();
+            auto frame = device.begin_frame();
+            need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error, {}, log, 200 + i),
+                 error);
+            frame.submit();
+            device.wait_idle();
+            cache.collect_probe_queries();
+        }
+        need(log->count == 9 && log->dropped == 1 && log->take(samples) == 9 && samples[8].source_render == 208,
+             "query sink bounds storage and reports overflow");
+        params = base_params;
+        need(cache.prepare_probes(scene, shader, error), error);
+        const auto counted_stats = cache.stats();
+        need(counted_stats.buffer_allocations == initial.buffer_allocations && counted_stats.buffer_frees == 0 &&
+                 counted_stats.blas_builds == 1 && counted_stats.descriptor_sets == 192,
+             "query-mode toggles reuse native arenas and acceleration structures");
+    }
     material.blend = Blend3D::Mask;
     source(2);
     need(!cache.prepare_probes(scene, shader, error) && !error.empty(), "cutout GI is refused before native recording");
@@ -314,6 +443,12 @@ void check_native_probes(App& app) {
         auto view = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
         for (int i = 0; i < 12; ++i) {
             need(bool(raster.render(view, stock)), "stock GI render");
+            const auto& s = raster.debug_stats();
+            need(s.ray_gi_counting_active ==
+                     (native && stock.lights.points.empty() && stock.debug.native_gi_query_counts),
+                 "stock GI uses counted gather only when requested and admitted");
+            need(stock.debug.native_gi_query_counts || s.ray_gi_query_count == 0,
+                 "default-off view has no query completion sink");
             renderer.present();
         }
         const auto& stats = raster.debug_stats();
@@ -335,10 +470,49 @@ void check_native_probes(App& app) {
         renderer.present();
         return pixels;
     };
-    picture(true);
+    const auto native_picture = picture(true);
+    stock.debug.native_gi_query_counts = true;
+    need(picture(true) == native_picture, "stock counted gather preserves update/resolve pixels");
+    auto counted_a = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+    auto counted_b = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+    for (auto* view : {&counted_a, &counted_b}) {
+        need(bool(raster.render(*view, stock)), "independent counted view render");
+        need(raster.debug_stats().ray_gi_counting_active && raster.debug_stats().ray_gi_query_count == 0 &&
+                 raster.debug_stats().device_waits == 0,
+             "counted gather does not wait for its own result");
+    }
+    renderer.present();
+    device.wait_idle();
+    stock.debug.native_gi_query_counts = false;
     stock.lights.points.push_back({.position = {0, 2, 1}, .color = {.3f, .2f, .1f}, .radius = 5});
+    for (auto* view : {&counted_a, &counted_b}) {
+        need(bool(raster.render(*view, stock)), "counted view transitions to fallback");
+        const auto& s = raster.debug_stats();
+        need(!s.ray_gi_active && !s.ray_gi_counting_active && s.ray_gi_query_count == 1 &&
+                 s.ray_gi_queries[0].source_render == 1 && s.ray_gi_queries[0].queries.scheduled_slots > 0 &&
+                 !s.ray_gi_query_dropped && s.device_waits == 0,
+             "late completions retain per-view source labels across flag/backend changes");
+    }
+    renderer.present();
     const auto baseline = picture(false);
     need(picture(true) == baseline, "native GI unsupported lighting preserves voxel pixels");
+
+    // Replace a cache while its counted commands still belong to an unsubmitted SDL frame.
+    auto replaced = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+    stock.lights.points.clear();
+    stock.debug.native_gi_query_counts = true;
+    need(bool(raster.render(replaced, stock)), "counted render before cache replacement");
+    stock.debug.native_gi_query_counts = false;
+    stock.global_illumination.probes.native_ray_query = false;
+    need(bool(raster.render(replaced, stock)) && raster.debug_stats().ray_gi_query_count == 0,
+         "unsubmitted replacement has no completed query sample");
+    renderer.present();
+    device.wait_idle();
+    need(bool(raster.render(replaced, stock)), "drain after counted cache destruction");
+    need(raster.debug_stats().ray_gi_query_count == 1 && raster.debug_stats().ray_gi_queries[0].source_render == 1,
+         "in-flight completion survives cache destruction");
+    renderer.present();
+    stock.global_illumination.probes.native_ray_query = true;
 
     // Exercise the same live view through skipped lighting, fallback and debug consumers. A black emissive
     // surface has no reflected bounce, so its voxel-radiance debug image has an independent fresh-view reference.
@@ -504,5 +678,7 @@ void check_native_probes(App& app) {
     draw(live, 1);
     std::cout << "PASS native GI sun-map allocation, depth-pass consumers, admission failure and raster sun shadows\n";
     std::cout << "PASS native GI lighting consumers, live backend switches, placement and debug refresh\n";
+    std::cout
+        << "PASS native GI asynchronous query counts, entry states, hit outcomes, cancellation and output parity\n";
     std::cout << "PASS native GI radiance/distance, closest hits, back faces, cache and bounds\n";
 }

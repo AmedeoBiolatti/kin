@@ -2283,9 +2283,14 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
                 throw std::runtime_error("native GI ray queries were not enabled on this device");
             if (!g.ray_scene)
                 g.ray_scene = std::make_shared<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"));
-            g.ray_selected =
-                g.ray_scene->prepare_probes(scene, native_probe_shader("probe.comp.spv"), stats.ray_gi_fallback);
+            const bool counted = scene.debug.native_gi_query_counts;
+            g.ray_selected = g.ray_scene->prepare_probes(
+                scene, native_probe_shader(counted ? "probe_counted.comp.spv" : "probe.comp.spv"),
+                stats.ray_gi_fallback, counted);
+            if (g.ray_selected && counted && !view._gi_query_log)
+                view._gi_query_log = std::make_shared<NativeProbeQueryLog>();
         } catch (const std::exception& e) {
+            g.ray_selected = false;
             stats.ray_gi_fallback = e.what();
         }
     }
@@ -2716,10 +2721,13 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         params.ground = {down.r, down.g, down.b, 0};
         params.tuning.x = std::max(1.f, length(scene.global_illumination.area.size()) * 2);
         if (!g.ray_scene->record_probes(*_owner->_frame, *g.rays, *g.batch_list, g.probe_data, g.irradiance, g.moments,
-                                        params, stats.ray_gi_fallback, timestamps))
+                                        params, stats.ray_gi_fallback, timestamps,
+                                        scene.debug.native_gi_query_counts ? view._gi_query_log : nullptr,
+                                        view._gpu_render_serial))
             return false;
         const auto native = g.ray_scene->stats();
         stats.ray_gi_active = true;
+        stats.ray_gi_counting_active = scene.debug.native_gi_query_counts;
         stats.ray_gi_blas_builds = native.blas_builds;
         stats.ray_gi_tlas_builds = native.tlas_builds;
         stats.ray_gi_native_bytes = native.native_bytes;

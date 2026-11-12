@@ -18,6 +18,20 @@ struct NativeGpuSample3D {
     u32 mask = 0, blas_builds = 0, tlas_builds = 0;
     std::array<f64, native_gpu_phase_count3d> ms{}; // bottom-of-pipe boundary intervals; nested View is inclusive
 };
+// Gather-entry states and issued ray queries, not hardware traversal/intersection instruction counts.
+// Must match the counted native probe shader's sixteen uints.
+struct NativeGiQueries3D {
+    u32 scheduled_probes = 0, scheduled_slots = 0, sleeping_probes = 0, inside_probes = 0, active_probes = 0,
+        invalid_probes = 0;
+    u32 primary_queries = 0, misses = 0, front_hits = 0, back_hits = 0, double_sided_back_hits = 0,
+        secondary_sun_queries = 0, invalid_hits = 0;
+    std::array<u32, 3> reserved{};
+};
+static_assert(sizeof(NativeGiQueries3D) == 64);
+struct NativeGiQuerySample3D {
+    u64 source_render = 0; // one-based per view; completion can be observed in a later render
+    NativeGiQueries3D queries;
+};
 #endif
 
 // Detailed renderer instrumentation for tools, profilers and engine tests.
@@ -45,6 +59,10 @@ struct RenderDebugStats3D : RenderStats3D {
     u32 native_gpu_timestamp_valid_bits = 0, native_gpu_timing_count = 0;
     u64 native_gpu_query_pools = 0, native_gpu_timing_skipped = 0;
     std::array<NativeGpuSample3D, 9> native_gpu_timings{};
+    bool ray_gi_counting_active = false; // this render uses the instrumented shader
+    u32 ray_gi_query_count = 0;          // completed samples only, possibly from an earlier backend/flag setting
+    u64 ray_gi_query_dropped = 0;        // cumulative per view; bounded completed-sample queue overflow
+    std::array<NativeGiQuerySample3D, 9> ray_gi_queries{};
 #endif
     // Explicit shared preparation: build counts belong to prepare(); reused
     // records and upload savings belong to a consuming operation.
@@ -161,7 +179,7 @@ struct RenderDebugStats3D : RenderStats3D {
     // their light was in the picture, and whether it was read once a texel on what the pre-pass drew (else each
     // fragment read the probes).
     u32 gi_probes = 0, gi_probes_updated = 0;
-    u32 gi_rays = 0;
+    u32 gi_rays = 0; // scheduled slots: includes sleepers, excludes secondary native sun queries
     bool gi_lit = false;
     bool gi_sun_map = false; // the GI's voxels took the sun's light through its own sun map (else their march)
     bool gi_resolved = false;

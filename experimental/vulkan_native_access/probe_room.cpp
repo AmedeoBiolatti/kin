@@ -19,15 +19,17 @@ void need(bool ok, const std::string& why) {
 }
 } // namespace
 int run_probe_room(App& app, int argc, char** argv) {
-    need(argc >= 4 && argc <= 7, "--gi-room rt|voxel|off OUTPUT_PREFIX [frames=360] [width=480] [rays=64]");
+    need(argc >= 4 && argc <= 8, "--gi-room rt|voxel|off OUTPUT_PREFIX [frames=360] [width=480] [rays=64] [counts=0]");
     const std::string mode = argv[2], out = argv[3];
     const int frames = argc > 4 ? std::stoi(argv[4]) : 360, width = argc > 5 ? std::stoi(argv[5]) : 480,
               height = width * 3 / 4, rays = argc > 6 ? std::stoi(argv[6]) : 64;
+    const int counts = argc > 7 ? std::stoi(argv[7]) : 0;
     need((mode == "rt" || mode == "voxel" || mode == "off") && frames >= 1 && frames <= 1200 && width >= 96 &&
-             width <= 1280 && rays >= 16 && rays <= 256,
+             width <= 1280 && rays >= 16 && rays <= 256 && (counts == 0 || (counts == 1 && mode == "rt")),
          "bounded GI room options");
     auto& window = app.create_window({.title = "probe GI room", .width = width, .height = height, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
+    auto& device = backend->native_device();
     Renderer2D renderer(std::move(backend));
     Renderer3D r3d(renderer);
     auto box = r3d.create_mesh(meshes::box({1, 1, 1})).value_or({});
@@ -57,6 +59,7 @@ int run_probe_room(App& app, int argc, char** argv) {
     // Keep all GI work inside the timed stock graph; its voxel sun uses the existing march.
     scene.debug.gi_sun_map = false;
     scene.debug.native_gpu_timestamps = true;
+    scene.debug.native_gi_query_counts = counts != 0;
     Material3D white, red, green, emitter;
     white.color = Color::rgb(205, 205, 205);
     red.color = Color::rgb(190, 40, 35);
@@ -71,6 +74,39 @@ int run_probe_room(App& app, int argc, char** argv) {
     gpu << std::setprecision(12)
         << "source_frame,observed_frame,mask,blas_builds,tlas_builds,sun_ms,geometry_ms,blas_ms,tlas_ms,gather_ms,main_"
            "ms,output_ms,view_ms\n";
+    std::ofstream queries;
+    u32 query_samples = 0;
+    if (counts) {
+        queries.open(out + ".queries.csv");
+        need(queries.is_open(), "GI room query report");
+        queries << "source_frame,observed_frame,scheduled_probes,scheduled_slots,sleeping_probes,inside_probes,"
+                   "active_probes,invalid_probes,primary_queries,misses,front_hits,back_hits,double_sided_back_hits,"
+                   "secondary_sun_queries,invalid_hits\n";
+    }
+    const auto record_queries = [&](const RenderDebugStats3D& s, int observed) {
+        need(s.ray_gi_query_dropped == 0, "GI room query completion overflow");
+        for (u32 i = 0; i < s.ray_gi_query_count; ++i) {
+            const auto& sample = s.ray_gi_queries[i];
+            const auto& q = sample.queries;
+            need(counts && sample.source_render > 0 && sample.source_render <= u64(frames) &&
+                     sample.source_render <= u64(observed),
+                 "GI room query source render");
+            need(q.scheduled_probes == q.sleeping_probes + q.inside_probes + q.active_probes + q.invalid_probes &&
+                     q.scheduled_slots == q.scheduled_probes * u32(rays) &&
+                     q.primary_queries == (q.inside_probes + q.active_probes) * u32(rays) &&
+                     q.primary_queries == q.misses + q.front_hits + q.back_hits + q.invalid_hits &&
+                     q.double_sided_back_hits <= q.back_hits &&
+                     q.secondary_sun_queries <= q.front_hits + q.double_sided_back_hits && q.invalid_probes == 0 &&
+                     q.invalid_hits == 0,
+                 "GI room actual-query conservation");
+            queries << sample.source_render - 1 << ',' << observed << ',' << q.scheduled_probes << ','
+                    << q.scheduled_slots << ',' << q.sleeping_probes << ',' << q.inside_probes << ',' << q.active_probes
+                    << ',' << q.invalid_probes << ',' << q.primary_queries << ',' << q.misses << ',' << q.front_hits
+                    << ',' << q.back_hits << ',' << q.double_sided_back_hits << ',' << q.secondary_sun_queries << ','
+                    << q.invalid_hits << '\n';
+            ++query_samples;
+        }
+    };
     const auto draw = [&](Vec3f at, Vec3f size, const Material3D& material) {
         need(bool(scene.draw(box, Mat4f::translation(at) * Mat4f::scaling(size), material)), "GI room submission");
     };
@@ -92,6 +128,8 @@ int run_probe_room(App& app, int argc, char** argv) {
         need(bool(r3d.render(view, scene)), "GI room render");
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         const auto& s = r3d.debug_stats();
+        need(s.device_waits == 0 && s.ray_gi_counting_active == bool(counts), "GI room asynchronous query mode");
+        record_queries(s, frame);
         need(s.ray_gi_active == (mode == "rt") && s.ray_gi_fallback.empty(),
              "GI room native selection: " + s.ray_gi_fallback);
         need(mode == "off" || (s.gi_lit && s.gi_resolved && s.gi_rays > 0), "GI room probe update/resolve");
@@ -133,8 +171,17 @@ int run_probe_room(App& app, int argc, char** argv) {
     }
     renderer.present();
     need(save_image(image, out + ".png"), "GI room save capture");
+    const auto s = r3d.debug_stats();
+    if (counts) {
+        // Outside both timing loops, after the requested final image is captured. No new counted dispatch.
+        device.wait_idle();
+        scene.debug.native_gi_query_counts = false;
+        need(bool(r3d.render(view, scene)), "GI room query drain");
+        record_queries(r3d.debug_stats(), frames);
+        renderer.present();
+        need(query_samples == u32(frames) && bool(queries), "GI room complete query coverage");
+    }
     std::ofstream report(out + ".json");
-    const auto& s = r3d.debug_stats();
     JsonWriter(report)
         .begin_object()
         .field("mode", mode)
@@ -142,6 +189,9 @@ int run_probe_room(App& app, int argc, char** argv) {
         .field("width", width)
         .field("height", height)
         .field("rays_per_probe", rays)
+        .field("query_counts", bool(counts))
+        .field("query_samples", query_samples)
+        .field("query_drain_renders", counts ? 1 : 0)
         .field("probe_rays", s.gi_rays)
         .field("probes", s.gi_probes)
         .field("native_bytes", s.ray_gi_native_bytes)

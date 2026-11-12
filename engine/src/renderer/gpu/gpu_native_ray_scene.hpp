@@ -1,12 +1,35 @@
 #pragma once
 #include "gpu_device.hpp"
 
+#include <algorithm>
+#include <kin/render3d/debug_stats3d.hpp>
 #include <kin/render3d/scene3d.hpp>
 #include <memory>
 #include <string>
 
 namespace kin::gpu {
 struct NativeGpuTimestamp;
+// Per-view bounded completion sink, retained independently of the scene cache and in-flight dispatches.
+struct NativeProbeQueryLog {
+    std::array<NativeGiQuerySample3D, 9> samples{};
+    u32 count = 0;
+    u64 dropped = 0;
+    void publish(const NativeGiQuerySample3D& sample) noexcept {
+        if (count < samples.size())
+            samples[count++] = sample;
+        else
+            ++dropped;
+    }
+    u32 take(std::span<NativeGiQuerySample3D> output) noexcept {
+        const auto n = std::min<std::size_t>(count, output.size());
+        if (!n)
+            return 0;
+        std::copy_n(samples.begin(), n, output.begin());
+        std::move(samples.begin() + n, samples.begin() + count, samples.begin());
+        count -= u32(n);
+        return u32(n);
+    }
+};
 struct NativeRaySceneLimits {
     u32 meshes = 64, instances = 1024;
     u64 bytes = 32ull * 1024 * 1024;
@@ -47,13 +70,15 @@ public:
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
     static bool validate_probe_scene(const Scene3D&, std::string& error);
-    bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error);
+    bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});
     bool record_probes(GpuFrame&, const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
                        const GpuTexture& irradiance, const GpuTexture& moments, const NativeRayProbes&,
-                       std::string& error, const std::shared_ptr<NativeGpuTimestamp>& = {});
+                       std::string& error, const std::shared_ptr<NativeGpuTimestamp>& = {},
+                       const std::shared_ptr<NativeProbeQueryLog>& = {}, u64 source_render = 0);
+    void collect_probe_queries(); // nonblocking fence retirement and completed-dispatch collection
     void clear();
     NativeRaySceneStats stats() const;
 

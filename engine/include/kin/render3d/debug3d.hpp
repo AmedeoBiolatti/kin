@@ -27,6 +27,7 @@ struct RenderDebugOptions3D {
     bool gpu_pass_markers = false;         // labels for external GPU profilers, no readback
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool native_gpu_timestamps = false; // opt-in Vulkan query pool; read only after existing submission fences
+    bool native_gi_query_counts = false; // opt-in counted gather; asynchronous, adds GPU atomics and a 64-byte copy
 #endif
     bool graph_reference = false;          // execute stock phases in fixed reference order for graph parity checks
     bool retain_scene_instances = true;    // false: stream direct scene draws for CPU/cache parity measurements

@@ -976,6 +976,27 @@ For the voxel comparison it brackets the corresponding voxel gather. Whole-view 
 still includes voxel geometry/distance passes, probe update and resolve. Attempted probe rays
 include sleeping probes, which exit before tracing; secondary sun rays are additional.
 
+For actual shader-level query counts, opt into `scene.debug.native_gi_query_counts`.
+This selects a separate counted shader; the normal shader's compiled SPIR-V is unchanged.
+`ray_gi_counting_active` describes the current dispatch, while
+`ray_gi_queries[0..ray_gi_query_count)` contains fence-completed samples with a
+one-based, per-view `source_render`. Results can arrive after counting is disabled
+or native gathering falls back, and completion order is not guaranteed: join by
+`source_render`. The counters separate scheduled probes/slots,
+sleeping/inside/active states at gather entry, invalid entries, primary queries,
+misses, geometric front/back hits, double-sided back hits, secondary sun queries
+and invalid hit metadata. Inside probes still trace. Double-sided backs are a
+subset of back hits; active does not assert a later lighting contribution.
+These counters measure query calls, not hardware node visits or intersection instructions.
+
+Nine aligned counter ranges reuse the existing device arena; each counted dispatch
+clears its counters, performs atomics and copies 64 bytes to its fence-retired
+host-input slot. No extra native buffer allocations or bridge ABI change are needed.
+Completion storage is bounded to nine samples per view; `ray_gi_query_dropped`
+reports cumulative overflow. CPU collection only polls existing fences. The counted
+gather's timestamp includes this instrumentation, so measure its overhead separately
+and use the normal shader for ordinary performance comparisons.
+
 The asset-free room uses the existing proof executable, with cached raster direct
 shadows, 1,728 probes and 64 rays per probe. Frame 120 moves the occluder; frame 240
 changes the ceiling emitter from white to blue. Captures happen only after each run.
@@ -990,7 +1011,16 @@ python3 experimental/vulkan_native_access/run_probe_compare.py \
   out/build/dev/bin/kin_vulkan_access_probe out/runs/probe-comparison
 ```
 
-The room's final optional argument selects rays per probe (16–256, default 64).
+Append `64 1` after the room's width to use 64 rays per probe and enable counting,
+for example `--gi-room rt out/runs/probe-counts 360 480 64 1`. This writes
+`*.queries.csv` with zero-based source/observation frames and verifies query
+conservation, complete coverage, zero completion drops and no device-idle waits
+inside render. After capturing frame 359 it disables counting, waits once and
+records one untimed render to drain the final samples. That drain is excluded
+from the ordinary timing CSVs and identified in JSON; the PNG still shows the
+requested final frame. Normal room runs retain their existing timing/capture behavior.
+
+The room's `rays` argument selects rays per probe (16–256, default 64).
 The runner exposes the same setting as `--rays`; the fixed grid retains 1,728
 probes, so 128/256 rays schedule 221,184/442,368 primary rays per update. For example:
 
@@ -1009,6 +1039,24 @@ sun occlusion/strength, previous-probe feedback/intensity, queued material snaps
 cancellation, admission recovery, static
 cache reuse and pixel-identical voxel fallback. It also exercises lighting turns
 with no work in a small voxel volume; those turns skip upload/dispatch.
+
+Query-accounting evidence is retained in `out/runs/gi-native-query-counts-20261112/`.
+Two alternating normal/counted 360-frame pairs produced all 360 count samples
+without drops, conserved the query totals and kept byte-identical room captures.
+In renders 96–119, 1,728 probes/110,592 scheduled slots comprised 302 sleepers,
+three inside probes and 1,423 active probes: 91,264 primary queries and about
+15,830 secondary sun queries per render. After movement, 308 sleepers and about
+three inside probes left 90,880 primaries plus about 15,571–15,580 sun queries.
+The inside-probe budget is therefore small in this fixture; these data alone do
+not establish a benefit from a new inside-probe scheduling policy.
+Across 261 common measured source frames per pair, normal/counted median gather
+intervals were 0.083616/0.087040 ms and 0.082848/0.086400 ms (about 4.1–4.3% higher
+with instrumentation). These are provisional overhead observations: telemetry
+records concurrent GPU workloads and uncontrolled thermals/clocks. They are not
+an ordinary gather-throughput result. NVIDIA and lavapipe passed the native proof
+and four focused GI suites with core/synchronization/shader-access validation;
+there were no reported errors or hazards. Existing maintenance9 layer-count
+warnings remain. Experiment-disabled renderer/GI syntax checks passed.
 
 
 ### Room evidence (2026-11-11, provisional)

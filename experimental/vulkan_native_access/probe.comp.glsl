@@ -32,6 +32,23 @@ layout(std430, set = 0, binding = 6) readonly buffer Params {
     vec4 sun_direction, sun_colour, ambient, ground, tuning;
 }
 p;
+#ifdef KIN_PROBE_COUNTS
+// Matches NativeGiQueries3D. Separate variant: the normal gather has no atomics/readback.
+layout(std430, set = 0, binding = 9) buffer QueryCounts {
+    uint scheduled_probes, scheduled_slots, sleeping_probes, inside_probes, active_probes, invalid_probes;
+    uint primary_queries, misses, front_hits, back_hits, double_sided_back_hits, secondary_sun_queries;
+    uint invalid_hits, reserved0, reserved1, reserved2;
+}
+q;
+#define COUNT(field) atomicAdd(q.field, 1u)
+#define PROBE_COUNT(field)                                                                                             \
+    if (r == 0u) {                                                                                                     \
+        COUNT(field);                                                                                                  \
+    }
+#else
+#define COUNT(field)
+#define PROBE_COUNT(field)
+#endif
 
 vec3 fibonacci(uint i, uint n) {
     float phi = 2.399963229728653 * float(i);
@@ -43,6 +60,7 @@ vec3 vertex(uint first) {
     return vec3(vertices[first], vertices[first + 1], vertices[first + 2]);
 }
 float sun_visibility(vec3 at, vec3 n, vec3 toward) {
+    COUNT(secondary_sun_queries);
     rayQueryEXT ray;
     rayQueryInitializeEXT(
         ray, scene, gl_RayFlagsOpaqueEXT | gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
@@ -56,29 +74,46 @@ void main() {
     if (id >= p.batch.y * p.batch.z)
         return;
     uint b = id / p.batch.z, r = id % p.batch.z;
+#ifdef KIN_PROBE_COUNTS
+    if (r == 0u) {
+        COUNT(scheduled_probes);
+        atomicAdd(q.scheduled_slots, p.batch.z);
+    }
+#endif
     uint entry = list[b];
     int k = int(entry >> 24u), index = int(entry & 0x7fffffu);
     ivec3 counts = ivec3(p.probes.counts.xyz);
     if (k >= int(p.probes.bias.w) || index >= counts.x * counts.y * counts.z) {
+        PROBE_COUNT(invalid_probes);
         rays[id] = vec4(0);
         return;
     }
     ivec3 st = ivec3(index % counts.x, (index / counts.x) % counts.y, index / (counts.x * counts.y));
     vec4 data = texelFetch(uGiProbes, ivec3(st.xy, st.z + k * counts.z), 0);
     if (data.w == 0.0) {
+        PROBE_COUNT(sleeping_probes);
         rays[id] = vec4(0);
         return;
     }
+#ifdef KIN_PROBE_COUNTS
+    if (data.w < 0.0) {
+        PROBE_COUNT(inside_probes);
+    } else {
+        PROBE_COUNT(active_probes);
+    }
+#endif
     ivec3 first = ivec3(p.probes.level[k].xyz);
     ivec3 world = first + kin_gi_wrap(st - first, counts);
     vec3 origin = vec3(world) * p.probes.level[k].w + data.xyz;
     vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
     rayQueryEXT ray;
     // Closest hits include backs: the existing probe classifier needs negative back-face distances.
+    COUNT(primary_queries);
     rayQueryInitializeEXT(ray, scene, gl_RayFlagsOpaqueEXT, 255, origin, p.tuning.z, way, p.tuning.x);
     while (rayQueryProceedEXT(ray)) {
     }
     if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
+        COUNT(misses);
         rays[id] = vec4(mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5), 1e4);
         return;
     }
@@ -86,11 +121,13 @@ void main() {
     uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true);
     uint primitive = rayQueryGetIntersectionPrimitiveIndexEXT(ray, true);
     if (instance >= p.batch.w) {
+        COUNT(invalid_hits);
         rays[id] = vec4(0, 0, 0, 1e4);
         return;
     }
     Material m = materials[instance];
     if (primitive >= m.triangles.y) {
+        COUNT(invalid_hits);
         rays[id] = vec4(0, 0, 0, 1e4);
         return;
     }
@@ -98,11 +135,17 @@ void main() {
     vec3 object_normal = cross(vertex(at + 3) - vertex(at), vertex(at + 6) - vertex(at));
     vec3 n = normalize(transpose(mat3(rayQueryGetIntersectionWorldToObjectEXT(ray, true))) * object_normal);
     if (dot(way, n) > 0) {
+        COUNT(back_hits);
         if (m.albedo_side.w < .5) {
             rays[id] = vec4(0, 0, 0, -distance);
             return;
         }
+        COUNT(double_sided_back_hits);
         n = -n;
+#ifdef KIN_PROBE_COUNTS
+    } else {
+        COUNT(front_hits);
+#endif
     }
     vec3 hit = origin + way * distance;
     vec3 toward = normalize(p.sun_direction.xyz);

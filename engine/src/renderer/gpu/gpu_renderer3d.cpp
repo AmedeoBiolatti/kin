@@ -16140,6 +16140,17 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ++view->_gpu_render_serial;
     stats.native_gpu_timing_count = 0;
     stats.ray_gi_active = false;
+    stats.ray_gi_counting_active = false;
+    stats.ray_gi_query_count = 0;
+    stats.ray_gi_query_dropped = 0;
+    if (view->_gi_query_log) {
+        // Nonblocking. Dispatch owners can also publish after their scene cache has been replaced.
+        _device->retire_native();
+        if (view->_gi.ray_scene)
+            view->_gi.ray_scene->collect_probe_queries();
+        stats.ray_gi_query_count = view->_gi_query_log->take(stats.ray_gi_queries);
+        stats.ray_gi_query_dropped = view->_gi_query_log->dropped;
+    }
     stats.ray_gi_fallback.clear();
     stats.ray_gi_blas_builds = stats.ray_gi_tlas_builds = stats.ray_gi_native_bytes = 0;
     stats.ray_gi_allocations = stats.ray_gi_frees = stats.ray_gi_as_creations = stats.ray_gi_descriptor_sets = 0;

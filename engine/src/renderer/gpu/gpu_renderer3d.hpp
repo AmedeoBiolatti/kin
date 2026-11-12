@@ -38,6 +38,7 @@ class GpuDevice;
 class GpuTextureBackend;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 class NativeGpuTimer;
+struct NativeProbeQueryLog;
 #endif
 
 // A view's bounding planes (xyz the normal, inward, length 1; w the offset),
@@ -359,6 +360,7 @@ private:
     u64 _ray_budget = 0;
     bool _ray_fast_build = false;
     std::shared_ptr<NativeGpuTimer> _gpu_timer;
+    std::shared_ptr<NativeProbeQueryLog> _gi_query_log;
     u64 _gpu_render_serial = 0;
 #endif
     // What a render fills, from the top-left (set_render_size): the whole when unset.

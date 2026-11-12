@@ -101,6 +101,7 @@ struct Pool {
     std::array<std::shared_ptr<Descriptor>, recordings> descriptors;
     VkDescriptorPool descriptor_pool{};
     std::array<Range, 9> probe_inputs{};
+    std::array<Range, 9> probe_counters{};
     Pool(SDL_GPUDevice* d, std::shared_ptr<NativeRayBudget> budget, Pipeline p, NativeRaySceneLimits options,
          std::shared_ptr<NativeRaySceneStats> counters)
         : gpu(d, 0, std::move(budget)), pipeline(std::move(p)), limits(options), stats(std::move(counters)) {
@@ -110,19 +111,20 @@ struct Pool {
             native_require(host_bytes && limits.bytes - host_bytes >= 256, "native fixed arena budget");
             input = &gpu.buffer(host_bytes,
                                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                                 nullptr, true);
             const auto device_bytes = (limits.bytes - gpu.budget->used) & ~u64(255);
             native_require(device_bytes, "native fixed arena budget");
             device = &gpu.buffer(device_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             native_vkcheck(gpu.vkMapMemory(gpu.context.device, input->memory, 0, host_bytes, 0, &mapped),
                            "map native input arena");
             const auto max_blas = std::size_t(limits.meshes) * (recordings + 1);
             blas.reserve(max_blas);
             snapshots.reserve(recordings + 1);
             inputs.init(host_bytes, max_blas + recordings + 3);
-            storage.init(device_bytes, 2 * (max_blas + recordings + 1) + 2);
+            storage.init(device_bytes, 2 * (max_blas + recordings + 1) + 2 + probe_counters.size());
             descriptor_pool = gpu.make_pool(recordings);
             for (auto& descriptor : descriptors) {
                 descriptor = std::make_shared<Descriptor>();
@@ -143,10 +145,14 @@ struct Pool {
         }
     }
     ~Pool() { cleanup(); }
-    void warm_probes(u64 bytes) {
+    void warm_probes(u64 bytes, bool counted) {
         for (auto& range : probe_inputs)
             if (!range.size)
                 range = inputs.take(bytes);
+        if (counted)
+            for (auto& range : probe_counters)
+                if (!range.size)
+                    range = storage.take(sizeof(NativeGiQueries3D));
     }
     void release(AsSlot& slot) noexcept {
         if (slot.handle)
