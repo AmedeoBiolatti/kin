@@ -9,10 +9,17 @@
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <string_view>
 
 using namespace kin;
 using namespace kin::gpu;
 namespace {
+#ifdef KIN_TEST_GI_MARKERS
+struct ProbeMarkers {
+    bool active = false;
+    u32 light = 0, place = 0, trace = 0, update = 0, resolve = 0;
+} probe_markers;
+#endif
 void need(bool ok, const std::string& why) {
     if (!ok)
         throw std::runtime_error(why + ": " + SDL_GetError());
@@ -36,6 +43,20 @@ void upload(GpuDevice& device, const GpuTexture& texture, u32 w, u32 h, u32 dept
     SDL_ReleaseGPUTransferBuffer(device.handle(), transfer);
 }
 } // namespace
+#ifdef KIN_TEST_GI_MARKERS
+extern "C" void SDLCALL __real_SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer*, const char*);
+extern "C" void SDLCALL __wrap_SDL_PushGPUDebugGroup(SDL_GPUCommandBuffer* commands, const char* name) {
+    if (probe_markers.active && name) {
+        const std::string_view pass{name};
+        probe_markers.light += pass == "kin3d.gi_light";
+        probe_markers.place += pass == "kin3d.gi_place";
+        probe_markers.trace += pass == "kin3d.gi_trace_native";
+        probe_markers.update += pass == "kin3d.gi_update";
+        probe_markers.resolve += pass == "kin3d.gi_resolve";
+    }
+    __real_SDL_PushGPUDebugGroup(commands, name);
+}
+#endif
 void check_native_probes(App& app) {
     auto& window = app.create_window({.title = "native GI probe proof", .width = 96, .height = 96, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
@@ -294,5 +315,116 @@ void check_native_probes(App& app) {
     stock.lights.points.push_back({.position = {0, 2, 1}, .color = {.3f, .2f, .1f}, .radius = 5});
     const auto baseline = picture(false);
     need(picture(true) == baseline, "native GI unsupported lighting preserves voxel pixels");
+
+    // Exercise the same live view through skipped lighting, fallback and debug consumers. A black emissive
+    // surface has no reflected bounce, so its voxel-radiance debug image has an independent fresh-view reference.
+    stock.lights.points.clear();
+    stock.debug.gpu_pass_markers = true;
+    glow.color = colors::black;
+    glow.set_emission({.25f, .125f, .0625f}, 4);
+    const auto floor = raster.create_mesh(meshes::plane({4, 4})).value_or({});
+    bool receiver = true;
+    auto submit = [&](Vec3f at = {}) {
+        stock.clear();
+        need(bool(stock.draw(cube, Mat4f::translation(at), glow)), "lighting-pass test geometry");
+        if (receiver)
+            need(bool(stock.draw(floor, Mat4f::translation({0, -.75f, 0}), {.roughness = 1})),
+                 "lighting-pass diffuse receiver");
+    };
+    submit();
+    auto live = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+    bool placed = false;
+    auto draw = [&](View3D& view, int frames) {
+#ifdef KIN_TEST_GI_MARKERS
+        u32 lit_passes = 0;
+#endif
+        for (int i = 0; i < frames; ++i) {
+#ifdef KIN_TEST_GI_MARKERS
+            probe_markers = {.active = true};
+#endif
+            need(bool(raster.render(view, stock)), "lighting-pass stock render");
+#ifdef KIN_TEST_GI_MARKERS
+            probe_markers.active = false;
+#endif
+            const auto& stats = raster.debug_stats();
+            const bool native = stock.global_illumination.probes.native_ray_query && stock.lights.points.empty() &&
+                                stock.global_illumination.emitters == GiEmitters3D::Probes;
+            need(stats.gi_lit && stats.gi_resolved && stats.ray_gi_active == native, "lighting-pass backend selection");
+            need(stats.ray_gi_fallback.empty() == (!stock.global_illumination.probes.native_ray_query || native),
+                 "lighting-pass fallback reason");
+#ifdef KIN_TEST_GI_MARKERS
+            const bool lighting = !native || stock.debug.gi_view == GiView3D::Radiance;
+            // A small voxel volume can have empty turns at the end of its eight-render lighting cycle.
+            need(probe_markers.light <= u32(lighting),
+                 "voxel lighting must run only for an actual consumer: expected " + std::to_string(lighting) +
+                     ", got " + std::to_string(probe_markers.light) + ", native " + std::to_string(native) +
+                     ", debug " + std::to_string(int(stock.debug.gi_view)));
+            lit_passes += probe_markers.light;
+            need(probe_markers.trace == u32(native) && probe_markers.update == 1 && probe_markers.resolve == 1,
+                 "gather/update/resolve remain recorded");
+            placed = placed || probe_markers.place > 0;
+#endif
+            renderer.present();
+        }
+#ifdef KIN_TEST_GI_MARKERS
+        if (!raster.debug_stats().ray_gi_active || stock.debug.gi_view == GiView3D::Radiance)
+            need(lit_passes > 0, "voxel gather/debug consumer must receive current lighting");
+#endif
+        auto target = renderer.create_render_target({64, 64});
+        std::vector<u8> pixels;
+        Vec2i actual;
+        {
+            auto scope = renderer.scoped_render_target(target);
+            renderer.clear(colors::black);
+            renderer.draw_texture(view.texture(), {0, 0, 64, 64});
+            need(renderer.read_rgba({0, 0, 64, 64}, pixels, actual), "lighting-pass capture");
+        }
+        renderer.present();
+        return pixels;
+    };
+    auto fresh_picture = [&](int frames) {
+        auto fresh = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        return draw(fresh, frames);
+    };
+    stock.global_illumination.probes.native_ray_query = true;
+    draw(live, 12);
+    placed = false;
+    submit({.5f, 0, 0});
+    draw(live, 4);
+#ifdef KIN_TEST_GI_MARKERS
+    need(placed, "native mode must retain voxel placement after geometry changes");
+#endif
+    // Native -> voxel -> native and unsupported -> supported must start from the appropriate fresh history.
+    stock.global_illumination.probes.native_ray_query = false;
+    need(draw(live, 1) == fresh_picture(1), "native-to-voxel switch preserves first-frame voxel output");
+    stock.global_illumination.probes.native_ray_query = true;
+    need(draw(live, 1) == fresh_picture(1), "voxel-to-native switch preserves first-frame native output");
+    stock.lights.points.push_back({.position = {0, 2, 1}, .color = {.3f, .2f, .1f}, .radius = 5});
+    need(draw(live, 1) == fresh_picture(1), "unsupported scene resumes first-frame voxel lighting");
+    stock.lights.points.clear();
+    need(draw(live, 1) == fresh_picture(1), "supported scene resumes first-frame native gathering");
+    stock.global_illumination.emitters = GiEmitters3D::Exact;
+    need(draw(live, 1) == fresh_picture(1), "exact-area fallback initializes radiance and its area cache");
+    stock.global_illumination.emitters = GiEmitters3D::Probes;
+    need(draw(live, 1) == fresh_picture(1), "probe-only lighting resumes native gathering");
+    receiver = false;
+    submit({.5f, 0, 0});
+    draw(live, 4);
+    stock.debug.gi_view = GiView3D::Irradiance;
+    draw(live, 1); // this debug mode needs only probe atlases
+    stock.debug.gi_view = GiView3D::Radiance;
+    const auto original_radiance = draw(live, 1);
+    need(original_radiance == fresh_picture(1), "first radiance debug view refreshes every skipped block");
+    stock.debug.gi_view = GiView3D::Off;
+    glow.emissive = 8; // strength-only edits do not rewrite voxel attributes
+    submit({.5f, 0, 0});
+    draw(live, 3);
+    stock.debug.gi_view = GiView3D::Radiance;
+    const auto changed_radiance = draw(live, 1);
+    need(changed_radiance != original_radiance && changed_radiance == fresh_picture(1),
+         "radiance debug sees current emission strength after skipped lighting");
+    stock.debug.gi_view = GiView3D::Off;
+    draw(live, 1);
+    std::cout << "PASS native GI lighting consumers, live backend switches, placement and debug refresh\n";
     std::cout << "PASS native GI radiance/distance, closest hits, back faces, cache and bounds\n";
 }

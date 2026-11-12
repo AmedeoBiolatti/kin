@@ -71,7 +71,7 @@ def main():
     metadata = dict(binary=str(binary), binary_sha256=hashlib.file_digest(binary.open('rb'), 'sha256').hexdigest(),
         width=args.width, rays_per_probe=args.rays, attempted_primary_rays=1728*args.rays, frames=360, warmup=96, runs=runs, pairs=pairs,
         timing_quality='GPU exclusivity unverified; inspect telemetry; contention makes timings provisional',
-        scope='Triangle gather reuses voxel placement/lighting and probe update/resolve; opaque uniform diffuse materials')
+        scope='Triangle gather retains voxel placement and probe update/resolve; native beauty skips voxel lighting; opaque uniform diffuse materials')
     for repeat in range(args.repeats):
         profiles = ('off', 'voxel', 'rt') if repeat % 2 == 0 else ('rt', 'voxel', 'off')
         sources = {}

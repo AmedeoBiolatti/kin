@@ -5,9 +5,11 @@ Date: 2026-11-12. Branch: `exp/vulkan-native-access`.
 Implementation reviewed: `a5853b6a` (triangle-hit probe gather) and `2757ccaa`
 (larger ray-budget measurements), based on the native Vulkan experiment.
 
-**Status: the documentation and audit are complete. The fixes specified below
-are pending implementation. The filename does not mean the blend defect has
-already been fixed.** No rendering behavior changes accompany this document.
+**Status update (2026-11-12): fix A and optimization B are implemented on
+`fix/gi-native-lighting`, including the shared blending fix from
+`fix/gi-backface-blending`.** Actual query/activity accounting (C), adaptive
+scheduling (D) and the broader quality/performance study remain pending.
+The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
 
@@ -42,15 +44,16 @@ The current sequence is:
 1. Update the voxel scene and its distance information.
 2. Select native gathering if the device and submitted scene are supported.
 3. Place, relocate or wake probes using the voxel distance field.
-4. Light voxel surfaces, including previous-probe feedback.
+4. Light voxel surfaces, including previous-probe feedback, when voxel gathering
+   or the Radiance debug view needs them.
 5. Select the probe batch and generate its rotated spherical Fibonacci directions.
 6. Gather radiance and hit distance using either voxel traversal or native queries.
 7. Blend probe irradiance and distance moments; classify inside probes.
 8. Resolve the probe lighting at half resolution and use it in the stock renderer.
 
-Steps 1, 3, 4, 7 and 8 are retained in native mode. In particular, native mode
-currently retains both voxel placement and voxel lighting. Replacing gathering
-does not remove the complete voxel GI pipeline.
+Steps 1, 3, 7 and 8 are retained in native mode; step 4 runs for its Radiance
+debug view. Voxel geometry, distances and placement remain necessary. Replacing
+gathering does not remove the complete voxel GI pipeline or its allocated volumes.
 
 ### 2.2 Source ownership
 
@@ -190,8 +193,8 @@ an API migration needs workload evidence.
 | Closest hit versus visibility query | Appropriate distinction | Keep closest-hit primary gathering and early-out sun visibility |
 | Radiance plus distance histories | Appropriate structure | Preserve the existing probe-data contract |
 | Lighting units | Internally consistent | Do not transplant RTXGI's pi factors without converting conventions |
-| Back-face irradiance normalization | Confirmed defect | Implement fix A below |
-| Voxel radiance in native mode | Retained, unused by native gathering | Audit consumers and implement optimization B |
+| Back-face irradiance normalization | Confirmed defect, corrected by A | Exclude invalid radiance samples while retaining distance/classification inputs |
+| Voxel radiance in native mode | Unused by native gathering; B skips its lighting | Keep Radiance debug consumption and first-frame fallback initialization |
 | Probe activity and convergence | Limited avoidance of unnecessary work | Measure actual activity before adaptive scheduling |
 | Surface attributes | Geometric normals and uniform materials only | Resolve smooth-normal/material parity before broader asset claims |
 | Room geometry and sampling | Useful functional fixture, weak throughput/reference-quality test | Add controlled geometry/density cases |
@@ -201,7 +204,7 @@ RTXGI setting should be copied into Kin or that our current images match RTXGI.
 
 ## 4. Confirmed defect: back-face irradiance normalization
 
-### 4.1 Existing behavior
+### 4.1 Pre-fix behavior
 
 The gather correctly tags one-sided back hits with negative distances and black
 radiance. The shared update kernel then includes every ray's cosine weight in
@@ -239,9 +242,9 @@ With the same construction, the current values are 0.938477 at 64 rays and
 0.984436 at 256. More rays can reduce this particular sample's impact without
 correcting the rule.
 
-### 4.3 Fix A: shared blending correction — pending
+### 4.3 Fix A: shared blending correction — implemented
 
-The smallest change is in the irradiance accumulation loop of
+The implemented change is in the irradiance accumulation loop of
 `gi_probe_update.comp.glsl`: exclude negative-distance samples from both the
 radiance sum and its weight sum.
 
@@ -274,20 +277,30 @@ Acceptance criteria:
 
 The existing negative-distance gather proof does not establish these blending
 properties: it reads gather output before the update kernel.
+`kin-render3d-gi-update` now dispatches the shared production update kernel
+directly, with failing-before/passing-after normalization coverage. The native
+proof also exercises the corrected update through its stock-renderer integration.
 
 ## 5. Performance and quality work
 
-### 5.1 Optimization B: skip unused voxel lighting — pending
+### 5.1 Optimization B: skip unused voxel lighting — implemented
 
 The native shader samples triangle attributes and previous probe atlases. It does
-not sample the voxel `radiance` or `radiance_back` volumes, yet `gi_probes` records
-the voxel-lighting pass before gathering.
+not sample the voxel `radiance` or `radiance_back` volumes. `gi_probes` now skips
+voxel lighting after native gathering is selected, unless the Radiance debug view
+consumes it. That debug view lights every block to cover changes made during skipped
+renders. A fresh probe history also lights the whole volume before voxel gathering;
+switching back must not gather from newly allocated, partly uninitialized volumes.
 
-First identify every consumer, including GI debug views. Skip lighting only when
+The consumer rule is to skip lighting only when
 native gathering has actually been selected and no other enabled consumer needs
 those volumes. Retain voxel distances, placement, dirty-region handling and all
 resources still required by downstream bindings. Removing the whole voxel scene
 would require a separate placement design and is outside this local optimization.
+The existing proof checks recorded SDL GPU pass markers on Linux GNU/Clang,
+first-frame output against fresh views across live backend changes, moved geometry,
+and debug refresh after strength-only emission edits. Other platforms retain the
+pixel checks without the linker-wrapped marker observer.
 
 Acceptance criteria:
 
@@ -386,7 +399,7 @@ the current prototype. See the [NVPRO ray-query example](https://nvpro-samples.g
 
 ## 6. Recorded measurements
 
-All results in this section predate fix A and optimization B. They are not
+Results in sections 6.1–6.4 predate fix A and optimization B. They are not
 post-fix measurements and must not be labeled as such.
 
 ### 6.1 Room configuration and timing method
@@ -468,6 +481,29 @@ the SDL result-buffer payload:
 SDL cycling and driver storage are additional. No whole-GI memory saving has
 been established.
 
+### 6.5 Fix A/B verification, 2026-11-12
+
+The [new run directory](out/runs/gi-native-lighting-20261112/) records binary
+hashes, baseline/candidate captures, raw view/gather timings and validation logs.
+The baseline already includes A; these comparisons isolate B. Native and voxel
+PNG captures at 128 and 360 renders match byte-for-byte before/after B, covering
+the moved occluder and changed emission. The recorded-marker regression fails
+against the old scheduling and passes with B.
+
+One 360-render hardware run per mode/version gives these medians over 261 common
+post-warm-up source frames:
+
+| Mode | Gather before / after (ms) | Inclusive view before / after (ms) |
+|---|---:|---:|
+| Native | 0.0666 / 0.1223 | 0.2291 / 0.3760 |
+| Voxel control | 0.0625 / 0.1178 | 0.2258 / 0.4380 |
+
+Both modes changed substantially between runs. These are uncontrolled single
+pairs, without matched thermal/load telemetry; they establish neither speedup
+nor a repeatable regression. Pass removal and image preservation are verified;
+a controlled alternating benchmark remains pending. No whole-GI memory reduction
+or default-backend change is claimed.
+
 ## 7. Validation: completed versus still required
 
 ### 7.1 Completed for the prototype baseline
@@ -499,7 +535,7 @@ and [the ray sweep directory](out/runs/vulkan-probe-rays-20261111/). These gener
 artifacts are local evidence, not committed repository dependencies; another
 checkout may need to reproduce them.
 
-### 7.2 Required after the proposed changes
+### 7.2 Validation gates
 
 Fix A requires the direct blend regression cases in section 4.3 and focused
 checks for both existing gather callers. Optimization B requires its consumer,
@@ -514,6 +550,22 @@ do not report a dummy-video-driver skip as a GPU pass. See
 Do not label the current proof as a full platform matrix or the current room
 as a complex game-scene validation. CI and later integration work own broader
 coverage.
+
+### 7.3 Completed for fixes A/B
+
+The full native proof and four focused GI suites (update, resolve, surface
+history and history) pass on NVIDIA and software Vulkan under Khronos core,
+synchronization and shader-access validation. Loader insertion is confirmed for
+the proof and each suite; logs contain no validation-error markers. Existing
+SDL 3D-image `layerCount` compatibility warnings remain.
+
+The native proof checks pass markers, moved-geometry placement, first-frame
+native/voxel and unsupported/supported transitions, Exact-area fallback cache
+initialization, and Radiance debug refresh after strength-only emission changes.
+Existing furnace, two-room isolation, colour bleeding and area-light scene tests
+also pass on both devices. The GPU GI translation unit passes an
+experiment-disabled syntax check. This is focused Linux coverage, not the full
+platform matrix or a new reference-renderer accuracy study.
 
 ## 8. Reproduction
 
@@ -582,7 +634,7 @@ cmake --build out/build/dev --target kin_render3d_gi_tests \
 KIN_RENDER_BACKEND=gpu KIN_REQUIRE_GPU_TESTS=1 \
   SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy \
   ctest --test-dir out/build/dev --output-on-failure \
-    -R '^(kin-render3d-gi-resolve|kin-render3d-gi-surface-history|kin-render3d-gi-history|kin-render3d-geometry|kin-runtime)$'
+    -R '^(kin-render3d-gi-resolve|kin-render3d-gi-update|kin-render3d-gi-surface-history|kin-render3d-gi-history|kin-render3d-geometry|kin-runtime)$'
 ```
 
 Use the rendering validation guide to enable Khronos core/synchronization checks
@@ -595,10 +647,10 @@ recorded. Never stop unrelated GPU jobs without authorization.
 
 The immediate repair is complete only when:
 
-- [ ] Fix A has a failing-before/passing-after GPU regression and both callers pass.
-- [ ] Optimization B's native, fallback, mode-switch and debug consumers are verified.
+- [x] Fix A has a failing-before/passing-after GPU regression and both callers pass.
+- [x] Optimization B's native, fallback, mode-switch and debug consumers are verified.
 - [ ] Actual activity/traversal accounting is available without per-frame CPU waits.
-- [ ] Post-change room captures and focused hardware/software validation are saved.
+- [x] Post-change room captures and focused hardware/software validation are saved.
 - [ ] A new benchmark report distinguishes pre-fix and post-fix binaries and data.
 
 Fixed-ray classification, convergence scheduling, broader material support and a

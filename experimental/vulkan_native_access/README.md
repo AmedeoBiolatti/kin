@@ -926,15 +926,20 @@ syntax and corrected 2D-only syntax checks passed. Shared SDL sources remain cle
 
 ## Experimental triangle-hit probe GI
 
-See [GI_FIXED.md](../../GI_FIXED.md) for the guide comparison, confirmed blend
-defect, pending fix specifications, validation criteria and measurement limits.
+See [GI_FIXED.md](../../GI_FIXED.md) for the guide comparison, implemented blend
+and voxel-lighting fixes, remaining work, validation criteria and measurement limits.
 
 With both experimental build options enabled, set
 `scene.global_illumination.probes.native_ray_query = true` and
 `scene.global_illumination.emitters = GiEmitters3D::Probes`. The flag defaults off.
 This replaces the voxel ray gather with closest triangle hits; it keeps the existing
-voxel placement, voxel lighting, probe scheduling, irradiance/distance histories,
+voxel placement, probe scheduling, irradiance/distance histories,
 classification and half-resolution resolve. Direct sun shadows remain raster maps.
+Native gathering skips voxel lighting unless the Radiance debug view needs it; that
+debug view refreshes the whole volume, including strength-only emission edits made
+while lighting was skipped. Voxel gathering and unsupported-scene fallback retain
+voxel lighting. Fresh probe histories initialize the whole radiance volume before
+voxel gathering, including the first render after switching back from native mode.
 It is a correctness/performance prototype, with no production material parity claim.
 
 The first supported profile is static stock opaque, uniform-colour, nonmetallic
@@ -963,7 +968,7 @@ memory and the existing voxel/probe textures are additional.
 
 The `Rays` GPU timestamp interval records either native sun visibility or probe gather.
 For the voxel comparison it brackets the corresponding voxel gather. Whole-view cost
-still includes retained voxel passes, probe update and resolve. Attempted probe rays
+still includes voxel geometry/distance passes, probe update and resolve. Attempted probe rays
 include sleeping probes, which exit before tracing; secondary sun rays are additional.
 
 The asset-free room uses the existing proof executable, with cached raster direct
