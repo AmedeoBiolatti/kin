@@ -16,6 +16,8 @@ clear a general nonregression gate, and thermal/clock variation affects controls
 Broad performance signoff and game-scene validation remain pending.
 The GI branch is now rebased onto `perf/render3d-cpu-parity` at `53a07924`;
 section 6.9 records the integration checks and timing rerun on that base.
+It is subsequently rebased onto local `main` at `25cd849b` (2026-11-13);
+section 6.11 records that integration. Earlier timing records retain their bases.
 The arithmetic example and section 6 retain the pre-fix baseline evidence.
 
 ## 1. Purpose and conclusion
@@ -893,6 +895,31 @@ large draw/light/shadow lists, whereas the GI room has ten or 266 instances and
 rejects local/fill lights. These frame measurements identify no added CPU
 function cost. Attributing such a cost requires matched CPU-clock scopes and
 CPU samples from the measured render window.
+
+### 6.11 Rebase onto main, 2026-11-13
+
+`fix/gi-native-lighting` was rebased from `aa34cd67` onto local main `25cd849b`.
+The old tip is retained at `backup/gi-native-lighting-before-main-20261113`.
+The [rebase record](out/runs/gi-main-rebase-20261113/report.md) includes the
+commit mapping, archived Blockfield patch, build and validation logs.
+
+Main's CMake/WebGL2 setup and gallery migration are preserved. Blockfield's
+engine-local adapter/route runner are retired; their original work remains in
+the backup and archived patch. The standalone GI/Bistro runners now import seven
+unchanged shared functions from the experiment's `compare_common.py`, rather than
+depending on the deleted example. The native/GI overlay remains this branch's
+responsibility; the renderer changes inherited from main merged automatically.
+
+The compatible development build was reused. Native proof and seven focused
+suites pass on NVIDIA and lavapipe under core/synchronization/shader-access
+validation, with verified layer insertion and no errors/hazards/skips. Existing
+maintenance9 compatibility warnings remain. Three device/GI/renderer translation
+units also pass native-experiment-disabled syntax checks.
+
+Five Python tool tests, CLI import checks and a bounded off/voxel/native room
+comparison smoke pass. The relocated helper bodies are AST-identical to their
+originals. No performance or general platform signoff is inferred from these
+rebase checks; historical measurements were not relabeled for the new main base.
 
 ## 7. Validation: completed versus still required
 

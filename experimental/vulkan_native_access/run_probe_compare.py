@@ -6,11 +6,8 @@ import json
 import math
 import os
 from pathlib import Path
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'examples/blockfield'))
-from run_ray_compare import distribution, load_csv
-from run_render_compare import bounded_run
+from compare_common import bounded_run, distribution, load_csv
 from run_scene_compare import gpu_snapshot
 
 

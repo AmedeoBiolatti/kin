@@ -9,11 +9,8 @@ from pathlib import Path
 import statistics
 import shutil
 import subprocess
-import sys
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'examples/blockfield'))
-from run_ray_compare import compare_gpu_policies, distribution, load_csv
-from run_render_compare import bounded_run
+from compare_common import bounded_run, compare_gpu_policies, distribution, load_csv
 
 
 def sha(path):

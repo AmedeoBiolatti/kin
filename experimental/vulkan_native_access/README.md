@@ -1,10 +1,21 @@
 # Native Vulkan access experiment
 
-Branch: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. This branch owns the
+Original experiment: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. It owns the
 bridge, its isolated proof, internal scene cache, device/ledger hooks, optional
 runtime device flag, GPU timestamp profiling, Blockfield comparison adapter and
 opaque Bistro geometry benchmark and experimental probe GI gather. The
 renderer CPU optimization edits in the original worktree are outside this experiment.
+
+Current integration is on `fix/gi-native-lighting`, rebased onto local `main`
+`25cd849b` on 2026-11-13. Renderer changes from main are inherited; native/GI
+hooks remain this branch's responsibility. Blockfield has moved to the
+[kin gallery](https://github.com/AmedeoBiolatti/kin-gallery). Its engine-local
+adapter and route runner are no longer included. The Blockfield commands and
+measurements below describe the historical experiment, retained in
+`backup/gi-native-lighting-before-main-20261113`; a porting patch is saved at
+`out/runs/gi-main-rebase-20261113/blockfield-experiment.patch`.
+The standalone proof, GI room and Bistro tools remain here. Their comparison
+runners use `compare_common.py` and do not depend on gallery example files.
 
 The experiment tests whether Kin can add native ray-query work while retaining
 SDL_GPU's device, command submission and normal raster rendering. Enable it explicitly:
