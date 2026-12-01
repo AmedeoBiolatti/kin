@@ -490,6 +490,10 @@ void gpu_particle_looks(Renderer2D& renderer) {
         if (composed) {
             ParticleDesc3D d = smoke.desc;
             const auto other = r.create_gpu_particles(d, 3).value_or({});
+            GpuParticleUpdate3D one; // (one particle of it, behind the camera: an emitter with none takes no part)
+            one.transform = Mat4f::translation({0, 2, 500});
+            one.burst = 1;
+            check(r.update_gpu_particles(other, one), "the burst failed");
             check(scene.draw_particles(other), "the emitter was refused");
         }
         renderer.clear(colors::black);
@@ -564,7 +568,7 @@ void gpu_particle_window(Renderer2D& renderer) {
         d.look.fogged = false;
         auto system = r.create_gpu_particles(d, 5).value_or({});
         std::vector<std::vector<u8>> pictures;
-        for (int frame = 0; frame < 40; ++frame) {
+        for (int frame = 0; frame < 50; ++frame) {
             GpuParticleUpdate3D u;
             u.transform = Mat4f::translation({0, 0, -4});
             u.burst = frame < 30 ? 3 : 0;

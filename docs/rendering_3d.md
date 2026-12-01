@@ -657,7 +657,8 @@ instance's tint), `texture` (the base colour's, by the mesh's UVs),
 `emissive` (emission strength), `unlit`, `double_sided`
 (back faces are culled otherwise), `blend`, `casts_shadow` and
 `receives_shadow`. A transform that mirrors turns a mesh inside out: draw it
-double-sided.
+double-sided (it is then lit as the mesh it mirrors). A glTF node that mirrors is
+imported with its mesh mirrored instead, and needs nothing.
 
 Surfaces are glTF's metallic-roughness model, lit in linear light with a
 Lambert diffuse and a Cook-Torrance specular (GGX distribution, Smith
@@ -787,7 +788,8 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   bias): a model's edges drawn over it, or lines on the ground made of
   degenerate triangles (`a, b, b`). Wireframes cast no shadow and are not
   picked. They need line fill, which desktop GPUs have; where the pipeline
-  can't be made they are not drawn. `blend`: `Opaque` (the default), `Alpha`
+  can't be made they are not drawn. `blend`: `Opaque` (the default: its alpha means
+  nothing, whatever the colour or the base map holds there), `Alpha`
   (over what is behind by its alpha; drawn after the opaque, furthest first)
   or `Additive` (adds light: sparks, tracers, flashes, in any order).
   Transparent draws are depth-tested but don't hide what is behind them.
@@ -1456,7 +1458,21 @@ GPU as drawn; materials by their colour, metalness and emission with their base 
 (`Renderer3D::read_environment`; a game's own in `Scene3D::lights`: pass the scene as the last argument), else the
 ambient and ground ambient), writes the bake into the content, and sets each `StaticLighting3D::lightmap` and the
 environment's `baked_lighting` (save the scene to keep them). `SceneBakedLighting3D::update(world, scene)` puts the
-bake the active environment names in the scene each frame; `SceneSession3D` runs it.
+bake the active environment names in the scene each frame; `SceneSession3D` runs it. After `bake_scene_lighting` has run
+in the process it loads the bake again, into the same folder or another; what was not baked loses the place it had. A
+bake remembers what it was made from (the baked lights, what stands still and where): drawn in a scene that has changed
+since, it says so once in the log. Light passes cut-outs where they are cut away and blended surfaces by what their
+alpha leaves (`BakeSurface3D::blend`), and the world's terrains hide and bounce light. With a bake whose light every
+material reads, global illumination is not made.
+
+### What a scene asks for and does not get
+
+Many settings need another one: glow a view with bloom, the sun's shadows a `shadow_area`, volumetric fog a float
+picture and a perspective camera. `Renderer3D::explain(view, scene)` lists what a render would leave out and why, a line
+each (`"glow: the view was made without bloom (ViewOptions3D::bloom)"`), without rendering: for an inspector or a
+settings menu. After a render, `Renderer3D::inactive()` has the same for it, and `stats().inactive(Feature3D::Glow)`
+answers for one. A draw whose shader or inputs cannot be drawn with is left out of the render (the log says why once),
+and a render that is refused says why in its diagnostics.
 
 ### Levels of detail
 
