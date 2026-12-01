@@ -238,6 +238,7 @@ struct RenderDebugStats3D : RenderStats3D {
     // passes), and the CPU time of the cuts (choosing, compacting, handing over the upload).
     u32 cluster_copies = 0;
     u64 clusters_tested = 0;
+    u32 light_grid_entries = 0; // lights listed over all the light grid's cells (a light counts once a cell it reaches)
     u32 transparent_draw_runs = 0;         // main colour runs after global mesh/sprite ordering
     u64 particle_composition_bytes = 0;    // shared GPU records, keys, atlas, metadata and indirect arguments
     u32 particle_composition_segments = 0; // encoded intervals between CPU-owned transparent commands

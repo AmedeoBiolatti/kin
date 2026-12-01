@@ -7,13 +7,14 @@ layout(std430,set=1,binding=0) writeonly buffer CurrentOut { uvec4 output_curren
 layout(std430,set=1,binding=1) writeonly buffer PriorOut { uvec4 output_prior[]; };
 layout(std140,set=2,binding=0) uniform Params {
     uvec4 counts; // source first, destination first, count, use sorted source index
-    uvec4 flags; // capture prior, compatible history, GPU source
+    uvec4 flags; // capture prior, compatible history, GPU source, the ring's size when the source is a run of it (else 0)
 } u;
 void main() {
     uint n=gl_GlobalInvocationID.x;
     if (n>=u.counts.z) return;
     uint at=u.counts.x+n;
     bool visible=true;
+    if (u.flags.w!=0u) at%=u.flags.w;
     if (u.counts.w!=0u) { uvec2 key=order[n]; at=key.y; visible=key.x!=0u; }
     uint dst=(u.counts.y+n)*4u;
     for (uint j=0u;j<4u;++j) output_current[dst+j]=current[at*4u+j];

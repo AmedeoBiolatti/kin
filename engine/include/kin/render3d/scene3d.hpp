@@ -188,6 +188,10 @@ struct SurfaceTraits3D {
     // It writes KinSurface::subsurface (a material graph's subsurface output, not a constant 0): its material scatters
     // under the surface (Material3D::subsurface_radius) where it says, even with Material3D::subsurface 0.
     bool subsurface = false;
+    // What it casts its shadow by (its cut-out's alpha, its vertices' offset) reads the time: its shadow maps are drawn
+    // again every frame the clock moves, whatever Lights3D::cache_shadows says. Off: they are kept while its
+    // parameters and maps are the same (kin's terrain; a graph whose alpha and offset have no time in them).
+    bool time = true;
 
     friend bool operator==(const SurfaceTraits3D&, const SurfaceTraits3D&) = default;
 };
@@ -1225,6 +1229,11 @@ public:
         u32 group_first = 0, group_count = 0; // into instance_groups(); ungrouped gaps use per-copy culling
         InstanceBatch3D batch{};              // if set, first/count refer to batch.instances(), not instances()
         DrawClip3D clip = DrawClip3D::camera; // draw_instanced(..., clip)
+        // set_draw_material calls that changed it since it was added (up to 255): a draw whose material keeps changing
+        // (a mirror's, shown and stood in for within one frame) is drawn live, so that the scene's retained records do
+        // not change with it.
+        u8 material_edits = 0;
+        bool material_live() const { return material_edits > 8; }
     };
     using InstanceGroup = InstanceGroup3D;
     // A batch of particles (draw_particles): its look and sprites [first, first + count) of particle_sprites().
@@ -1241,6 +1250,9 @@ public:
     // A move gives its destination a fresh identity and invalidates the source revision.
     u64 draw_identity() const { return _draw_stamp.identity; }
     u64 draw_revision() const { return _draw_stamp.revision; }
+    // The same, but not for the materials of draws that keep changing theirs (Draw::material_live), while what kind of
+    // draw each is (its blend, facing, shadow and shader) stays: what is kept between renders of the other draws.
+    u64 draw_layout_revision() const { return _draw_stamp.layout; }
     u64 pose_revision() const { return _draw_stamp.pose; }
     // Weak identity token: becomes zero on destruction or move, even if a reader
     // holds it locked. Prepared submissions never keep a source scene alive.
@@ -1322,10 +1334,13 @@ private:
         }
         DrawStamp(DrawStamp&& other) noexcept;
         DrawStamp& operator=(DrawStamp&& other) noexcept;
-        u64 identity = 0, revision = 0, pose = 0;
+        u64 identity = 0, revision = 0, pose = 0, layout = 0;
         mutable std::shared_ptr<u64> lifetime;
     } _draw_stamp;
-    void touch_draws() { ++_draw_stamp.revision; }
+    void touch_draws() {
+        ++_draw_stamp.revision;
+        ++_draw_stamp.layout;
+    }
     std::vector<Draw> _draws;
     std::vector<MeshInstance3D> _instances;
     std::vector<InstanceGroup> _instance_groups;

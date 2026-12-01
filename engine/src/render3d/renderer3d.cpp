@@ -1,6 +1,9 @@
+#include "explain3d.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <kin/assets/bake_cache.hpp>
 #include <kin/core/jobs.hpp>
 #include <kin/platform/log.hpp>
@@ -127,6 +130,63 @@ Mesh3D Renderer3D::create_mesh_operation(const MeshData3D& data, const MeshOptio
     return upload_validated_mesh(data, requested);
 }
 
+namespace {
+
+// Lightmap UVs laid out for a mesh, in the bake cache: its vertices (split at the charts' seams), triangles and UVs.
+constexpr u32 lightmap_uv_version = 1;
+
+u64 lightmap_uv_key(const MeshData3D& mesh, u32 resolution) {
+    BakeKey key{"lightmap-uv3d", lightmap_uv_version};
+    key.bytes(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D));
+    key.bytes(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+    key.value(resolution);
+    return key.hash();
+}
+
+std::vector<u8> save_lightmap_uv(const MeshData3D& mesh) {
+    const u64 counts[2] = {mesh.vertices.size(), mesh.indices.size()};
+    std::vector<u8> out;
+    const auto put = [&](const void* data, std::size_t size) {
+        const auto* p = static_cast<const u8*>(data);
+        out.insert(out.end(), p, p + size);
+    };
+    put(counts, sizeof(counts));
+    put(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D));
+    put(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+    put(mesh.lightmap_uv.data(), mesh.lightmap_uv.size() * sizeof(Vec2f));
+    return out;
+}
+
+bool restore_lightmap_uv(std::span<const u8> bytes, MeshData3D& mesh) {
+    u64 counts[2];
+    if (bytes.size() < sizeof(counts))
+        return false;
+    std::memcpy(counts, bytes.data(), sizeof(counts));
+    const u64 room = bytes.size() - sizeof(counts);
+    constexpr u64 each = sizeof(MeshVertex3D) + sizeof(Vec2f);
+    if (counts[0] > room / each || counts[1] > room / sizeof(u32) ||
+        counts[0] * each + counts[1] * sizeof(u32) != room || counts[1] != mesh.triangle_count() * 3)
+        return false;
+    MeshData3D out;
+    out.vertices.resize(counts[0]);
+    out.indices.resize(counts[1]);
+    out.lightmap_uv.resize(counts[0]);
+    const u8* p = bytes.data() + sizeof(counts);
+    const auto take = [&](void* to, std::size_t size) {
+        std::memcpy(to, p, size);
+        p += size;
+    };
+    take(out.vertices.data(), out.vertices.size() * sizeof(MeshVertex3D));
+    take(out.indices.data(), out.indices.size() * sizeof(u32));
+    take(out.lightmap_uv.data(), out.lightmap_uv.size() * sizeof(Vec2f));
+    if (!out.validate())
+        return false;
+    mesh = std::move(out);
+    return true;
+}
+
+} // namespace
+
 Mesh3D Renderer3D::upload_validated_mesh(const MeshData3D& given, const MeshOptions3D& requested) {
     _errors.clear();
     MeshOptions3D options = requested;
@@ -134,8 +194,20 @@ Mesh3D Renderer3D::upload_validated_mesh(const MeshData3D& given, const MeshOpti
     std::optional<MeshData3D> unwrapped;
     if (options.lightmap_uv && !given.lightmapped() && !given.skinned() && !given.morphed()) {
         unwrapped = given;
-        if (const Status3D laid = generate_lightmap_uv(*unwrapped, {.resolution = options.lightmap_resolution});
-            !laid) {
+        BakeCache* bake = _bake_cache && _bake_cache->enabled() ? _bake_cache : nullptr;
+        const u64 key = bake ? lightmap_uv_key(given, options.lightmap_resolution) : 0;
+        bool restored = false;
+        if (bake)
+            if (const std::optional<std::vector<u8>> baked = bake->read(key)) {
+                restored = restore_lightmap_uv(*baked, *unwrapped);
+                warn_refused_bake(restored);
+            }
+        Status3D laid = status3d(true);
+        if (!restored)
+            laid = generate_lightmap_uv(*unwrapped, {.resolution = options.lightmap_resolution});
+        if (!restored && laid && bake)
+            bake->write(key, save_lightmap_uv(*unwrapped));
+        if (!laid) {
             KIN_LOG_WARN_F("render", "3D: lightmap UVs not made",
                            (LogFields{{.name = "reason", .value = laid.diagnostics.front()}}));
             unwrapped.reset();
@@ -805,6 +877,11 @@ bool Renderer3D::render_operation(View3D& view, const Scene3D& scene, const View
     }
     if (!scene.gpu_particle_draws().empty() && !capabilities().gpu_particles)
         return fail3d(_errors, "Renderer3D::render", "GPU particles are unavailable on this backend");
+    _notes = {};
+    if (_backend)
+        explain3d(scene, view.backend()->options(), capabilities(), _renderer->hdr(), _notes);
+    for (const FeatureNote3D& n : _notes.all())
+        _stats.inactive_features |= 1u << static_cast<u32>(n.feature);
     const auto start = std::chrono::steady_clock::now();
     bool drawn = false;
     if (auto* fallback = dynamic_cast<FallbackView*>(view.backend())) {
@@ -818,14 +895,33 @@ bool Renderer3D::render_operation(View3D& view, const Scene3D& scene, const View
         _renderer->pop_render_target();
         drawn = true;
     } else if (_backend) {
-        drawn = lit_by && lit_by->backend()
-                    ? _backend->render_lit_by(*view.backend(), scene, *lit_by->backend(), _stats)
-                    : _backend->render(*view.backend(), scene, _stats);
+        try {
+            drawn = lit_by && lit_by->backend()
+                        ? _backend->render_lit_by(*view.backend(), scene, *lit_by->backend(), _stats)
+                        : _backend->render(*view.backend(), scene, _stats);
+        } catch (const std::exception& error) { // a buffer or a texture the device had no memory for
+            return fail3d(_errors, "Renderer3D::render", error.what());
+        }
     }
     _stats.cpu_ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count();
-    if (!drawn)
-        fail3d(_errors, "Renderer3D::render", _backend ? "device refused scene rendering" : "3D is not available");
+    if (!drawn) {
+        const char* why = _backend ? _backend->refusal() : nullptr;
+        fail3d(_errors, "Renderer3D::render",
+               why        ? why
+               : _backend ? "device refused scene rendering"
+                          : "3D is not available");
+    }
     return drawn;
+}
+
+Diagnostics3D Renderer3D::explain(const View3D& view, const Scene3D& scene) const {
+    FeatureNotes3D notes;
+    if (view.valid())
+        explain3d(scene, view.backend()->options(), capabilities(), _renderer->hdr(), notes);
+    Diagnostics3D out;
+    for (const FeatureNote3D& n : notes.all())
+        out.push_back(std::string(feature_name3d(n.feature)) + ": " + n.why);
+    return out;
 }
 
 } // namespace kin

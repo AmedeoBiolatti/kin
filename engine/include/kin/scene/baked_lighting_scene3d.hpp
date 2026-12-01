@@ -20,10 +20,11 @@ public:
 
     // Sets `scene.baked_lighting` to the bake the active SceneEnvironment3D names (the enabled one of the highest
     // priority, as apply_scene3d_settings chooses), loaded through the content folder or pack the first time it is
-    // named; empty when it names none. A bake that cannot be loaded is an error once, and is not tried again until
-    // the name changes or reload().
+    // named, and again after bake_scene_lighting has run in this process; empty when it names none. A bake that cannot
+    // be loaded is an error once, and is not tried again until the name changes, a bake is made, or reload(). One the
+    // scene no longer matches (its baked lights, or what stands still, changed since) is drawn, and said in the log.
     Status3D update(EcsWorld& world, Scene3D& scene);
-    // Loads it again at the next update (after a bake into the same folder).
+    // Loads it again at the next update (after a bake into the same folder by another process).
     void reload();
     const BakedLighting3D& baked() const { return _baked; }
 
@@ -32,6 +33,7 @@ private:
     std::filesystem::path _content;
     std::string _name;   // the folder loaded (or that failed)
     bool _tried = false; // _name was tried
+    u64 _made = 0;       // the bakes made when it was
     BakedLighting3D _baked;
 };
 
@@ -45,7 +47,9 @@ private:
 // the last render made it), else the environment's picture (Lights3D::environment), else the ambient and ground
 // ambient light; of `scene` when given (a game's own environment picture), else the active environment's. Materials
 // take part by their colour, metalness and emission, with their base colour and emission maps (read
-// back from the GPU at up to 256 texels a side).
+// back from the GPU at up to 256 texels a side): the ones each entity is drawn with (ModelMaterials3D's where bound).
+// Light passes cut-outs where they are cut away and blended surfaces by what their alpha leaves. The world's terrains
+// (TerrainRenderer3D, read from `content`) hide and bounce light.
 Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& renderer,
                                                const std::filesystem::path& content,
                                                const std::filesystem::path& folder = "lighting",

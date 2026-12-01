@@ -260,8 +260,9 @@ void check(Renderer2D& renderer) {
     assert(scene.draw_decal({.transform = Mat4f::scaling({3, 3, 3}), .texture = texture}));
     const auto decal = compare(view, false);
     assert(decal.stats.decals_drawn > 0 && decal.stats.main_merged_draws > 20);
-    // The discard-free opaque path must preserve fractional/zero alpha and
-    // leave signed floating textures and varying vertex alpha on the general path.
+    // The discard-free opaque path must draw fractional/zero alpha as the general
+    // one does (opaque: it means nothing) and leave signed floating textures and varying vertex alpha on the general
+    // path.
     auto alpha_data = meshes::box({.6f, .6f, .6f});
     for (auto& vertex : alpha_data.vertices)
         vertex.color.a = 128;

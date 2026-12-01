@@ -387,6 +387,81 @@ void test_refusals(Renderer3D& r3d) {
 
 } // namespace
 
+// Decals on a baked floor take the bake's light (a Baked lamp's is nowhere else); warm_up makes the pipelines a baked
+// scene's first frame draws with; a bake leaves nothing for the GI to do; light through a thick thing is not a Baked
+// sun's.
+void test_bake_meets(Renderer2D& r, Renderer3D& r3d) {
+    MeshData3D data = floor_data();
+    const BakedLightingData3D baked = green_bake(data);
+    const Mesh3D floor = r3d.create_mesh(data).value_or({});
+    const Mesh3D ball = r3d.create_mesh(meshes::sphere(0.5f, 24, 12)).value_or({});
+    const BakedLighting3D bake = r3d.create_baked_lighting(baked).value_or({});
+    std::vector<u8> white(16 * 4, 255);
+    const Texture paper = r.create_texture_from_rgba(white.data(), {4, 4});
+    assert(floor && ball && bake && paper);
+    const auto scene_of = [&](bool decal) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 4, 3}, {0, 0, 0}, 60);
+        scene.lights = dark();
+        scene.baked_lighting = bake;
+        const MeshInstance3D copy{.lightmap = 1};
+        assert(scene.draw_instanced(floor, std::span(&copy, 1), {.color = Color::rgb(90, 90, 90)}));
+        assert(scene.draw(ball, Mat4f::translation({1, 0.5f, 0}), {.color = Color::rgb(200, 200, 200)}));
+        if (decal)
+            assert(scene.draw_decal({.transform = Mat4f::trs({-0.5f, 0, 0.5f}, {}, {1, 1, 1}), .texture = paper}));
+        return scene;
+    };
+    const bool decals = r3d.capabilities().decals;
+    for (const bool taa : {false, true}) {
+        if (taa && !r3d.capabilities().temporal_aa)
+            continue;
+        View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        Scene3D scene = scene_of(decals);
+        scene.taa.enabled = taa;
+        assert(r3d.warm_up(view, scene));
+        const Rgb on = shoot(r, r3d, view, scene, {-0.5f, 0, 0.5f});
+        const u32 made = r3d.debug_stats().pipelines_made;
+        const Rgb beside = shoot(r, r3d, view, scene, {-1.5f, 0, 0.5f});
+        std::cerr << "baked lighting (taa " << taa << "): a white decal " << on << ", the floor beside it " << beside
+                  << "; " << made << " pipelines made by the first frame after warm_up\n";
+        assert(!decals || (on.g > beside.g + 15 && on.r < 30));
+        assert(made == 0);
+    }
+    if (r3d.capabilities().global_illumination) {
+        View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        Scene3D scene = scene_of(false);
+        scene.global_illumination.enabled = true;
+        scene.global_illumination.area = {{-4, -2, -4}, {4, 4, 4}};
+        (void)shoot(r, r3d, view, scene, {0, 0, 0});
+        const u32 with_bake = r3d.debug_stats().gi_dispatches;
+        scene.baked_lighting = {};
+        (void)shoot(r, r3d, view, scene, {0, 0, 0});
+        std::cerr << "baked lighting: GI dispatches " << with_bake << " with a bake, "
+                  << r3d.debug_stats().gi_dispatches << " without\n";
+        assert(with_bake == 0 && r3d.debug_stats().gi_dispatches > 0);
+    }
+    if (r3d.capabilities().subsurface) {
+        View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 0.5f, 3}, {0, 0.5f, 0}, 60);
+        scene.lights = dark();
+        scene.lights.sun.direction = {0, 0, -1}; // behind the ball
+        scene.lights.sun.color = {4, 4, 4};
+        scene.lights.sun.bake = LightBake3D::Baked;
+        scene.baked_lighting = bake;
+        assert(scene.draw(ball, Mat4f::translation({0, 0.5f, 0}),
+                          {.color = colors::white,
+                           .subsurface = 1,
+                           .subsurface_radius = {0.3f, 0.02f, 0.02f},
+                           .subsurface_transmission = true,
+                           .subsurface_thickness = 0.005f}));
+        const Rgb through = shoot(r, r3d, view, scene, {0, 0.5f, 0.5f});
+        std::cerr << "baked lighting: a Baked sun through a thin thing " << through << '\n';
+        assert(through.r < 25);
+    }
+    std::cout << "baked lighting: decals, warm_up, GI and transmission\n";
+}
+
 int main() {
     App app;
     auto& window = app.create_window({.title = "baked lighting", .width = 160, .height = 120, .hidden = true});
@@ -402,4 +477,5 @@ int main() {
     test_baked_lights_not_drawn(r, r3d);
     test_probes_through_walls(r, r3d);
     test_terrain(r, r3d);
+    test_bake_meets(r, r3d);
 }

@@ -1,9 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cassert>
+#include <cmath>
+#include <kin/core/math3d.hpp>
 #include <kin/core/types.hpp>
+#include <limits>
 #include <span>
 #include <vector>
 
@@ -16,6 +20,56 @@ struct GridLight {
     f32 at[4], colour[4], axis[4], cone[4];
 };
 static_assert(sizeof(GridLight) == 64);
+
+// Where a sphere's part in front of a camera (clip w at least `near_w`) shows, along one axis: the least and the most
+// of row . p / w . p over it, for a view-projection's `row` (its x or y one) and its `w` row, each with its translation
+// in w. Exact for a sphere wholly in front; one the camera's plane cuts is bounded by its tangents that are in front
+// and by the circle it meets the plane w = near_w in. False: none of it is in front.
+inline bool sphere_extent(Vec4f row, Vec4f w, Vec3f c, f32 r, f32 near_w, f32& lo, f32& hi) {
+    const Vec3f A{row.x, row.y, row.z}, B{w.x, w.y, w.z};
+    const f32 a = dot(A, c) + row.w, b = dot(B, c) + w.w;
+    const f32 AA = dot(A, A), AB = dot(A, B), BB = dot(B, B), rr = r * r;
+    const f32 length_b = std::sqrt(BB);
+    if (b + r * length_b < near_w)
+        return false;
+    lo = std::numeric_limits<f32>::max();
+    hi = -lo;
+    const auto add = [&](f32 x) {
+        lo = std::min(lo, x);
+        hi = std::max(hi, x);
+    };
+    // The planes row - x w through the eye that touch the sphere.
+    const f32 q2 = b * b - rr * BB, q1 = a * b - rr * AB, q0 = a * a - rr * AA;
+    const auto touch = [&](f32 x) {
+        const Vec3f n{A.x - x * B.x, A.y - x * B.y, A.z - x * B.z};
+        const f32 nn = dot(n, n);
+        if (!(nn > 0.0f))
+            return;
+        const f32 d = (a - x * b) / nn; // the plane's foot from the centre: the point touched
+        const Vec3f p{c.x - n.x * d, c.y - n.y * d, c.z - n.z * d};
+        if (dot(B, p) + w.w >= near_w * 0.999f)
+            add(x);
+    };
+    const f32 disc = q1 * q1 - q2 * q0;
+    if (std::fabs(q2) > 1e-12f && disc >= 0.0f) {
+        const f32 root = std::sqrt(disc);
+        touch((q1 + root) / q2);
+        touch((q1 - root) / q2);
+    }
+    // The circle in the plane w = near_w.
+    if (BB > 0.0f) {
+        const f32 h = (b - near_w) / length_b;
+        if (std::fabs(h) < r) {
+            const Vec3f on{c.x - B.x * h / length_b, c.y - B.y * h / length_b, c.z - B.z * h / length_b};
+            const f32 mid = (dot(A, on) + row.w) / near_w;
+            const f32 reach =
+                std::sqrt(std::max(rr - h * h, 0.0f)) * std::sqrt(std::max(AA - AB * AB / BB, 0.0f)) / near_w;
+            add(mid - reach);
+            add(mid + reach);
+        }
+    }
+    return lo <= hi;
+}
 
 struct LightGridBox {
     u32 x0 = 1, x1 = 0, y0 = 1, y1 = 0, z0 = 1, z1 = 0; // inclusive; x0 > x1 means empty

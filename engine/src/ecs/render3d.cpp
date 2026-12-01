@@ -140,6 +140,14 @@ struct WorldRenderState3D::Tracking {
     }
 };
 
+const MaterialBinding3D* bound_materials3d(flecs::entity entity, const ModelRenderer3D& renderer) {
+    const auto* overrides = entity.get<ModelMaterials3D>();
+    return overrides && overrides->binding && renderer.model && overrides->binding->model.lock() == renderer.model &&
+                   overrides->binding->materials.size() == renderer.model->parts.size()
+               ? overrides->binding.get()
+               : nullptr;
+}
+
 WorldRenderState3D::~WorldRenderState3D() = default;
 void WorldRenderState3D::mutation_mode(SceneMutationMode3D mode) {
     if (_tracking->mode != mode) {
@@ -253,6 +261,18 @@ WorldRenderState3D::WorldRenderState3D(flecs::world& world)
     tracking->world = world.c_ptr();
     const auto transform_id = world.id<Transform3D>(), world_id = world.id<WorldTransform3D>();
     const auto emitter_id = world.id<ParticleEmitter3D>();
+    // What the collected meshes and models are made from: an edit of anything else (a game's own components, a light,
+    // an emitter) leaves them as they are.
+    const std::array<flecs::id_t, 8> mesh_inputs{
+        world_id,
+        world.id<MeshRenderer3D>(),
+        world.id<ModelRenderer3D>(),
+        world.id<ModelMaterials3D>(),
+        world.id<MorphWeights3D>(),
+        world.id<StaticLighting3D>(),
+        world.id<RenderTransform3D>(),
+        world.id<detail::SceneLease3D>(),
+    };
     const auto structural = [callbacks = tracking->callbacks, transform_id, world_id, emitter_id](flecs::iter& it) {
         while (it.next()) {
             auto* tracking = callbacks->state;
@@ -285,30 +305,32 @@ WorldRenderState3D::WorldRenderState3D(flecs::world& world)
                                       .event(flecs::OnAdd)
                                       .event(flecs::OnRemove)
                                       .run(structural));
-    tracking->observers.push_back(
-        world.observer()
-            .with(flecs::Wildcard)
-            .query_flags(EcsQueryMatchDisabled | EcsQueryMatchPrefab)
-            .event(flecs::OnSet)
-            .run([callbacks = tracking->callbacks, transform = transform_id, world_id, emitter_id](flecs::iter& it) {
-                while (it.next()) {
-                    auto* tracking = callbacks->state;
-                    if (!tracking)
-                        continue;
-                    if (it.event_id() == transform) {
-                        if (tracking->mode == SceneMutationMode3D::Tracked && !tracking->topology)
-                            for (auto row : it)
-                                tracking->pending.push_back(it.entity(row).id());
-                    } else {
-                        if (it.event_id() == emitter_id)
-                            ++tracking->particle_revision;
-                        tracking->collection = false;
-                        // An explicitly edited derived parent may affect children.
-                        if (it.event_id() == world_id)
-                            tracking->topology = true;
-                    }
-                }
-            }));
+    tracking->observers.push_back(world.observer()
+                                      .with(flecs::Wildcard)
+                                      .query_flags(EcsQueryMatchDisabled | EcsQueryMatchPrefab)
+                                      .event(flecs::OnSet)
+                                      .run([callbacks = tracking->callbacks, transform = transform_id, world_id,
+                                            emitter_id, read = mesh_inputs](flecs::iter& it) {
+                                          while (it.next()) {
+                                              auto* tracking = callbacks->state;
+                                              if (!tracking)
+                                                  continue;
+                                              if (it.event_id() == transform) {
+                                                  if (tracking->mode == SceneMutationMode3D::Tracked &&
+                                                      !tracking->topology)
+                                                      for (auto row : it)
+                                                          tracking->pending.push_back(it.entity(row).id());
+                                              } else {
+                                                  if (it.event_id() == emitter_id)
+                                                      ++tracking->particle_revision;
+                                                  if (std::ranges::find(read, it.event_id()) != read.end())
+                                                      tracking->collection = false;
+                                                  // An explicitly edited derived parent may affect children.
+                                                  if (it.event_id() == world_id)
+                                                      tracking->topology = true;
+                                              }
+                                          }
+                                      }));
 }
 
 void WorldRenderState3D::simulate_particles(f64 dt, const Wind3D* wind) {
@@ -557,9 +579,22 @@ void WorldRenderState3D::animate(f32 dt) {
             }
         }
     };
+    // What is written here is each entity's own: a player still shared with its prefab is copied down first, outside
+    // the query (a structural change can move Flecs' tables).
+    std::vector<EcsEntity> shared;
+    _animators.each([&](flecs::iter& it, size_t row, const SkinnedMeshRenderer3D*, const ModelRenderer3D*,
+                        Animator3D& a, Transform3D* own) {
+        const flecs::entity entity = it.entity(row);
+        if (!entity.owns<Animator3D>() || (own && a.apply_root_motion && !entity.owns<Transform3D>()))
+            shared.emplace_back(entity);
+    });
+    for (EcsEntity& entity : shared) {
+        entity.get_mut<Animator3D>();
+        entity.get_mut<Transform3D>();
+    }
     // Root-motion modified() notifications must wait until the query unlocks
     // its tables. Publish them before the caller's transform barrier.
-    _ecs->raw().defer([&] { _animators.each(advance); });
+    flecs::world{_animators.c_ptr()->world}.defer([&] { _animators.each(advance); });
 }
 
 void WorldRenderState3D::solve_ik(Animator3D& a, const Skeleton3D& sk, const Pose3D& base, const Mat4f& entity_matrix,
@@ -1038,7 +1073,7 @@ void WorldRenderState3D::Bucket::retain(RetainedBudget& budget) {
         const auto changed = [&](std::size_t i) {
             const auto& a = previous[i];
             const auto& b = instances[i];
-            return a.tint != b.tint || a.id != b.id || a.history_id != b.history_id ||
+            return a.tint != b.tint || a.id != b.id || a.history_id != b.history_id || a.lightmap != b.lightmap ||
                    std::memcmp(a.transform.m, b.transform.m, sizeof(a.transform.m)) != 0;
         };
         for (std::size_t i = 0; i < previous.size();) {
@@ -1083,6 +1118,15 @@ const PoseOverride3D& WorldRenderState3D::pose_override_for(flecs::entity entity
 }
 
 void WorldRenderState3D::apply_morphs(Renderer3D& renderer) {
+    // (Each entity's own meshes: weights still shared with a prefab are copied down first, as animate does.)
+    std::vector<EcsEntity> shared;
+    _morphs.each([&](flecs::entity entity, MorphWeights3D&, const SkinnedMeshRenderer3D*, const ModelRenderer3D*,
+                     const Animator3D*) {
+        if (!entity.owns<MorphWeights3D>())
+            shared.emplace_back(entity);
+    });
+    for (EcsEntity& entity : shared)
+        entity.get_mut<MorphWeights3D>();
     _morphs.each([&](flecs::entity entity, MorphWeights3D& m, const SkinnedMeshRenderer3D* skinned,
                      const ModelRenderer3D* rigid, const Animator3D* animator) {
         const std::shared_ptr<const Model3D>* model = skinned && skinned->model ? &skinned->model
@@ -1146,11 +1190,148 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
         ~IKGuard() { value = nullptr; }
     } ik_guard{_ik_presentation};
     _ik_presentation = &ik;
+    // What is collected every time, after the meshes: lights, particles, characters, decals.
+    const auto collect_live = [&] {
+        // Lights (P3b): the entity's place, and for a spot its -Z axis; the entity's id names the light across frames.
+        _point_lights.each([&](flecs::entity entity, const WorldTransform3D& world, const PointLight3D& light,
+                               const RenderTransform3D* presentation) {
+            const auto matrix = draw_placement(entity, world, presentation);
+            if (!matrix)
+                return;
+            const WorldTransform3D placement{*matrix};
+            if (light.enabled) {
+                scene.add_point_light({.position = placement.position(),
+                                       .color = light.color,
+                                       .radius = light.radius,
+                                       .size = light.size,
+                                       .volumetric = light.volumetric,
+                                       .shadow_enabled = light.shadow_enabled,
+                                       .shadow_resolution = light.shadow_resolution,
+                                       .shadow_bias = light.shadow_bias,
+                                       .shadow_normal_offset = light.shadow_normal_offset,
+                                       .shadow_near_plane = light.shadow_near_plane,
+                                       .shadow_distance = light.shadow_distance,
+                                       .shadow_softness = light.shadow_softness,
+                                       .id = static_cast<u32>(entity.id() & 0xFFFFFFFFu),
+                                       .bake = light.bake});
+            }
+        });
+        _spot_lights.each([&](flecs::entity entity, const WorldTransform3D& world, const SpotLight3D& light,
+                              const RenderTransform3D* presentation) {
+            const auto matrix = draw_placement(entity, world, presentation);
+            if (!matrix)
+                return;
+            const WorldTransform3D placement{*matrix};
+            if (light.enabled) {
+                const Vec3f axis = placement.matrix.apply_vector({0.0f, 0.0f, -1.0f});
+                scene.add_spot_light(
+                    {.position = placement.position(),
+                     .direction = length_squared(axis) > 0.0f ? normalize(axis) : Vec3f{0.0f, -1.0f, 0.0f},
+                     .color = light.color,
+                     .radius = light.radius,
+                     .size = light.size,
+                     .inner_angle = light.inner_angle,
+                     .outer_angle = light.outer_angle,
+                     .volumetric = light.volumetric,
+                     .shadow_enabled = light.shadow_enabled,
+                     .shadow_resolution = light.shadow_resolution,
+                     .shadow_bias = light.shadow_bias,
+                     .shadow_normal_offset = light.shadow_normal_offset,
+                     .shadow_near_plane = light.shadow_near_plane,
+                     .shadow_distance = light.shadow_distance,
+                     .shadow_softness = light.shadow_softness,
+                     .id = static_cast<u32>(entity.id() & 0xFFFFFFFFu),
+                     .bake = light.bake});
+            }
+        });
+        // Particles (P3c): each enabled emitter's live particles, as a batch with its desc's look.
+        _emitters.each([&](flecs::entity entity, const WorldTransform3D& world, const ParticleEmitter3D& emitter) {
+            if (!draw_placement(entity, world, nullptr))
+                return;
+            if (emitter.enabled && emitter.system.count() > 0) {
+                if (alpha >= 1) {
+                    (void)scene.draw_particles(emitter.system, history_id(entity));
+                    return;
+                }
+                _particle_sprites.clear();
+                emitter.system.sprites(_particle_sprites, alpha);
+                (void)scene.draw_particles(emitter.system.desc.look, _particle_sprites, history_id(entity));
+            }
+        });
+        // Characters: each model in its animator's pose (the rest pose with none, or before its first animate()).
+        _skinned.each([&](flecs::iter& it, size_t row, const WorldTransform3D& world,
+                          const SkinnedMeshRenderer3D& renderer, Animator3D* animator,
+                          const RenderTransform3D* presentation) {
+            const Model3D* model = renderer.model.get();
+            if (!renderer.visible || !model || !has_skin(*model)) {
+                return;
+            }
+            const auto placement = draw_placement(it.entity(row), world, presentation);
+            if (!placement)
+                return;
+            const Skeleton3D& skeleton = model->skeletons[0];
+            _pose_scratch.resize(skeleton.joint_count());
+            const bool playing =
+                animator && animator->bound_to(renderer.model) && animator->player.skeleton() == &skeleton;
+            const auto* override = animator ? &pose_override_for(it.entity(row), *animator) : nullptr;
+            if (playing || (override && !override->empty())) {
+                if (!playing)
+                    _rest_pose.joints = skeleton.rest;
+                const Pose3D& base = playing ? animator->player.pose() : _rest_pose;
+                if (animator->ik_constraints.empty() && override->empty()) {
+                    animator->player.joint_matrices(_pose_scratch);
+                    if (!animator->ik_world.empty()) {
+                        animator->ik_world.clear();
+                        animator->ik_pose.joints.clear();
+                    }
+                } else {
+                    // The clips' pose with the constraints solved on it (and the physics override over that), in this
+                    // frame's place of the entity.
+                    if (!attachment_pose_prepared(it.entity(row).id()))
+                        solve_pose(*animator, skeleton, base, *placement, it.world(), _epoch,
+                                   &pose_override_for(it.entity(row), *animator));
+                    world_to_joint_matrices(skeleton, animator->ik_world, _pose_scratch);
+                }
+            } else {
+                _rest_pose.joints = skeleton.rest;
+                compute_joint_matrices(skeleton, _rest_pose, _pose_scratch);
+            }
+            // Picking and temporal history have independent identities.
+            const u32 id = renderer.id != 0 ? renderer.id : static_cast<u32>(it.entity(row).id() & 0xffffffffu);
+            const auto* overrides = it.entity(row).get<ModelMaterials3D>();
+            const auto* binding = overrides && overrides->binding &&
+                                          overrides->binding->model.lock() == renderer.model &&
+                                          overrides->binding->materials.size() == model->parts.size()
+                                      ? overrides->binding.get()
+                                      : nullptr;
+            const auto* morphs = it.entity(row).get<MorphWeights3D>();
+            const bool own_meshes =
+                morphs && morphs->meshes.size() == model->parts.size() && morphs->made_by == it.entity(row).id() &&
+                !morphs->made_for.owner_before(renderer.model) && !renderer.model.owner_before(morphs->made_for);
+            (void)scene.draw_skinned(*model, _pose_scratch, *placement, renderer.tint, id,
+                                     binding ? std::span<const Material3D>{binding->materials}
+                                             : std::span<const Material3D>{},
+                                     std::span<const Mat4f>{}, history_id(it.entity(row)),
+                                     own_meshes ? std::span<const Mesh3D>{morphs->meshes} : std::span<const Mesh3D>{});
+        });
+        // Decals (Scene3D::draw_decal): the entity's space scaled by the box's size.
+        _decals.each([&](flecs::entity entity, const WorldTransform3D& world, const DecalRenderer3D& renderer,
+                         const RenderTransform3D* presentation) {
+            if (!renderer.visible)
+                return;
+            const auto placement = draw_placement(entity, world, presentation);
+            if (!placement)
+                return;
+            Decal3D decal = renderer.decal;
+            decal.transform = *placement * Mat4f::scaling(renderer.size);
+            (void)scene.draw_decal(decal);
+        });
+    };
     auto& tracking = *_tracking;
     const bool tracked = tracking.mode == SceneMutationMode3D::Tracked;
-    const bool simple = tracked && !presentation && _animators.count() == 0 && _skinned.count() == 0 &&
-                        _attachments.count() == 0 && _point_lights.count() == 0 && _spot_lights.count() == 0 &&
-                        _emitters.count() == 0 && _decals.count() == 0 && _morphs.count() == 0;
+    // (What moves by itself, the lights, the emitters, the characters and the decals, is collected every time: only the
+    // meshes and models standing as they were are kept. An animated model is no such thing: live_models.)
+    const bool simple = tracked && !presentation && _attachments.count() == 0;
     if (simple && tracking.collection && !tracking.topology) {
         std::unordered_map<u32, std::vector<u32>> edits;
         for (auto id : tracking.changed) {
@@ -1216,6 +1397,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
                 tracking.nodes[tracking.indices.at(id)].collected = false;
             tracking.changed.clear();
             ++tracking.stats.collection_reuses;
+            collect_live();
             return;
         }
     }
@@ -1254,6 +1436,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
     for (Bucket& bucket : _buckets) {
         bucket.instances.clear();
     }
+    bool live_models = false; // one is animated or morphed: its parts move by themselves
     _meshes.run([&](flecs::iter& it) {
         while (it.next()) {
             const auto world = it.field<const WorldTransform3D>(0);
@@ -1296,11 +1479,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
         const u32 id = renderer.id ? renderer.id : u32(entity.id() & 0xFFFFFFFFu);
         const auto* baked = entity.get<StaticLighting3D>();
         const u32 lightmap = baked && baked->lightmapped ? baked->lightmap : 0u; // its first part's
-        const auto* overrides = entity.get<ModelMaterials3D>();
-        const auto* binding = overrides && overrides->binding && overrides->binding->model.lock() == renderer.model &&
-                                      overrides->binding->materials.size() == renderer.model->parts.size()
-                                  ? overrides->binding.get()
-                                  : nullptr;
+        const auto* binding = bound_materials3d(entity, renderer);
         // The animator's pose of the model's animated nodes (their world matrices), once animate() has bound it to
         // them. None: every part at rest, exactly as without an animator.
         std::span<const Mat4f> nodes;
@@ -1326,6 +1505,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
         }
         // The entity's own copies of the parts with morph targets (MorphWeights3D, made by apply_morphs).
         const auto* morphs = entity.get<MorphWeights3D>();
+        live_models = live_models || animator || morphs;
         const bool own_meshes = morphs && morphs->meshes.size() == model.parts.size() &&
                                 morphs->made_by == entity.id() && !morphs->made_for.owner_before(renderer.model) &&
                                 !renderer.model.owner_before(morphs->made_for);
@@ -1345,7 +1525,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
     });
     const bool empty_buckets =
         std::any_of(_buckets.begin(), _buckets.end(), [](const Bucket& b) { return b.instances.empty(); });
-    tracking.collection = simple && !empty_buckets;
+    tracking.collection = simple && !empty_buckets && !live_models;
     for (auto id : tracking.changed)
         if (auto found = tracking.indices.find(id); found != tracking.indices.end())
             tracking.nodes[found->second].collected = false;
@@ -1364,136 +1544,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
         bucket.retain(budget);
         (void)scene.draw_instanced(bucket.batch, bucket.material);
     }
-    // Lights (P3b): the entity's place, and for a spot its -Z axis; the entity's id names the light across frames.
-    _point_lights.each([&](flecs::entity entity, const WorldTransform3D& world, const PointLight3D& light,
-                           const RenderTransform3D* presentation) {
-        const auto matrix = draw_placement(entity, world, presentation);
-        if (!matrix)
-            return;
-        const WorldTransform3D placement{*matrix};
-        if (light.enabled) {
-            scene.add_point_light({.position = placement.position(),
-                                   .color = light.color,
-                                   .radius = light.radius,
-                                   .size = light.size,
-                                   .volumetric = light.volumetric,
-                                   .shadow_enabled = light.shadow_enabled,
-                                   .shadow_resolution = light.shadow_resolution,
-                                   .shadow_bias = light.shadow_bias,
-                                   .shadow_normal_offset = light.shadow_normal_offset,
-                                   .shadow_near_plane = light.shadow_near_plane,
-                                   .shadow_distance = light.shadow_distance,
-                                   .shadow_softness = light.shadow_softness,
-                                   .id = static_cast<u32>(entity.id() & 0xFFFFFFFFu),
-                                   .bake = light.bake});
-        }
-    });
-    _spot_lights.each([&](flecs::entity entity, const WorldTransform3D& world, const SpotLight3D& light,
-                          const RenderTransform3D* presentation) {
-        const auto matrix = draw_placement(entity, world, presentation);
-        if (!matrix)
-            return;
-        const WorldTransform3D placement{*matrix};
-        if (light.enabled) {
-            const Vec3f axis = placement.matrix.apply_vector({0.0f, 0.0f, -1.0f});
-            scene.add_spot_light({.position = placement.position(),
-                                  .direction = length_squared(axis) > 0.0f ? normalize(axis) : Vec3f{0.0f, -1.0f, 0.0f},
-                                  .color = light.color,
-                                  .radius = light.radius,
-                                  .size = light.size,
-                                  .inner_angle = light.inner_angle,
-                                  .outer_angle = light.outer_angle,
-                                  .volumetric = light.volumetric,
-                                  .shadow_enabled = light.shadow_enabled,
-                                  .shadow_resolution = light.shadow_resolution,
-                                  .shadow_bias = light.shadow_bias,
-                                  .shadow_normal_offset = light.shadow_normal_offset,
-                                  .shadow_near_plane = light.shadow_near_plane,
-                                  .shadow_distance = light.shadow_distance,
-                                  .shadow_softness = light.shadow_softness,
-                                  .id = static_cast<u32>(entity.id() & 0xFFFFFFFFu),
-                                  .bake = light.bake});
-        }
-    });
-    // Particles (P3c): each enabled emitter's live particles, as a batch with its desc's look.
-    _emitters.each([&](flecs::entity entity, const WorldTransform3D& world, const ParticleEmitter3D& emitter) {
-        if (!draw_placement(entity, world, nullptr))
-            return;
-        if (emitter.enabled && emitter.system.count() > 0) {
-            if (alpha >= 1) {
-                (void)scene.draw_particles(emitter.system, history_id(entity));
-                return;
-            }
-            _particle_sprites.clear();
-            emitter.system.sprites(_particle_sprites, alpha);
-            (void)scene.draw_particles(emitter.system.desc.look, _particle_sprites, history_id(entity));
-        }
-    });
-    // Characters: each model in its animator's pose (the rest pose with none, or before its first animate()).
-    _skinned.each([&](flecs::iter& it, size_t row, const WorldTransform3D& world, const SkinnedMeshRenderer3D& renderer,
-                      Animator3D* animator, const RenderTransform3D* presentation) {
-        const Model3D* model = renderer.model.get();
-        if (!renderer.visible || !model || !has_skin(*model)) {
-            return;
-        }
-        const auto placement = draw_placement(it.entity(row), world, presentation);
-        if (!placement)
-            return;
-        const Skeleton3D& skeleton = model->skeletons[0];
-        _pose_scratch.resize(skeleton.joint_count());
-        const bool playing = animator && animator->bound_to(renderer.model) && animator->player.skeleton() == &skeleton;
-        const auto* override = animator ? &pose_override_for(it.entity(row), *animator) : nullptr;
-        if (playing || (override && !override->empty())) {
-            if (!playing)
-                _rest_pose.joints = skeleton.rest;
-            const Pose3D& base = playing ? animator->player.pose() : _rest_pose;
-            if (animator->ik_constraints.empty() && override->empty()) {
-                animator->player.joint_matrices(_pose_scratch);
-                if (!animator->ik_world.empty()) {
-                    animator->ik_world.clear();
-                    animator->ik_pose.joints.clear();
-                }
-            } else {
-                // The clips' pose with the constraints solved on it (and the physics override over that), in this
-                // frame's place of the entity.
-                if (!attachment_pose_prepared(it.entity(row).id()))
-                    solve_pose(*animator, skeleton, base, *placement, it.world(), _epoch,
-                               &pose_override_for(it.entity(row), *animator));
-                world_to_joint_matrices(skeleton, animator->ik_world, _pose_scratch);
-            }
-        } else {
-            _rest_pose.joints = skeleton.rest;
-            compute_joint_matrices(skeleton, _rest_pose, _pose_scratch);
-        }
-        // Picking and temporal history have independent identities.
-        const u32 id = renderer.id != 0 ? renderer.id : static_cast<u32>(it.entity(row).id() & 0xffffffffu);
-        const auto* overrides = it.entity(row).get<ModelMaterials3D>();
-        const auto* binding = overrides && overrides->binding && overrides->binding->model.lock() == renderer.model &&
-                                      overrides->binding->materials.size() == model->parts.size()
-                                  ? overrides->binding.get()
-                                  : nullptr;
-        const auto* morphs = it.entity(row).get<MorphWeights3D>();
-        const bool own_meshes =
-            morphs && morphs->meshes.size() == model->parts.size() && morphs->made_by == it.entity(row).id() &&
-            !morphs->made_for.owner_before(renderer.model) && !renderer.model.owner_before(morphs->made_for);
-        (void)scene.draw_skinned(*model, _pose_scratch, *placement, renderer.tint, id,
-                                 binding ? std::span<const Material3D>{binding->materials}
-                                         : std::span<const Material3D>{},
-                                 std::span<const Mat4f>{}, history_id(it.entity(row)),
-                                 own_meshes ? std::span<const Mesh3D>{morphs->meshes} : std::span<const Mesh3D>{});
-    });
-    // Decals (Scene3D::draw_decal): the entity's space scaled by the box's size.
-    _decals.each([&](flecs::entity entity, const WorldTransform3D& world, const DecalRenderer3D& renderer,
-                     const RenderTransform3D* presentation) {
-        if (!renderer.visible)
-            return;
-        const auto placement = draw_placement(entity, world, presentation);
-        if (!placement)
-            return;
-        Decal3D decal = renderer.decal;
-        decal.transform = *placement * Mat4f::scaling(renderer.size);
-        (void)scene.draw_decal(decal);
-    });
+    collect_live();
     // Meshes no longer drawn are let go.
     if (std::erase_if(_buckets, [](const Bucket& bucket) { return bucket.instances.empty(); }))
         _bucket_lookup_dirty = true;

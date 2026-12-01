@@ -330,6 +330,12 @@ public:
     Result3D<bool> read_gi_scene(View3D& view, GiScene3D& out);
     // Compact, nonblocking summary of the last render().
     const RenderStats3D& stats() const { return _stats; }
+    // What rendering `scene` into `view` would leave out of what they ask for, and why ("glow: the view was made
+    // without bloom"), a line each; empty: nothing. Nothing is rendered: for an editor's inspector, a settings menu.
+    // What the last render left out is inactive().
+    Diagnostics3D explain(const View3D& view, const Scene3D& scene) const;
+    // What the last render (a failed one too) left out of what its scene and view asked for, and why; until the next.
+    std::span<const FeatureNote3D> inactive() const { return _notes.all(); }
     // Detailed implementation counters for profilers/tools. Reading this never
     // waits; GPU-only counts require Scene3D::debug.stats_readback during render.
     const RenderDebugStats3D& debug_stats() const { return _stats; }
@@ -369,6 +375,7 @@ private:
     bool apply_morph_weights(const Mesh3D& mesh, std::span<const f32> weights);
     Renderer2D* _renderer = nullptr;
     IRendererBackend3D* _backend = nullptr;
+    FeatureNotes3D _notes;
     RenderDebugStats3D _stats{};
     Diagnostics3D _errors;
     BakeCache* _bake_cache = nullptr;

@@ -388,6 +388,111 @@ void test_render_part(Gpu& g) {
     std::cout << "planar: render part\n";
 }
 
+// The passes that read the pre-pass, in a part-rendered view against a view of the part's own size: decals, the
+// clouds (bounded by the scene's depth) and their shadow, subsurface scattering.
+void test_render_part_features(Gpu& g) {
+    constexpr Vec2i part{96, 64};
+    const auto features = g.r3d.capabilities();
+    std::vector<u8> red(16 * 4, 0);
+    for (std::size_t i = 0; i < red.size(); i += 4)
+        red[i] = red[i + 3] = 255;
+    const Texture paint = g.r.create_texture_from_rgba(red.data(), {4, 4});
+    enum class Feature { None, Decal, Clouds, CloudShadow };
+    const auto scene_of = [&](Feature feature) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({3, 3, 6}, {0, 0.5f, 0});
+        scene.lights.sun.direction = normalize(Vec3f{0.4f, 1, 0.3f});
+        scene.sky.enabled = feature != Feature::Decal;
+        assert(scene.draw(g.floor, Mat4f{}, Material3D{.color = Color::rgb(140, 140, 150)}));
+        assert(scene.draw(g.box, at({0, 0.5f, 0}), Material3D{.color = Color::rgb(220, 220, 210)}));
+        assert(scene.draw(g.box, at({-2.5f, 2.5f, -3}), Material3D{.color = Color::rgb(40, 160, 220)}));
+        if (feature == Feature::Decal)
+            assert(scene.draw_decal({.transform = Mat4f::trs({1.2f, 0, 1.5f}, {}, {1.5f, 1, 1.5f}), .texture = paint}));
+        if (feature == Feature::Clouds || feature == Feature::CloudShadow) {
+            scene.camera = Camera3D::look_at({3, 1, 6}, {0, 2.5f, 0});
+            scene.clouds.enabled = true;
+            scene.clouds.coverage = 0.8f;
+            scene.clouds.bottom = 4;
+            scene.clouds.top = 40;
+            scene.clouds.density = 0.4f;
+            scene.clouds.shape_scale = 60;
+            scene.clouds.detail_scale = 12;
+            scene.clouds.weather_scale = 300;
+            scene.clouds.shadow_extent = 80;
+            scene.clouds.resolution = 1;
+            scene.clouds.history = 0;
+            scene.clouds.shadows = feature == Feature::CloudShadow;
+            scene.ambient_occlusion.enabled = true; // (a pre-pass, whose depth bounds the clouds)
+        }
+        return scene;
+    };
+    const auto read = [&](View3D& view, const Scene3D& scene) {
+        g.r.clear(colors::black);
+        assert(g.r3d.render(view, scene));
+        const Vec2i size = view.size();
+        g.r.draw_texture(view.texture(), {0, 0, f32(size.x), f32(size.y)});
+        std::vector<u8> pixels;
+        Vec2i read_size;
+        assert(g.r.read_rgba({0, 0, f32(part.x), f32(part.y)}, pixels, read_size) && read_size == part);
+        g.r.present();
+        return pixels;
+    };
+    bool ok = true;
+    for (const Feature feature : {Feature::Decal, Feature::Clouds, Feature::CloudShadow}) {
+        if ((feature == Feature::Decal && !features.decals))
+            continue;
+        const Scene3D scene = scene_of(feature);
+        View3D own = g.r3d.create_view(part, {.samples = 1, .background = colors::black}).value_or({});
+        View3D big = g.r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        assert(own && big && big.set_render_size(part) && g.r3d.can_render_part(big, scene));
+        const auto whole = read(own, scene), in_part = read(big, scene);
+        // Pixels off by more than a few levels (the clouds' noise differs from frame to frame by less).
+        int off = 0, worst = 0, painted = 0;
+        for (std::size_t i = 0; i < whole.size(); i += 4) {
+            int d = 0;
+            for (int c = 0; c < 3; ++c)
+                d = std::max(d, std::abs(int(whole[i + c]) - int(in_part[i + c])));
+            off += d > 12;
+            worst = std::max(worst, d);
+            painted += whole[i] > whole[i + 1] + 60;
+        }
+        std::cerr << "render part with feature " << int(feature) << ": " << off << " pixels off, worst " << worst
+                  << '\n';
+        ok = ok && off <= part.x * part.y / 100;
+        assert(feature != Feature::Decal || painted > 20);
+    }
+    assert(ok);
+    std::cout << "planar: render part with decals and clouds\n";
+}
+
+// A clustered mesh drawn DrawClip3D::whole through a camera's clip plane keeps its far half, whichever way its
+// clusters are cut (the camera's far plane at infinity leaves the clip plane as the sixth of its planes).
+void test_clusters_and_clip(Gpu& g) {
+    MeshOptions3D options;
+    options.clusters = true;
+    const Mesh3D ball = g.r3d.create_mesh(meshes::sphere(1.5f, 128, 64), options).value_or({});
+    if (!ball)
+        return;
+    for (const bool gpu : {false, true}) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 0, 8}, {0, 0, 0});
+        scene.camera.clip_plane = plane_through({0, 0, 0}, {-1, 0, 0});
+        scene.lod.enabled = true;
+        scene.lod.error_pixels = 0.001f; // (the finest clusters: a coarse one spans the plane, and is never behind it)
+        scene.debug.gpu_culling = gpu;
+        scene.debug.stats_readback = true;
+        const MeshInstance3D copy{};
+        assert(scene.draw_instanced(ball, std::span(&copy, 1), unlit(Color::rgb(230, 20, 20)), DrawClip3D::whole));
+        g.frame(scene);
+        const Rgb left = g.at(scene.camera, {-0.8f, 0, 1.0f}), right = g.at(scene.camera, {0.8f, 0, 1.0f});
+        std::cerr << "clusters under a clip plane, cut on the " << (gpu ? "GPU" : "CPU") << ": " << left.r << " | "
+                  << right.r << ", " << g.r3d.debug_stats().clusters_tested << " clusters looked at\n";
+        assert(g.r3d.debug_stats().clusters_tested > 100);
+        assert(left.r > 200 && right.r > 200);
+    }
+    std::cout << "planar: clusters and the clip plane\n";
+}
+
 // A mirror floor under a red box: the floor shows the reflection view's picture (the box, and its blue background).
 // Scene3D::draw_again (a copy drawn again elsewhere: what is half-way through a portal, at its exit): a skinned copy
 // keeps its pose (its joint moves it 1 along X: drawn at x = -2 it shows at -1, again at +1 it shows at +2, not +1); a
@@ -780,6 +885,8 @@ int main() {
     test_draw_clip(g);
     test_draw_again(g);
     test_render_part(g);
+    test_render_part_features(g);
+    test_clusters_and_clip(g);
     test_mirror(g, reflection);
     test_portal(g, portal);
 #if KIN_ENABLE_PHYSICS3D

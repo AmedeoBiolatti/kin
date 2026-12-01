@@ -1,11 +1,14 @@
 #include <array>
 #include <cassert>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <kin/renderer/shader_compiler.hpp>
 #include <stdexcept>
 
 using namespace kin;
@@ -820,6 +823,139 @@ void check(Renderer2D& renderer) {
 }
 } // namespace
 
+// Lights3D::cache_shadows saves work and changes no picture: a list of edits played with it and without it gives the
+// same pictures, step for step (each rendered three times, so that the maps are kept in between).
+void shadow_cache_edits(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto floor = r3d.create_mesh(meshes::plane({30, 30})).value_or({});
+    const auto box = r3d.create_mesh(meshes::box({1.5f, 1.0f, 1.5f})).value_or({});
+    const auto card = r3d.create_mesh(meshes::plane({3, 3})).value_or({});
+    assert(floor && box && card);
+    std::array<u8, 8 * 8 * 4> texels{};
+    for (u32 i = 0; i < 64; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 8 < 4 ? 255 : 0; // the left half there, the right half not
+    }
+    const auto halves = renderer.create_texture_from_rgba(texels.data(), {8, 8});
+    SurfaceShader3D fade; // its cut-out's alpha is its first parameter
+    if (shader_compiler_available()) {
+        const auto file = std::filesystem::temp_directory_path() / "kin_shadow_cache_fade.surface.glsl";
+        std::ofstream{file} << R"(#ifdef KIN_SURFACE_MASK
+float kin_surface_alpha(vec2 uv, vec3 position, float vertex_alpha) { return kin_surface_param(0).x; }
+#else
+void kin_surface(inout KinSurface s) { s.alpha = kin_surface_param(0).x; }
+#endif
+)";
+        fade = r3d.compile_surface_shader(file).value_or({});
+    }
+    struct Step {
+        const char* name;
+        bool first = true;       // the left light is there
+        bool sees_both = true;   // through the camera that sees both lights' reach (or the one that sees the right's)
+        u8 material_alpha = 255; // the cut-out card's
+        u8 tint_alpha = 255;
+        f32 slide = 0; // its map's offset
+        f32 graph = 1; // the surface's parameter
+    };
+    std::vector<Step> steps;
+    const auto add = [&](const char* name) -> Step& {
+        steps.push_back({});
+        steps.back().name = name;
+        return steps.back();
+    };
+    add("start");
+    add("the left light away").first = false;
+    add("the left light back");
+    add("a view of the right light's reach").sees_both = false;
+    add("both again");
+    add("the material's alpha").material_alpha = 40;
+    add("as it was");
+    add("the copy's tint").tint_alpha = 40;
+    add("as it was");
+    add("the map slid").slide = 0.5f;
+    add("as it was");
+    add("the surface's parameter").graph = 0;
+    struct Shot {
+        std::vector<u8> pixels;
+        u32 cached = 0;
+    };
+    const auto play = [&](bool cache, bool sun) {
+        View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        View3D side = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        std::vector<Shot> shots;
+        Scene3D scene;
+        for (const Step& step : steps) {
+            for (int frame = 0; frame < 3; ++frame) {
+                scene.clear();
+                scene.lights.spots.clear();
+                scene.camera = step.sees_both ? Camera3D::look_at({0, 22, 0.01f}, {}, 50.0f)
+                                              : Camera3D::look_at({24, 6, 0.01f}, {24, 0, 0}, 30.0f);
+                scene.lights.ambient = {0.02f, 0.02f, 0.02f};
+                scene.lights.cache_shadows = cache;
+                scene.lights.sun.color = sun ? LinearRgb{1, 1, 1} : LinearRgb{};
+                scene.lights.sun.direction = normalize(Vec3f{0.2f, 1, 0.1f});
+                scene.lights.shadow_area = {{-12, -1, -12}, {12, 8, 12}};
+                scene.lights.shadow_cascades = 1;
+                assert(scene.draw(floor, Mat4f::identity(), {.color = Color::rgb(200, 200, 200)}));
+                assert(scene.draw(box, Mat4f::translation({-4, 3, 2}), {.color = Color::rgb(200, 200, 200)}));
+                const Material3D leaf{.color = Color::rgba(255, 255, 255, step.material_alpha),
+                                      .double_sided = true,
+                                      .blend = Blend3D::Mask,
+                                      .texture = halves,
+                                      .uv_offset = {step.slide, 0}};
+                assert(
+                    scene.draw(card, Mat4f::translation({4, 3, 0}), leaf, Color::rgba(255, 255, 255, step.tint_alpha)));
+                if (fade) {
+                    Material3D graph{.double_sided = true, .blend = Blend3D::Mask};
+                    graph.surface = fade;
+                    graph.shader_params[0] = step.graph;
+                    assert(scene.draw(card, Mat4f::translation({-4, 3, -3}), graph));
+                }
+                for (int k = step.first ? 0 : 1; k < 2 && !sun; ++k) {
+                    SpotLightSource3D spot{.position = {k == 0 ? -4.0f : 4.0f, 8, 0},
+                                           .direction = {0, -1, 0},
+                                           .color = {30, 30, 30},
+                                           .radius = 14,
+                                           .size = 0.1f,
+                                           .inner_angle = 30,
+                                           .outer_angle = 42};
+                    spot.shadow_enabled = true;
+                    spot.shadow_resolution = 512;
+                    spot.id = u32(k + 1);
+                    scene.add_spot_light(spot);
+                }
+                View3D& target = step.sees_both ? view : side;
+                renderer.clear(colors::black);
+                assert(r3d.render(target, scene));
+                const auto& stats = r3d.debug_stats();
+                Shot shot{{}, sun ? u32(stats.shadow_cached) : stats.local_shadow_cached};
+                renderer.draw_texture(target.texture(), rect);
+                Vec2i size;
+                assert(renderer.read_rgba(rect, shot.pixels, size) && size == extent);
+                renderer.present();
+                shots.push_back(std::move(shot));
+            }
+        }
+        return shots;
+    };
+    for (const bool sun : {false, true}) {
+        const auto kept = play(true, sun), drawn = play(false, sun);
+        bool ok = true;
+        u32 cached = 0;
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            cached += kept[i].cached;
+            if (kept[i].pixels != drawn[i].pixels) {
+                std::cerr << "shadow cache (" << (sun ? "sun" : "spots") << "): \"" << steps[i / 3].name << "\", frame "
+                          << i % 3 << ": not the picture drawn without it\n";
+                ok = false;
+            }
+        }
+        std::cerr << "shadow cache (" << (sun ? "sun" : "spots") << "): " << cached << " maps kept over " << kept.size()
+                  << " renders\n";
+        assert(ok && cached > 0 && kept[2].cached > 0);
+    }
+}
+
 int main() {
     const char* required = std::getenv("KIN_REQUIRE_GPU_TESTS");
     bool ready = false;
@@ -832,6 +968,7 @@ int main() {
             throw std::runtime_error("SDL_GPU unavailable");
         Renderer2D renderer{std::move(backend)};
         ready = true;
+        shadow_cache_edits(renderer);
         check(renderer);
         return 0;
     } catch (const std::exception& error) {

@@ -94,6 +94,10 @@ void GpuPipelineCache::forget(SDL_GPUShader* fragment) {
         }
         return true;
     });
+    _failed.clear();
+    _index.clear();
+    for (std::size_t i = 0; i < _entries.size(); ++i)
+        _index.emplace(_entries[i].key, i);
 }
 
 void GpuPipelineCache::destroy() {
@@ -106,16 +110,36 @@ void GpuPipelineCache::destroy() {
         }
     }
     _entries.clear();
+    _index.clear();
+    _failed.clear();
+}
+
+std::size_t GpuPipelineCache::Hash::operator()(const GpuPipelineKey& key) const {
+    u64 h = 0x9E3779B97F4A7C15ull;
+    const auto mix = [&](u64 v) {
+        h = (h ^ v) * 0xFF51AFD7ED558CCDull;
+        h ^= h >> 29;
+    };
+    mix(reinterpret_cast<std::uintptr_t>(key.vertex));
+    mix(reinterpret_cast<std::uintptr_t>(key.fragment));
+    mix(u64(key.blend) | u64(key.layout) << 8 | u64(key.stencil) << 16 | u64(key.depth) << 24 | u64(key.cull) << 32 |
+        u64(key.samples) << 40 | u64(key.depth_only) << 48);
+    mix(u64(key.format) | u64(key.depth_stencil) << 32);
+    return static_cast<std::size_t>(h);
 }
 
 SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
-    for (const Entry& e : _entries) {
-        if (e.key == key) {
-            return e.pipeline;
-        }
-    }
+    if (const auto it = _index.find(key); it != _index.end())
+        return _entries[it->second].pipeline;
     if (!_device || !key.vertex || !key.fragment) {
         return nullptr;
+    }
+    if (const auto it = _failed.find(key); it != _failed.end()) {
+        if (it->second > 0) {
+            --it->second;
+            return nullptr;
+        }
+        _failed.erase(it);
     }
     const GpuVertexLayout layout = key.layout;
     const GpuStencilOp stencil = key.stencil;
@@ -285,6 +309,8 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
     const u64 start_ns = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(_device, &info);
     if (!pipeline) {
+        KIN_LOG_WARN_F("render", "pipeline not made", (LogFields{{.name = "reason", .value = SDL_GetError()}}));
+        _failed.emplace(key, 1000u);
         return nullptr;
     }
     // Made on first use: worth seeing when it lands mid-game (tens of ms on a
@@ -293,6 +319,7 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
         "render", "pipeline created",
         (LogFields{{.name = "ms", .value = std::to_string(static_cast<f64>(SDL_GetTicksNS() - start_ns) / 1e6)},
                    {.name = "pipelines", .value = std::to_string(_entries.size() + 1)}}));
+    _index.emplace(key, _entries.size());
     _entries.push_back(Entry{key, pipeline});
     return pipeline;
 }

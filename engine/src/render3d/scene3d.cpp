@@ -652,7 +652,7 @@ Status3D Scene3D::draw_again(std::size_t draw, u32 copy, const Mat4f& transform,
     const Draw source = _draws[draw];
     const MeshInstance3D original =
         source.batch ? source.batch.instances()[source.first + copy] : _instances[source.first + copy];
-    const MeshInstance3D again{transform, original.tint, original.id, history_id};
+    const MeshInstance3D again{transform, original.tint, original.id, history_id, original.lightmap};
     if (source.skinned) {
         // The same pose: its first joint matrix, for a copy of its own.
         const u32 first_joint = _skin_offsets[source.skin_first + copy];
@@ -675,9 +675,20 @@ Status3D Scene3D::set_draw_material(std::size_t draw, const Material3D& material
         errors.push_back("set_draw_material: draw " + std::to_string(draw) + " of " + std::to_string(_draws.size()));
         return status3d(false, std::move(errors));
     }
-    if (!(_draws[draw].material == material)) {
-        _draws[draw].material = material;
-        touch_draws();
+    Draw& d = _draws[draw];
+    if (!(d.material == material)) {
+        const Material3D& m = d.material;
+        const bool same_kind = m.blend == material.blend && m.double_sided == material.double_sided &&
+                               m.casts_shadow == material.casts_shadow &&
+                               m.receives_decals == material.receives_decals && m.unlit == material.unlit &&
+                               m.wireframe == material.wireframe && m.shader == material.shader &&
+                               (m.subsurface > 0.0f) == (material.subsurface > 0.0f);
+        const bool live = d.material_live();
+        d.material = material;
+        d.material_edits = static_cast<u8>(std::min<u32>(d.material_edits + 1u, 255u));
+        ++_draw_stamp.revision;
+        if (!live || !same_kind)
+            ++_draw_stamp.layout;
     }
     return status3d(true, Diagnostics3D{});
 }

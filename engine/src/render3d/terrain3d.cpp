@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include <kin/assets/content.hpp>
 #include <kin/assets/image.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/render3d/terrain3d.hpp>
@@ -70,7 +71,7 @@ constexpr std::array<const char*, surface_variant_count3d> terrain_variants{"pla
 static_assert(terrain_variants.size() == surface_variant_count3d);
 
 // (The GI scene shapes its grid by the height map itself, in the material's colour: Terrain3D's mean colour.)
-constexpr SurfaceTraits3D terrain_traits{.emission = false, .gi = SurfaceGi3D::Terrain};
+constexpr SurfaceTraits3D terrain_traits{.emission = false, .gi = SurfaceGi3D::Terrain, .time = false};
 
 f32 clamp01(f32 v) {
     return std::clamp(v, 0.0f, 1.0f);
@@ -1139,6 +1140,7 @@ struct Reader {
     }
 };
 constexpr u32 kinterrain_version = 1;
+constexpr std::size_t max_terrain_payload = 2u * 1024 * 1024 * 1024 - 1; // (its sizes are 31 bits)
 } // namespace
 
 Status3D Terrain3D::save(const std::filesystem::path& file) const {
@@ -1177,6 +1179,9 @@ Status3D Terrain3D::save(const std::filesystem::path& file) const {
         w.image(l.albedo);
         w.image(l.normal);
     }
+    if (w.bytes.size() > max_terrain_payload)
+        return status3d(false, {"Terrain3D::save: " + file.string() + " would hold " +
+                                std::to_string(w.bytes.size() >> 20) + " MiB, more than the format's 2047"});
     int size = 0;
     unsigned char* deflated = kin_zlib_deflate(w.bytes.data(), static_cast<int>(w.bytes.size()), &size);
     if (!deflated)
@@ -1194,21 +1199,32 @@ Status3D Terrain3D::save(const std::filesystem::path& file) const {
     return status3d(true);
 }
 
-Result3D<Terrain3D> Terrain3D::load(Renderer3D& renderer, SurfaceShader3D surface, const std::filesystem::path& file) {
-    const auto fail = [&](std::string why) {
-        return result3d(Terrain3D{}, Diagnostics3D{"Terrain3D::load(" + file.string() + "): " + why});
+namespace {
+// What a .kinterrain starts with: its description, look and heights; the reader left at what follows (the weights).
+struct TerrainFile {
+    std::vector<u8> payload;
+    TerrainDesc3D desc;
+    TerrainLook3D look;
+    std::vector<u16> heights;
+    std::size_t at = 0;
+};
+std::optional<TerrainFile> read_terrain_file(const std::filesystem::path& file, std::string& why) {
+    const auto fail = [&](std::string w) {
+        why = std::move(w);
+        return std::optional<TerrainFile>{};
     };
-    std::ifstream in(file, std::ios::binary);
-    if (!in)
+    TerrainFile out;
+    const auto content = read_content_file(file); // (a loose file, or an entry of a mounted pack)
+    if (!content)
         return fail("cannot be read");
-    const std::vector<char> bytes{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+    const std::string& bytes = *content;
     if (bytes.size() < 16 || std::memcmp(bytes.data(), "KINTERRN", 8) != 0)
         return fail("not a .kinterrain file");
     Reader head{{reinterpret_cast<const u8*>(bytes.data()), bytes.size()}, 8};
     const u32 version = head.u32v(), expected = head.u32v();
     if (version != kinterrain_version)
         return fail("of another version (" + std::to_string(version) + ")");
-    if (expected > 2u * 1024 * 1024 * 1024 - 1)
+    if (expected > max_terrain_payload)
         return fail("too large");
     int size = 0;
     char* inflated =
@@ -1218,10 +1234,10 @@ Result3D<Terrain3D> Terrain3D::load(Renderer3D& renderer, SurfaceShader3D surfac
             kin_import_free(inflated);
         return fail("cut short (it does not inflate)");
     }
-    std::vector<u8> payload(reinterpret_cast<u8*>(inflated), reinterpret_cast<u8*>(inflated) + size);
+    out.payload.assign(reinterpret_cast<u8*>(inflated), reinterpret_cast<u8*>(inflated) + size);
     kin_import_free(inflated);
-    Reader r{payload};
-    TerrainDesc3D d;
+    Reader r{out.payload};
+    TerrainDesc3D& d = out.desc;
     d.samples = {static_cast<i32>(r.u32v()), static_cast<i32>(r.u32v())};
     d.spacing = r.f32v();
     d.origin = {r.f32v(), r.f32v(), r.f32v()};
@@ -1230,16 +1246,46 @@ Result3D<Terrain3D> Terrain3D::load(Renderer3D& renderer, SurfaceShader3D surfac
     d.node_quads = r.u32v();
     d.lod_distance = r.f32v();
     d.morph_start = r.f32v();
-    TerrainLook3D look;
+    TerrainLook3D& look = out.look;
     look.color = {r.f32v(), r.f32v(), r.f32v()};
     look.roughness = r.f32v();
     look.blend = r.f32v();
     if (!r.ok || d.samples.x < 2 || d.samples.y < 2 || d.samples.x > 8193 || d.samples.y > 8193)
         return fail("its description is not valid");
     const std::size_t count = static_cast<std::size_t>(d.samples.x) * static_cast<std::size_t>(d.samples.y);
-    std::vector<u16> heights(count);
+    out.heights.resize(count);
+    if (!r.raw(out.heights.data(), count * sizeof(u16)))
+        return fail("cut short");
+    out.at = r.at;
+    return out;
+}
+} // namespace
+
+Result3D<TerrainFileMesh3D> read_terrain_mesh3d(const std::filesystem::path& file, u32 max_samples) {
+    std::string why;
+    const auto read = read_terrain_file(file, why);
+    if (!read)
+        return Result3D<TerrainFileMesh3D>{std::nullopt, {"read_terrain_mesh3d(" + file.string() + "): " + why}};
+    const u32 most = static_cast<u32>(std::max(read->desc.samples.x, read->desc.samples.y)) - 1;
+    const u32 stride = std::max(1u, (most + std::max(max_samples, 2u) - 2) / (std::max(max_samples, 2u) - 1));
+    return result3d(TerrainFileMesh3D{terrain_mesh3d(read->desc, read->heights, stride), read->look.color});
+}
+
+Result3D<Terrain3D> Terrain3D::load(Renderer3D& renderer, SurfaceShader3D surface, const std::filesystem::path& file) {
+    const auto fail = [&](std::string why) {
+        return result3d(Terrain3D{}, Diagnostics3D{"Terrain3D::load(" + file.string() + "): " + why});
+    };
+    std::string why;
+    auto read = read_terrain_file(file, why);
+    if (!read)
+        return fail(std::move(why));
+    const TerrainDesc3D& d = read->desc;
+    const TerrainLook3D& look = read->look;
+    const std::vector<u16>& heights = read->heights;
+    const std::size_t count = heights.size();
+    Reader r{read->payload, read->at};
     std::vector<u8> weights(count * max_terrain_layers3d);
-    if (!r.raw(heights.data(), count * sizeof(u16)) || !r.raw(weights.data(), weights.size()))
+    if (!r.raw(weights.data(), weights.size()))
         return fail("cut short");
     const u32 layer_count = r.u32v();
     const Vec2i map_size{static_cast<i32>(r.u32v()), static_cast<i32>(r.u32v())};
@@ -1421,10 +1467,10 @@ std::optional<HeightMap3D> load_height_map(const std::filesystem::path& file, Ve
     std::string ext = file.extension().string();
     std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (ext == ".r16" || ext == ".raw") {
-        std::ifstream in(file, std::ios::binary);
-        if (!in)
+        const auto content = read_content_file(file);
+        if (!content)
             return fail(file.string() + ": cannot be read");
-        const std::vector<char> bytes{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+        const std::string& bytes = *content;
         const std::size_t count = bytes.size() / 2;
         if (samples.x <= 0 || samples.y <= 0) {
             const auto side = static_cast<i32>(std::lround(std::sqrt(static_cast<double>(count))));
@@ -1439,8 +1485,7 @@ std::optional<HeightMap3D> load_height_map(const std::filesystem::path& file, Ve
         return map;
     }
     if (ext == ".png") {
-        std::ifstream in(file, std::ios::binary);
-        const std::vector<char> bytes{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+        const std::string bytes = read_content_file(file).value_or(std::string{});
         std::string w;
         if (auto map = png16({reinterpret_cast<const u8*>(bytes.data()), bytes.size()}, w))
             return map;

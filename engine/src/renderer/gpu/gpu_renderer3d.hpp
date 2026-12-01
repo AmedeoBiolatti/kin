@@ -3,6 +3,7 @@
 // Renderer3D asks for it. It shares the 2D backend's device, pipeline cache
 // and frame: a view is rendered in the frame's command buffer between the 2D
 // draws around it. Experimental: see docs/3d_plan.md.
+#include "gi_emitters3d.hpp"
 #include "gpu_area_lights3d.hpp"
 #include "gpu_buffer.hpp"
 #include "gpu_light_grid3d.hpp"
@@ -14,6 +15,7 @@
 #include <SDL3/SDL.h>
 #include <array>
 #include <chrono>
+#include <deque>
 #include <kin/render3d/backend3d.hpp>
 #include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/local_lights3d.hpp>
@@ -37,6 +39,16 @@ class GpuDevice;
 class GpuDataBuffer;
 class GpuParticles3D final : public IGpuParticleBackend3D {
 public:
+    // The births of the last lifetimes (when, how many): the newest slots of the ring that may hold a particle. The
+    // rest are dead, whatever the capacity.
+    std::deque<std::pair<f64, u64>> recent;
+    f64 clock = 0.0;
+    u32 live_slots() const {
+        u64 n = 0;
+        for (const auto& [when, births] : recent)
+            n += births;
+        return static_cast<u32>(std::min<u64>(n, desc.max_particles));
+    }
     ParticleDesc3D desc;
     Vec3f origin{};
     std::shared_ptr<GpuBuffer> state, sprites;
@@ -197,7 +209,6 @@ public:
 constexpr u32 gi_run_triangles = 64;
 // The GI scene's emitters: an emissive voxel holds its colour and, in its alpha (half float: whole numbers to 2048
 // exact), its emitter's number, whose strength the GI's light takes each render from a list.
-constexpr u32 max_gi_emitters = 2048;
 // The GI's sun map: its side, and its slot in the local shadow cache (after the local lights' and the moon's).
 constexpr u32 gi_sun_map_side = 4096;
 constexpr u32 gi_sun_cache = max_local_shadow_layers + max_shadow_cascades;
@@ -386,9 +397,11 @@ public:
         _exposure_valid = false;
         _fog_volume_valid = false;
         _clouds_valid = false;
+        _ssr_seen = false;
     }
     Vec2i render_size() const override { return upscaled() ? size() : extent(); }
     Vec2i render_resolution() const override { return extent(); }
+    ViewOptions3D options() const override { return _options; }
     bool set_render_size(Vec2i size) override {
         if (upscaled() && size.x > 0 && size.y > 0)
             return false;
@@ -603,9 +616,7 @@ private:
         // The emitters (an emissive draw's material, its strength left out): each one's number (from 1, in the voxels'
         // alpha), its strength this render, and the tick it was last given one (two draws alike but for their strength
         // in one render: the second keeps its strength in its voxels instead).
-        std::unordered_map<u64, u32> emitter_of;
-        std::vector<f32> emitter_strength;
-        std::vector<u32> emitter_tick;
+        GiEmitterNumbers emitters;
         std::array<std::vector<Bounds3D>, max_gi_levels> waiting_changes; // what changed, each level's, not yet made
         std::vector<Bounds3D> last_changes; // what changed in the last render something did, and its tick
         u32 last_change_tick = 0;
@@ -689,6 +700,7 @@ private:
     } _gi;
     // Renders since each feature's targets were last used; at GpuRenderer3D::feature_release_frames (120) they are
     // given back (age_targets). Zero while the feature runs, so a feature toggled every other render never lets go.
+    u32 _idle_drawn = 0;
     u32 _idle_ao = 0, _idle_contact = 0, _idle_depth = 0, _idle_normals = 0, _idle_taa = 0, _idle_occlusion = 0,
         _idle_gi = 0, _idle_blur = 0, _idle_dof = 0, _idle_glow = 0, _idle_sss = 0;
 };
@@ -704,6 +716,7 @@ public:
     static bool supported(SDL_GPUDevice* device);
 
     RendererCapabilities3D capabilities() const override { return _capabilities; }
+    const char* refusal() const override { return _refusal; }
     std::shared_ptr<IMeshBackend3D> create_mesh(const MeshData3D& data, const MeshLodChain3D* chain,
                                                 std::shared_ptr<const MeshClusters3D> clusters) override;
     bool update_mesh_vertices(IMeshBackend3D& mesh, std::span<const MeshVertex3D> vertices) override;
@@ -735,6 +748,7 @@ public:
     std::shared_ptr<IViewBackend3D> create_view(Vec2i size, const ViewOptions3D& options) override;
     bool resize_view(IViewBackend3D& view, Vec2i size) override;
     bool renders_part(const IViewBackend3D& view, const Scene3D& scene, const IViewBackend3D* lit_by) const override;
+    static bool renders_part(const GpuView3D& view, const Scene3D& scene, bool gi); // gi: one of its own
     bool render(IViewBackend3D& view, const Scene3D& scene, RenderDebugStats3D& stats) override;
     bool render_lit_by(IViewBackend3D& view, const Scene3D& scene, const IViewBackend3D& lit_by,
                        RenderDebugStats3D& stats) override;
@@ -765,8 +779,13 @@ private:
     friend class GpuPreparedScene3D;
     friend struct LocalShadowDepthProbe; // Focused regression access; no public shadow-map exposure.
     bool preparation_live(u64 frame) const;
-    bool validate_material_inputs(const Scene3D&, std::span<const Texture> outputs = {},
-                                  u64* signature = nullptr) const;
+    // Whether every draw's shaders and inputs are whole and this device's. With `refused`, the draws that are not are
+    // put there (and the render leaves them out) in place of refusing the scene. Why is in _refusal.
+    bool validate_material_inputs(const Scene3D& scene, std::span<const Texture> outputs = {}, u64* signature = nullptr,
+                                  std::vector<const Scene3D::Draw*>* refused = nullptr) const;
+    mutable const char* _refusal = nullptr;
+    std::vector<const Scene3D::Draw*> _refused_draws; // of the render being made
+    bool _refused_warned = false;
     mutable u64 _input_validation_epoch = 0;
     bool render_scene(IViewBackend3D&, const Scene3D&, RenderDebugStats3D&, GpuPreparedScene3D*);
     bool render_geometry_scene(const GeometryTargets3D&, const Scene3D&, RenderDebugStats3D&, GpuPreparedScene3D*);
@@ -797,6 +816,7 @@ private:
     // (Re)makes `view`'s targets for its size, samples and HDR, in the colour
     // format the 2D backend draws in now.
     bool make_targets(GpuView3D& view);
+    bool ensure_drawn_targets(GpuView3D& view); // what a render without TAA draws into
     // `mask`: for a Blend3D::Mask material, in the shadow, pick and pre-passes
     // and the unlit main pass (the generic main pass discards in mesh.frag itself).
     // `velocity`: the main pass of a frame with temporal anti-aliasing and no pre-pass: mesh_velocity's shaders and a
@@ -975,6 +995,9 @@ private:
     // not run (the main pass then draws them whole). Its targets; the add-back inside the main pass.
     bool subsurface_pass(FrameCtx& ctx);
     bool ensure_sss_targets(GpuView3D& view);
+    SDL_GPUGraphicsPipeline* decal_pipeline(SDL_GPUTextureFormat format, SDL_GPUSampleCount samples, bool inside,
+                                            bool mirrored, bool baked) const;
+    void cover_scattered(FrameCtx& ctx); // dims _sss_scattered where decals cover it
     bool subsurface_combine(FrameCtx& ctx, SDL_GPURenderPass* pass, SDL_GPUTextureFormat depth_format,
                             SDL_GPUTextureFormat format, u32 samples);
     void setup_frame(FrameCtx& ctx);    // cameras, temporal anti-aliasing and its jitter
@@ -1014,6 +1037,10 @@ private:
     static const GpuSurfaceShader3D* cutout_surface(const Material3D& material);
     // A material's surface that moves its vertices (an offset: its vertex variants), or null.
     static const GpuSurfaceShader3D* moving_surface(const Material3D& material);
+    // The surface a shadow caster is drawn by (it moves its vertices, or cuts it out), and the time it reads.
+    static const GpuSurfaceShader3D* shadow_surface(const Material3D& material, bool skinned);
+    static std::array<const ITextureBackend*, 6> surface_maps(const Material3D& material);
+    static f32 shadow_time(const Scene3D& scene, const Material3D& material);
     // What a geometry pass (shadow, occluder, pick, pre-, visibility) needs of a material's surface: its cut-out's
     // variants, or its vertex variants (a pipeline of its own), or null.
     static const GpuSurfaceShader3D* pass_surface(const Material3D& material) {
@@ -1080,6 +1107,8 @@ private:
     bool fog_sun(SDL_GPUCommandBuffer* commands, GpuView3D& view, FrameCtx& ctx, RenderDebugStats3D& stats);
     // And its light added to the main pass's picture, once a pixel (fog_sun_apply.frag).
     void fog_sun_apply(FrameCtx& ctx);
+    bool fog_sun_apply(FrameCtx& ctx, SDL_GPURenderPass* pass, SDL_GPUTextureFormat depth_format,
+                       SDL_GPUTextureFormat format, u32 samples); // in the main pass
     // Fog3D::volumetric: the point and spot lights' light in the fog's air, lit in a volume over the view and summed
     // along its rays (fog_volume.comp, fog_volume_integrate.comp), after the local shadows; true when it was.
     bool fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, FrameCtx& ctx, RenderDebugStats3D& stats);
@@ -1315,6 +1344,10 @@ private:
     // Scene3D::decals: the box's vertex shader and the lit projection (decal.vert, decal.frag).
     GpuShader _decal_vertex_shader;
     GpuShader _decal_shader;
+    GpuShader _decal_baked_shader; // with a bake: lit by its probes (decal_baked.frag)
+    GpuShader _decal_cover_shader; // what they cover of the scattered light (decal_cover.frag)
+    bool _part_warned = false;
+    bool _gi_unread_warned = false;
     bool _decals_warned = false;
     // P3c: particles (the billboards' vertex shader, the fragment shader and its soft-particle variant).
     GpuShader _particle_vertex_shader; // particle.vert
@@ -1378,8 +1411,10 @@ private:
         std::shared_ptr<GpuParticles3D> gpu;
         std::shared_ptr<GpuView3D::GpuParticleHistory> gpu_history;
         bool gpu_history_known = false, composed = false;
-        Texture texture; // the look's, kept for the draw
-        u32 first = 0;   // in the instance buffer, after culling and sorting
+        Texture texture;       // the look's, kept for the draw
+        u32 first = 0;         // in the instance buffer, after culling and sorting
+        u32 ring_first = 0;    // with `windowed`: where in its emitter's ring the batch starts (it wraps round)
+        bool windowed = false; // the slots of the ring that may hold a particle, not all of it
         u32 count = 0;
         f32 depth = 0.0f;  // the batch's mean depth along the camera's forward (batches are drawn far to near)
         bool soft = false; // reads the depth
@@ -1587,6 +1622,23 @@ private:
     // While a render lit by another view (render_lit_by) whose GI has no light yet: the scene's GI is not drawn (none
     // of the view's own is made either).
     bool _gi_off = false;
+    // Both for one render, given back on every way out of it (an allocation that fails throws).
+    struct GiBorrow {
+        GpuRenderer3D& renderer;
+        const GpuView3D* before;
+        bool before_off;
+        GiBorrow(GpuRenderer3D& r, const GpuView3D* lender, bool off)
+            : renderer(r), before(r._gi_borrowed), before_off(r._gi_off) {
+            r._gi_borrowed = lender;
+            r._gi_off = off;
+        }
+        ~GiBorrow() {
+            renderer._gi_borrowed = before;
+            renderer._gi_off = before_off;
+        }
+        GiBorrow(const GiBorrow&) = delete;
+        GiBorrow& operator=(const GiBorrow&) = delete;
+    };
     SDL_GPUComputePipeline* _ssr_pyramid_pipeline = nullptr; // ssr_pyramid.comp
     std::shared_ptr<GpuBuffer> _ssr_dummy;                   // bound where a light variant reads no reflections
     // The reflection array (prepare_reflections): equirectangular layers the environment's specular size (or 256 x
@@ -1645,7 +1697,12 @@ private:
         bool fingerprinted = false;
         bool valid = false;
         bool compact = false; // payload describes immutable selections by their source/projection revisions
+        // Where its map was drawn: entries another map was drawn over are gone (overwrite_local).
+        enum class Array : u8 { Local, Moon, Gi, Sun } array = Array::Local;
+        u32 layer = 0, x = 0, y = 0, size = 0;
     };
+    // Forgets every map kept in a square of an array's layer, which is being drawn over (but `drawn`, what draws it).
+    void overwrite_local(LocalCache::Array array, u32 layer, u32 x, u32 y, u32 size, const LocalCache* drawn);
     // Separate fingerprints for both clipped phases of each portal sun map, after the GI's sun map.
     std::array<LocalCache, max_local_shadow_layers + max_shadow_cascades + 1 + 2 * max_portal_sun_maps> _local_cache;
     struct LocalStaticCache {
@@ -1901,6 +1958,18 @@ private:
         bool decals, materials;
     };
     std::vector<DrawSpan> _draw_spans;
+    // The plans of the scenes drawn before this one in the frame, waiting for theirs to be drawn again.
+    struct ParkedPlan {
+        std::array<PreparedKey, 2> keys{};
+        bool valid = false;
+        std::vector<DrawCommand> commands;
+        std::vector<DrawBindingKey> bindings;
+        std::vector<u32> order;
+        std::vector<DrawSpan> spans;
+        u64 used = 0;
+    };
+    std::array<ParkedPlan, 3> _draw_plans_parked;
+    u64 _draw_plan_use = 0;
     bool _draw_plan_valid = false;
     u64 draw_plan_bytes() const;
     void prepare_draw_plan(FrameCtx& ctx);
@@ -1910,6 +1979,8 @@ private:
     BakedVariant baked_variant(const FrameCtx& ctx, const DrawRef& ref) const;
     // The scene's baked lighting where it can be drawn (ctx.baked; none: nullptr), set before the lights are chosen.
     const GpuBakedLighting3D* baked_lighting(const Scene3D& scene) const;
+    // Whether nothing in a scene with a bake would read the GI (its every lit material has baked variants).
+    bool gi_unread(const Scene3D& scene) const;
     bool prepare_main_indices(FrameCtx& ctx);
     void emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool materials);
     void retain_draw_materials(FrameCtx& ctx);
@@ -1956,7 +2027,10 @@ private:
     std::array<u32, 2> _direct_bound_slots{~0u, ~0u};
     std::array<const Vec4f*, 2> _direct_bound_spheres{};
     // Admission history is independent of the bounded draw-layout cache.
-    std::array<std::array<u64, 2>, 2> _direct_sources{};
+    // The scenes last looked at for a table of their records (identity, layout revision): one is made for a scene seen
+    // twice unchanged, whatever others were drawn between.
+    std::array<std::array<u64, 2>, 8> _direct_seen{};
+    u32 _direct_seen_next = 0;
     std::vector<PreparedBatch> _prepared_batches; // <=128 entries, not per copy
     bool _prepared_valid = false;
     u32 _prepared_total = 0;

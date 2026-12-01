@@ -27,6 +27,9 @@ public:
     // `gi_settle` updates is captured once more when it has.
     Status3D update(EcsWorld& world, Scene3D& scene, const View3D* lighting = nullptr);
     u32 gi_settle = 60;
+    // The most probes captured in one update (six renders each), 0: every one that is due. The rest wait for the next
+    // updates: those never captured first, then those captured longest ago.
+    u32 max_captures = 0;
     // Captures every enabled probe of `world` now (each seeing the others as they stand) and writes its picture to
     // `content` / `folder` / <its entity's authored id, name or id>.hdr, setting its `baked` to that path in the
     // content (save the scene to keep it). The probes then load those pictures instead of capturing at run time.

@@ -1553,6 +1553,10 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                                          /*uniform_buffers=*/1, /*samplers=*/0, /*storage_buffers=*/1);
             _decal_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal.frag.spv",
                                                      /*uniform_buffers=*/4, /*samplers=*/14);
+            _decal_baked_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal_baked.frag.spv",
+                                                           /*uniform_buffers=*/4, /*samplers=*/15);
+            _decal_cover_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal_cover.frag.spv",
+                                                           /*uniform_buffers=*/1, /*samplers=*/4);
             _capabilities.decals = true;
         } catch (const std::exception& e) {
             KIN_LOG_INFO_F("render", "3D: decals not available", (LogFields{{.name = "reason", .value = e.what()}}));
@@ -2321,6 +2325,21 @@ const GpuSurfaceShader3D* GpuRenderer3D::moving_surface(const Material3D& materi
     return surface && surface->offsets() ? surface : nullptr;
 }
 
+const GpuSurfaceShader3D* GpuRenderer3D::shadow_surface(const Material3D& material, bool skinned) {
+    const auto* moving = skinned ? nullptr : moving_surface(material);
+    return moving ? moving : cutout_surface(material);
+}
+
+std::array<const ITextureBackend*, 6> GpuRenderer3D::surface_maps(const Material3D& m) {
+    return {m.texture.backend().get(),   m.metallic_roughness.backend().get(), m.normal.backend().get(),
+            m.occlusion.backend().get(), m.emissive_texture.backend().get(),   m.graph_maps.backend().get()};
+}
+
+f32 GpuRenderer3D::shadow_time(const Scene3D& scene, const Material3D& material) {
+    // (A surface that does not read the time in what it casts by: the same shadow whatever the clock says.)
+    return material.surface.traits().time ? scene.time : 0.0f;
+}
+
 void GpuRenderer3D::bind_offset(SDL_GPUCommandBuffer* commands, SDL_GPURenderPass* pass, const Material3D& material,
                                 bool skinned) {
     if (skinned || !moving_surface(material))
@@ -2609,7 +2628,10 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
 GpuRenderer3D::MaterialUniforms GpuRenderer3D::material_uniforms(const Material3D& material, Unlit unlit) {
     return {{unlit != Unlit::Off && material.emission_mode == EmissionMode3D::Independent ? 0.0f : material.emissive,
              material.unlit || material.wireframe ? 1.0f : 0.0f, material.receives_shadow ? 1.0f : 0.0f,
-             material.blend == Blend3D::Mask ? std::max(material.alpha_cutoff, 1e-6f) : 0.0f},
+             // (a cut-out's cutoff; negative: opaque, its alpha means nothing; 0: blended by it)
+             material.blend == Blend3D::Mask                            ? std::max(material.alpha_cutoff, 1e-6f)
+             : material.blend == Blend3D::Opaque && !material.wireframe ? -1.0f
+                                                                        : 0.0f},
             {material.metallic, material.roughness, material.normal_scale, material.occlusion_strength},
             {material.normal ? 1.0f : 0.0f, material.emissive_texture ? 1.0f : 0.0f,
              pass_of(material) == Pass::Opaque ? 1.0f : 0.0f, pass_of(material) == Pass::Additive ? 1.0f : 0.0f},
@@ -3761,15 +3783,26 @@ Result3D<MaterialInputs3D> GpuRenderer3D::create_material_inputs(const MaterialS
     return {MaterialInputs3D{std::move(inputs)}, {}};
 }
 
-bool GpuRenderer3D::validate_material_inputs(const Scene3D& scene, std::span<const Texture> outputs,
-                                             u64* signature) const {
+bool GpuRenderer3D::validate_material_inputs(const Scene3D& scene, std::span<const Texture> outputs, u64* signature,
+                                             std::vector<const Scene3D::Draw*>* refused) const {
+    _refusal = nullptr;
+    const auto refuse = [&](const Scene3D::Draw& draw, const char* why) {
+        _refusal = why;
+        if (refused)
+            refused->push_back(&draw);
+        return refused != nullptr; // (left out; without a list, the scene is refused)
+    };
     for (const auto& system : scene.gpu_particle_draws()) {
         const auto* p = dynamic_cast<const GpuParticles3D*>(system.backend().get());
-        if (!p || !p->initialized || !p->sprites->belongs_to(_device->handle()))
+        if (!p || !p->initialized || !p->sprites->belongs_to(_device->handle())) {
+            _refusal = "a GPU particle system is not this renderer's";
             return false;
+        }
         for (const auto& output : outputs)
-            if (p->desc.look.texture && p->desc.look.texture == output)
+            if (p->desc.look.texture && p->desc.look.texture == output) {
+                _refusal = "a GPU particle system's texture is the picture being drawn";
                 return false;
+            }
     }
     const u64 epoch = ++_input_validation_epoch;
     u64 key = 0;
@@ -3779,18 +3812,31 @@ bool GpuRenderer3D::validate_material_inputs(const Scene3D& scene, std::span<con
                 const auto* shader = dynamic_cast<const GpuMaterialShader3D*>(draw.material.shader.backend().get());
                 const auto* inputs = dynamic_cast<const GpuMaterialInputs3D*>(draw.material.inputs.backend().get());
                 if (draw.material.shader.backend() &&
-                    (!shader || !shader->valid() || !shader->shader.belongs_to(_device->handle())))
-                    return false;
+                    (!shader || !shader->valid() || !shader->shader.belongs_to(_device->handle()))) {
+                    if (!refuse(draw, "a material's custom shader is not a valid one of this device's"))
+                        return false;
+                    continue;
+                }
                 if (const auto& surface = draw.material.surface.backend()) {
                     const auto* gpu = dynamic_cast<const GpuSurfaceShader3D*>(surface.get());
-                    if (!gpu || !gpu->valid() || !gpu->variants[0].belongs_to(_device->handle()))
-                        return false;
+                    if (!gpu || !gpu->valid() || !gpu->variants[0].belongs_to(_device->handle())) {
+                        if (!refuse(draw, "a material's surface shader is not a valid one of this device's"))
+                            return false;
+                        continue;
+                    }
                 }
                 if (draw.material.inputs.backend() && (!inputs || !inputs->valid() || inputs->shader.get() != shader ||
-                                                       *inputs->device != _device->handle()))
-                    return false;
-                if (shader && (!shader->textures.empty() || !shader->buffers.empty()) && !inputs)
-                    return false;
+                                                       *inputs->device != _device->handle())) {
+                    if (!refuse(draw, "a material's inputs were made for another shader or device"))
+                        return false;
+                    continue;
+                }
+                if (shader && (!shader->textures.empty() || !shader->buffers.empty()) && !inputs) {
+                    if (!refuse(draw, "a material's custom shader reads inputs and the material has none "
+                                      "(Material3D::inputs)"))
+                        return false;
+                    continue;
+                }
                 if (!inputs || inputs->validation_epoch == epoch)
                     continue;
                 inputs->validation_epoch = epoch;
@@ -3800,10 +3846,17 @@ bool GpuRenderer3D::validate_material_inputs(const Scene3D& scene, std::span<con
                     _owner->flush_to_frame();
                 u64 value = 1469598103934665603ull;
                 taa_hash(value, shader);
-                for (const auto& texture : inputs->input_textures) {
+                bool feedback = false;
+                for (const auto& texture : inputs->input_textures)
                     for (const auto& output : outputs)
-                        if (texture == output)
-                            return false;
+                        feedback = feedback || texture == output;
+                if (feedback) {
+                    if (!refuse(draw, "a material's input is the picture being drawn"))
+                        return false;
+                    inputs->validation_epoch = 0; // (looked at again for another draw that reads it)
+                    continue;
+                }
+                for (const auto& texture : inputs->input_textures) {
                     const auto* backend = static_cast<const GpuTextureBackend*>(texture.backend().get());
                     taa_hash(value, backend);
                     taa_hash(value, backend->version());
@@ -4100,11 +4153,26 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
     const bool gi = scene.global_illumination.enabled;
     const auto* lit_by = dynamic_cast<const GpuView3D*>(lighting);
     const bool borrow = gi && lit_by && lit_by != view && lit_by->_gi.lit && lit_by->_gi.irradiance;
+    struct Restore { // the caller's scene, on every way out
+        Scene3D& scene;
+        const Camera3D& camera;
+        const CameraEffects3D& effects;
+        bool overlay, taa, gi;
+        ~Restore() { now(); }
+        void now() {
+            scene.camera = camera;
+            scene.show_overlay = overlay;
+            scene.taa.enabled = taa;
+            scene.camera_effects = effects;
+            scene.global_illumination.enabled = gi;
+        }
+    };
+    Restore restore{scene, camera, effects, overlay, taa, gi};
+    std::optional<GiBorrow> lent{std::in_place, *this, borrow ? lit_by : nullptr, _gi_off};
     scene.show_overlay = false;
     scene.taa.enabled = false;
     scene.camera_effects = {};
     scene.global_illumination.enabled = borrow;
-    _gi_borrowed = borrow ? lit_by : nullptr;
     struct Face {
         Vec3f forward, up;
     };
@@ -4148,12 +4216,8 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
             ok = false;
         }
     }
-    scene.camera = camera;
-    scene.show_overlay = overlay;
-    scene.taa.enabled = taa;
-    scene.camera_effects = effects;
-    scene.global_illumination.enabled = gi;
-    _gi_borrowed = nullptr;
+    lent.reset();
+    restore.now();
     if (borrow)
         ++stats.reflection_gi_captures;
     if (!ok)
@@ -4180,6 +4244,27 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
     return true;
 }
 
+bool GpuRenderer3D::ensure_drawn_targets(GpuView3D& view) {
+    const u32 w = static_cast<u32>(view._size.x), h = static_cast<u32>(view._size.y);
+    if (view._depth && view._depth.width() == w && view._depth.height() == h)
+        return true;
+    try {
+        GpuTexture colour = view._samples > 1
+                                ? _device->create_target(w, h, view._format, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+                                                         sample_count(view._samples))
+                                : GpuTexture{};
+        view._depth = _device->create_target(w, h, _depth_format, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
+                                             sample_count(view._samples));
+        view._colour = std::move(colour);
+        return true;
+    } catch (const std::exception& e) {
+        KIN_LOG_WARN_F("render", "3D: view targets not made", (LogFields{{.name = "reason", .value = e.what()}}));
+        view._colour = {};
+        view._depth = {};
+        return false;
+    }
+}
+
 bool GpuRenderer3D::make_targets(GpuView3D& view) {
     const SDL_GPUTextureFormat output = _owner->_target_format;
     const bool want_hdr = view._options.hdr || view._options.bloom > 0.0f;
@@ -4194,11 +4279,6 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         GpuTexture resolved =
             _device->create_target(static_cast<u32>(view.size().x), static_cast<u32>(view.size().y), output, drawn);
         GpuTexture scene = hdr ? _device->create_target(w, h, hdr_format, drawn) : GpuTexture{};
-        GpuTexture colour =
-            samples > 1 ? _device->create_target(w, h, format, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, sample_count(samples))
-                        : GpuTexture{};
-        GpuTexture depth = _device->create_target(w, h, _depth_format, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET,
-                                                  sample_count(samples));
         GpuTexture pick, pick_depth;
         if (view._options.pick && _pick_shader &&
             SDL_GPUTextureSupportsFormat(_device->handle(), pick_format, SDL_GPU_TEXTURETYPE_2D,
@@ -4220,8 +4300,8 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         view._resolved =
             std::make_shared<GpuTextureBackend>(std::move(resolved), /*premultiplied=*/true, ScaleMode::Linear);
         view._scene = std::move(scene);
-        view._colour = std::move(colour);
-        view._depth = std::move(depth);
+        view._colour = {}; // (ensure_drawn_targets makes them for the first render that draws into them)
+        view._depth = {};
         view._bloom_a = std::move(bloom_a);
         view._bloom_b = std::move(bloom_b);
         view._pick = std::move(pick);
@@ -4318,11 +4398,14 @@ bool GpuRenderer3D::resize_view(IViewBackend3D& base, Vec2i size) {
 // shafts, the occlusion pyramid, picking, the contact shadows, the overlay's velocity).
 bool GpuRenderer3D::renders_part(const IViewBackend3D& base, const Scene3D& scene, const IViewBackend3D* lit_by) const {
     const auto* view = dynamic_cast<const GpuView3D*>(&base);
-    if (!view || view->_hdr || view->_options.pick || view->upscaled())
+    return view && renders_part(*view, scene, scene.global_illumination.enabled && (!lit_by || lit_by == &base));
+}
+
+bool GpuRenderer3D::renders_part(const GpuView3D& view, const Scene3D& scene, bool gi) {
+    if (view._hdr || view._options.pick || view.upscaled())
         return false;
     const Scene3D* overlay = scene.overlay_if_any();
     // (A GI of its own builds windows round the view's whole picture; one borrowed is resolved over the part.)
-    const bool gi = scene.global_illumination.enabled && (!lit_by || lit_by == &base);
     return !scene.taa.enabled && !scene.camera_effects.motion_blur.enabled && !gi &&
            !(scene.fog.enabled && scene.fog.sun_shadows) && !scene.lod.occlusion.enabled &&
            !scene.contact_shadows.enabled && !(overlay && !overlay->draws().empty());
@@ -4333,12 +4416,8 @@ bool GpuRenderer3D::render_lit_by(IViewBackend3D& base, const Scene3D& scene, co
     const auto* source = dynamic_cast<const GpuView3D*>(&lit_by);
     const bool gi = scene.global_illumination.enabled && source != &base;
     const bool borrow = gi && source && source->_gi.lit && source->_gi.irradiance;
-    _gi_borrowed = borrow ? source : nullptr;
-    _gi_off = gi && !borrow;
-    const bool ok = render(base, scene, stats);
-    _gi_borrowed = nullptr;
-    _gi_off = false;
-    return ok;
+    const GiBorrow lent{*this, borrow ? source : nullptr, gi && !borrow};
+    return render(base, scene, stats);
 }
 
 u32 GpuRenderer3D::ensure_shadow_map(u32 resolution, u32 layers, u32 portal_layers) {
@@ -4924,7 +5003,9 @@ u32 subsurface_profile(std::array<LinearRgb, 16>& table, u32& count, LinearRgb r
 // share, its profile's number in `table`, its fallback thickness, whether light goes through it; its radius.
 void subsurface_uniforms(std::array<LinearRgb, 16>& table, u32& count, const Material3D& m, f32* sss, f32* radius) {
     sss[0] = std::clamp(m.subsurface, 0.0f, 1.0f);
-    sss[1] = static_cast<f32>(subsurface_profile(table, count, m.subsurface_radius));
+    // (Its light's mask is this plus one; negative, the same of a material that receives no decals.)
+    const f32 profile = static_cast<f32>(subsurface_profile(table, count, m.subsurface_radius));
+    sss[1] = m.receives_decals ? profile : -profile - 2.0f;
     sss[2] = std::max(m.subsurface_thickness, 0.0f);
     sss[3] = m.subsurface_transmission ? 1.0f : 0.0f;
     put_color(radius, m.subsurface_radius, 0.0f);
@@ -5956,6 +6037,7 @@ struct GpuRenderer3D::FrameCtx {
 
     // Temporal anti-aliasing for this frame (off where the device or the targets cannot do it).
     bool taa = false;
+    bool temporal = false; // the frames are averaged (taa, and not only its velocity for motion blur)
     bool taa_reset = false;
     bool taa_reactive = false;
     bool shadow_history = false; // selected lit receivers actually consume content revisions
@@ -6034,6 +6116,7 @@ struct GpuRenderer3D::FrameCtx {
     FogSunUniforms fog_sun_uniforms{}; // what fog_sun walked with, for fog_sun_apply
     bool fog_volume_wanted = false;    // Fog3D::volumetric asks for the lights' light in the fog (and the pre-pass)
     bool fog_volume = false;           // and it was lit this render (fog_volume): fog_volume_apply adds it
+    bool fog_sun_applied = false;      // the fog's sunlight was added in the main pass, before the overlay
     bool fog_volume_applied = false;   // in the main pass, before the blended draws (else after it)
     bool fog_volume_sun = false; // with the sun's in-scattering (the main pass, the sky and particles leave it out)
     FogVolumeApplyUniforms fog_volume_uniforms{};
@@ -6743,6 +6826,10 @@ void GpuRenderer3D::age_targets(FrameCtx& ctx) {
             idle = 0;
         }
     };
+    age(v._idle_drawn, !ctx.taa, v._colour || v._depth, [&] {
+        v._colour = {};
+        v._depth = {};
+    });
     age(v._idle_ao, ctx.occluded, v._ao_raw || v._ao_across || v._ao_upsampled, [&] {
         v._ao_raw = {};
         v._ao_across = {};
@@ -7366,12 +7453,20 @@ void GpuRenderer3D::prepare_particles(FrameCtx& ctx) {
         auto p = std::dynamic_pointer_cast<GpuParticles3D>(system.backend());
         if (!p || !p->sprites->belongs_to(_device->handle()))
             continue;
-        const u32 count = std::min(p->desc.max_particles, max_particles_a_frame - slots);
-        stats.particles_submitted += p->desc.max_particles;
-        stats.particles_dropped += p->desc.max_particles - count;
+        // A sorted emitter takes part by the slots that may hold a particle (the rest of its ring is dead: not
+        // gathered, not sorted, not drawn); past the frame's budget, or unsorted, by its whole ring.
+        const u32 live = p->live_slots();
+        const bool windowed =
+            p->desc.look.sort && live < p->desc.max_particles && live <= max_particles_a_frame - slots;
+        if (windowed && !live)
+            continue;
+        const u32 wanted = windowed ? live : p->desc.max_particles;
+        const u32 count = std::min(wanted, max_particles_a_frame - slots);
+        stats.particles_submitted += wanted;
+        stats.particles_dropped += wanted - count;
         if (!count)
             continue;
-        if (count < p->desc.max_particles)
+        if (!windowed && count < p->desc.max_particles)
             prepare_gpu_particle_order(p, scene.camera, ctx.frustums[0], scene.cull);
         slots += count;
         stats.gpu_particle_slots += count;
@@ -7382,6 +7477,9 @@ void GpuRenderer3D::prepare_particles(FrameCtx& ctx) {
         batch.look = p->desc.look;
         batch.texture = batch.look.texture;
         batch.count = count;
+        if (windowed)
+            batch.ring_first = (p->next + p->desc.max_particles - live) % p->desc.max_particles;
+        batch.windowed = windowed;
         batch.soft = batch.look.soft && batch.look.soft_distance > 0;
         batch.depth = dot(p->origin - scene.camera.position, scene.camera.forward());
         if (ctx.taa) {
@@ -7509,13 +7607,17 @@ void GpuRenderer3D::prepare_particle_composition(FrameCtx& ctx) {
         auto* prior = ctx.taa
                           ? (batch.gpu ? batch.gpu_history->samples->buffer().handle() : _particle_previous->handle())
                           : current;
-        const bool sorted = batch.gpu && batch.count < batch.gpu->desc.max_particles;
+        const bool sorted = batch.gpu && !batch.windowed && batch.count < batch.gpu->desc.max_particles;
         auto* order = sorted ? batch.gpu->order->buffer().handle() : current;
         SDL_GPUBuffer* inputs[]{current, prior, order};
-        const u32 params[]{batch.first,          _composition_look_data[i].range[0],
-                           batch.count,          u32(sorted),
-                           u32(ctx.taa),         batch.gpu ? u32(batch.gpu_history_known) : u32(ctx.taa),
-                           u32(bool(batch.gpu)), 0};
+        const u32 params[]{batch.windowed ? batch.ring_first : batch.first,
+                           _composition_look_data[i].range[0],
+                           batch.count,
+                           u32(sorted),
+                           u32(ctx.taa),
+                           batch.gpu ? u32(batch.gpu_history_known) : u32(ctx.taa),
+                           u32(bool(batch.gpu)),
+                           batch.windowed ? batch.gpu->desc.max_particles : 0u};
         auto* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, outputs, 2);
         if (!pass)
             throw std::runtime_error("particle composition gather could not begin");
@@ -7670,11 +7772,12 @@ void GpuRenderer3D::draw_particle_composition(FrameCtx& ctx, SDL_GPURenderPass* 
     v.first[1] = ctx.taa;
     v.first[2] = ctx.fog;
     if (ctx.fog) {
-        fill_fog(v.fog, scene.fog, scene.sky, scene.camera.projection == Projection3D::Orthographic);
+        // (As the ordinary path, draw_particles: the fog as the clouds leave it.)
+        fill_fog(v.fog, ctx.fog_look, ctx.fog_sky, scene.camera.projection == Projection3D::Orthographic);
         v.fog.view[2] = ctx.fog_sun || ctx.fog_volume_sun ? 1.f : 0.f;
-        fill_atmosphere(v.sky, scene.sky, scene.lights.sun.direction);
+        fill_atmosphere(v.sky, ctx.fog_sky, scene.lights.sun.direction);
         if (v.fog.colour[3] > .5f)
-            _fog_table.update(scene.sky, scene.lights.sun.direction);
+            _fog_table.update(ctx.fog_sky, scene.lights.sun.direction);
     }
     SDL_PushGPUVertexUniformData(ctx.commands, 0, &v, sizeof(v));
     SDL_PushGPUVertexUniformData(ctx.commands, 1, _fog_table.values.data(), sizeof(_fog_table.values));
@@ -8254,9 +8357,10 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
                             .jitter_samples = 1};
     const TemporalAA3D& taa_settings = ctx.taa_settings;
     ctx.taa = taa_settings.enabled;
+    ctx.temporal = ctx.taa && taa_settings.blend > 0.0f;
     if (ctx.taa && !_taa_available) {
         warn_once(_taa_warned, "3D: temporal anti-aliasing asked for, but this device cannot do it: off");
-        ctx.taa = false;
+        ctx.taa = ctx.temporal = false;
     }
     // A sun with no colour lights nothing and casts nothing: no shadow map, no contact shadows.
     ctx.sun_shines = sun_drawn && scene.lights.sun.color.r + scene.lights.sun.color.g + scene.lights.sun.color.b > 0.0f;
@@ -8274,13 +8378,16 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
         scene.global_illumination.enabled && scene.global_illumination.probes.enabled && _gi_available && !_gi_off;
     // The fog's sunlit share (Fog3D::sun_shadows) is walked on what the pre-pass drew.
     const Fog3D& asked_fog = scene.fog;
-    ctx.fog_sun_wanted = _fog_sun_pipeline && _fog_available && asked_fog.enabled && asked_fog.sun_shadows &&
-                         asked_fog.sun_scatter > 0.0f && asked_fog.max_opacity > 0.0f &&
+    // (Added to a float picture: without one, the pre-pass they need is not drawn for them.)
+    const bool float_picture = ctx.taa || view->_hdr;
+    ctx.fog_sun_wanted = float_picture && _fog_sun_pipeline && _fog_available && asked_fog.enabled &&
+                         asked_fog.sun_shadows && asked_fog.sun_scatter > 0.0f && asked_fog.max_opacity > 0.0f &&
                          (asked_fog.density > 0.0f || asked_fog.height_density > 0.0f) &&
                          scene.camera.projection == Projection3D::Perspective &&
                          scene.lights.sun_shadow_strength > 0.0f && scene.lights.shadow_area.size().x > 0.0f;
     // The lights' light in the fog (Fog3D::volumetric) is added at the depth the pre-pass drew.
-    ctx.fog_volume_wanted = _fog_volume_pipeline && _fog_available && fog_volume_possible(asked_fog, scene.camera);
+    ctx.fog_volume_wanted =
+        float_picture && _fog_volume_pipeline && _fog_available && fog_volume_possible(asked_fog, scene.camera);
     // The clouds' shadow, of a sun over the horizon: on the surfaces the pre-pass draws (which it needs).
     ctx.cloud_shadow_wanted = !ctx.surface_only && _cloud_shadow_pipeline && _clouds_trace_pipeline &&
                               clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows &&
@@ -8601,6 +8708,37 @@ u32 pack_local_maps(u32 side, std::span<const std::pair<u32, u32>> maps, std::sp
     return layer + 1;
 }
 
+// What a cut-out's shadow is a function of besides its mesh, its copies and its base map: the alpha it is cut by.
+void cutout_key(CacheBytes& payload, const Material3D& material) {
+    payload.value(material.alpha_cutoff);
+    payload.value(material.color.a);
+    payload.value(material.uv_scale);
+    payload.value(material.uv_offset);
+    payload.value(material.wrap_u);
+    payload.value(material.wrap_v);
+}
+
+// The inputs of a surface that moves a caster's vertices or cuts it out: its parameters, the time, its maps and what is
+// in them. False: one is drawn into without a trace (a render target), so nothing can be kept.
+bool surface_key(CacheBytes& payload, const Material3D& material, const void* surface, f32 time, Vec3f eye,
+                 Vec3f forward, std::span<const ITextureBackend* const> maps) {
+    payload.value(reinterpret_cast<std::uintptr_t>(surface));
+    payload.value(time);
+    payload.value(eye); // (where a vertex offset reads it: a terrain's levels)
+    payload.value(forward);
+    payload.value(material.uv_scale);
+    payload.value(material.uv_offset);
+    payload.append(material.shader_params.data(), sizeof(material.shader_params));
+    for (const ITextureBackend* t : maps) {
+        const auto* map = dynamic_cast<const GpuTextureBackend*>(t);
+        if (map && map->premultiplied())
+            return false;
+        payload.value(reinterpret_cast<std::uintptr_t>(t));
+        payload.value(map ? map->version() : u64{0});
+    }
+    return true;
+}
+
 // Whether a mesh's draw casts into the extra shadow maps: as the sun's `caster` says, apart from the sun being on.
 bool casts_into_local(const Material3D& m) {
     return (m.blend == Blend3D::Opaque || m.blend == Blend3D::Mask) && m.casts_shadow && !m.wireframe;
@@ -8705,7 +8843,9 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
                                    [](const SpotLightSource3D& l) { return l.shadow_enabled; }) ||
                        std::any_of(lights.points.begin(), lights.points.end(),
                                    [](const PointLightSource3D& l) { return l.shadow_enabled; });
+    // (Not for a fill light whose light is in the bake: it is not drawn, so nothing would read its shadow.)
     const bool moon_asked = lights.fill_shadow.enabled && lights.fill_shadow.strength > 0.0f &&
+                            !(ctx.baked && lights.fill.bake == LightBake3D::Baked) &&
                             lights.fill.color.r + lights.fill.color.g + lights.fill.color.b > 0.0f &&
                             length_squared(lights.fill.direction) > 0.0f;
     const bool needs_variant = !ctx.spots.empty() || asked || moon_asked ||
@@ -9104,8 +9244,8 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
 
     // The cells: tiles of the view by slices of the depth along the camera's forward (as the fragment measures it),
     // the last slice ending where the farthest light's reach does. A light's cells are those of the box round its
-    // sphere: the tiles its corners fall in (with the jittered matrix the pass draws with, a pixel more each way; all
-    // of them when a corner is behind the camera) by the slices its depth spans. The lists are filled in the lights'
+    // sphere: the tiles it shows in (sphere_extent, with the jittered matrix the pass draws with, a pixel more each
+    // way) by the slices its depth spans. The lists are filled in the lights'
     // order.
     const Vec2i size = ctx.view->extent();
     const u32 across = (static_cast<u32>(std::max(size.x, 1)) + grid_tile - 1) / grid_tile;
@@ -9124,6 +9264,11 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
     auto& boxes = _grid_box_scratch;
     boxes.assign(list.size(), {}); // empty: x0 > x1
     const Mat4f& vp = ctx.drawn[0];
+    const auto row_of = [&](int r) { return Vec4f{vp.at(r, 0), vp.at(r, 1), vp.at(r, 2), vp.at(r, 3)}; };
+    const Vec4f row_x = row_of(0), row_y = row_of(1), row_w = row_of(3);
+    // (A perspective's w is the depth; an orthographic one's 1 everywhere.)
+    const f32 near_w =
+        scene.camera.projection == Projection3D::Perspective ? std::max(scene.camera.z_near * 0.5f, 1e-4f) : 1e-4f;
     for (std::size_t i = 0; i < spheres.size(); ++i) {
         const auto& [c, r] = spheres[i];
         const f32 depth = dot(c - eye, forward);
@@ -9131,31 +9276,19 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
             continue;
         }
         f32 px0 = 0.0f, px1 = static_cast<f32>(size.x), py0 = 0.0f, py1 = static_cast<f32>(size.y);
-        bool behind = false;
-        f32 lo_x = std::numeric_limits<f32>::max(), hi_x = -lo_x, lo_y = lo_x, hi_y = -lo_x;
-        for (u32 corner = 0; corner < 8 && !behind; ++corner) {
-            const Vec4f p = vp * Vec4f{c.x + ((corner & 1) ? r : -r), c.y + ((corner & 2) ? r : -r),
-                                       c.z + ((corner & 4) ? r : -r), 1.0f};
-            if (p.w <= 1e-6f) {
-                behind = true;
-                break;
-            }
-            // SDL_GPU's clip space has +Y up; the window's pixels, as gl_FragCoord, count down from the top.
-            const f32 x = (p.x / p.w * 0.5f + 0.5f) * static_cast<f32>(size.x);
-            const f32 y = (0.5f - p.y / p.w * 0.5f) * static_cast<f32>(size.y);
-            lo_x = std::min(lo_x, x);
-            hi_x = std::max(hi_x, x);
-            lo_y = std::min(lo_y, y);
-            hi_y = std::max(hi_y, y);
-        }
-        if (!behind) {
-            px0 = std::max(px0, lo_x - 1.0f);
-            px1 = std::min(px1, hi_x + 1.0f);
-            py0 = std::max(py0, lo_y - 1.0f);
-            py1 = std::min(py1, hi_y + 1.0f);
-            if (px0 >= px1 || py0 >= py1) {
-                continue; // beside the view
-            }
+        f32 x_lo, x_hi, y_lo, y_hi;
+        if (!sphere_extent(row_x, row_w, c, r, near_w, x_lo, x_hi) ||
+            !sphere_extent(row_y, row_w, c, r, near_w, y_lo, y_hi))
+            continue; // behind the near plane
+        // SDL_GPU's clip space has +Y up; the window's pixels, as gl_FragCoord, count down from the top.
+        px0 = std::max(px0, (x_lo * 0.5f + 0.5f) * px1 - 1.0f);
+        const f32 right = (x_hi * 0.5f + 0.5f) * static_cast<f32>(size.x) + 1.0f;
+        py0 = std::max(py0, (0.5f - y_hi * 0.5f) * py1 - 1.0f);
+        const f32 bottom = (0.5f - y_lo * 0.5f) * static_cast<f32>(size.y) + 1.0f;
+        px1 = std::min(px1, right);
+        py1 = std::min(py1, bottom);
+        if (px0 >= px1 || py0 >= py1) {
+            continue; // beside the view
         }
         const auto tile = [](f32 p, u32 n) { return std::min(static_cast<u32>(std::max(p, 0.0f)) / grid_tile, n - 1); };
         boxes[i] = {tile(px0, across), tile(px1, across), tile(py0, down),
@@ -9171,6 +9304,7 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
         ctx.grid_tiles = {across, down, grid_slices};
         ctx.grid_cells = cells;
         ctx.grid_scale = scale;
+        ctx.stats.light_grid_entries = static_cast<u32>(_grid_lists.data.size()) - cells;
     } else {
         list.assign(1, GridLight{});
     }
@@ -9232,7 +9366,7 @@ GpuRenderer3D::LocalGatherCache* GpuRenderer3D::local_gather_plan(const FrameCtx
         return nullptr;
     const auto& source = ctx.scene;
     const LocalGatherKey key{source.draw_identity(),
-                             source.draw_revision(),
+                             source.draw_layout_revision(),
                              refs,
                              view.kind,
                              view.view_projection,
@@ -9271,7 +9405,24 @@ bool GpuRenderer3D::static_shadow_ref(const DrawRef& ref, const Scene3D& scene) 
     const Material3D& material = ref.draw->material;
     return ref.scene == 0 && !scene.instances_exposed() && !ref.batch && !ref.skinned && !ref.mesh->dynamic &&
            !ref.mesh->clusters && ref.mesh->levels.size() == 1 && material.blend == Blend3D::Opaque &&
-           !material.wireframe && !(material.surface.backend() && pass_surface(material));
+           !ref.draw->material_live() && !material.wireframe && !(material.surface.backend() && pass_surface(material));
+}
+
+void GpuRenderer3D::overwrite_local(LocalCache::Array array, u32 layer, u32 x, u32 y, u32 size,
+                                    const LocalCache* drawn) {
+    for (LocalCache& cache : _local_cache) {
+        if (!cache.valid || cache.array != array || cache.layer != layer || cache.x >= x + size ||
+            x >= cache.x + cache.size || cache.y >= y + size || y >= cache.y + cache.size)
+            continue;
+        // (A portal's two phases draw into one map: neither takes the other's place.)
+        const auto at = static_cast<std::size_t>(&cache - _local_cache.data());
+        const auto by = drawn ? static_cast<std::size_t>(drawn - _local_cache.data()) : _local_cache.size();
+        const std::size_t first = gi_sun_cache + 1;
+        if (at == by || (array == LocalCache::Array::Sun && by < _local_cache.size() && at >= first && by >= first &&
+                         (at - first) / 2 == (by - first) / 2))
+            continue;
+        cache.valid = false;
+    }
 }
 
 void GpuRenderer3D::clear_local_static() {
@@ -10131,6 +10282,10 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             continue;
         }
         LocalCache& cache = _local_cache[view.cache];
+        const LocalCache::Array array = view.portal_sun ? LocalCache::Array::Sun
+                                        : view.moon     ? LocalCache::Array::Moon
+                                        : view.gi_sun   ? LocalCache::Array::Gi
+                                                        : LocalCache::Array::Local;
         const auto* particles = particle_cast_view(view.view_projection);
         // (The GI's sun map always: the GI's own, and the map kept is the one it would draw again.)
         bool cacheable = (cache_on || ctx.shadow_history || view.gi_sun) && (!particles || !particles->unstable);
@@ -10183,25 +10338,22 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                 payload.value(ref.skinned);
                 payload.value(m.double_sided);
                 payload.value(m.blend);
-                if (const auto* moving = moving_surface(m);
-                    moving && !ref.skinned) { // its vertices move: its offset's inputs
-                    payload.value(reinterpret_cast<std::uintptr_t>(moving));
-                    payload.value(ctx.scene.time);
-                    payload.append(m.shader_params.data(), sizeof(m.shader_params));
-                    for (const Texture* t : {&m.texture, &m.metallic_roughness, &m.normal, &m.occlusion,
-                                             &m.emissive_texture, &m.graph_maps})
-                        payload.value(reinterpret_cast<std::uintptr_t>(t->backend().get()));
+                if (const auto* surface = shadow_surface(m, ref.skinned);
+                    surface && !surface_key(payload, m, surface, shadow_time(ctx.scene, m), _offset_eye,
+                                            _offset_forward, surface_maps(m))) {
+                    cacheable = false;
+                    break;
                 }
                 if (m.blend == Blend3D::Mask) {
-                    payload.value(m.alpha_cutoff);
-                    payload.value(m.wrap_u);
-                    payload.value(m.wrap_v);
+                    cutout_key(payload, m);
                     shadow_sampler_key(payload, m, texture, _anisotropy, _lod_bias);
                     payload.value(texture);
                     payload.value(texture ? texture->version() : u64{0});
                 }
                 for (const u32 i : f.copies) {
                     payload.append(ref.instances[i].transform.m, sizeof(f32) * 16);
+                    if (m.blend == Blend3D::Mask)
+                        payload.value(ref.instances[i].tint.a);
                     if (ref.skinned) {
                         payload.append(ref.joints + ref.skin_first[i], ref.mesh->skin_bounds.size() * sizeof(Mat4f));
                     }
@@ -10244,6 +10396,14 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             cache.fingerprinted = false;
             cache.valid = false;
         }
+        // What was kept where this is drawn is gone: the places are laid out afresh each render, for the lights it
+        // sees, so a light not seen now may have its map there (and find its entry unchanged when it is seen again).
+        overwrite_local(array, view.layer, view.x, view.y, view.size, &cache);
+        cache.array = array;
+        cache.layer = view.layer;
+        cache.x = view.x;
+        cache.y = view.y;
+        cache.size = view.size;
         view.drawn = true;
         ++drawing;
     }
@@ -10269,7 +10429,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
         bytes.clear();
         CacheBytes key{bytes};
         key.value(ctx.scene.draw_identity());
-        key.value(ctx.scene.draw_revision());
+        key.value(ctx.scene.draw_layout_revision());
         key.value(_local_generation);
         key.value(ctx.scene.cull);
         key.value(view.layer);
@@ -11229,11 +11389,10 @@ GpuInstance3D GpuRenderer3D::pack_instance(const MeshInstance3D& instance, Color
     std::memcpy(g.model, instance.transform.m, sizeof(g.model));
     const Mat4f& t = instance.transform;
     const Vec3f c0{t.m[0], t.m[1], t.m[2]}, c1{t.m[4], t.m[5], t.m[6]}, c2{t.m[8], t.m[9], t.m[10]};
-    // Cofactors: the inverse transpose times the determinant, made
-    // positive so a mirror doesn't turn normals in.
-    const Vec3f x = cross(c1, c2);
-    const f32 sign = dot(c0, x) < 0.0f ? -1.0f : 1.0f;
-    const Vec3f n0 = x * sign, n1 = cross(c2, c0) * sign, n2 = cross(c0, c1) * sign;
+    // Cofactors: the inverse transpose times the determinant, its sign kept. A mirror turns the triangles over too, so
+    // that its outer faces are the back ones: the normal turned in here is turned out again by the fragment shaders'
+    // gl_FrontFacing.
+    const Vec3f n0 = cross(c1, c2), n1 = cross(c2, c0), n2 = cross(c0, c1);
     // (the second column's w: how the clip plane meets the copy, kin_clip_distance)
     f32 normal[12] = {n0.x, n0.y, n0.z, 0.0f, n1.x, n1.y, n1.z, f32(clip), n2.x, n2.y, n2.z, 0.0f};
     const u32 id = instance.id + 1; // 0: nothing there
@@ -11400,7 +11559,8 @@ void GpuRenderer3D::retain_instances(DrawRef& ref, FrameCtx& ctx) {
 bool GpuRenderer3D::scene_retention_eligible(const DrawRef& ref) {
     const auto& draw = *ref.draw;
     return !ref.batch && !ref.skinned && !ref.clustered && ref.levels == 1 && !draw.material.shader.backend() &&
-           !draw.material.wireframe && (draw.material.blend == Blend3D::Opaque || draw.material.blend == Blend3D::Mask);
+           !draw.material.wireframe && !draw.material_live() &&
+           (draw.material.blend == Blend3D::Opaque || draw.material.blend == Blend3D::Mask);
 }
 
 void GpuRenderer3D::retain_scene_instances(FrameCtx& ctx) {
@@ -11441,8 +11601,15 @@ void GpuRenderer3D::retain_scene_instances(FrameCtx& ctx) {
                 }
             };
             const u64 id = source->draw_identity();
-            const u64 revision = source->draw_revision();
-            const auto previous = std::exchange(_direct_sources[s], std::array{id, revision});
+            const u64 revision = source->draw_layout_revision();
+            // Seen before at this revision (by a render of a few scenes ago: several may share a frame).
+            std::array<u64, 2> previous{};
+            {
+                auto known = std::ranges::find_if(_direct_seen, [&](const auto& e) { return e[0] == id; });
+                if (known == _direct_seen.end())
+                    known = _direct_seen.begin() + (_direct_seen_next++ % _direct_seen.size());
+                previous = std::exchange(*known, std::array{id, revision});
+            }
             const u64 bytes = source->instances().size() * sizeof(GpuInstance3D);
             u32 slot = ~0u;
             for (u32 i = 0; i < _retained.size(); ++i)
@@ -11705,7 +11872,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                        submitted->instances().data(),
                        submitted->draws().size(),
                        submitted->draw_identity(),
-                       submitted->draw_revision()};
+                       submitted->draw_layout_revision()};
             eligible = eligible && !submitted->lod.enabled;
         }
     std::size_t draw_count = 0, group_count = 0;
@@ -11714,7 +11881,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
             draw_count += submitted->draws().size();
             group_count += submitted->instance_groups().size();
         }
-    eligible = eligible && group_count <= 4096;
+    eligible = eligible && group_count <= 4096 && _refused_draws.empty();
     bool reuse = eligible && _prepared_valid && keys == _prepared_keys;
     const auto same_bounds = [](const Bounds3D& a, const Bounds3D& b) { return a.min == b.min && a.max == b.max; };
     if (eligible && _prepared_valid && !reuse && draw_count == _prepared_draws.size() &&
@@ -11896,6 +12063,9 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                 const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
                 if (draw.count == 0 || !mesh) {
                     continue;
+                }
+                if (!_refused_draws.empty() && std::ranges::find(_refused_draws, &draw) != _refused_draws.end()) {
+                    continue; // (validate_material_inputs: its shader or inputs cannot be drawn with)
                 }
                 if (draw.skinned && (!_skinning_available || !mesh->skin)) {
                     warn_once(_skin_warned, "3D: skinned meshes cannot be drawn on this device (the skinning shaders "
@@ -13674,7 +13844,7 @@ void GpuRenderer3D::cluster_pass_gpu(FrameCtx& ctx, u32 phase) {
         std::memcpy(p.cut[s], cut, sizeof(cut));
     }
     const auto put_frustum = [&](u32 f, const GpuFrustum& frustum) {
-        // Six a view: a camera's clip plane (the seventh) is left to the vertex shaders here.
+        // Six a view at most.
         const u32 count = std::min(frustum.count, 6u);
         for (u32 k = 0; k < count; ++k) {
             const Vec4f& plane = frustum.planes[k];
@@ -13685,7 +13855,9 @@ void GpuRenderer3D::cluster_pass_gpu(FrameCtx& ctx, u32 phase) {
     };
     for (u32 s = 0; s < 2; ++s) {
         if (ctx.scenes[s]) {
-            put_frustum(s, ctx.frustums[s]);
+            // Without the camera's clip plane: one set of planes cuts every draw's clusters, those the plane does not
+            // clip (DrawClip3D::whole) too. The vertex shaders clip the rest.
+            put_frustum(s, ctx.whole_frustums[s]);
         }
     }
     for (u32 k = 0; k < ctx.cascades && ctx.cascades > 1; ++k) {
@@ -13962,8 +14134,9 @@ u64 GpuRenderer3D::draw_plan_bytes() const {
 }
 
 void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
-    const u32 budget =
-        ctx.scene.debug.cache_draw_commands ? std::min<u32>(ctx.scene.debug.draw_command_budget, 4 * 1024 * 1024) : 0;
+    const u32 budget = ctx.scene.debug.cache_draw_commands && _refused_draws.empty()
+                           ? std::min<u32>(ctx.scene.debug.draw_command_budget, 4 * 1024 * 1024)
+                           : 0;
     const auto clear = [&] {
         _draw_plan_valid = false;
         std::vector<DrawCommand>().swap(_draw_commands);
@@ -13972,6 +14145,7 @@ void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
         std::vector<DrawSpan>().swap(_draw_spans);
         std::vector<u32>().swap(_main_draw_list);
         _main_draw_indices.reset();
+        _draw_plans_parked = {};
     };
     if (!budget || _refs.size() * (sizeof(DrawCommand) + sizeof(DrawBindingKey) + sizeof(u32)) > budget) {
         clear();
@@ -13987,7 +14161,27 @@ void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
                        scene->instances().data(),
                        scene->draws().size(),
                        scene->draw_identity(),
-                       scene->draw_revision()};
+                       scene->draw_layout_revision()};
+    if (keys != _draw_plan_keys) {
+        // Another scene's (two scenes drawn in a frame): the plan kept for it, in the place of this one's, which waits
+        // its turn.
+        const auto same_scenes = [&](const std::array<PreparedKey, 2>& other) {
+            return other[0].identity == keys[0].identity && other[1].identity == keys[1].identity;
+        };
+        if (!same_scenes(_draw_plan_keys)) {
+            auto parked =
+                std::ranges::find_if(_draw_plans_parked, [&](const ParkedPlan& p) { return same_scenes(p.keys); });
+            if (parked == _draw_plans_parked.end())
+                parked = std::ranges::min_element(_draw_plans_parked, {}, &ParkedPlan::used);
+            std::swap(parked->keys, _draw_plan_keys);
+            std::swap(parked->valid, _draw_plan_valid);
+            std::swap(parked->commands, _draw_commands);
+            std::swap(parked->bindings, _draw_bindings);
+            std::swap(parked->order, _draw_order);
+            std::swap(parked->spans, _draw_spans);
+            parked->used = ++_draw_plan_use;
+        }
+    }
     if (keys != _draw_plan_keys) {
         // Rebuilt immediate-mode scenes must not pay packet interning/sorting
         // every frame. Observe an unchanged command revision before admission.
@@ -14048,7 +14242,8 @@ void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
             const auto& m = ref.draw->material;
             if (m.blend == Blend3D::Alpha || m.blend == Blend3D::Additive)
                 continue;
-            const bool materials = !m.unlit && !m.wireframe && !m.shader.backend() && !ref.skinned;
+            const bool materials =
+                !m.unlit && !m.wireframe && !m.shader.backend() && !ref.skinned && !ref.draw->material_live();
             if (!_draw_spans.empty()) {
                 auto& span = _draw_spans.back();
                 const u32 before = _draw_order[span.first];
@@ -14127,6 +14322,20 @@ GpuRenderer3D::BakedVariant GpuRenderer3D::baked_variant(const FrameCtx& ctx, co
     return BakedVariant::Probes;
 }
 
+bool GpuRenderer3D::gi_unread(const Scene3D& scene) const {
+    if (!baked_lighting(scene) || !_baked_fragments[0] || !_baked_fragments[2] ||
+        scene.debug.gi_view != RenderDebugOptions3D{}.gi_view)
+        return false;
+    const auto reads_gi = [](const Scene3D::Draw& draw) {
+        const Material3D& m = draw.material;
+        if (m.unlit || m.wireframe || m.shader.backend() || !m.surface.backend())
+            return false; // (no light, a custom shader, or the stock shaders' baked variants)
+        const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get());
+        return surface && !(surface->bakes(false) && surface->bakes(true));
+    };
+    return std::ranges::none_of(scene.draws(), reads_gi);
+}
+
 const GpuBakedLighting3D* GpuRenderer3D::baked_lighting(const Scene3D& scene) const {
     if (!_baked_available || !_lights_available || !scene.baked_lighting)
         return nullptr;
@@ -14134,7 +14343,7 @@ const GpuBakedLighting3D* GpuRenderer3D::baked_lighting(const Scene3D& scene) co
 }
 
 GpuRenderer3D::DrawCommand* GpuRenderer3D::main_command(FrameCtx& ctx, u32 r, bool materials) {
-    if (!_draw_plan_valid || _refs[r].draw->material.shader.backend())
+    if (!_draw_plan_valid || _refs[r].draw->material.shader.backend() || _refs[r].draw->material_live())
         return nullptr;
     auto& command = _draw_commands[r];
     const auto& ref = _refs[r];
@@ -14193,7 +14402,7 @@ void GpuRenderer3D::retain_draw_materials(FrameCtx& ctx) {
         if (!source ||
             !std::any_of(_refs.begin(), _refs.end(), [&](const DrawRef& ref) { return ref.scene == s && ref.direct; }))
             continue;
-        const u64 id = source->draw_identity(), revision = source->draw_revision();
+        const u64 id = source->draw_identity(), revision = source->draw_layout_revision();
         const u64 bytes = source->instances().size() * sizeof(MaterialUniforms);
         if (!bytes || bytes > budget)
             continue;
@@ -14761,7 +14970,7 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     u.shape[1] = std::max(settings.max_distance, 0.1f);
     u.shape[2] = static_cast<f32>(std::clamp(settings.steps, 8u, 128u));
     u.shape[3] = std::clamp(settings.intensity, 0.0f, 1.0f);
-    u.colour[2] = ctx.taa ? 1.0f : 0.0f;
+    u.colour[2] = ctx.temporal ? 1.0f : 0.0f;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     const PassMarker marker{commands, _gpu_markers, "kin3d.ssr"};
     const SDL_GPUStorageBufferReadWriteBinding output{.buffer = view._ssr_buffer->handle()};
@@ -15445,6 +15654,8 @@ bool GpuRenderer3D::shadow_pass(FrameCtx& ctx) {
         // Not cycled: the frames before are done with it in queue order, and
         // a frame rendering several views would otherwise be handed a new
         // map for each (64 MB at 4096: 7 ms a render, measured, instead of 2).
+        if (!ctx.public_shadow) // (a portal's sun map kept in this layer, by a scene with fewer cascades)
+            overwrite_local(LocalCache::Array::Sun, k, 0, 0, ctx.sun_size, nullptr);
         const SDL_GPUDepthStencilTargetInfo depth =
             depth_target(ctx.sun_depth->handle(), SDL_GPU_STOREOP_STORE, /*cycle=*/false, k);
         SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, nullptr, 0, &depth);
@@ -15683,18 +15894,15 @@ bool GpuRenderer3D::shadow_unchanged(FrameCtx& ctx) {
         payload.value(ref.skinned ? ref.mesh->skin_bounds.size() : std::size_t{0});
         payload.value(m.double_sided);
         payload.value(m.blend);
-        if (const auto* moving = moving_surface(m); moving && !ref.skinned) { // its vertices move: its offset's inputs
-            payload.value(reinterpret_cast<std::uintptr_t>(moving));
-            payload.value(ctx.scene.time);
-            payload.append(m.shader_params.data(), sizeof(m.shader_params));
-            for (const Texture* t :
-                 {&m.texture, &m.metallic_roughness, &m.normal, &m.occlusion, &m.emissive_texture, &m.graph_maps})
-                payload.value(reinterpret_cast<std::uintptr_t>(t->backend().get()));
+        if (const auto* surface = shadow_surface(m, ref.skinned);
+            surface && !surface_key(payload, m, surface, shadow_time(ctx.scene, m), _offset_eye, _offset_forward,
+                                    surface_maps(m))) {
+            c.valid = false; // one of its maps is a render target: drawn into without a trace
+            c.prev_key.clear();
+            return false;
         }
         if (m.blend == Blend3D::Mask) {
-            payload.value(m.alpha_cutoff);
-            payload.value(m.wrap_u);
-            payload.value(m.wrap_v);
+            cutout_key(payload, m);
             shadow_sampler_key(payload, m, texture, _anisotropy, _lod_bias);
             payload.value(texture);
             payload.value(texture ? texture->version() : u64{0});
@@ -16331,7 +16539,7 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             ctx.contacted = want_contact && stats.contact_dispatches > 0;
             ctx.cloud_shadowed = ctx.cloud_map && cloud_shadow_screen(ctx);
             ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
-                                                       ctx.taa && !ctx.taa_reset, stats);
+                                                       ctx.temporal && !ctx.taa_reset, stats);
             // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
             view->_gi.area_resolved =
                 !_gi_borrowed && ctx.gi_resolved && gi_area(commands, *view, scene, ctx.main_projection, stats);
@@ -16454,6 +16662,28 @@ void GpuRenderer3D::prepare_decals(FrameCtx& ctx) {
     }
 }
 
+namespace {
+struct DecalDraw { // decal.vert's
+    f32 view_projection[16], to_world[16];
+    u32 first[4];
+};
+} // namespace
+
+SDL_GPUGraphicsPipeline* GpuRenderer3D::decal_pipeline(SDL_GPUTextureFormat format, SDL_GPUSampleCount samples,
+                                                       bool inside, bool mirrored, bool baked) const {
+    const bool front = !inside;
+    return _owner->_pipelines.get(
+        GpuPipelineKey{.vertex = _decal_vertex_shader.handle(),
+                       .fragment = baked ? _decal_baked_shader.handle() : _decal_shader.handle(),
+                       .blend = GpuBlendMode::Premultiplied,
+                       .format = format,
+                       .layout = GpuVertexLayout::None,
+                       .depth_stencil = _depth_format,
+                       .depth = front ? GpuDepthTest::Test : GpuDepthTest::None,
+                       .cull = front != mirrored ? GpuCull::Back : GpuCull::Front,
+                       .samples = samples});
+}
+
 void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
                                 std::array<SDL_GPUTextureSamplerBinding, 12> shared) {
     GpuView3D* view = ctx.view;
@@ -16466,17 +16696,10 @@ void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
     const SDL_GPUSampleCount samples = sample_count(ctx.taa ? 1u : view->_samples);
     // Front faces tested against the scene's depth where the camera is outside the box (what is in front of the box
     // hides it, a custom-shader mesh included); back faces untested where it is inside (the front ones are behind it).
+    // With a bake: the probes' light (the Baked lights are in it, and drawn nowhere else).
+    const bool baked = ctx.baked && _decal_baked_shader;
     const auto pipeline_for = [&](bool inside, bool mirrored) {
-        const bool front = !inside;
-        return _owner->_pipelines.get(GpuPipelineKey{.vertex = _decal_vertex_shader.handle(),
-                                                     .fragment = _decal_shader.handle(),
-                                                     .blend = GpuBlendMode::Premultiplied,
-                                                     .format = format,
-                                                     .layout = GpuVertexLayout::None,
-                                                     .depth_stencil = _depth_format,
-                                                     .depth = front ? GpuDepthTest::Test : GpuDepthTest::None,
-                                                     .cull = front != mirrored ? GpuCull::Back : GpuCull::Front,
-                                                     .samples = samples});
+        return decal_pipeline(format, samples, inside, mirrored, baked);
     };
     // The material block the lighting reads: receives the sun's shadow, in the pre-pass (so its occlusion applies).
     const MaterialUniforms material{{0, 0, 1, 0}, {0, 1, 1, 1}, {0, 0, 1, 0}, {0, 0, 0, 0}, {1, 1, 0, 0}};
@@ -16498,19 +16721,22 @@ void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
                                    ctx.fog ? sizeof(CustomFogUniforms)
                                            : sizeof(CustomUniforms) + sizeof(FogParamUniforms));
     push_local_lights(ctx, 0, 3);
-    struct DecalDraw {
-        f32 view_projection[16], to_world[16];
-        u32 first[4];
-    } u{};
+    DecalDraw u{};
     std::memcpy(u.view_projection, ctx.drawn[0].m, sizeof(u.view_projection));
-    const Mat4f to_world = ctx.drawn[0].inverse();
+    // (The shader takes a pixel's place over the whole targets: in a view that renders part of them, over the part.)
+    const f32 sx = static_cast<f32>(view->_size.x) / static_cast<f32>(std::max(view->extent().x, 1)),
+              sy = static_cast<f32>(view->_size.y) / static_cast<f32>(std::max(view->extent().y, 1));
+    const Mat4f to_world =
+        ctx.drawn[0].inverse() * Mat4f::translation({sx - 1.0f, 1.0f - sy, 0.0f}) * Mat4f::scaling({sx, sy, 1.0f});
     std::memcpy(u.to_world, to_world.m, sizeof(u.to_world));
-    std::array<SDL_GPUTextureSamplerBinding, 14> samplers{};
+    std::array<SDL_GPUTextureSamplerBinding, 15> samplers{};
     std::copy(shared.begin(), shared.end(), samplers.begin());
     const SDL_GPUTextureSamplerBinding white{_owner->_white.handle(), _owner->_sampler_linear};
     samplers[2] = samplers[4] = samplers[5] = white;
     samplers[12] = {view->_ao_depth.handle(), _point_sampler};
     samplers[13] = {view->_ao_normals.handle(), _point_sampler};
+    if (baked)
+        samplers[14] = {ctx.baked->probes.handle(), _owner->_sampler_linear};
     SDL_GPUGraphicsPipeline* bound = nullptr;
     SDL_GPUBuffer* const records = _decal_buffer->handle();
     for (const DecalRun& run : _decal_runs) {
@@ -16524,7 +16750,7 @@ void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
         }
         samplers[0] = texture_binding(run.texture, run.wrap, run.wrap, std::nullopt);
         samplers[3] = texture_binding(run.normal, run.wrap, run.wrap, std::nullopt);
-        SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), baked ? 15u : 14u);
         u.first[0] = run.first;
         SDL_PushGPUVertexUniformData(commands, 0, &u, sizeof(u));
         SDL_DrawGPUPrimitives(pass, 36, run.count, 0, 0);
@@ -16532,6 +16758,57 @@ void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
         ++ctx.stats.decal_draws;
         ++ctx.stats.draws;
     }
+}
+
+void GpuRenderer3D::cover_scattered(FrameCtx& ctx) {
+    GpuView3D* view = ctx.view;
+    if (_decal_runs.empty() || !_decal_buffer || !view->_ao_normals || !_decal_cover_shader || !_decal_vertex_shader)
+        return;
+    SDL_GPUColorTargetInfo target{};
+    target.texture = view->_sss_scattered.handle();
+    target.load_op = SDL_GPU_LOADOP_LOAD;
+    target.store_op = SDL_GPU_STOREOP_STORE;
+    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(ctx.commands, &target, 1, nullptr);
+    if (!pass)
+        return;
+    set_viewport(pass, view->_size.x, view->_size.y);
+    DecalDraw u{};
+    std::memcpy(u.view_projection, ctx.drawn[0].m, sizeof(u.view_projection));
+    const Mat4f to_world = ctx.drawn[0].inverse();
+    std::memcpy(u.to_world, to_world.m, sizeof(u.to_world));
+    const f32 flags[4] = {1.0f / static_cast<f32>(view->_size.x), 1.0f / static_cast<f32>(view->_size.y),
+                          _owner->_color_texture_format == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f, 0.0f};
+    SDL_PushGPUFragmentUniformData(ctx.commands, 0, flags, sizeof(flags));
+    SDL_GPUBuffer* const records = _decal_buffer->handle();
+    SDL_GPUGraphicsPipeline* bound = nullptr;
+    for (const DecalRun& run : _decal_runs) {
+        // (Back faces, untested: the shader leaves what is outside the box.)
+        SDL_GPUGraphicsPipeline* p =
+            _owner->_pipelines.get(GpuPipelineKey{.vertex = _decal_vertex_shader.handle(),
+                                                  .fragment = _decal_cover_shader.handle(),
+                                                  .blend = GpuBlendMode::Premultiplied,
+                                                  .format = hdr_format,
+                                                  .layout = GpuVertexLayout::None,
+                                                  .cull = run.mirrored ? GpuCull::Back : GpuCull::Front,
+                                                  .samples = SDL_GPU_SAMPLECOUNT_1});
+        if (!p)
+            continue;
+        if (p != bound) {
+            SDL_BindGPUGraphicsPipeline(pass, p);
+            SDL_BindGPUVertexStorageBuffers(pass, 0, &records, 1);
+            bound = p;
+        }
+        const std::array<SDL_GPUTextureSamplerBinding, 4> samplers{
+            texture_binding(run.texture, run.wrap, run.wrap, std::nullopt),
+            SDL_GPUTextureSamplerBinding{view->_ao_depth.handle(), _point_sampler},
+            SDL_GPUTextureSamplerBinding{view->_ao_normals.handle(), _point_sampler},
+            SDL_GPUTextureSamplerBinding{view->_sss_light.handle(), _point_sampler}};
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
+        u.first[0] = run.first;
+        SDL_PushGPUVertexUniformData(ctx.commands, 0, &u, sizeof(u));
+        SDL_DrawGPUPrimitives(pass, 36, run.count, 0, 0);
+    }
+    SDL_EndGPURenderPass(pass);
 }
 
 bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
@@ -16624,10 +16901,8 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
         targets[1].cycle = true;
     }
     SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, targets.data(), ctx.main_velocity ? 2 : 1, &depth);
-    if (!pass) {
-        resume_2d();
+    if (!pass)
         return false;
-    }
     ctx.velocity_drawn = ctx.velocity_drawn || ctx.main_velocity;
     // With an overlay, the scene's depths go in [0, 0.9] and the overlay's in
     // [0.9, 1]: nearer (reverse Z) than all of the scene, yet depth-tested
@@ -16861,6 +17136,20 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                 decals_now(); // (the meshes that do not receive them come last among the world's opaque ones)
             }
             if (ref.scene != current_scene) {
+                // The fog's sunlight is the world's air's, up to what the pre-pass drew: added before the overlay,
+                // which is in front of it all.
+                if (ref.scene != 0 && ctx.fog_sun && !ctx.fog_sun_applied && !sss) {
+                    ctx.fog_sun_applied =
+                        fog_sun_apply(ctx, pass, main_depth.format(), ctx.taa ? hdr_format : view->_format,
+                                      ctx.taa ? 1u : view->_samples);
+                    binder.reset();
+                    bound_textures = unbound;
+                    bound_binding = ~0u;
+                    bound_draw_materials = nullptr;
+                    bound_inputs = nullptr;
+                    fragment_storage = {};
+                    material_slot_ready = false;
+                }
                 current_scene = ref.scene;
                 begin_scene(current_scene);
                 fill_uniforms(draw_uniforms, current_scene);
@@ -17250,7 +17539,7 @@ bool GpuRenderer3D::fog_sun(SDL_GPUCommandBuffer* commands, GpuView3D& view, Fra
         u.cascade_bias[0] = std::max(lights.shadow_bias, 0.0f) * ctx.texel_world / ctx.depth_range;
     }
     // Each frame's walk offset by the golden ratio under temporal anti-aliasing (which averages them), else fixed.
-    const f32 offset = ctx.taa ? std::fmod(static_cast<f32>(view._taa_frame) * 0.618034f, 1.0f) : 0.0f;
+    const f32 offset = ctx.temporal ? std::fmod(static_cast<f32>(view._taa_frame) * 0.618034f, 1.0f) : 0.0f;
     put(u.shadow, {static_cast<f32>(count), reach, offset}, static_cast<f32>(fog_sun_steps));
     put(u.sun, normalize(lights.sun.direction), 0.0f);
     put_color(u.sun_light, lights.sun.color, 0.0f);
@@ -17303,6 +17592,27 @@ void GpuRenderer3D::fog_sun_apply(FrameCtx& ctx) {
     SDL_PushGPUFragmentUniformData(ctx.commands, 0, &ctx.fog_sun_uniforms, sizeof(ctx.fog_sun_uniforms));
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_EndGPURenderPass(pass);
+}
+
+bool GpuRenderer3D::fog_sun_apply(FrameCtx& ctx, SDL_GPURenderPass* pass, SDL_GPUTextureFormat depth_format,
+                                  SDL_GPUTextureFormat format, u32 samples) {
+    SDL_GPUGraphicsPipeline* p = _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
+                                                                       .fragment = _fog_sun_apply_shader.handle(),
+                                                                       .blend = GpuBlendMode::PremultipliedAdditive,
+                                                                       .format = format,
+                                                                       .layout = GpuVertexLayout::None,
+                                                                       .depth_stencil = depth_format,
+                                                                       .samples = sample_count(samples)});
+    if (!p)
+        return false;
+    SDL_BindGPUGraphicsPipeline(pass, p);
+    const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
+        SDL_GPUTextureSamplerBinding{ctx.view->_ao_depth.handle(), _point_sampler},
+        SDL_GPUTextureSamplerBinding{ctx.view->_fog_sun.handle(), _owner->_sampler_linear}};
+    SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), 2);
+    SDL_PushGPUFragmentUniformData(ctx.commands, 0, &ctx.fog_sun_uniforms, sizeof(ctx.fog_sun_uniforms));
+    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+    return true;
 }
 
 bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, FrameCtx& ctx,
@@ -17875,8 +18185,7 @@ bool GpuRenderer3D::clouds_trace(FrameCtx& ctx) {
         const Unprojection unproject = unproject_coefficients(ctx.main_projection);
         std::memcpy(u.unproject_xy, unproject.xy, sizeof(unproject.xy));
         std::memcpy(u.unproject_zw, unproject.zw, sizeof(unproject.zw));
-        put(u.depth, {static_cast<f32>(view->_ao_depth.width()), static_cast<f32>(view->_ao_depth.height()), 1.0f},
-            0.0f);
+        put(u.depth, {static_cast<f32>(extent.x), static_cast<f32>(extent.y), 1.0f}, 0.0f); // (the part of it drawn)
     }
     {
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 2> out{
@@ -18020,7 +18329,10 @@ bool GpuRenderer3D::cloud_shadow_screen(FrameCtx& ctx) {
     const Unprojection unproject = unproject_coefficients(ctx.main_projection);
     std::memcpy(u.unproject_xy, unproject.xy, sizeof(unproject.xy));
     std::memcpy(u.unproject_zw, unproject.zw, sizeof(unproject.zw));
-    put(u.sizes, {static_cast<f32>(w), static_cast<f32>(h), static_cast<f32>(w)}, static_cast<f32>(h));
+    // (Over the part of the targets this view renders.)
+    const Vec2i part = view->extent();
+    put(u.sizes, {static_cast<f32>(part.x), static_cast<f32>(part.y), static_cast<f32>(part.x)},
+        static_cast<f32>(part.y));
     std::memcpy(u.map, ctx.cloud_map_at, sizeof(u.map));
     std::memcpy(u.toward, ctx.cloud_toward, sizeof(u.toward));
     const SDL_GPUStorageTextureReadWriteBinding out{.texture = view->_cloud_screen.handle(), .cycle = true};
@@ -18036,7 +18348,7 @@ bool GpuRenderer3D::cloud_shadow_screen(FrameCtx& ctx) {
     SDL_BindGPUComputePipeline(pass, _cloud_screen_pipeline);
     SDL_BindGPUComputeSamplers(pass, 0, in.data(), static_cast<u32>(in.size()));
     SDL_PushGPUComputeUniformData(ctx.commands, 0, &u, sizeof(u));
-    SDL_DispatchGPUCompute(pass, (w + 7) / 8, (h + 7) / 8, 1);
+    SDL_DispatchGPUCompute(pass, (static_cast<u32>(part.x) + 7) / 8, (static_cast<u32>(part.y) + 7) / 8, 1);
     SDL_EndGPUComputePass(pass);
     ctx.stats.clouds_shadowed = true;
     return true;
@@ -18387,8 +18699,10 @@ bool GpuRenderer3D::ensure_sss_targets(GpuView3D& view) {
             view._sss_light = _device->create_target(w, h, hdr_format,
                                                      SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
         if (!sized(view._sss_scattered))
-            view._sss_scattered = _device->create_target(
-                w, h, hdr_format, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+            view._sss_scattered =
+                _device->create_target(w, h, hdr_format,
+                                       SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                                           SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
     } catch (const std::exception& e) {
         KIN_LOG_WARN_F("render", "3D: subsurface targets not made", (LogFields{{.name = "reason", .value = e.what()}}));
         view._sss_light = {};
@@ -18436,7 +18750,7 @@ bool GpuRenderer3D::subsurface_pass(FrameCtx& ctx) {
         return false;
     // The spread.
     const f32 w = static_cast<f32>(view->_size.x), h = static_cast<f32>(view->_size.y);
-    const u32 samples = ctx.taa ? 16u : 32u; // (temporal anti-aliasing averages the turn from frame to frame)
+    const u32 samples = ctx.temporal ? 16u : 32u; // (temporal anti-aliasing averages the turn from frame to frame)
     static const std::array<f32, 32> radii16 = subsurface_radii(16), radii32 = subsurface_radii(32);
     const std::array<f32, 32>& radii = samples == 16 ? radii16 : radii32;
     struct {
@@ -18451,7 +18765,7 @@ bool GpuRenderer3D::subsurface_pass(FrameCtx& ctx) {
     std::memcpy(u.size, size, sizeof(size));
     const bool orthographic = ctx.scene.camera.projection == Projection3D::Orthographic;
     u.shape[0] = static_cast<f32>(samples);
-    u.shape[1] = ctx.taa ? std::fmod(static_cast<f32>(view->_taa_frame) * 0.618034f, 1.0f) * 6.2831853f : 0.0f;
+    u.shape[1] = ctx.temporal ? std::fmod(static_cast<f32>(view->_taa_frame) * 0.618034f, 1.0f) * 6.2831853f : 0.0f;
     u.shape[2] = ctx.main_projection.at(1, 1) * 0.5f * h; // pixels a unit spans at a distance of 1 (orthographic: any)
     u.shape[3] = orthographic ? 1.0f : 0.0f;
     u.limits[0] = 0.2f * h;
@@ -18472,6 +18786,9 @@ bool GpuRenderer3D::subsurface_pass(FrameCtx& ctx) {
     if (!compute_pass(ctx.commands, _sss_scatter_pipeline, view->_sss_scattered, inputs, &u, sizeof(u)))
         return false;
     stats.subsurface_dispatches = 1;
+    // What the decals cover keeps their light alone: the spread light is added over them.
+    if (ctx.decals)
+        cover_scattered(ctx);
     return true;
 }
 
@@ -18896,14 +19213,32 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     if (view->_output_format != _owner->_target_format && !make_targets(*view)) {
         return false;
     }
+    // A part asked for (set_render_size) of a scene whose passes need whole targets: the whole, then.
+    if (view->extent() != view->_size &&
+        !renders_part(*view, scene, scene.global_illumination.enabled && !_gi_borrowed && !_gi_off)) {
+        warn_once(_part_warned, "3D: part of a view asked for (View3D::set_render_size) with a scene that cannot "
+                                "render a part (Renderer3D::can_render_part): the whole rendered");
+        view->_extent = {};
+    }
     // The GI scene's stand-ins for surface materials it has none of yet, drawn before this render's passes (each a
     // render of its own into the frame's commands).
     bake_gi_proxies(scene);
     const std::size_t pipelines_before = _owner->_pipelines.size();
     u64 input_signature = 0;
     const std::array material_outputs{view->texture()};
-    if (!validate_material_inputs(scene, material_outputs, &input_signature))
+    struct Refused { // this render's only: they point into its scene
+        std::vector<const Scene3D::Draw*>& draws;
+        ~Refused() { draws.clear(); }
+    } refused{_refused_draws};
+    if (!validate_material_inputs(scene, material_outputs, &input_signature, &_refused_draws))
         return false;
+    if (!_refused_draws.empty() && !_refused_warned) {
+        _refused_warned = true;
+        KIN_LOG_WARN_F("render", "3D: draws left out of a render",
+                       (LogFields{{.name = "reason", .value = _refusal ? _refusal : ""},
+                                  {.name = "draws", .value = std::to_string(_refused_draws.size())}}));
+    }
+    _refusal = nullptr;
     // A material whose map is this view's picture (a mirror's or a portal's, drawn into its own view) reads white here.
     struct DrawnPicture {
         SDL_GPUTexture*& slot;
@@ -18917,9 +19252,24 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.prepared = prepared;
     if (prepared && !preparation_live(prepared->frame))
         return false;
+    // Where every lit material takes the bake's light in place of the GI's, the GI is made for nothing: off.
+    std::optional<GiBorrow> unread;
+    if (scene.global_illumination.enabled && !_gi_off && gi_unread(scene)) {
+        warn_once(_gi_unread_warned, "3D: global illumination is on in a scene with baked lighting that every material "
+                                     "in it reads: not made (exact emitters light nothing but through the bake)");
+        unread.emplace(*this, nullptr, true);
+    }
     setup_frame(ctx);
-    if (view->upscaled() && !ctx.taa)
-        return false; // a scaled view must reconstruct; never silently publish a low-resolution fallback
+    if (view->upscaled() && !ctx.taa) {
+        _refusal = "the view shades at a lower resolution (ViewOptions3D::render_scale), which needs temporal "
+                   "anti-aliasing (Scene3D::taa)";
+        return false;
+    } // (a scaled view must reconstruct; never silently publish a low-resolution fallback)
+    // The multisampled colour and the depth the main pass draws into: TAA (and motion blur) draws into its own.
+    if (!ctx.taa && !ensure_drawn_targets(*view)) {
+        _refusal = "the view's colour and depth could not be made";
+        return false;
+    }
     if (!scene.decals().empty()) {
         ctx.decals = _capabilities.decals && _ao_available;
         if (!ctx.decals)
@@ -18942,6 +19292,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     begin_commands(ctx);
+    struct Resume2D { // on every way out: the 2D draws that follow go on in this frame
+        GpuRenderer3D& renderer;
+        ~Resume2D() { renderer.resume_2d(); }
+    } resume{*this};
     const ResourceGraphDesc& recipe = stock_frame_graph3d(); // also what tools show
     auto& compiler = view->_graph_compiler;
     const auto before = compiler.stats().compilations;
@@ -19018,7 +19372,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
              return drawn;
          },
          [&] {
-             if (ctx.fog_sun)
+             if (ctx.fog_sun && !ctx.fog_sun_applied)
                  fog_sun_apply(ctx);
              if (ctx.fog_volume && !ctx.fog_volume_applied)
                  fog_volume_apply(ctx);
@@ -19071,17 +19425,14 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         const bool recorded = operations[pass]();
         stats.graph_pass_ms[pass] =
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - pass_start).count();
-        if (!recorded) {
-            resume_2d();
+        if (!recorded)
             return false;
-        }
     }
     stats.graph_record_ms =
         std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - record_start).count();
     age_targets(ctx);
     stats.pipelines_made = static_cast<u32>(_owner->_pipelines.size() - pipelines_before);
     view->_resolved->bump_version();
-    resume_2d();
     if (ctx.occlusion && ctx.occlusion_second) {
         view->_occ_read ^= 1; // what the second pass wrote is what the next render's first pass reads
         stats.occlusion = true;
@@ -19147,17 +19498,28 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const bool soft = _soft_particles_available && _ao_available && scene_has_soft_particles(scene);
     const bool particles = _particles_available && (!scene.particle_draws().empty() ||
                                                     !scene.gpu_particle_draws().empty() || scene.weather.active());
-    const bool gi_wanted =
-        scene.global_illumination.enabled && scene.global_illumination.probes.enabled && _gi_available;
-    const bool fog_sun_wanted = _fog_sun_pipeline && scene.fog.enabled && scene.fog.sun_shadows &&
+    // (Off where nothing would read it: render_scene's.)
+    const bool gi_wanted = scene.global_illumination.enabled && scene.global_illumination.probes.enabled &&
+                           _gi_available && !gi_unread(scene);
+    const bool decals = !scene.decals().empty() && _capabilities.decals && _ao_available;
+    const bool cloud_shadow = _cloud_shadow_pipeline && _clouds_trace_pipeline &&
+                              clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows && _ao_available;
+    const bool morphs = std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) {
+        const auto* mesh = dynamic_cast<const GpuMesh3D*>(d.mesh.backend().get());
+        return mesh && mesh->dynamic; // (its velocity is the pre-pass's, once it has moved)
+    });
+    const GpuBakedLighting3D* baked = baked_lighting(scene);
+    const bool float_picture = taa || view->_hdr;
+    const bool fog_sun_wanted = float_picture && _fog_sun_pipeline && scene.fog.enabled && scene.fog.sun_shadows &&
                                 scene.fog.sun_scatter > 0.0f && scene.camera.projection == Projection3D::Perspective;
-    const bool fog_volume_wanted = _fog_volume_pipeline && fog_volume_possible(scene.fog, scene.camera);
+    const bool fog_volume_wanted =
+        float_picture && _fog_volume_pipeline && fog_volume_possible(scene.fog, scene.camera);
     const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ao_available && _lights_available;
     const bool sss =
         _capabilities.subsurface && (taa || view->_hdr) && _ao_depth_format == _depth_format &&
         std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); });
     const bool needs_prepass = ao || contact || scene.lod.occlusion.enabled || soft || gi_wanted || fog_sun_wanted ||
-                               fog_volume_wanted || ssr_wanted || sss;
+                               fog_volume_wanted || ssr_wanted || sss || decals || cloud_shadow;
     if (taa) {
         taa = ensure_taa_targets(*view, scene.taa.sharpness > 0.0f) &&
               (needs_prepass || custom_shader || particles
@@ -19168,9 +19530,12 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         if (taa && scene.camera_effects.motion_blur.enabled && _capabilities.motion_blur)
             (void)ensure_blur_targets(*view,
                                       blur_shape(scene.camera_effects.motion_blur, f32(view->size().y), 0.0f).tile);
-    } else if (ao || contact || soft || gi_wanted || fog_sun_wanted || fog_volume_wanted || dof_prepass || sss) {
+    } else if (ao || contact || soft || gi_wanted || fog_sun_wanted || fog_volume_wanted || dof_prepass || sss ||
+               decals || cloud_shadow || ssr_wanted) {
         ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ao, contact, /*velocity=*/false);
     }
+    if (!taa)
+        (void)ensure_drawn_targets(*view);
     if (sss)
         (void)ensure_sss_targets(*view);
     if (!taa && dof_prepass)
@@ -19185,8 +19550,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                            [](const PointLightSource3D& l) { return l.shadow_enabled; });
     const bool moon_shadow =
         lights.fill_shadow.enabled && lights.fill_shadow.strength > 0.0f && area_size.x > 0 && area_size.z > 0;
-    const bool gi_lit = scene.global_illumination.enabled && scene.global_illumination.probes.enabled && _gi_available;
-    const bool lights_on = _lights_available && (!lights.spots.empty() || spot_shadows || point_shadows ||
+    const bool gi_lit = gi_wanted;
+    const bool lights_on = _lights_available && (baked || !lights.spots.empty() || spot_shadows || point_shadows ||
                                                  moon_shadow || lights.sun_shadow_strength < 1.0f || gi_lit);
     if (lights_on && (spot_shadows || point_shadows) && _shadow_shader && _shadow_vertex_shader) {
         u32 side = 0;
@@ -19231,6 +19596,11 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     // Submitted particles may all be culled. Prepare the stock-mesh MRT path too,
     // so visibility cannot introduce a pipeline compile after warm_up().
     const bool culled_particle_velocity = taa && !needs_prepass && !custom_shader && particles;
+    // The variants the bake's are chosen among (baked_variant), as each frame chooses them.
+    RenderDebugStats3D unused_stats;
+    FrameCtx bake_ctx{view, scene, unused_stats};
+    bake_ctx.baked = baked;
+    bake_ctx.lights_variant = lights_on;
     if (occlusion) {
         std::array<std::pair<u32, u32>, GpuView3D::max_hiz_levels> size{};
         u32 levels = 0;
@@ -19284,6 +19654,16 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                                   .format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
                                                   .layout = GpuVertexLayout::None});
         }
+    }
+    if (decals && _decal_shader && _decal_vertex_shader) {
+        const bool lit_by_bake = baked && _decal_baked_shader;
+        for (const bool inside : {false, true})
+            for (const Decal3D& d : scene.decals())
+                decal_pipeline(format, sample_count(samples), inside, d.transform.determinant() < 0.0f, lit_by_bake);
+    }
+    if (taa && morphs && !main_velocity) {
+        for (const bool cull : {true, false})
+            velocity_pipeline(_ao_depth_format, cull, false, false);
     }
     // Particles and weather: the blend modes and soft variants the scene's batches use.
     if (_particles_available) {
@@ -19357,6 +19737,16 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                     lit.material.mask = false;
                     lit.material.unlit = Unlit::Off;
                     lit.lights = true;
+                    if (baked) {
+                        DrawRef ref;
+                        ref.draw = &draw;
+                        ref.mesh = mesh;
+                        ref.scene = index;
+                        ref.skinned = draw.skinned;
+                        ref.retained = candidate.indexed ? 0u : ~0u;
+                        bake_ctx.main_velocity = candidate.velocity;
+                        lit.baked = baked_variant(bake_ctx, ref);
+                    }
                     pipeline(lit);
                     if (fog_on) {
                         lit.fog = true;

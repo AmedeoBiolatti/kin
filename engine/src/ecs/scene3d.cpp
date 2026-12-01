@@ -389,6 +389,23 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
     std::vector<std::string> diagnostics;
     // Gather before structural copy-on-write changes, so inherited prefab data
     // is never mutated while iterating a query or shared with another instance.
+    // The levels of detail the active environment asks for (the enabled one of the highest priority).
+    MeshOptions3D detail;
+    {
+        const SceneEnvironment3D* active = nullptr;
+        u64 active_id = 0;
+        world.each([&](flecs::entity entity, const SceneEnvironment3D& e) {
+            if (e.enabled && (!active || e.priority > active->priority ||
+                              (e.priority == active->priority && entity.id() < active_id))) {
+                active = &e;
+                active_id = entity.id();
+            }
+        });
+        if (active && active->lod.enabled) {
+            detail.levels = std::clamp(active->lod_levels, 1u, max_mesh_levels);
+            detail.clusters = active->lod_clusters || active->lod.occlusion.enabled;
+        }
+    }
     const auto bind = [&]<typename Renderer>(bool skinned) {
         std::vector<EcsEntity> entities;
         if (selected.empty())
@@ -405,7 +422,7 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
             const std::string path = original->asset.id;
             std::string error;
             // What stands still with a lightmap (StaticLighting3D) has lightmap UVs: its file's, else laid out.
-            MeshOptions3D options;
+            MeshOptions3D options = skinned ? MeshOptions3D{} : detail;
             if (const auto* baked = entity.get<StaticLighting3D>(); !skinned && baked && baked->lightmapped)
                 options.lightmap_uv = true;
             auto model = assets.load_model(path, options).value_or({}).shared();

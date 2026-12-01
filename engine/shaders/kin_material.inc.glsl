@@ -16,7 +16,8 @@
 #endif
 // (Every mesh vertex shader writes the lightmap's place, none where the copy has no lightmap: every baked variant reads
 // it.)
-#if defined(KIN_BAKED) && !defined(KIN_LIGHTMAP)
+// (A decal has no lightmap's place of its surface's: it reads the probes.)
+#if defined(KIN_BAKED) && !defined(KIN_LIGHTMAP) && !defined(KIN_DECAL)
 #define KIN_LIGHTMAP
 #endif
 #ifndef KIN_NO_CUSTOM_PARAMS
@@ -100,7 +101,9 @@ layout(set = 2, binding = 14) uniform sampler2D uGiCoverage; // share of probe l
                                                              // the rest ambient; with frame.gi.y, rgb: the area
                                                              // lights' irradiance over pi (gi_area.comp)
 #endif
-#if defined(KIN_BAKED) && !defined(KIN_GI)
+#if defined(KIN_BAKED) && defined(KIN_DECAL)
+layout(set = 2, binding = 14) uniform sampler3D uBakedProbes; // after the pre-pass's depth and normals
+#elif defined(KIN_BAKED) && !defined(KIN_GI)
 // A custom shader's (KIN_BAKED_LIGHT): the bake's pages and probes in the two samplers after kin's twelve.
 layout(set = 2, binding = 12) uniform sampler2DArray uLightmap;
 layout(set = 2, binding = 13) uniform sampler3D uBakedProbes;
@@ -1512,11 +1515,13 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_SUBSURFACE
     // Subsurface scattering's sunlight through thick parts, on the side facing away from it.
     // (Not where this pass writes none of the diffuse: the main pass of a material that scatters all of it.)
-    if (material.subsurface.w > 0.5 && keep.x > 0.0 && sun < 0.3 && dot(frame.sun_color.rgb, vec3(1.0)) > 0.0) {
+    if (material.subsurface.w > 0.5 && keep.x > 0.0 && sun < 0.3 && dot(frame.sun_color.rgb, vec3(1.0)) > 0.0 &&
+        frame.sun_color.w < 0.5) {
         light += kin_transmission(s, frame.sun_direction.xyz, frame.sun_color.rgb, kin_sun_thickness());
     }
 #endif
-    for (int i = 0; i < int(frame.portal_sun.x); ++i) {
+    // (A baked sun's light through them too: it is drawn nowhere, and has no shadow map.)
+    for (int i = 0; i < (frame.sun_color.w < 0.5 ? int(frame.portal_sun.x) : 0); ++i) {
         const KinPortalSun p = frame.portal[i];
         const vec3 portal_offset = shadow_offset_normal(n);
         const vec3 offset = dot(n, p.direction.xyz) <= 0.0 && kin_backlit(s) ? -portal_offset : portal_offset;
@@ -1676,7 +1681,12 @@ vec3 kin_lit_surface(KinSurface surface) {
         float share;
         if (kin_baked_light(n, baked, share)) {
             around = mix(around, baked, share);
-            if (share >= 1.0 && vLightmapLayer >= 0.0) {
+#ifdef KIN_LIGHTMAP
+            const bool mapped = share >= 1.0 && vLightmapLayer >= 0.0;
+#else
+            const bool mapped = false;
+#endif
+            if (mapped) {
                 behind = around; // (a lightmap has one side's)
             } else if (backlit || wrap > 0.5) {
                 float cover_behind;
@@ -1730,9 +1740,10 @@ vec3 kin_lit_surface(KinSurface surface) {
     if (wrap > 0.5) {
         around = mix(around, 0.5 * (around + behind), 2.0 * wrap - 1.0);
     }
-    const vec3 dielectric = multiscatter ? sky_reflectance(vec3(f0_dielectric), ab) : vec3(f0_dielectric * ab.x + ab.y);
+    const vec3 dielectric = multiscatter ? sky_reflectance(vec3(f0_dielectric), ab)
+                                         : vec3(f0_dielectric * ab.x + ab.y * fresnel_edge(vec3(f0_dielectric)));
     const vec2 coat_ab = coat > 0.0 ? environment_brdf(coat_roughness, s.n_v) : vec2(0.0);
-    const vec3 reflectance = mix(dielectric, multiscatter ? sky_reflectance(base, ab) : base * ab.x + ab.y, metallic);
+    const vec3 reflectance = mix(dielectric, multiscatter ? sky_reflectance(base, ab) : base * ab.x + ab.y * fresnel_edge(base), metallic);
 #ifdef KIN_GI
     light += s.diffuse * (vec3(1.0) - dielectric) * area_light * keep.x;
 #ifdef KIN_LIGHT_GRID
@@ -1867,7 +1878,7 @@ vec3 kin_fog_apply(vec3 colour) {
 
 vec4 kin_output(vec3 colour, float alpha) {
 #ifdef KIN_CUSTOM_MATERIAL
-    if (material.params.w > 0.0) {
+    if (material.params.w != 0.0) { // (negative: opaque)
         if (alpha < material.params.w) discard;
         alpha = 1.0;
     }
@@ -1894,7 +1905,7 @@ vec4 kin_output(vec3 colour, float alpha) {
 #ifdef KIN_CUSTOM_MATERIAL
 // Explicitly bypass fog while retaining the target encoding and cutout contract.
 vec4 kin_output_unfogged(vec3 colour, float alpha) {
-    if (material.params.w > 0.0) {
+    if (material.params.w != 0.0) { // (negative: opaque)
         if (alpha < material.params.w) discard;
         alpha = 1.0;
     }

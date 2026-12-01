@@ -129,6 +129,13 @@ bool GpuRenderer3D::update_gpu_particles(const std::shared_ptr<IGpuParticleBacke
     SDL_EndGPUComputePass(pass);
     _owner->_retained_particles.push_back(p);
     p->initialized = true;
+    if (clear)
+        p->recent.clear();
+    p->clock += u.dt;
+    if (births)
+        p->recent.emplace_back(p->clock, births);
+    while (!p->recent.empty() && p->recent.front().first + f64(d.lifetime.max) * 1.0001 + 1e-3 < p->clock)
+        p->recent.pop_front();
     if (clear || u.dt > 0 || births)
         ++p->revision;
     p->next = u32((u64(first) + count) % d.max_particles);

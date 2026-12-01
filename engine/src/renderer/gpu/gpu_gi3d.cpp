@@ -961,32 +961,11 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     std::vector<Copy> copies;
     // The emitters: numbered afresh with a whole build (every voxel is made again), else kept.
     if (whole) {
-        g.emitter_of.clear();
-        g.emitter_strength.clear();
-        g.emitter_tick.clear();
+        g.emitters.clear();
     }
     // A draw's emitter (its material's, `key`), given `strength` this render; 0 when another draw already gave it
     // another strength this render, or there is no number left.
-    const auto emitter_for = [&](u64 key, f32 strength) -> u32 {
-        const auto [it, fresh] = g.emitter_of.try_emplace(key, 0u);
-        if (fresh) {
-            if (g.emitter_strength.size() >= max_gi_emitters) {
-                g.emitter_of.erase(it);
-                return 0u;
-            }
-            g.emitter_strength.push_back(strength);
-            g.emitter_tick.push_back(g.ticks);
-            it->second = static_cast<u32>(g.emitter_strength.size());
-            return it->second;
-        }
-        const u32 slot = it->second - 1;
-        if (g.emitter_tick[slot] == g.ticks && g.emitter_strength[slot] != strength) {
-            return 0u;
-        }
-        g.emitter_strength[slot] = strength;
-        g.emitter_tick[slot] = g.ticks;
-        return it->second;
-    };
+    const auto emitter_for = [&](u64 key, f32 strength) { return g.emitters.number(key, strength, g.ticks); };
     const std::span<const Mat4f> joints = scene.joint_matrices();
     const std::span<const u32> skin_offsets = scene.skin_offsets();
     bool any_skinned = false;
@@ -1555,7 +1534,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         g.area_copies_at = scene_data.node_count * 2;
         const AreaLightEmitters& lights = g.area_lights;
         upload(g.area_emitters, lights.data.data(), lights.data.size() * sizeof(f32));
-        std::vector<u32> flags(std::max<std::size_t>(g.emitter_strength.size(), 1), 0u);
+        std::vector<u32> flags(std::max<std::size_t>(g.emitters.strength.size(), 1), 0u);
         for (const u32 e : lights.explicit_emitters) {
             if (e >= 1 && e <= flags.size()) {
                 flags[e - 1] = 1u;
@@ -1587,11 +1566,12 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
     // The emitters' strengths this render, for the GI's light and its view.
     {
-        const u32 bytes = static_cast<u32>(std::max<std::size_t>(g.emitter_strength.size(), 1) * sizeof(f32));
+        const u32 bytes = static_cast<u32>(std::max<std::size_t>(g.emitters.strength.size(), 1) * sizeof(f32));
         ensure_buffer(_gi_emitters, bytes, 256 * sizeof(f32),
                       SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
-        if (!g.emitter_strength.empty()) {
-            _device->upload_storage_buffer(_gi_emitters->handle(), 0, bytes, g.emitter_strength.data(), /*cycle=*/true);
+        if (!g.emitters.strength.empty()) {
+            _device->upload_storage_buffer(_gi_emitters->handle(), 0, bytes, g.emitters.strength.data(),
+                                           /*cycle=*/true);
         }
     }
     if (made.empty()) {
@@ -2152,7 +2132,8 @@ bool GpuRenderer3D::gi_area(SDL_GPUCommandBuffer* commands, GpuView3D& view, con
                                                        std::size_t{g.area_emitter_count} * area_light_floats_emitter));
     for (std::size_t e = 0; e + area_light_floats_emitter <= shading.size(); e += area_light_floats_emitter) {
         const u32 number = static_cast<u32>(shading[e + 7] + 0.5f);
-        const f32 strength = number > 0 && number <= g.emitter_strength.size() ? g.emitter_strength[number - 1] : 1.0f;
+        const f32 strength =
+            number > 0 && number <= g.emitters.strength.size() ? g.emitters.strength[number - 1] : 1.0f;
         for (int c = 16; c < 19; ++c) {
             shading[e + c] *= strength;
         }
@@ -2588,8 +2569,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built && g.area_emitter_count > 0;
         if (area_on) {
             // A new epoch when the strengths changed (the cached light has them in it).
-            if (g.area_strengths != g.emitter_strength) {
-                g.area_strengths = g.emitter_strength;
+            if (g.area_strengths != g.emitters.strength) {
+                g.area_strengths = g.emitters.strength;
                 g.area_epoch = g.area_epoch % 1024 + 1;
             }
             if (!g.area_cache || g.area_cache.width() != g.radiance.width() ||
@@ -2922,7 +2903,7 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
                 std::memcpy(&h, emission.data() + from * 8 + 6, sizeof(h));
                 const u32 emitter = static_cast<u32>(std::lround(half_to_float(h)));
                 const f32 strength =
-                    emitter > 0 && emitter <= gi.emitter_strength.size() ? gi.emitter_strength[emitter - 1] : 1.0f;
+                    emitter > 0 && emitter <= gi.emitters.strength.size() ? gi.emitters.strength[emitter - 1] : 1.0f;
                 for (std::size_t c = 0; c < 3; ++c) {
                     std::memcpy(&h, emission.data() + from * 8 + c * 2, sizeof(h));
                     out.emission[i * 3 + c] = half_to_float(h) * strength;

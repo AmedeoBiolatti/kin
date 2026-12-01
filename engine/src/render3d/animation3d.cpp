@@ -12,7 +12,8 @@ namespace {
 // and a time inside it.
 std::size_t key_before(const std::vector<f32>& times, f32 time) {
     const auto it = std::upper_bound(times.begin(), times.end(), time);
-    return static_cast<std::size_t>(it - times.begin()) - 1;
+    // (Clamped: times that are not numbers compare as nothing and could end the search at either end.)
+    return std::clamp<std::size_t>(static_cast<std::size_t>(it - times.begin()), 1, times.size() - 1) - 1;
 }
 
 Quatf negated(Quatf q) {

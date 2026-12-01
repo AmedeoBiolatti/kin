@@ -666,6 +666,21 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
     // Mirrors and water through each portal level, even when the surface is off screen to the main camera. Their
     // pictures are distinct from the main camera's and from the other portal levels'; other planar surfaces remain
     // stand-ins inside these reflections, bounding the extra work to one reflection/refraction per visible surface.
+    if (max_views > 0) {
+        const auto wanted = [&] {
+            std::size_t n = mirrors.size();
+            for (const Portal& p : portals)
+                n += p.shown * (1 + mirrors.size());
+            return n;
+        };
+        while (wanted() > max_views) {
+            const auto deepest = std::ranges::max_element(portals, {}, [](const Portal& p) { return p.shown; });
+            if (deepest == portals.end() || deepest->shown <= 1)
+                break;
+            --deepest->shown;
+            ++d.skipped;
+        }
+    }
     for (Portal& p : portals) {
         p.mirrors.resize(p.shown);
         if (d.surfaces.reflection) {

@@ -3012,10 +3012,12 @@ void test_gpu_alpha_mask() {
         const kin::PickResult3D through = r3d.pick(view, pixel({-0.75f, 2.5f, 0.0f})).value_or({});
         assert(!through.hit || through.id != 9);
 
-        // As Opaque the alpha is ignored by the depth tests: the whole square
-        // hides the floor and casts all its shadow.
+        // As Opaque the alpha means nothing: the whole square is drawn in its
+        // colour (the leaf's green in both halves), hides the floor and casts
+        // all its shadow.
         const Pixels solid = shoot(kin::Blend3D::Opaque);
-        assert(brightness(where(solid, {-0.75f, 2.5f, 0.0f})) < 30);
+        const Color whole = where(solid, {-0.75f, 2.5f, 0.0f});
+        assert(whole.g > whole.r + 50);
         assert(brightness(where(solid, {-3.25f, 0.0f, 0.0f})) < brightness(lit) / 2);
     });
 }

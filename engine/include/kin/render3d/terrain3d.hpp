@@ -202,6 +202,14 @@ private:
 // a tool's export): every `stride`th sample a vertex (the last row and column always), facing up, in the world.
 MeshData3D terrain_mesh3d(const TerrainDesc3D& desc, std::span<const u16> heights, u32 stride = 1);
 
+// A saved terrain (Terrain3D::save) as triangles, at most `max_samples` along a side, and its plain colour, read
+// without a renderer: a bake's, a server's.
+struct TerrainFileMesh3D {
+    MeshData3D mesh;
+    LinearRgb color;
+};
+Result3D<TerrainFileMesh3D> read_terrain_mesh3d(const std::filesystem::path& file, u32 max_samples = 257);
+
 // Heights from a file: a raw 16-bit little-endian height map (.r16, .raw: `samples` given, or square from its size),
 // a 16-bit PNG (its first channel; not interlaced), or an 8-bit image (its red channel, scaled to 16 bits). nullopt
 // (and `why`) when it cannot be read.

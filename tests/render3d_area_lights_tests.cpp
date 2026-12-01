@@ -1,6 +1,8 @@
 // Area lights' CPU half (engine/src/renderer/gpu/gpu_area_lights3d.hpp): the hierarchy over the copies' triangles and
 // the emitters as the shaders read them. No GPU needed.
+#include "gi_emitters3d.hpp"
 #include "gpu_area_lights3d.hpp"
+#include "gpu_light_grid3d.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -505,7 +507,80 @@ void largest_pieces() {
     CHECK(area_light_pieces({}).count == 0);
 }
 
+// The GI's emitters' numbers: a material whose colour changes every render leaves a number behind each time, and the
+// emitters that stay (and new ones) keep having theirs.
+void emitter_numbers() {
+    GiEmitterNumbers numbers;
+    u32 steady[3]{};
+    for (u32 render = 0; render < 8000; ++render) {
+        for (u32 k = 0; k < 3; ++k) {
+            const u32 n = numbers.number(k + 1, 1.0f + static_cast<f32>(k), render);
+            CHECK(n != 0 && (render == 0 || n == steady[k]));
+            steady[k] = n;
+        }
+        const u32 animated = numbers.number(1000 + render, 2.0f, render);
+        CHECK(animated != 0 && animated <= max_gi_emitters);
+        CHECK(animated != steady[0] && animated != steady[1] && animated != steady[2]);
+        CHECK(numbers.strength[animated - 1] == 2.0f);
+    }
+    CHECK(numbers.number(77, 1.0f, 8000) != 0);
+    // Another strength for the same one in the same render: none; and none when all are in use at once.
+    CHECK(numbers.number(1, 9.0f, 8001) != 0 && numbers.number(1, 8.0f, 8001) == 0);
+    GiEmitterNumbers full;
+    for (u32 k = 0; k < max_gi_emitters; ++k)
+        CHECK(full.number(k, 1.0f, 5) == k + 1);
+    CHECK(full.number(99999, 1.0f, 5) == 0 && full.number(99999, 1.0f, 100) == 0);
+    CHECK(full.number(99999, 1.0f, 5 + gi_emitter_rest) != 0);
+    CHECK(full.of.size() == max_gi_emitters);
+}
+
+// Where a sphere shows along each axis (the light grid's cells): every point of it in front of the camera is inside,
+// and a sphere beside the camera, which its plane cuts, is not said to cover the whole view.
+void sphere_extents() {
+    std::mt19937 random{7};
+    std::uniform_real_distribution<f32> unit{-1.0f, 1.0f};
+    u32 cut = 0, narrowed = 0;
+    for (u32 k = 0; k < 4000; ++k) {
+        const bool perspective = k % 4 != 3;
+        const f32 near = 0.1f;
+        const Mat4f view = Mat4f::look_at({unit(random), unit(random), unit(random)},
+                                          {3.0f * unit(random), unit(random), 4.0f}, {0.0f, 1.0f, 0.0f});
+        const Mat4f vp = (perspective ? Mat4f::perspective(60.0f, 1.6f, near, 1000.0f)
+                                      : Mat4f::orthographic(-4.0f, 4.0f, -3.0f, 3.0f, near, 100.0f)) *
+                         view;
+        const Vec3f c{6.0f * unit(random), 6.0f * unit(random), 6.0f * unit(random)};
+        const f32 r = 0.1f + 3.0f * std::fabs(unit(random));
+        const auto row = [&](int i) { return Vec4f{vp.at(i, 0), vp.at(i, 1), vp.at(i, 2), vp.at(i, 3)}; };
+        f32 lo[2], hi[2];
+        const bool seen = sphere_extent(row(0), row(3), c, r, near * 0.5f, lo[0], hi[0]) &&
+                          sphere_extent(row(1), row(3), c, r, near * 0.5f, lo[1], hi[1]);
+        bool behind = false;
+        for (u32 n = 0; n < 300; ++n) {
+            Vec3f d{unit(random), unit(random), unit(random)};
+            if (length_squared(d) > 1.0f || length_squared(d) < 1e-6f)
+                continue;
+            const Vec3f p = c + (n % 2 ? normalize(d) : d) * r;
+            const Vec4f clip = vp * Vec4f{p.x, p.y, p.z, 1.0f};
+            behind = behind || (perspective && clip.w < near);
+            if (clip.w < near)
+                continue;
+            CHECK(seen);
+            const f32 x = clip.x / clip.w, y = clip.y / clip.w;
+            const f32 slack = 1e-3f * (1.0f + std::fabs(x) + std::fabs(y));
+            CHECK(!seen || (x >= lo[0] - slack && x <= hi[0] + slack && y >= lo[1] - slack && y <= hi[1] + slack));
+        }
+        if (perspective && behind && seen) {
+            ++cut;
+            narrowed += lo[0] > -1.0f || hi[0] < 1.0f || lo[1] > -1.0f || hi[1] < 1.0f;
+        }
+    }
+    std::fprintf(stderr, "  spheres the camera's plane cuts: %u, of them not over the whole view: %u\n", cut, narrowed);
+    CHECK(cut > 200 && narrowed * 4 > cut);
+}
+
 int main() {
+    sphere_extents();
+    emitter_numbers();
     sparse_bins();
     ray_equivalence();
     closed_meshes();
