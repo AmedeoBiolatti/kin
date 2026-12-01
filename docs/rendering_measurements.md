@@ -3361,3 +3361,19 @@ The consolidated report and paired-block plots are under
 and individual range exports are under `gtao-locality`, `gtao-horizon`,
 `gtao-approx` and `gtao-compiler` beside that directory. All shader/pipeline
 selection hooks are diagnostic prototypes outside the engine.
+
+## Several views, scenes and emitters a frame (2026-12-01)
+
+`kin_render3d_bench frames` on `0a2ea08e` and on the review's fixes (branch `fix/3d-review`), 1280 x 720, RTX 4080 Laptop,
+powersave governor, pinned to one core, six pairs with the order alternated. The clock had two states 1.5 times apart
+(other work ran on the machine); the CPU times are the fast state's, which both builds reached. GPU times were not
+measured. The counters do not depend on the machine's load.
+
+| Case | CPU, before | after | What changed |
+|---|---:|---:|---|
+| 8,000 boxes, still | 0.53 ms | 0.54 ms | nothing |
+| the same with a mirror (two renders) | 9.45 ms | 1.06 ms | 2,032,128 B streamed a frame to 256; 15,876 draws to 6 |
+| two scenes (8,000 and 2,000 boxes) | 6.25 ms | 2.38 ms | 1,272,064 B to 0; 9,938 draws to 4 |
+| TAA in a 4x MSAA HDR view | 3.95 ms | 3.99 ms | the device's memory 106.8 MB to 64.7 |
+| 8 sorted GPU emitters, about 120 live each | 0.21 ms | 0.08 ms | 160,000 particle slots sorted to 960 |
+| 200 lamps of radius 10 round the camera | 0.91 ms | 0.66 ms | tighter cells (511,932 lights listed after) |
