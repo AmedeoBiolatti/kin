@@ -1300,6 +1300,12 @@ private:
         _prepass_velocity_indexed_vertex;
     std::array<GpuShader, 4> _opaque_material_velocity_fragments;
     bool _taa_retained_available = false;
+    // Merged draws with baked lighting (the materials' table and the bake): the lightmapped copies' vertex shaders
+    // (plain and velocity) and the discard-free opaque fragments by fog + 2 x velocity. Without them a bake draws each
+    // draw apart, as before.
+    GpuShader _draw_material_lightmap_vertex, _draw_material_velocity_lightmap_vertex;
+    std::array<GpuShader, 4> _opaque_material_baked_fragments;
+    bool _baked_materials_available = false;
     // Under TAA, a draw whose copies may sit in a retained table: one whose pass has an indexed velocity variant (not a
     // surface that moves its vertices, not a morphing mesh).
     bool taa_retainable(const DrawRef& ref) const;
@@ -1737,8 +1743,12 @@ private:
     f32 _gi_sun_bias = 0.0f, _gi_sun_texel = 0.0f;
     bool _gi_sun_on = false;
     u32 _moon_idle = 0;
-    // Which light holds which slot, across renders.
+    // Which light holds which slot, across renders, and the resolution each slot's light asked for when last chosen:
+    // the maps of slots held by lights this render does not choose (another view's) are packed in the array too, so
+    // that views taking turns keep each other's maps where they were (and cached).
     ShadowSlots3D _spot_slots, _point_slots;
+    std::array<u32, max_spot_shadow_maps> _spot_slot_resolution{};
+    std::array<u32, max_point_shadow_maps> _point_slot_resolution{};
     // What each layer (0..19 the local array, 20..23 the moon's) was last drawn from: the exact bytes of everything the
     // draw is a function of (the view, the casters' meshes and materials, their copies and poses), so a render whose
     // bytes are the same does not draw it again.

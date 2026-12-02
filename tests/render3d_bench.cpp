@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <kin/platform/app.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/particles3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/render3d/scene3d.hpp>
@@ -194,14 +195,14 @@ struct Frames {
             targets.push_back(r3d.create_view({1280, 720}, options).value_or({}));
         std::vector<double> cpu, gpu;
         u64 direct = 0, instances = 0, hits = 0, features = 0, slots = 0, pipelines = 0, draws = 0, merged = 0,
-            shadow = 0;
+            shadow = 0, local_drawn = 0, local_cached = 0;
         u64 sampled = renderer.backend_stats().gpu_frames_sampled;
         const char* count = std::getenv("KIN_BENCH_FRAMES"); // more for a profiler
         const u32 frames = count ? static_cast<u32>(std::max(2, std::atoi(count))) : 60;
         for (u32 f = 0; f < frames; ++f) {
             renderer.clear(colors::black);
             double ms = 0;
-            direct = instances = hits = features = slots = draws = merged = shadow = 0;
+            direct = instances = hits = features = slots = draws = merged = shadow = local_drawn = local_cached = 0;
             for (u32 v = 0; v < views; ++v) {
                 const bool ok = each(targets[v], v, f);
                 if (!ok)
@@ -216,6 +217,8 @@ struct Frames {
                 draws += s.draws;
                 merged += s.main_merged_draws;
                 shadow += s.shadow_draws;
+                local_drawn += s.local_shadow_drawn;
+                local_cached += s.local_shadow_cached;
                 if (f == 0 && v == 0)
                     pipelines = s.pipelines_made;
             }
@@ -230,11 +233,13 @@ struct Frames {
         }
         std::printf(
             "%-28s cpu %7.3f ms  gpu %7.3f ms  records %9llu B  streamed %9llu B  plan hits %llu  draws %5llu (merged "
-            "%5llu, shadow %5llu)  targets %6.1f MB  particle slots %6llu  first frame's pipelines %llu  device %6.1f "
+            "%5llu, shadow %5llu, local maps drawn %llu cached %llu)  targets %6.1f MB  particle slots %6llu  first "
+            "frame's pipelines %llu  device %6.1f "
             "MB\n",
             name, median(cpu), gpu.empty() ? 0.0 : median(gpu), (unsigned long long)direct,
             (unsigned long long)instances, (unsigned long long)hits, (unsigned long long)draws,
-            (unsigned long long)merged, (unsigned long long)shadow, double(features) / 1e6, (unsigned long long)slots,
+            (unsigned long long)merged, (unsigned long long)shadow, (unsigned long long)local_drawn,
+            (unsigned long long)local_cached, double(features) / 1e6, (unsigned long long)slots,
             (unsigned long long)pipelines, double(renderer.backend_stats().gpu_memory.payload_bytes()) / 1e6);
     }
 };
@@ -333,6 +338,61 @@ void frames_mode(const char* only) {
             scene.camera = Camera3D::look_at(view ? Vec3f{40, 20, 40} : Vec3f{0, 30, 60}, {0, 0, 0}, 60);
             return bool(f.r3d.render(v, scene));
         });
+    }
+    {
+        // Four shadowed lamps in a row and four point-light maps: one camera looks along -x at two of them, the other
+        // along +x at the other two (each view asks for its two; all four fit).
+        Scene3D scene = field(2000);
+        scene.lights.cache_shadows = true;
+        scene.lights.max_shadowed_points = 4;
+        for (u32 i = 0; i < 4; ++i) {
+            PointLightSource3D lamp{.position = {f32(i) * 20.0f - 30, 4, 0}, .color = {4, 4, 4}, .radius = 8};
+            lamp.shadow_enabled = true;
+            scene.add_point_light(lamp);
+        }
+        const auto look = [&](u32 view) {
+            scene.camera = Camera3D::look_at({0, 5, 0}, {view ? 1.0f : -1.0f, 4.5f, 0}, 60);
+        };
+        f.run("4 shadowed lamps, cached", 1, plain, [&](View3D& v, u32, u32) {
+            look(0);
+            return bool(f.r3d.render(v, scene));
+        });
+        f.run("4 shadowed lamps, cached, 2 cameras", 2, plain, [&](View3D& v, u32 view, u32) {
+            look(view);
+            return bool(f.r3d.render(v, scene));
+        });
+    }
+    {
+        // Baked lighting: 8,000 boxes a colour each, lit by the bake's probes (no lightmap UVs), filling the view; and
+        // the same without the bake (what the probes' evaluation adds is the difference).
+        MeshData3D ground = meshes::plane({60, 60});
+        for (const MeshVertex3D& v : ground.vertices)
+            ground.lightmap_uv.push_back({0.02f + 0.96f * v.uv.x, 0.02f + 0.96f * v.uv.y});
+        const BakeSurface3D surfaces[] = {{.mesh = &ground}};
+        Lights3D dark;
+        dark.sun.color = {};
+        dark.fill.color = {};
+        dark.ambient = {};
+        LightBakeSettings3D settings;
+        settings.texels_per_unit = 2;
+        settings.samples = 16;
+        settings.bounces = 1;
+        settings.probe_area = {{-30, -1, -30}, {30, 4, 30}};
+        settings.probe_spacing = 2;
+        settings.probe_samples = 64;
+        BakeSky3D sky;
+        sky.above = {0.4f, 0.5f, 0.7f};
+        sky.below = {0.2f, 0.15f, 0.1f};
+        auto data = bake_lighting(surfaces, dark, sky, settings);
+        BakedLighting3D baked = data ? f.r3d.create_baked_lighting(*data).value_or({}) : BakedLighting3D{};
+        Scene3D scene = field(8000);
+        scene.camera = Camera3D::look_at({0, 8, 12}, {0, 0, -6}, 60); // (the boxes fill the picture)
+        scene.lights = dark;
+        for (const bool bake : {false, true}) {
+            scene.baked_lighting = bake ? baked : BakedLighting3D{};
+            f.run(bake ? "8,000 boxes, baked probes" : "8,000 boxes, no bake", 1, {.samples = 1, .hdr = true},
+                  [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+        }
     }
     {
         Scene3D scene = field(2000);

@@ -2151,6 +2151,26 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                                    (LogFields{{.name = "reason", .value = e.what()}}));
                 }
             }
+            // Merged draws with baked lighting (mesh_material_lightmap*.vert, mesh_material_opaque*_baked*.frag).
+            if (_baked_available && _draw_materials_available && _taa_retained_available) {
+                try {
+                    _draw_material_lightmap_vertex = GpuShader::from_embedded(
+                        device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_material_lightmap.vert.spv", 1, 0, 3);
+                    _draw_material_velocity_lightmap_vertex = GpuShader::from_embedded(
+                        device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_material_velocity_lightmap.vert.spv", 1, 0, 4);
+                    const std::array<const char*, 4> names{"mesh_material_opaque_baked.frag.spv",
+                                                           "mesh_material_opaque_baked_fog.frag.spv",
+                                                           "mesh_material_opaque_velocity_baked.frag.spv",
+                                                           "mesh_material_opaque_velocity_baked_fog.frag.spv"};
+                    for (u32 i = 0; i < names.size(); ++i) // (mesh_material_opaque_light*.frag's resources)
+                        _opaque_material_baked_fragments[i] = GpuShader::from_embedded(
+                            device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 3 + (i & 1), 15 + (i & 1), 6);
+                    _baked_materials_available = true;
+                } catch (const std::exception& e) {
+                    KIN_LOG_WARN_F("render", "3D: merged draws with baked lighting unavailable",
+                                   (LogFields{{.name = "reason", .value = e.what()}}));
+                }
+            }
             // What the light variants bind where they read nothing: no screen-space reflections (their last storage
             // buffer) and no reflection array (binding 6, a 2D array: a one-layer white one, never a 2D texture).
             _ssr_dummy = std::make_shared<GpuBuffer>(
@@ -2632,6 +2652,28 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
         if (!_draw_materials_available || (m.surface && !m.surface->merges()))
             return nullptr;
         const u32 variant = u32(request.fog) + 2 * u32(request.lights);
+        if (request.baked != BakedVariant::Off) {
+            // With the bake: the discard-free opaque stock variants only (the others' copies are drawn one by one), the
+            // lightmapped copies' with the lightmap UVs' stream.
+            if (!_baked_materials_available || m.surface || !m.opaque_depth)
+                return nullptr;
+            const bool lightmap = request.baked == BakedVariant::Lightmap;
+            const GpuShader& vertex =
+                lightmap ? (request.velocity ? _draw_material_velocity_lightmap_vertex : _draw_material_lightmap_vertex)
+                         : (request.velocity ? _draw_material_velocity_vertex : _draw_material_vertex);
+            return _owner->_pipelines.get(GpuPipelineKey{
+                .vertex = vertex.handle(),
+                .fragment = _opaque_material_baked_fragments[u32(request.fog) + 2 * u32(request.velocity)].handle(),
+                .blend = GpuBlendMode::Replace,
+                .format = request.format,
+                .layout = lightmap ? GpuVertexLayout::LightmappedMeshVertices : GpuVertexLayout::MeshVertices,
+                .depth_stencil = _depth_format,
+                .depth = GpuDepthTest::TestWrite,
+                .cull = m.cull ? GpuCull::Back : GpuCull::None,
+                .samples = sample_count(request.samples),
+                .extra_format = request.velocity ? hdr_format : SDL_GPU_TEXTUREFORMAT_INVALID,
+                .extra_write = request.velocity});
+        }
         if (request.velocity) {
             // The velocity too (TAA with no pre-pass): only the discard-free opaque stock variants have velocity
             // versions; the others' copies are drawn one draw each (as for a failed pipeline).
@@ -4597,6 +4639,10 @@ bool GpuRenderer3D::ensure_ao_targets(GpuView3D& view, bool half, bool want_ao, 
             for (const bool mask : {false, true}) {
                 velocity_pipeline(_ao_depth_format, cull, mask);
                 velocity_pipeline(_depth_format, cull, mask);
+                if (_taa_retained_available) { // (a retained table's copies: prepass_velocity_indexed.vert)
+                    velocity_pipeline(_ao_depth_format, cull, mask, false, nullptr, false, true);
+                    velocity_pipeline(_depth_format, cull, mask, false, nullptr, false, true);
+                }
             }
         } else {
             pipeline(ao_normal_format, 1, cull, Pass::Prepass, false);
@@ -6124,6 +6170,10 @@ struct GpuRenderer3D::FrameCtx {
 
     // The sun's shadow: one map over the area, or a plan of cascades.
     bool sun_shadow_cached = false;
+    // The sun's single map is the same whichever camera draws it (Lights3D::cache_shadows, one cascade, no levels of
+    // detail): every caster in the light's view is drawn into it, not only those whose shadow reaches this camera's, so
+    // that the views of a frame (a mirror's, a split screen's) and a camera that moves keep the map cached.
+    bool sun_shared = false;
     bool shadows = false;
     u32 cascades = 0; // the maps to draw
     Mat4f light_vp{};
@@ -8637,6 +8687,7 @@ void GpuRenderer3D::fit_sun_shadow(FrameCtx& ctx) {
                 frustum_of(slice_of(scene.camera, c.slice_near, c.slice_far).view_projection(ctx.aspect));
         }
     } else if (ctx.shadows) {
+        ctx.sun_shared = !ctx.public_shadow && lights.cache_shadows && !scene.lod.enabled;
         const SunBox3D box = fit_sun_box(area, normalize(lights.sun.direction));
         ctx.light_vp =
             Mat4f::orthographic(box.lo.x, box.hi.x, box.lo.y, box.hi.y, box.z_near, box.z_far) * box.light_view;
@@ -8943,6 +8994,26 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         std::vector<ShadowRequest3D> requests;
         // Spots.
         _spot_slots.held.resize(spot_cap, 0);
+        _point_slots.held.resize(point_cap, 0);
+        // (Slots kept by frames: every view of a frame asks within it; a light no view chose this frame or the two
+        // before frees its slot. One that is not in the scene at all frees it now: its key may be another light's
+        // next, and its map would only keep a place in the array.)
+        _spot_slots.now = _point_slots.now = _owner->_frame_serial + 1;
+        _spot_slots.keep = _point_slots.keep = 2;
+        const auto in_scene = [&](u64 key) {
+            const u64 kind = key >> 48, name = key & ((1ull << 48) - 1);
+            const auto named = [&](const auto& list) {
+                for (u32 i = 0; i < list.size(); ++i)
+                    if (list[i].shadow_enabled && name == (list[i].id != 0 ? (1ull << 32) | list[i].id : u64(i) + 1))
+                        return true;
+                return false;
+            };
+            return kind == 1 ? named(lights.spots) : kind == 2 && named(lights.points);
+        };
+        for (auto* slots : {&_spot_slots, &_point_slots})
+            for (u64& held : slots->held)
+                if (held != 0 && !in_scene(held))
+                    held = 0;
         for (u32 k = 0; k < ctx.spots.size(); ++k) {
             const SpotLightSource3D& l = lights.spots[ctx.spots[k]];
             Vec3f c;
@@ -8956,7 +9027,6 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         assign_shadow_slots(_spot_slots, requests, shadow_hysteresis, spot_slot_of);
         // Point lights (those the camera reaches: `chosen`).
         requests.clear();
-        _point_slots.held.resize(point_cap, 0);
         for (const auto& [strength, light] : ctx.chosen) {
             const u32 index = static_cast<u32>(light - lights.points.data());
             const u64 key = (2ull << 48) | (light->id != 0 ? (1ull << 32) | light->id : static_cast<u64>(index) + 1);
@@ -8998,22 +9068,26 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     // The maps: a spot's is the map of its slot, a point light's cube the six from max_spot_shadow_maps + 6 x its
     // slot; each placed in the array by pack_local_maps (the largest first, several to a layer when smaller than it).
     side = std::bit_ceil(std::clamp(side, 64u, 4096u));
+    // Every held slot's maps, the chosen ones' at their lights' resolution, the others' (lights another view chose) at
+    // the one they had: the same maps land in the same places whichever view draws.
+    for (u32 k = 0; k < ctx.spots.size(); ++k)
+        if (spot_slot_of[k] >= 0)
+            _spot_slot_resolution[static_cast<u32>(spot_slot_of[k])] =
+                local_resolution(lights.spots[ctx.spots[k]], lights);
+    for (u32 j = 0; j < ctx.chosen.size(); ++j)
+        if (point_slot_of[j] >= 0)
+            _point_slot_resolution[static_cast<u32>(point_slot_of[j])] =
+                local_resolution(*ctx.chosen[j].second, lights);
     std::vector<std::pair<u32, u32>> wanted_maps;
-    for (u32 k = 0; k < ctx.spots.size(); ++k) {
-        if (spot_slot_of[k] >= 0) {
-            wanted_maps.push_back({static_cast<u32>(spot_slot_of[k]),
-                                   local_map_size(local_resolution(lights.spots[ctx.spots[k]], lights), side)});
+    for (u32 slot = 0; slot < _spot_slots.held.size() && slot < max_spot_shadow_maps; ++slot)
+        if (_spot_slots.held[slot] != 0)
+            wanted_maps.push_back({slot, local_map_size(_spot_slot_resolution[slot], side)});
+    for (u32 slot = 0; slot < _point_slots.held.size() && slot < max_point_shadow_maps; ++slot)
+        if (_point_slots.held[slot] != 0) {
+            const u32 size = local_map_size(_point_slot_resolution[slot], side);
+            for (u32 f = 0; f < cube_faces; ++f)
+                wanted_maps.push_back({max_spot_shadow_maps + cube_faces * slot + f, size});
         }
-    }
-    for (u32 j = 0; j < ctx.chosen.size(); ++j) {
-        if (point_slot_of[j] >= 0) {
-            const u32 size = local_map_size(local_resolution(*ctx.chosen[j].second, lights), side);
-            for (u32 f = 0; f < cube_faces; ++f) {
-                wanted_maps.push_back(
-                    {max_spot_shadow_maps + cube_faces * static_cast<u32>(point_slot_of[j]) + f, size});
-            }
-        }
-    }
     std::array<LocalPlace, max_local_shadow_layers> places{};
     const u32 layers = pack_local_maps(side, wanted_maps, places);
     if ((any_spot_map || any_point_map) && !ensure_local_map(side, layers)) {
@@ -12728,8 +12802,9 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                                     ? members != 0
                                     : (sun_mask & 1u) &&
                                           ((group && (group->sun_inside & 1u)) || sphere_in(ctx.light_frustum, c, r)) &&
-                                          (fast ? reach_in(reach_planes ? (*reach_planes)[0] : *ref.frustum, sweep)
-                                                : shadow_in(*ref.frustum, c, r, down, to_leave(area, c, down) + r)));
+                                          (ctx.sun_shared ||
+                                           (fast ? reach_in(reach_planes ? (*reach_planes)[0] : *ref.frustum, sweep)
+                                                 : shadow_in(*ref.frustum, c, r, down, to_leave(area, c, down) + r))));
             }
             _visible[piece.flat + i - piece.begin] = static_cast<u8>((seen ? camera_bit : sun ? sun_bit : 0) | members);
             result.seen()[level] += seen ? 1u : 0u;
@@ -14749,10 +14824,10 @@ void GpuRenderer3D::emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool mat
         const auto& ref = _refs[r];
         if (!ref.out_count())
             continue;
-        // (A scattering material keeps a draw of its own: its subsurface block is not in the materials' table; baked
-        // lighting's variants have no material-table counterparts either: those draws go one by one.)
-        if (!(materials && span.materials && ref.direct && ref.levels == 1 && !ref.clustered && !ctx.baked &&
-              _draw_material_slots[ref.scene] != ~0u && !ref.subsurface)) {
+        // (A scattering material keeps a draw of its own: its subsurface block is not in the materials' table.)
+        if (!(materials && span.materials && ref.direct && ref.levels == 1 && !ref.clustered &&
+              (!ctx.baked || _baked_materials_available) && _draw_material_slots[ref.scene] != ~0u &&
+              !ref.subsurface)) {
             _main_order.push_back({r, 0, 0, ref.scene, 0, false, false});
             batch = ~0u;
             continue;
@@ -14760,13 +14835,13 @@ void GpuRenderer3D::emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool mat
         if (!command) {
             command = main_command(ctx, r, true);
             command_ref = r;
-            // Under TAA the main pass may write the velocity (prepass() decides, after this): then only the
-            // discard-free opaque stock variants have velocity versions (pipeline(MeshPipelineRequest)), so only their
-            // spans merge. A span's rows share its mesh, maps, facing and surface, and all are opaque or not: its first
-            // row's command speaks for them all.
+            // Under TAA the main pass may write the velocity (prepass() decides, after this), and with a bake the draws
+            // read it: then only the discard-free opaque stock variants have such versions
+            // (pipeline(MeshPipelineRequest)), so only their spans merge. A span's rows share its mesh, maps, facing
+            // and surface, and all are opaque or not: its first row's command speaks for them all.
             if (!command || command->selection.unlit != Unlit::Off || !command->pipeline ||
                 command->selection.pass != Pass::Opaque ||
-                (ctx.taa && !(command->selection.opaque_depth && !command->selection.surface))) {
+                ((ctx.taa || ctx.baked) && !(command->selection.opaque_depth && !command->selection.surface))) {
                 command = nullptr; // allocation failures remain retryable
                 batch = ~0u;
                 _main_order.push_back({r, 0, 0, ref.scene, 0, false, false});
@@ -16076,7 +16151,9 @@ bool GpuRenderer3D::shadow_unchanged(FrameCtx& ctx) {
     payload.value(_shadow_size);
     payload.value(_shadow_layers);
     payload.value(ctx.cascades);
-    payload.value(ctx.view->_size);
+    payload.value(ctx.sun_shared);
+    if (!ctx.sun_shared)
+        payload.value(ctx.view->_size);
     payload.value(ctx.scene.cull);
     payload.value(ctx.gpu_clusters);
     payload.value(_gc.active);
@@ -16096,7 +16173,9 @@ bool GpuRenderer3D::shadow_unchanged(FrameCtx& ctx) {
     payload.value(lv.per_unit);
     // Mesh caster reach/LOD and cascade fitting depend on the camera. A
     // particle-only fixed map instead depends on its selected quad keys.
-    if (ctx.cascades > 1 || std::any_of(_refs.begin(), _refs.end(), [](const auto& ref) { return ref.caster; })) {
+    // (A shared map, ctx.sun_shared: the camera decides nothing of it.)
+    if (!ctx.sun_shared &&
+        (ctx.cascades > 1 || std::any_of(_refs.begin(), _refs.end(), [](const auto& ref) { return ref.caster; }))) {
         payload.value(lv.eye);
         payload.value(lv.forward);
         payload.matrix(ctx.view_projections[0]);
@@ -20132,7 +20211,11 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             const bool direct = !draw.batch && !source->instances_exposed() && !source->lod.enabled &&
                                 source->debug.retain_scene_instances && source->draws().size() >= 32 &&
                                 source->instances().size() >= 256;
-            if (_retained_enabled && (draw.batch || direct) && !taa && !draw.skinned && !custom &&
+            // (Under TAA too, for the draws whose passes have indexed velocity variants: taa_retainable.)
+            const GpuSurfaceShader3D* moving = m.surface.backend() ? pass_surface(m) : nullptr;
+            const bool taa_retains =
+                _taa_retained_available && !(mesh && mesh->dynamic) && !(moving && moving->offsets());
+            if (_retained_enabled && (draw.batch || direct) && (!taa || taa_retains) && !draw.skinned && !custom &&
                 !scenes[0]->lod.occlusion.enabled && (m.blend == Blend3D::Opaque || m.blend == Blend3D::Mask)) {
                 auto retained = request;
                 retained.indexed = true;

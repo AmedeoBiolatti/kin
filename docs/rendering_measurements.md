@@ -3412,3 +3412,20 @@ about seven times an earlier full-clock run's, where TAA's went from 0.48 to 0.3
 |---|---:|---:|---:|---:|---|
 | TAA in a 4x MSAA HDR view, 8,000 still boxes | 2.33 ms | 0.70 ms | 3.37 ms | 1.97 ms | 7,937 draws to 2; 1,015,936 B streamed a frame to 0; device memory 64.7 to 66.8 MB (the tables' rows of the frame before) |
 | one batch of 20,000 copies, 200 moved a frame, TAA | 0.63 ms | 0.54 ms | 3.70 ms | 3.22 ms | 2,258,176 B streamed to 128; the batch's rows of the frame before (1.28 MB) uploaded instead |
+
+### Shadow caches across views, merged draws with a bake (2026-12-02)
+
+The same bench on `56893527` and with this change, four pairs alternated on two pinned cores (medians; the GPU at full
+clock). New cases: four shadowed lamps in a row with four point-light maps, one camera looking along -x at two of them
+and another along +x at the other two; 8,000 boxes a colour each lit by a bake's probes (no lightmap UVs), filling a
+1280 x 720 HDR view.
+
+| Case | CPU, before | after | GPU, before | after | What changed |
+|---|---:|---:|---:|---:|---|
+| 8,000 boxes, `cache_shadows`, two cameras | 0.87 ms | 0.83 ms | 0.48 ms | 0.33 ms | the single sun map drawn 4 times a frame to 0 (camera-independent: kept for both) |
+| 4 lamps, `cache_shadows`, two cameras | 0.83 ms | 0.06 ms | 0.48 ms | 0.30 ms | 24 lamp maps drawn a frame to 0 (each keeps its slot and its place in the array) |
+| 8,000 probe-lit boxes, baked lighting | 0.56 ms | 0.08 ms | 0.59 ms | 0.43 ms | 3,938 draws to 2 (merged with the bake's variants) |
+
+Of the baked case's 0.43 ms GPU, about 0.28 ms is the probes' evaluation (`kin_baked_probes`, 48 texel fetches a
+fragment): measured with it replaced by a constant (0.15 ms, the same as without the bake). Not changed here: the
+fetches are what each fragment's own weights need (see the review's P15 for the options).

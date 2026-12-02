@@ -518,9 +518,10 @@ depth and shadow passes keep their original refs and lists.
 The main pass uploads a compact camera-index list for these runs; its GPU buffer
 is separate from the material cap (at most 256 KiB with the current material-row
 limit). Material tables upload only when source commands change. Moving batches,
-skinning, unlit specialization, custom shaders, wireframes, TAA/LOD, exposed
+skinning, unlit specialization, custom shaders, wireframes, LOD, exposed
 instance spans and budget/feature fallbacks use their existing main shaders and
-draws. Camera, light, pose and texture-content edits remain live. Legacy texture
+draws. Under TAA and with baked lighting only discard-free opaque runs merge
+(their velocity and bake variants are those runs'); cut-outs are drawn one draw each. Camera, light, pose and texture-content edits remain live. Legacy texture
 scale/mip changes and global sampling settings are resolved when binding each
 current texture class. No new public shader ABI is required. `warm_up()` prepares
 the applicable indexed and material-table variants as well as ordinary draws.
@@ -915,7 +916,11 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   moving scene nothing measurable (a key of a few hundred bytes and a sample
   of the copies; the copies are compared in full, stopping at the first
   difference, only once two renders agreed). `stats().shadow_cached` is true
-  when it hit (the shadow draw counts are then 0). Set
+  when it hit (the shadow draw counts are then 0). A **single map**
+  (`shadow_cascades = 1`, levels of detail off) leaves the camera out: every
+  caster in the area is drawn into it, not only those whose shadow reaches the
+  view, so a camera that moves and the several views of a frame (a mirror's, a
+  split screen's) keep the one map. Set
   `scene.lights.cache_shadows = false` for a benchmark that renders one scene
   many times. See the plan's "Opt-in speedups, phase 1". ### Ambient occlusion
   `scene.ambient_occlusion = {.enabled = true, .radius = 0.5f, .intensity =
@@ -1837,7 +1842,9 @@ it): a strength under 1 uses the light shaders, 0 draws no sun map. At dusk both
 **Kept while nothing moves.** `lights.cache_shadows` keeps each local map as it is cached: the exact bytes the draw is a function of (the
 view's matrix and size, each caster's mesh, material, copies and pose, the cut's settings) are compared, so a static spot over static
 casters costs nothing after its first render, a moved light or caster redraws only its own map, and the camera is not part of it for a spot
-or a point light (it is for the moon's cascades). `debug_stats()` has `spots`, `spot_slot[i]` / `point_slot[i]` (the slot of `Lights3D::spots[i]`
+or a point light (it is for the moon's cascades). Views taking turns share the slots and the array: a light another view chose keeps
+its slot and its place in the array until a light finds no free slot (the one asked for longest ago is taken), so two views that see
+different lamps keep each other's maps. `debug_stats()` has `spots`, `spot_slot[i]` / `point_slot[i]` (the slot of `Lights3D::spots[i]`
 and `points[i]`, -1 none), `local_shadow_maps`, `local_shadow_drawn`, `local_shadow_cached`, `local_shadow_draws`, `local_shadow_casters`,
 `moon_cascades`, `local_shadow_bytes` and `lights_variant`.
 

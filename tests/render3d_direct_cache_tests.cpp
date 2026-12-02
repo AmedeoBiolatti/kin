@@ -963,6 +963,80 @@ void kin_surface(inout KinSurface s) { s.alpha = kin_surface_param(0).x; }
 
 // Two scenes drawn in turn keep their draw layouts (each kept aside while the other draws): a render of either is the
 // one a renderer that only ever drew it makes, through edits made between their turns, and reuses its layout.
+// Two views of one scene taking turns (cameras looking opposite ways, each seeing other boxes and lamps), shadows
+// cached: once warm, neither draws the sun's single map or a lamp's again (the sun map is the same for both; each lamp
+// keeps its slot and its place in the array), each picture is the one a renderer drawing only that view makes, and a
+// camera that moves keeps the sun's map.
+void shadows_shared_by_views(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().local_shadows)
+        return;
+    const auto box = r3d.create_mesh(meshes::box({.6f, 1.2f, .6f})).value_or({});
+    const auto floor = r3d.create_mesh(meshes::box({60, .2f, 60})).value_or({});
+    assert(box && floor);
+    Scene3D scene;
+    scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .3f});
+    scene.lights.ambient = {.15f, .15f, .15f};
+    scene.lights.shadow_area = {{-25, -1, -25}, {25, 4, 25}};
+    scene.lights.shadow_resolution = 512;
+    scene.lights.cache_shadows = true;
+    scene.lights.max_shadowed_points = 4;
+    scene.lights.local_shadow_resolution = 256;
+    assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(150, 150, 150)}));
+    for (u32 i = 0; i < 160; ++i)
+        assert(scene.draw(box, Mat4f::translation({f32(i % 16) * 3.f - 22.5f, .6f, f32(i / 16) * 4.f - 18.f}),
+                          {.color = Color::rgb(u8(90 + i % 120), 160, 200)}, colors::white, i + 1));
+    for (u32 i = 0; i < 4; ++i) {
+        PointLightSource3D lamp{.position = {f32(i) * 14.f - 21.f, 3.f, 1.f}, .color = {6, 5, 4}, .radius = 9};
+        lamp.shadow_enabled = true;
+        scene.add_point_light(lamp);
+    }
+    const std::array cameras{Camera3D::look_at({0, 4, 2}, {-1, 3.5f, 2}, 70),
+                             Camera3D::look_at({0, 4, 2}, {1, 3.5f, 2}, 70)};
+    struct Shot {
+        std::vector<u8> pixels;
+        RenderDebugStats3D stats;
+    };
+    const auto shoot = [&](Renderer3D& with, View3D& target) {
+        renderer.clear(colors::black);
+        assert(with.render(target, scene));
+        Shot shot{{}, with.debug_stats()};
+        renderer.draw_texture(target.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.pixels, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    std::array<Shot, 2> alone;
+    for (u32 v = 0; v < 2; ++v) {
+        Renderer3D fresh{renderer};
+        auto target = fresh.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        scene.camera = cameras[v];
+        alone[v] = shoot(fresh, target);
+    }
+    std::array<View3D, 2> views{r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({}),
+                                r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({})};
+    for (u32 round = 0; round < 4; ++round)
+        for (u32 v = 0; v < 2; ++v) {
+            scene.camera = cameras[v];
+            const Shot shot = shoot(r3d, views[v]);
+            assert(shot.pixels == alone[v].pixels);
+            assert(shot.stats.local_shadow_maps > 0);
+            if (round >= 2)
+                assert(shot.stats.shadow_cached && shot.stats.shadow_draws == 0 && shot.stats.local_shadow_drawn == 0);
+        }
+    // One view whose camera moves: the sun's map stays (only the lamps it now sees may be drawn).
+    for (u32 step = 1; step <= 3; ++step) {
+        scene.camera = Camera3D::look_at({0, 4 + .3f * f32(step), 2}, {-1, 3.5f, 2.f - .2f * f32(step)}, 70);
+        const Shot moved = shoot(r3d, views[0]);
+        assert(moved.stats.shadow_cached && moved.stats.shadow_draws == 0);
+        Renderer3D fresh{renderer};
+        auto target = fresh.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        assert(moved.pixels == shoot(fresh, target).pixels);
+    }
+    std::printf("shadows shared by views: the sun's map and the lamps' kept across views and a moving camera\n");
+}
+
 // Sun-shadow casters that follow on are drawn as one run: the picture is the one the same copies make as a single
 // instanced draw (no runs to join), with 1 and 4 cascades, through draws that break a run (another facing, a cut-out,
 // another mesh) and copies the sun's reach leaves out of the middle of a run.
@@ -1240,6 +1314,7 @@ int main() {
         Renderer2D renderer{std::move(backend)};
         ready = true;
         shadow_cache_edits(renderer);
+        shadows_shared_by_views(renderer);
         taa_retained(renderer);
         shadow_runs(renderer);
         two_scenes_in_turn(renderer);

@@ -175,6 +175,62 @@ void test_taa_retained_lightmaps(Renderer2D& r, Renderer3D& r3d) {
     std::cout << "baked lighting: retained lightmapped copies under temporal anti-aliasing\n";
 }
 
+// Merged draws with a bake (the materials' table): lightmapped floors and probe-lit boxes, a colour each, drawn as few
+// draws give, frame after frame, the picture of the same draws drawn one by one; with and without temporal
+// anti-aliasing (the main pass's velocity variants).
+void test_merged_draws_with_bake(Renderer2D& r, Renderer3D& r3d) {
+    const MeshData3D floor = floor_data();
+    const Mesh3D floor_mesh = r3d.create_mesh(floor).value_or({});
+    const Mesh3D box = r3d.create_mesh(meshes::box({0.6f, 0.6f, 0.6f})).value_or({});
+    BakedLighting3D baked = r3d.create_baked_lighting(green_bake(floor)).value_or({});
+    if (!baked)
+        return;
+    assert(floor_mesh && box);
+    for (const bool taa : {false, true}) {
+        if (taa && !r3d.capabilities().temporal_aa)
+            continue;
+        Scene3D scene;
+        scene.lights = dark();
+        scene.lights.ambient = {0.3f, 0.0f, 0.0f};
+        scene.taa.enabled = taa;
+        scene.baked_lighting = baked;
+        for (u32 d = 0; d < 40; ++d) {
+            std::array<MeshInstance3D, 7> copies{};
+            for (u32 i = 0; i < copies.size(); ++i)
+                copies[i] = {.transform = Mat4f::translation({f32(i) * 4.2f - 12.6f, 0, f32(d) * -4.2f + 4}),
+                             .lightmap = (d + i) % 3 == 0 ? 0u : 1u};
+            assert(
+                scene.draw_instanced(floor_mesh, copies, {.color = Color::rgb(u8(150 + d), 255, 255), .roughness = 1}));
+        }
+        for (u32 b = 0; b < 60; ++b)
+            assert(scene.draw(box, Mat4f::translation({f32(b % 10) * 2.5f - 11, 0.3f, f32(b / 10) * -3.0f}),
+                              {.color = Color::rgb(255, u8(120 + 2 * b), 200), .roughness = 0.6f}));
+        std::array<std::vector<std::vector<u8>>, 2> frames;
+        std::array<u32, 2> merged{};
+        for (u32 run = 0; run < 2; ++run) {
+            scene.debug.cache_draw_commands = run == 0; // (off: no draw plan, each draw drawn apart)
+            View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+            assert(view);
+            for (u32 frame = 0; frame < 6; ++frame) {
+                scene.camera = Camera3D::look_at({0.4f * f32(frame), 6, 6}, {0, 0, -4}, 60);
+                r.clear(colors::black);
+                assert(r3d.render(view, scene));
+                merged[run] += r3d.debug_stats().main_merged_draws;
+                r.draw_texture(view.texture(), rect);
+                std::vector<u8> pixels;
+                Vec2i size;
+                assert(r.read_rgba(rect, pixels, size) && size == extent);
+                r.present();
+                frames[run].push_back(std::move(pixels));
+            }
+        }
+        assert(merged[0] > 0 && merged[1] == 0);
+        for (u32 frame = 0; frame < frames[0].size(); ++frame)
+            assert(frames[0][frame] == frames[1][frame]);
+    }
+    std::cout << "baked lighting: merged draws as the draws one by one\n";
+}
+
 // A Baked lamp over the floor is not drawn with the bake (whose lightmap does not have it: the floor stays as baked);
 // Mixed, it is drawn; without the bake, Baked or not, it is drawn. The sun alike.
 void test_baked_lights_not_drawn(Renderer2D& r, Renderer3D& r3d) {
@@ -528,4 +584,5 @@ int main() {
     test_terrain(r, r3d);
     test_bake_meets(r, r3d);
     test_taa_retained_lightmaps(r, r3d);
+    test_merged_draws_with_bake(r, r3d);
 }
