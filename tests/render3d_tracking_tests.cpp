@@ -4,7 +4,98 @@
 #include <kin/scene/scene_frame3d.hpp>
 using namespace kin;
 
+// A state over a plain flecs world (no EcsWorld: no scene entities to resolve) animates too.
+void raw_world() {
+    flecs::world world;
+    WorldRenderState3D state{world};
+    world.entity().set(Transform3D{}).set(Animator3D{});
+    state.animate(0.1f);
+}
+
+// A retained batch takes in a lightmap given to its copies (a bake made while they are drawn).
+void lightmaps() {
+    struct Fake final : IMeshBackend3D {};
+    const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
+    kin::EcsWorld world;
+    WorldRenderState3D state{world};
+    std::vector<flecs::entity> entities;
+    for (u32 i = 0; i < 600; ++i)
+        entities.push_back(world.raw()
+                               .entity()
+                               .set(Transform3D{.position = {f32(i), 0, 0}})
+                               .set(MeshRenderer3D{.mesh = mesh})
+                               .set(StaticLighting3D{}));
+    Scene3D scene;
+    for (int frame = 0; frame < 2; ++frame) {
+        scene.clear();
+        state.propagate_transforms();
+        state.collect(scene);
+    }
+    assert(scene.draws().size() == 1 && scene.draws()[0].batch);
+    for (u32 i = 0; i < 600; ++i)
+        entities[i].set(StaticLighting3D{.lightmap = i + 1});
+    scene.clear();
+    state.propagate_transforms();
+    state.collect(scene);
+    assert(scene.draws().size() == 1 && scene.draws()[0].batch);
+    for (const MeshInstance3D& copy : scene.draws()[0].batch.instances())
+        assert(copy.lightmap != 0);
+}
+
+// A world with lights, an emitter and game components edited every frame keeps its meshes as collected, and collects
+// the same scene as a world that collects everything anew.
+void tracked_with_lights() {
+    struct Fake final : IMeshBackend3D {};
+    struct Health {
+        int value = 0;
+    };
+    const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
+    const auto play = [&](SceneMutationMode3D mode, u64& reuses) {
+        kin::EcsWorld world;
+        WorldRenderState3D state{world};
+        state.mutation_mode(mode);
+        std::vector<flecs::entity> boxes;
+        for (u32 i = 0; i < 500; ++i)
+            boxes.push_back(
+                world.raw().entity().set(Transform3D{.position = {f32(i), 0, 0}}).set(MeshRenderer3D{.mesh = mesh}));
+        auto lamp = world.raw().entity().set(Transform3D{}).set(PointLight3D{.radius = 4});
+        auto decal = world.raw().entity().set(Transform3D{}).set(DecalRenderer3D{});
+        std::vector<std::vector<f32>> seen;
+        for (u32 frame = 0; frame < 8; ++frame) {
+            lamp.set(PointLight3D{.color = {f32(frame), 1, 1}, .radius = 4});
+            boxes[3].set(Health{int(frame)});
+            if (frame == 4)
+                boxes[7].set(Transform3D{.position = {7, 5, 0}});
+            if (frame == 6)
+                boxes[9].set(MeshRenderer3D{.mesh = mesh, .tint = Color::rgb(1, 2, 3)});
+            Scene3D scene;
+            state.propagate_transforms();
+            state.collect(scene);
+            std::vector<f32> out{f32(scene.lights.points.size()), scene.lights.points[0].color.r,
+                                 f32(scene.decals().size())};
+            for (const auto& draw : scene.draws())
+                for (const auto& copy : draw.batch ? draw.batch.instances().subspan(draw.first, draw.count)
+                                                   : scene.instances().subspan(draw.first, draw.count)) {
+                    out.insert(out.end(), copy.transform.m, copy.transform.m + 16);
+                    out.push_back(f32(copy.tint.r));
+                }
+            seen.push_back(std::move(out));
+        }
+        reuses = state.work_stats().collection_reuses;
+        return seen;
+    };
+    u64 reused = 0, anew = 0;
+    const auto tracked = play(SceneMutationMode3D::Tracked, reused);
+    const auto whole = play(SceneMutationMode3D::Conservative, anew);
+    std::cerr << "tracked collection: " << reused << " of 8 frames kept their meshes\n";
+    assert(tracked == whole);
+    assert(reused >= 5 && anew == 0);
+}
+
 int main() {
+    tracked_with_lights();
+    raw_world();
+    lightmaps();
     struct Fake final : IMeshBackend3D {};
     const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
     kin::EcsWorld world;

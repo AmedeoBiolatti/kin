@@ -1,15 +1,23 @@
 #include <cassert>
 // CPU costs of kin/render3d that need no window: `batch` (InstanceBatch3D edits: bounds and the change history a
 // renderer reads), `wind` (a ParticleSystem3D of 20,000 live particles in gusts and turbulence). One line a case;
+// `frames` (needs a GPU; not in `all`): whole renders of what several views, scenes, lights and emitters a frame cost,
+// with the counters that say why (uploads, reused plans, memory), which no load on the machine changes.
 // argv[1] picks the mode, default all. Medians of many frames, so a quiet machine matters (docs/rendering_3d.md,
 // "Costs").
 
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <kin/platform/app.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/particles3d.hpp>
+#include <kin/render3d/renderer3d.hpp>
 #include <kin/render3d/scene3d.hpp>
+#include <kin/renderer/backend.hpp>
+#include <kin/renderer/renderer2d.hpp>
 #include <memory>
 #include <vector>
 
@@ -172,6 +180,265 @@ void wind_mode() {
     wind_case("no wind, drag only", {18.0f, 12.0f, 18.0f}, false);
 }
 
+// Renders `scenes` (each into its own view) for a number of frames and prints the medians of the last half's CPU times
+// and the last frame's counters, summed over the views.
+struct Frames {
+    Renderer2D& renderer;
+    Renderer3D r3d{renderer};
+    const char* only = nullptr; // run only the cases whose name has this in it
+
+    template <class Each> void run(const char* name, u32 views, const ViewOptions3D& options, Each&& each) {
+        if (only && !std::strstr(name, only))
+            return;
+        std::vector<View3D> targets;
+        for (u32 v = 0; v < views; ++v)
+            targets.push_back(r3d.create_view({1280, 720}, options).value_or({}));
+        std::vector<double> cpu, gpu;
+        u64 direct = 0, instances = 0, hits = 0, features = 0, slots = 0, pipelines = 0, draws = 0, merged = 0,
+            shadow = 0, local_drawn = 0, local_cached = 0, probe_rows = 0;
+        u64 sampled = renderer.backend_stats().gpu_frames_sampled;
+        const char* count = std::getenv("KIN_BENCH_FRAMES"); // more for a profiler
+        const u32 frames = count ? static_cast<u32>(std::max(2, std::atoi(count))) : 60;
+        for (u32 f = 0; f < frames; ++f) {
+            renderer.clear(colors::black);
+            double ms = 0;
+            direct = instances = hits = features = slots = draws = merged = shadow = local_drawn = local_cached =
+                probe_rows = 0;
+            for (u32 v = 0; v < views; ++v) {
+                const bool ok = each(targets[v], v, f);
+                if (!ok)
+                    std::printf("%s: render failed: %s\n", name, diagnostics3d_text(r3d.diagnostics()).c_str());
+                const auto& s = r3d.debug_stats();
+                ms += s.cpu_ms;
+                direct += s.direct_upload_bytes;
+                instances += s.instance_upload_bytes;
+                hits += s.draw_plan_hits;
+                features += s.feature_bytes;
+                slots += s.gpu_particle_slots;
+                draws += s.draws;
+                merged += s.main_merged_draws;
+                shadow += s.shadow_draws;
+                local_drawn += s.local_shadow_drawn;
+                local_cached += s.local_shadow_cached;
+                probe_rows += s.probe_copy_rows;
+                if (f == 0 && v == 0)
+                    pipelines = s.pipelines_made;
+            }
+            renderer.present();
+            const auto& b = renderer.backend_stats();
+            if (f >= frames / 2) {
+                cpu.push_back(ms);
+                if (b.gpu_frames_sampled != sampled)
+                    gpu.push_back(b.last_gpu_frame_ms);
+            }
+            sampled = b.gpu_frames_sampled;
+        }
+        std::printf(
+            "%-28s cpu %7.3f ms  gpu %7.3f ms  records %9llu B  streamed %9llu B  plan hits %llu  draws %5llu (merged "
+            "%5llu, shadow %5llu, local maps drawn %llu cached %llu, probe rows %llu)  targets %6.1f MB  particle "
+            "slots %6llu  first "
+            "frame's pipelines %llu  device %6.1f "
+            "MB\n",
+            name, median(cpu), gpu.empty() ? 0.0 : median(gpu), (unsigned long long)direct,
+            (unsigned long long)instances, (unsigned long long)hits, (unsigned long long)draws,
+            (unsigned long long)merged, (unsigned long long)shadow, (unsigned long long)local_drawn,
+            (unsigned long long)local_cached, (unsigned long long)probe_rows, double(features) / 1e6,
+            (unsigned long long)slots, (unsigned long long)pipelines,
+            double(renderer.backend_stats().gpu_memory.payload_bytes()) / 1e6);
+    }
+};
+
+void frames_mode(const char* only) {
+    App app;
+    auto& window = app.create_window({.title = "bench", .width = 1280, .height = 720, .hidden = true});
+    Renderer2D renderer{make_render_backend(window, false, true)};
+    renderer.set_gpu_timing_enabled(true);
+    Frames f{renderer};
+    f.only = only;
+    if (!f.r3d.available()) {
+        std::puts("frames: no GPU");
+        return;
+    }
+    const Mesh3D box = f.r3d.create_mesh(meshes::box({0.6f, 0.6f, 0.6f})).value_or({});
+    const Mesh3D floor = f.r3d.create_mesh(meshes::plane({200, 200})).value_or({});
+    const auto field = [&](u32 n, f32 shift = 0.0f) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 30, 60}, {0, 0, 0}, 60);
+        scene.lights.ambient = {0.2f, 0.2f, 0.2f};
+        (void)scene.draw(floor, {}, {.color = Color::rgb(120, 120, 120)});
+        for (u32 i = 0; i < n; ++i)
+            (void)scene.draw(box, Mat4f::translation({f32(i % 100) - 50.0f + shift, 0.3f, f32(i / 100) - 50.0f}),
+                             {.color = Color::rgb(u8(60 + i % 150), u8(80 + i % 90), 120)});
+        return scene;
+    };
+    const ViewOptions3D plain{.samples = 1};
+    {
+        const Scene3D scene = field(8000);
+        f.run("static scene", 1, plain, [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+    }
+    {
+        // As PlanarViews3D: a picture with the mirror stood in for, then the view with it as itself.
+        Scene3D scene = field(8000);
+        const std::size_t mirror = scene.draws().size();
+        (void)scene.draw(floor, Mat4f::translation({0, 5, -40}) * Mat4f::scaling({0.1f, 1, 0.1f}), {.metallic = 1});
+        f.run("a mirror in view", 2, plain, [&](View3D& v, u32 view, u32) {
+            (void)scene.set_draw_material(mirror, view == 0
+                                                      ? Material3D{.color = Color::rgb(200, 200, 200), .metallic = 1}
+                                                      : Material3D{.color = colors::white, .roughness = 0.2f});
+            return bool(f.r3d.render(v, scene));
+        });
+    }
+    {
+        const Scene3D a = field(8000), b = field(2000, 3.0f);
+        f.run("two scenes", 2, plain, [&](View3D& v, u32 view, u32) { return bool(f.r3d.render(v, view ? b : a)); });
+        // A world and a few things of a 3D HUD (an inventory's turning item, say), each in a view of its own.
+        const Scene3D hud = field(5);
+        f.run("a world and a 5-draw scene", 2, plain,
+              [&](View3D& v, u32 view, u32) { return bool(f.r3d.render(v, view ? hud : a)); });
+    }
+    {
+        Scene3D scene = field(8000);
+        scene.taa.enabled = true;
+        f.run("TAA, 4x MSAA view, HDR", 1, {.samples = 4, .hdr = true},
+              [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+    }
+    {
+        // As the ECS draws (a batch per mesh and material, the scene made anew each frame): 20,000 copies, 200 of them
+        // moved each frame.
+        std::vector<MeshInstance3D> copies(20000);
+        for (u32 i = 0; i < copies.size(); ++i)
+            copies[i].transform = Mat4f::translation({f32(i % 200) * 0.5f - 50.0f, 0.3f, f32(i / 200) * 1.0f - 50.0f});
+        InstanceBatch3D batch = InstanceBatch3D::create(box, copies).value_or({});
+        for (const bool taa : {false, true}) {
+            Scene3D scene;
+            scene.taa.enabled = taa;
+            f.run(taa ? "ECS batch, 200 moving, TAA" : "ECS batch, 200 moving", 1, {.samples = 1, .hdr = true},
+                  [&](View3D& v, u32, u32 frame) {
+                      for (u32 k = 0; k < 200; ++k) {
+                          const u32 i = (frame * 200 + k * 97) % u32(copies.size());
+                          copies[i].transform.m[13] = 0.3f + 0.1f * f32((frame + k) % 4);
+                          (void)batch.update(i, std::span{&copies[i], 1});
+                      }
+                      scene.clear();
+                      scene.camera = Camera3D::look_at({0, 30, 60}, {0, 0, 0}, 60);
+                      scene.lights.ambient = {0.2f, 0.2f, 0.2f};
+                      (void)scene.draw(floor, {}, {.color = Color::rgb(120, 120, 120)});
+                      (void)scene.draw_instanced(batch, {.color = Color::rgb(90, 140, 120)});
+                      return bool(f.r3d.render(v, scene));
+                  });
+        }
+    }
+    {
+        Scene3D scene = field(8000);
+        scene.lights.shadow_area = {{-60, -1, -60}, {60, 10, 60}};
+        f.run("sun shadows (drawn each frame)", 1, plain,
+              [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+        scene.lights.shadow_cascades = 4;
+        f.run("sun shadows, 4 cascades", 1, plain, [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+        scene.lights.shadow_cascades = 1;
+        scene.lights.cache_shadows = true;
+        f.run("sun shadows, cached", 1, plain, [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+        f.run("sun shadows, cached, 2 cameras", 2, plain, [&](View3D& v, u32 view, u32) {
+            scene.camera = Camera3D::look_at(view ? Vec3f{40, 20, 40} : Vec3f{0, 30, 60}, {0, 0, 0}, 60);
+            return bool(f.r3d.render(v, scene));
+        });
+    }
+    {
+        // Four shadowed lamps in a row and four point-light maps: one camera looks along -x at two of them, the other
+        // along +x at the other two (each view asks for its two; all four fit).
+        Scene3D scene = field(2000);
+        scene.lights.cache_shadows = true;
+        scene.lights.max_shadowed_points = 4;
+        for (u32 i = 0; i < 4; ++i) {
+            PointLightSource3D lamp{.position = {f32(i) * 20.0f - 30, 4, 0}, .color = {4, 4, 4}, .radius = 8};
+            lamp.shadow_enabled = true;
+            scene.add_point_light(lamp);
+        }
+        const auto look = [&](u32 view) {
+            scene.camera = Camera3D::look_at({0, 5, 0}, {view ? 1.0f : -1.0f, 4.5f, 0}, 60);
+        };
+        f.run("4 shadowed lamps, cached", 1, plain, [&](View3D& v, u32, u32) {
+            look(0);
+            return bool(f.r3d.render(v, scene));
+        });
+        f.run("4 shadowed lamps, cached, 2 cameras", 2, plain, [&](View3D& v, u32 view, u32) {
+            look(view);
+            return bool(f.r3d.render(v, scene));
+        });
+    }
+    {
+        // Baked lighting: 8,000 boxes a colour each, lit by the bake's probes (no lightmap UVs), filling the view; and
+        // the same without the bake (what the probes' evaluation adds is the difference).
+        MeshData3D ground = meshes::plane({60, 60});
+        for (const MeshVertex3D& v : ground.vertices)
+            ground.lightmap_uv.push_back({0.02f + 0.96f * v.uv.x, 0.02f + 0.96f * v.uv.y});
+        const BakeSurface3D surfaces[] = {{.mesh = &ground}};
+        Lights3D dark;
+        dark.sun.color = {};
+        dark.fill.color = {};
+        dark.ambient = {};
+        LightBakeSettings3D settings;
+        settings.texels_per_unit = 2;
+        settings.samples = 16;
+        settings.bounces = 1;
+        settings.probe_area = {{-30, -1, -30}, {30, 4, 30}};
+        settings.probe_spacing = 2;
+        settings.probe_samples = 64;
+        BakeSky3D sky;
+        sky.above = {0.4f, 0.5f, 0.7f};
+        sky.below = {0.2f, 0.15f, 0.1f};
+        auto data = bake_lighting(surfaces, dark, sky, settings);
+        BakedLighting3D baked = data ? f.r3d.create_baked_lighting(*data).value_or({}) : BakedLighting3D{};
+        Scene3D scene = field(8000);
+        scene.camera = Camera3D::look_at({0, 8, 12}, {0, 0, -6}, 60); // (the boxes fill the picture)
+        scene.lights = dark;
+        for (const bool bake : {false, true}) {
+            scene.baked_lighting = bake ? baked : BakedLighting3D{};
+            f.run(bake ? "8,000 boxes, baked probes" : "8,000 boxes, no bake", 1, {.samples = 1, .hdr = true},
+                  [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+        }
+    }
+    {
+        Scene3D scene = field(2000);
+        scene.fog.enabled = scene.fog.sun_shadows = scene.fog.volumetric.enabled = true;
+        scene.fog.sun_scatter = 1;
+        scene.lights.shadow_area = {{-60, -1, -60}, {60, 10, 60}};
+        f.run("fog's shafts, 8-bit view", 1, plain, [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+    }
+    {
+        Scene3D scene = field(500);
+        std::vector<GpuParticleSystem3D> smoke;
+        for (u32 i = 0; i < 8; ++i) {
+            ParticleDesc3D d;
+            d.rate = 60;
+            smoke.push_back(f.r3d.create_gpu_particles(d, i).value_or({}));
+            (void)scene.draw_particles(smoke.back());
+        }
+        f.run("8 emitters, 100 live each", 1, plain, [&](View3D& v, u32, u32) {
+            for (auto& s : smoke) {
+                GpuParticleUpdate3D u;
+                u.emitting = true;
+                u.dt = 1.0f / 30;
+                (void)f.r3d.update_gpu_particles(s, u);
+            }
+            return bool(f.r3d.render(v, scene));
+        });
+    }
+    {
+        Scene3D scene = field(2000);
+        scene.camera = Camera3D::look_at({0, 2, 0}, {0, 1, -20}, 70);
+        for (u32 i = 0; i < 200; ++i)
+            scene.lights.points.push_back({.position = {f32(i % 20) * 2.0f - 20, 2, 12.0f - f32(i / 20) * 3.0f},
+                                           .color = {1, 1, 1},
+                                           .radius = 10});
+        f.run("200 lamps round the camera", 1, plain,
+              [&](View3D& v, u32, u32) { return bool(f.r3d.render(v, scene)); });
+#ifdef KIN_BENCH_LIGHT_GRID
+        std::printf("%-28s %u lights listed over the cells\n", "", f.r3d.debug_stats().light_grid_entries);
+#endif
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -181,5 +448,7 @@ int main(int argc, char** argv) {
         batch_mode();
     if (all || !std::strcmp(mode, "wind"))
         wind_mode();
+    if (!std::strcmp(mode, "frames"))
+        frames_mode(argc > 2 ? argv[2] : nullptr);
     return 0;
 }

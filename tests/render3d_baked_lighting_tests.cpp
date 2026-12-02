@@ -526,6 +526,50 @@ void deterministic_on_any_number_of_threads() {
     CHECK(!bake_lighting(surfaces, lights, uniform_sky({}), quick(), control).ok());
 }
 
+// The denoiser smooths a floor's light, and does not carry it under a wall that stands on it: the dark room's floor is
+// as dark with it as without.
+void denoiser_stops_at_walls() {
+    const MeshData3D floor = quad(8.0f), slab = cube(1.0f);
+    const auto box = [&](Vec3f at, Vec3f size) {
+        return BakeSurface3D{
+            .mesh = &slab, .transform = Mat4f::translation(at) * Mat4f::scaling(size), .lightmapped = false};
+    };
+    // A closed room over x > 0 (walls 0.2 thick, the one across the floor at x = 0), under an even sky.
+    const std::vector<BakeSurface3D> surfaces{{.mesh = &floor},
+                                              box({0, 1, 0}, {0.2f, 2, 8.4f}),
+                                              box({4.1f, 1, 0}, {0.2f, 2, 8.4f}),
+                                              box({2, 1, 4.1f}, {4.4f, 2, 0.2f}),
+                                              box({2, 1, -4.1f}, {4.4f, 2, 0.2f}),
+                                              box({2, 2.1f, 0}, {4.4f, 0.2f, 8.4f}),
+                                              box({0, -0.6f, 0}, {9, 1, 9})};
+    LightBakeSettings3D settings = quick();
+    settings.texels_per_unit = 4;
+    settings.probes = false;
+    settings.bounces = 1;
+    const auto at = [&](bool denoise, f32 x) {
+        settings.denoise = denoise;
+        auto baked = bake_lighting(surfaces, dark(), uniform_sky({1, 1, 1}), settings);
+        CHECK(baked.ok());
+        const LightmapPlacement3D& place = baked->placements[0];
+        const LightmapPage3D& page = baked->pages[place.page];
+        // The floor's texel at (x, 0): its lightmap UVs are 0.02 to 0.98 over -4 to 4.
+        const f32 u = 0.02f + 0.96f * (x + 4.0f) / 8.0f;
+        const Vec2i texel{i32((place.scale_offset.x * u + place.scale_offset.z) * f32(page.size.x)),
+                          i32((place.scale_offset.y * 0.5f + place.scale_offset.w) * f32(page.size.y))};
+        return page.at(texel).g;
+    };
+    for (const f32 x : {0.35f, 0.6f, 0.85f, 1.1f}) {
+        const f32 raw = at(false, x), smooth = at(true, x);
+        std::fprintf(stderr, "  the dark room's floor at %.2f: %.4f, denoised %.4f\n", x, raw, smooth);
+        CHECK(raw < 0.02f && smooth < 0.04f);
+    }
+    for (const f32 x : {-0.35f, -0.6f, -1.1f}) {
+        const f32 raw = at(false, x), smooth = at(true, x);
+        std::fprintf(stderr, "  outside at %.2f: %.4f, denoised %.4f\n", x, raw, smooth);
+        CHECK(std::fabs(raw - smooth) < 0.16f); // (toward the light further out, none from the dark room)
+    }
+}
+
 void refusals_and_light_lists() {
     MeshData3D plain = cube(1.0f);
     const BakeSurface3D lightmapped[] = {{.mesh = &plain}};
@@ -537,6 +581,14 @@ void refusals_and_light_lists() {
     const MeshData3D plane = quad(1.0f);
     const BakeSurface3D ok[] = {{.mesh = &plane}};
     CHECK(!bake_lighting(ok, dark(), uniform_sky({}), odd).ok());
+    // Gutters that leave no room on a page.
+    for (const u32 padding : {31u, 32u, 40u, 4000000000u}) {
+        LightBakeSettings3D wide = quick();
+        wide.page_size = 64;
+        wide.padding = padding;
+        const auto refused = bake_lighting(ok, dark(), uniform_sky({}), wide);
+        CHECK(!refused.ok() && refused.diagnostics[0].find("padding") != std::string::npos);
+    }
     // Drawn with baked lighting, Baked lights are gone, the others stay.
     Lights3D lights;
     lights.sun.bake = LightBake3D::Baked;
@@ -623,6 +675,7 @@ int main() {
     probes_hold_the_light_from_all_round();
     probes_do_not_leak_through_walls();
     deterministic_on_any_number_of_threads();
+    denoiser_stops_at_walls();
     refusals_and_light_lists();
     files_round_trip();
     if (failures) {

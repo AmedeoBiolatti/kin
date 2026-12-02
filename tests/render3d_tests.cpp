@@ -3012,10 +3012,12 @@ void test_gpu_alpha_mask() {
         const kin::PickResult3D through = r3d.pick(view, pixel({-0.75f, 2.5f, 0.0f})).value_or({});
         assert(!through.hit || through.id != 9);
 
-        // As Opaque the alpha is ignored by the depth tests: the whole square
-        // hides the floor and casts all its shadow.
+        // As Opaque the alpha means nothing: the whole square is drawn in its
+        // colour (the leaf's green in both halves), hides the floor and casts
+        // all its shadow.
         const Pixels solid = shoot(kin::Blend3D::Opaque);
-        assert(brightness(where(solid, {-0.75f, 2.5f, 0.0f})) < 30);
+        const Color whole = where(solid, {-0.75f, 2.5f, 0.0f});
+        assert(whole.g > whole.r + 50);
         assert(brightness(where(solid, {-3.25f, 0.0f, 0.0f})) < brightness(lit) / 2);
     });
 }
@@ -8208,19 +8210,20 @@ void test_gpu_shadow_cache() {
             }
             assert(r3d.debug_stats().shadow_cached);
         };
+        // (`kept`: a change the map does not depend on, which keeps it.)
         const auto changes = [&](const char* name, const std::function<void()>& change,
-                                 const std::function<void()>& restore, int patience = 3) {
+                                 const std::function<void()>& restore, int patience = 3, bool kept = false) {
             std::cerr << "shadow cache: step " << name << "\n";
             settle(patience);
             change();
             const Pixels changed = shoot(view, true);
             const bool drawn_again = !r3d.debug_stats().shadow_cached;
             const Pixels want = truth();
-            if (!drawn_again || changed.rgba != want.rgba) {
-                std::cerr << "shadow cache: " << name << ": " << (drawn_again ? "drawn" : "STALE") << ", "
+            if (drawn_again == kept || changed.rgba != want.rgba) {
+                std::cerr << "shadow cache: " << name << ": " << (drawn_again ? "drawn" : "kept") << ", "
                           << (changed.rgba == want.rgba ? "same" : "DIFFERENT") << " picture as uncached\n";
             }
-            assert(drawn_again && changed.rgba == want.rgba);
+            assert(drawn_again != kept && changed.rgba == want.rgba);
             for (int f = 0; f < patience; ++f) {
                 const Pixels again = shoot(view, true);
                 assert(again.rgba == want.rgba);
@@ -8233,7 +8236,8 @@ void test_gpu_shadow_cache() {
             }
         };
         changes("sun", [&] { setup.sun_x = 0.6f; }, [&] { setup.sun_x = 1.0f; });
-        changes("camera", [&] { setup.camera_x = 0.5f; }, [&] { setup.camera_x = 0.0f; });
+        // A single map is the same for every camera (every caster in the area is drawn into it): kept.
+        changes("camera", [&] { setup.camera_x = 0.5f; }, [&] { setup.camera_x = 0.0f; }, 3, true);
         changes("resolution", [&] { setup.resolution = 512; }, [&] { setup.resolution = 1024; });
         changes("area", [&] { setup.area_top = 2.0f; }, [&] { setup.area_top = 4.0f; });
         changes("cascades", [&] { setup.cascades = 3; }, [&] { setup.cascades = 1; });
@@ -8276,20 +8280,22 @@ void test_gpu_shadow_cache() {
             }
         }
 
-        // A resize draws again (the view's size is in the key, and the camera's aspect with it).
-        for (int f = 0; f < 3; ++f) {
-            shoot(view, true);
-        }
-        assert(r3d.debug_stats().shadow_cached);
-        assert(r3d.resize(view, {200, 150}));
-        {
+        // A resize draws cascades again (the view's size is in their key, and the camera's aspect with it); a single
+        // map is kept.
+        for (const kin::u32 cascades : {3u, 1u}) {
+            setup.cascades = cascades;
+            for (int f = 0; f < 3; ++f) {
+                shoot(view, true);
+            }
+            assert(r3d.debug_stats().shadow_cached);
+            assert(r3d.resize(view, {200, 150}));
             build(true);
             renderer.clear(kin::colors::black);
             render_ok(r3d, view, scene);
             renderer.present();
-            assert(!r3d.debug_stats().shadow_cached);
+            assert(r3d.debug_stats().shadow_cached == (cascades == 1));
+            assert(r3d.resize(view, {160, 120}));
         }
-        assert(r3d.resize(view, {160, 120}));
 
         // Two views of two scenes alternating: each render is right (the map is shared, so each draws it again).
         for (int f = 0; f < 6; ++f) {
@@ -17333,8 +17339,9 @@ void test_local_shadow_views() {
     assert(std::abs(n.x) <= 1.0f);
 }
 
-// Which lights hold the shadow maps: the most important ones, kept while they stay among them (the hysteresis), freed
-// when they go, deterministic, and the same set on the same input.
+// Which lights hold the shadow maps: the most important ones, kept while they stay among them (the hysteresis), their
+// slots taken by newcomers when they go (those asked for longest ago first), deterministic, and the same set on the
+// same input.
 void test_shadow_slots() {
     kin::ShadowSlots3D slots;
     slots.held.assign(2, 0);
@@ -17379,6 +17386,30 @@ void test_shadow_slots() {
         changes += holder != first ? 1 : 0;
     }
     assert(changes == 0);
+    // Two views taking turns, each asking for two of four lights (four slots): every light keeps its slot (the views'
+    // cached maps stay theirs); a fifth light then takes the slot asked for longest ago.
+    kin::ShadowSlots3D shared;
+    shared.held.assign(4, 0);
+    std::vector<kin::i32> left, right;
+    kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{21, 1.0f}, {22, 1.0f}}, kin::shadow_hysteresis,
+                             left);
+    kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{23, 1.0f}, {24, 1.0f}}, kin::shadow_hysteresis,
+                             right);
+    assert(left[0] >= 0 && left[1] >= 0 && right[0] >= 0 && right[1] >= 0);
+    for (int turn = 0; turn < 4; ++turn) {
+        kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{21, 1.0f}, {22, 1.0f}},
+                                 kin::shadow_hysteresis, out);
+        assert(out == left);
+        kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{23, 1.0f}, {24, 1.0f}},
+                                 kin::shadow_hysteresis, out);
+        assert(out == right);
+    }
+    kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{25, 1.0f}}, kin::shadow_hysteresis, out);
+    assert(out[0] == left[0]); // (21 and 22 were asked for before 23 and 24; 21 holds the lower slot)
+    // A holder no call chooses for `keep` calls frees its slot: only the light still asked for holds one.
+    for (kin::u32 call = 0; call <= shared.keep; ++call)
+        kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{25, 1.0f}}, kin::shadow_hysteresis, out);
+    assert(std::count(shared.held.begin(), shared.held.end(), kin::u64{0}) == 3 && out[0] == left[0]);
     // The importance: more intensity, more reach, nearer, all more important; from inside a light's sphere its whole.
     const Vec3f eye{};
     const float a = kin::shadow_importance(1.0f, 10.0f, {0.0f, 0.0f, -20.0f}, 10.0f, eye);
@@ -18121,7 +18152,7 @@ void test_gpu_retained_instances() {
             const auto shoot = [&](bool retained, bool parallel) {
                 renderer.set_job_system(parallel ? &jobs : nullptr);
                 auto batch = kin::InstanceBatch3D::create(box, original, groups).value_or({});
-                const bool fallback = mode == 3 || mode == 4;
+                const bool fallback = mode == 3; // (blended: streamed; TAA keeps the table, mode 4)
                 auto view = r3d.create_view({160, 120}, {.samples = mode == 8 ? 4u : 1u, .pick = true}).value_or({});
                 std::vector<Pixels> images;
                 std::vector<kin::RenderDebugStats3D> counts;
@@ -18487,16 +18518,20 @@ void test_gpu_cached_instance_bounds() {
                 counts.push_back(stats);
                 if (retained && cached) {
                     assert(stats.bounds_cache_instances == 5600 && stats.bounds_cache_bytes == 5600 * 16);
-                    // Frame 4's 17 edits are past the batch's 16 exact ranges: what changed is then the edited 16-copy
-                    // blocks, 0 to 31.
-                    const kin::u64 rebuilt = frame == 0 || frame == 2   ? 5600
+                    // Frame 2's two edits at either end are two ranges (not the 5,600 copies between them); frame 4's
+                    // 17 edits are past the batch's 16 exact ranges: what changed is then the edited 16-copy blocks,
+                    // 0 to 31.
+                    const kin::u64 rebuilt = frame == 0                 ? 5600
+                                             : frame == 2               ? (incremental ? 2 : 5600)
                                              : frame == 1 || frame == 3 ? (incremental ? 1 : 5600)
                                              : frame == 4               ? (incremental ? 32 : 5600)
                                                                         : 0;
                     assert(stats.bounds_cache_rebuilt == rebuilt && stats.bounds_instance_tests <= rebuilt + 8);
                     assert(stats.bounds_scratch_bytes < 4096 * 16); // old immediate sphere allocation was released
-                    if (frame == 3 || frame == 4)
-                        assert(stats.retained_instances == 0); // CPU bounds survive GPU fallback
+                    if (frame == 4)
+                        assert(stats.retained_instances == 0); // CPU bounds survive GPU fallback (blended)
+                    if (frame == 3)
+                        assert(stats.retained_instances == 5600); // (temporal anti-aliasing keeps the table)
                 }
                 for (int y = 20; y < 110; y += 25)
                     for (int x = 20; x < 150; x += 25) {
@@ -19057,7 +19092,9 @@ void test_gpu_local_shadow_packing() {
                 scene.camera.z_far = 100;
                 scene.lod = {.enabled = true, .error_pixels = 1.5f};
                 scene.taa.enabled = frame == 3;
-                scene.lights.cache_shadows = frame != 3; // force streamed shadow upload while TAA disables retention
+                // Frame 3: the copies streamed (a span, not the batch: TAA keeps a batch's table) with the shadows
+                // drawn.
+                scene.lights.cache_shadows = frame != 3;
                 scene.lights.shadow_area = {{-50, -2, -50}, {50, 8, 50}};
                 scene.lights.shadow_resolution = 256;
                 scene.lights.shadow_cascades = 3;
@@ -19077,7 +19114,9 @@ void test_gpu_local_shadow_packing() {
                 scene.add_spot_light(spot);
                 (void)scene.draw(floor, Mat4f::translation({0, -0.1f, 0}));
                 (void)scene.draw(lod, Mat4f::translation({-8, 1, 2}));
-                if (frame != 6)
+                if (frame == 3)
+                    (void)scene.draw_instanced(mesh, batch.instances(), {.double_sided = true});
+                else if (frame != 6)
                     (void)scene.draw_instanced(batch, {.double_sided = true});
                 std::array<Mat4f, 21> rings;
                 for (kin::u32 i = 0; i < rings.size(); ++i)
@@ -19279,8 +19318,10 @@ void test_gpu_prepared_scenes() {
             std::span<kin::MeshInstance3D> writable;
             std::optional<kin::Scene3D> recycled;
             for (int frame = 0; frame < 26; ++frame) {
+                // (Frames 12 and 24 draw `scene` again after `other` and `recycled`: its layout was kept aside
+                // meanwhile.)
                 bool expected = frame == 1 || frame == 2 || frame == 3 || frame == 5 || frame == 7 || frame == 10 ||
-                                frame == 16 || frame == 20 || frame == 21 || frame == 25;
+                                frame == 12 || frame == 16 || frame == 20 || frame == 21 || frame == 24 || frame == 25;
                 if (frame == 4)
                     expected = true;
                 if (frame == 4) {
@@ -20234,7 +20275,8 @@ void test_gpu_spot_shadow_budget() {
         }
         assert(changes == 0);
         assert(holder(40.0f, 10.0f) == 0);
-        // Deterministic: the same scene from the start gives the same holders.
+        // Deterministic: the same scene from the start gives the same holders (which lights: another Renderer3D shares
+        // this one's slots, whose lights from before keep theirs until needed, so the slots' numbers may differ).
         std::array<kin::i32, 12> again{};
         {
             kin::Renderer3D other{renderer};
@@ -20247,7 +20289,8 @@ void test_gpu_spot_shadow_budget() {
             }
             renderer.present();
         }
-        assert(again == first_slots);
+        for (std::size_t i = 0; i < again.size(); ++i)
+            assert((again[i] >= 0) == (first_slots[i] >= 0) && again[i] < 4);
     });
 }
 

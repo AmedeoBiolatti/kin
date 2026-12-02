@@ -338,9 +338,14 @@ in place; the entire table, cycled, goes instead for a new table, a colour or la
 table an earlier view of the same GPU frame draws from (that frame's uploads land before all its draws). At most one upload
 per table per GPU frame: changed data in a later view of that frame uses the immediate path. Each material colour a batch is drawn in has a table of
 its own, so two views (or draws) of one batch in different colours upload nothing once made; a colour without a table takes
-over the batch's table unused for a whole frame (an animated colour uploads once a frame), else a new one. TAA, blended
+over the batch's table unused for a whole frame (an animated colour uploads once a frame), else a new one. Blended
 materials, custom shaders, selected multi-level/cluster LOD, occlusion culling,
 unavailable shaders and capacity overflow keep the ordinary upload path. CPU batch handles work in these cases too.
+Under TAA the tables stay in use (and a scene's still copies merge into few draws as without it): each render also
+uploads, cycled, every drawn table's matrices of the frame before (64 bytes a row, as the copy matching found them for
+that view; kept with the table, outside its 32 MiB), so that the velocity is the streamed copies' to the bit. Surface shaders that move their vertices and
+morphing meshes stream instead under TAA, and when the main pass writes the velocity only discard-free opaque draws merge
+(cut-outs are drawn one draw each). Stats: `retained_previous_bytes`, `retained_previous_upload_bytes`.
 The budget covers live tables, not total GPU memory: streamed buffers, staging and in-flight buffer versions are additional.
 Expired batches' tables are released between GPU frames without waiting for the GPU (SDL frees a buffer once the work
 submitted with it is done). When the 128 tables or 32 MiB are full, tables not drawn for a whole frame are evicted, least
@@ -513,9 +518,10 @@ depth and shadow passes keep their original refs and lists.
 The main pass uploads a compact camera-index list for these runs; its GPU buffer
 is separate from the material cap (at most 256 KiB with the current material-row
 limit). Material tables upload only when source commands change. Moving batches,
-skinning, unlit specialization, custom shaders, wireframes, TAA/LOD, exposed
+skinning, unlit specialization, custom shaders, wireframes, LOD, exposed
 instance spans and budget/feature fallbacks use their existing main shaders and
-draws. Camera, light, pose and texture-content edits remain live. Legacy texture
+draws. Under TAA and with baked lighting only discard-free opaque runs merge
+(their velocity and bake variants are those runs'); cut-outs are drawn one draw each. Camera, light, pose and texture-content edits remain live. Legacy texture
 scale/mip changes and global sampling settings are resolved when binding each
 current texture class. No new public shader ABI is required. `warm_up()` prepares
 the applicable indexed and material-table variants as well as ordinary draws.
@@ -657,7 +663,8 @@ instance's tint), `texture` (the base colour's, by the mesh's UVs),
 `emissive` (emission strength), `unlit`, `double_sided`
 (back faces are culled otherwise), `blend`, `casts_shadow` and
 `receives_shadow`. A transform that mirrors turns a mesh inside out: draw it
-double-sided.
+double-sided (it is then lit as the mesh it mirrors). A glTF node that mirrors is
+imported with its mesh mirrored instead, and needs nothing.
 
 Surfaces are glTF's metallic-roughness model, lit in linear light with a
 Lambert diffuse and a Cook-Torrance specular (GGX distribution, Smith
@@ -787,7 +794,8 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   bias): a model's edges drawn over it, or lines on the ground made of
   degenerate triangles (`a, b, b`). Wireframes cast no shadow and are not
   picked. They need line fill, which desktop GPUs have; where the pipeline
-  can't be made they are not drawn. `blend`: `Opaque` (the default), `Alpha`
+  can't be made they are not drawn. `blend`: `Opaque` (the default: its alpha means
+  nothing, whatever the colour or the base map holds there), `Alpha`
   (over what is behind by its alpha; drawn after the opaque, furthest first)
   or `Additive` (adds light: sparks, tracers, flashes, in any order).
   Transparent draws are depth-tested but don't hide what is behind them.
@@ -908,7 +916,11 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   moving scene nothing measurable (a key of a few hundred bytes and a sample
   of the copies; the copies are compared in full, stopping at the first
   difference, only once two renders agreed). `stats().shadow_cached` is true
-  when it hit (the shadow draw counts are then 0). Set
+  when it hit (the shadow draw counts are then 0). A **single map**
+  (`shadow_cascades = 1`, levels of detail off) leaves the camera out: every
+  caster in the area is drawn into it, not only those whose shadow reaches the
+  view, so a camera that moves and the several views of a frame (a mirror's, a
+  split screen's) keep the one map. Set
   `scene.lights.cache_shadows = false` for a benchmark that renders one scene
   many times. See the plan's "Opt-in speedups, phase 1". ### Ambient occlusion
   `scene.ambient_occlusion = {.enabled = true, .radius = 0.5f, .intensity =
@@ -1392,6 +1404,14 @@ alternative to global illumination where it costs too much, and static light of 
   probe on the far side of a wall gives nothing (a point inside a dark room by a wall the grid straddles took 14% of
   the sky's light through it without, 1.3% with). Fading to the ambient light half a spacing outside the grid. Probes
   inside something (most of their rays meet backs) take their neighbours' light and see nothing.
+  **Once a copy:** copies no larger than `Scene3D::baked_probes_per_copy` spacings (their bounding radius; 1 by
+  default, 0 off) take the probes once (a compute pass, `probe_copies.comp`): at the copy's middle, weighed
+  trilinearly and by visibility, without the facing and the shift along the normal (a copy has not one normal), and
+  each pixel then reads three values (a + b.n by its normal) in place of the 48 texel fetches. The light is the same
+  over the whole copy but for its normal, as most engines' per-object probes; a retained table's copies are made
+  again only when the table's records, the bake or the limit change. Larger copies, lightmapped ones, surface and
+  custom shaders take the probes at every pixel as before. 8,000 small boxes filling a 1280 x 720 view: 0.44 ms of
+  GPU to 0.27 (`debug_stats().probe_copy_dispatches`, `probe_copy_rows`).
 - **Lights** choose their part (`LightBake3D`, on `DirectionalLight3D`, `PointLightSource3D` and
   `SpotLightSource3D`): `Realtime` (the default: drawn, left out of the bake), `Mixed` (drawn each frame with its
   shadows on everything; its bounced light is baked) and `Baked` (all of it baked; with `Scene3D::baked_lighting` it
@@ -1456,7 +1476,21 @@ GPU as drawn; materials by their colour, metalness and emission with their base 
 (`Renderer3D::read_environment`; a game's own in `Scene3D::lights`: pass the scene as the last argument), else the
 ambient and ground ambient), writes the bake into the content, and sets each `StaticLighting3D::lightmap` and the
 environment's `baked_lighting` (save the scene to keep them). `SceneBakedLighting3D::update(world, scene)` puts the
-bake the active environment names in the scene each frame; `SceneSession3D` runs it.
+bake the active environment names in the scene each frame; `SceneSession3D` runs it. After `bake_scene_lighting` has run
+in the process it loads the bake again, into the same folder or another; what was not baked loses the place it had. A
+bake remembers what it was made from (the baked lights, what stands still and where): drawn in a scene that has changed
+since, it says so once in the log. Light passes cut-outs where they are cut away and blended surfaces by what their
+alpha leaves (`BakeSurface3D::blend`), and the world's terrains hide and bounce light. With a bake whose light every
+material reads, global illumination is not made.
+
+### What a scene asks for and does not get
+
+Many settings need another one: glow a view with bloom, the sun's shadows a `shadow_area`, volumetric fog a float
+picture and a perspective camera. `Renderer3D::explain(view, scene)` lists what a render would leave out and why, a line
+each (`"glow: the view was made without bloom (ViewOptions3D::bloom)"`), without rendering: for an inspector or a
+settings menu. After a render, `Renderer3D::inactive()` has the same for it, and `stats().inactive(Feature3D::Glow)`
+answers for one. A draw whose shader or inputs cannot be drawn with is left out of the render (the log says why once),
+and a render that is refused says why in its diagnostics.
 
 ### Levels of detail
 
@@ -1816,7 +1850,9 @@ it): a strength under 1 uses the light shaders, 0 draws no sun map. At dusk both
 **Kept while nothing moves.** `lights.cache_shadows` keeps each local map as it is cached: the exact bytes the draw is a function of (the
 view's matrix and size, each caster's mesh, material, copies and pose, the cut's settings) are compared, so a static spot over static
 casters costs nothing after its first render, a moved light or caster redraws only its own map, and the camera is not part of it for a spot
-or a point light (it is for the moon's cascades). `debug_stats()` has `spots`, `spot_slot[i]` / `point_slot[i]` (the slot of `Lights3D::spots[i]`
+or a point light (it is for the moon's cascades). Views taking turns share the slots and the array: a light another view chose keeps
+its slot and its place in the array until a light finds no free slot (the one asked for longest ago is taken), so two views that see
+different lamps keep each other's maps. `debug_stats()` has `spots`, `spot_slot[i]` / `point_slot[i]` (the slot of `Lights3D::spots[i]`
 and `points[i]`, -1 none), `local_shadow_maps`, `local_shadow_drawn`, `local_shadow_cached`, `local_shadow_draws`, `local_shadow_casters`,
 `moon_cascades`, `local_shadow_bytes` and `lights_variant`.
 

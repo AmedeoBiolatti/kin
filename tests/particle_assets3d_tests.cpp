@@ -452,6 +452,154 @@ void simulated_gpu(Renderer2D& renderer) {
     invalid.lifetime = {0, 1};
     check(!r.create_gpu_particles(invalid), "zero GPU lifetime accepted");
 }
+// A sorted sprite beside a sorted GPU emitter takes the composed path; under clouds it is fogged as one on the
+// ordinary path is. And a box emitter's particles leave in directions that have nothing to do with where they start.
+void gpu_particle_looks(Renderer2D& renderer) {
+    Renderer3D r(renderer);
+    auto view = r.create_view({160, 120}, {.samples = 1, .hdr = true}).value_or({});
+    const auto read = [&] {
+        renderer.draw_texture(view.texture(), {0, 0, 160, 120});
+        std::vector<u8> pixels;
+        Vec2i size;
+        check(renderer.read_rgba({0, 0, 160, 120}, pixels, size), "readback failed");
+        renderer.present();
+        return pixels;
+    };
+    const auto sprite = [&](bool composed) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 2, 0}, {0, 2, -1}, 60);
+        scene.sky.enabled = scene.fog.enabled = scene.clouds.enabled = true;
+        scene.clouds.coverage = 1;
+        scene.fog.density = 0.02f;
+        scene.fog.colour_from_sky = true;
+        scene.fog.sun_scatter = 1;
+        scene.lights.sun.direction = normalize(Vec3f{0.3f, 0.6f, -0.7f});
+        ParticleSystem3D smoke;
+        smoke.desc.max_particles = 1;
+        smoke.desc.speed = {0, 0};
+        smoke.desc.lifetime = {10, 10};
+        smoke.desc.size = {40, 40};
+        smoke.desc.alpha_start = smoke.desc.alpha_end = 1;
+        smoke.desc.colour_start = smoke.desc.colour_end = {0.02f, 0.02f, 0.02f};
+        smoke.desc.look.softness = 0;
+        smoke.desc.look.sort = true;
+        smoke.transform = Mat4f::translation({0, 2, -60});
+        smoke.burst(1);
+        smoke.update(0.01f);
+        scene.draw_particles(smoke);
+        if (composed) {
+            ParticleDesc3D d = smoke.desc;
+            const auto other = r.create_gpu_particles(d, 3).value_or({});
+            GpuParticleUpdate3D one; // (one particle of it, behind the camera: an emitter with none takes no part)
+            one.transform = Mat4f::translation({0, 2, 500});
+            one.burst = 1;
+            check(r.update_gpu_particles(other, one), "the burst failed");
+            check(scene.draw_particles(other), "the emitter was refused");
+        }
+        renderer.clear(colors::black);
+        check(r.render(view, scene), "the scene did not render");
+        check(!composed || r.debug_stats().particle_composition_segments > 0, "the sprite was not composed");
+        const auto pixels = read();
+        const u8* p = &pixels[(60 * 160 + 80) * 4];
+        return std::array<int, 3>{p[0], p[1], p[2]};
+    };
+    const auto plain = sprite(false), composed = sprite(true);
+    std::cerr << "a sprite in fog under clouds: " << plain[0] << ' ' << plain[1] << ' ' << plain[2] << ", composed "
+              << composed[0] << ' ' << composed[1] << ' ' << composed[2] << '\n';
+    for (int c = 0; c < 3; ++c)
+        check(std::abs(plain[c] - composed[c]) <= 6, "a composed sprite is fogged otherwise");
+
+    ParticleDesc3D d;
+    d.max_particles = 4000;
+    d.rate = 0;
+    d.shape = ParticleShape3D::Box;
+    d.extent = {2, 0.05f, 0.05f};
+    d.spread = 180;
+    d.speed = {1, 1};
+    d.lifetime = {10, 10};
+    d.size = {0.03f, 0.03f};
+    d.gravity = {};
+    d.alpha_start = d.alpha_end = 0.2f;
+    d.colour_start = d.colour_end = {1, 1, 1};
+    d.look.blend = ParticleBlend3D::Additive;
+    d.look.fogged = false;
+    auto dust = r.create_gpu_particles(d, 11).value_or({});
+    GpuParticleUpdate3D u;
+    u.transform = Mat4f::translation({0, 0, -4});
+    u.burst = 4000;
+    check(r.update_gpu_particles(dust, u), "the burst failed");
+    u.burst = 0;
+    u.emitting = false;
+    u.dt = 0.2f;
+    for (int i = 0; i < 5; ++i)
+        check(r.update_gpu_particles(dust, u), "the update failed: " + diagnostics3d_text(r.diagnostics()));
+    Scene3D scene;
+    scene.camera = Camera3D::look_at({0, 0, 0}, {0, 0, -1}, 60);
+    check(scene.draw_particles(dust), "the dust was refused");
+    renderer.clear(colors::black);
+    check(r.render(view, scene), "the dust did not render");
+    const auto pixels = read();
+    double up[2]{}, down[2]{}; // by the half of the box they are over
+    for (int y = 0; y < 120; ++y)
+        for (int x = 0; x < 160; ++x)
+            (y < 60 ? up : down)[x < 80 ? 0 : 1] += pixels[(y * 160 + x) * 4];
+    for (int half : {0, 1}) {
+        const double share = up[half] / std::max(up[half] + down[half], 1.0);
+        std::cerr << "dust over the box's " << (half ? "right" : "left") << " half: " << share << " of it went up\n";
+        check(share > 0.35 && share < 0.65, "a box emitter's directions follow where its particles start");
+    }
+}
+// A sorted emitter costs by its live particles, not by its capacity, and looks the same whatever that is, round the
+// ring's end too.
+void gpu_particle_window(Renderer2D& renderer) {
+    Renderer3D r(renderer);
+    const auto play = [&](u32 capacity, std::vector<u32>& slots) {
+        auto view = r.create_view({160, 120}, {.samples = 1}).value_or({});
+        ParticleDesc3D d;
+        d.max_particles = capacity;
+        d.rate = 0;
+        d.spread = 180;
+        d.speed = {0.2f, 0.6f};
+        d.lifetime = {0.4f, 0.8f};
+        d.size = {0.3f, 0.3f};
+        d.alpha_start = d.alpha_end = 0.5f;
+        d.colour_start = {1, 0.2f, 0.1f};
+        d.colour_end = {0.1f, 0.3f, 1};
+        d.look.fogged = false;
+        auto system = r.create_gpu_particles(d, 5).value_or({});
+        std::vector<std::vector<u8>> pictures;
+        for (int frame = 0; frame < 50; ++frame) {
+            GpuParticleUpdate3D u;
+            u.transform = Mat4f::translation({0, 0, -4});
+            u.burst = frame < 30 ? 3 : 0;
+            u.dt = 0.05f;
+            check(r.update_gpu_particles(system, u), "the update failed");
+            Scene3D scene;
+            scene.camera = Camera3D::look_at({0, 0, 0}, {0, 0, -1}, 60);
+            check(scene.draw_particles(system), "the emitter was refused");
+            renderer.clear(colors::black);
+            check(r.render(view, scene), "the scene did not render");
+            slots.push_back(r.debug_stats().gpu_particle_slots);
+            renderer.draw_texture(view.texture(), {0, 0, 160, 120});
+            std::vector<u8> pixels;
+            Vec2i size;
+            check(renderer.read_rgba({0, 0, 160, 120}, pixels, size), "readback failed");
+            renderer.present();
+            pictures.push_back(std::move(pixels));
+        }
+        return pictures;
+    };
+    std::vector<u32> small, large;
+    const auto a = play(64, small), b = play(20000, large);
+    int worst = 0;
+    for (std::size_t f = 0; f < a.size(); ++f)
+        for (std::size_t i = 0; i < a[f].size(); ++i)
+            worst = std::max(worst, std::abs(int(a[f][i]) - int(b[f][i])));
+    std::cerr << "a 20,000-slot emitter of " << large[20] << " live slots, as a 64-slot one of " << small[20]
+              << ": worst channel " << worst << '\n';
+    check(worst <= 1, "an emitter's picture depends on its capacity");
+    check(large[20] > 0 && large[20] < 80 && large.back() == 0, "a sorted emitter costs by its capacity");
+}
 void gpu_depth_order(Renderer2D& renderer) {
     Renderer3D r(renderer);
     for (u32 capacity : {3u, 257u, 1025u, 20000u})
@@ -873,6 +1021,8 @@ int main(int argc, char** argv) {
         Renderer2D renderer(std::move(backend));
         simulated_gpu(renderer);
         gpu_motion_history(renderer);
+        gpu_particle_window(renderer);
+        gpu_particle_looks(renderer);
         gpu_depth_order(renderer);
         gpu_global_composition(renderer);
         particle_gpu(renderer);

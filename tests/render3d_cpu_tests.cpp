@@ -819,7 +819,20 @@ void test_cloud_layer_and_noise() {
 
 } // namespace
 
+// A copy drawn again (Scene3D::draw_again) is the same copy: its lightmap too.
+void test_draw_again_lightmap() {
+    struct Fake final : IMeshBackend3D {};
+    const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
+    Scene3D scene;
+    const MeshInstance3D copy{.tint = Color::rgb(1, 2, 3), .id = 9, .lightmap = 5};
+    assert(scene.draw_instanced(mesh, std::span(&copy, 1), {}));
+    assert(scene.draw_again(0, 0, Mat4f::translation({4, 0, 0}), DrawClip3D::whole, 11));
+    const MeshInstance3D& again = scene.instances()[scene.draws()[1].first];
+    assert(again.lightmap == 5 && again.id == 9 && again.history_id == 11 && again.tint == copy.tint);
+}
+
 int main() {
+    test_draw_again_lightmap();
     test_unbounded_skin_pose();
     test_dof_radius();
     test_scene_instance_exposure();

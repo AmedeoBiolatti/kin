@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <kin/core/json_value.hpp>
 #include <kin/render3d/material_graph3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/shader_compiler.hpp>
@@ -272,6 +273,12 @@ void cooked() {
     CHECK(far && far->parameters.size() == 1 && far->parameters[0].offset == surface_param_count3d - 4 &&
           far->parameters[0].value[3] == 4);
     CHECK(!read_material_graph_layout3d(at(surface_param_count3d - 3), &why) && contains(why, "beyond"));
+    CHECK(!read_material_graph_layout3d(at(~0u - 1), &why) && contains(why, "beyond")); // (its end wraps in 32 bits)
+    // Nested past what a stack can follow: refused, not followed.
+    const std::string deep = "{\"schema\": " + std::string(1u << 20, '[');
+    CHECK(!read_material_graph_layout3d(deep, &why));
+    CHECK(!parse_json(std::string(1u << 20, '[')).ok());
+    CHECK(parse_json(std::string(200, '[') + std::string(200, ']')).ok());
     if (shader_compiler_available()) {
         const auto now = cook_material_graph3d(graph("", "", R"("roughness": 0.25)"), &why);
         CHECK(now.has_value());

@@ -298,6 +298,8 @@ public:
     virtual Vec2i render_size() const { return size(); }
     virtual Vec2i render_resolution() const { return render_size(); }
     virtual bool set_render_size(Vec2i) { return false; }
+    // What it was made with.
+    virtual ViewOptions3D options() const { return {}; }
 };
 
 // Backend-owned frame preparation. Source lifetime/edits and frame boundaries
@@ -316,6 +318,8 @@ public:
     virtual ~IRendererBackend3D() = default;
 
     virtual RendererCapabilities3D capabilities() const = 0;
+    // Why the last render was refused (static text); null: nothing to say.
+    virtual const char* refusal() const { return nullptr; }
     virtual std::shared_ptr<IGpuParticleBackend3D> create_gpu_particles(const ParticleDesc3D&, u32) { return {}; }
     virtual bool update_gpu_particles(const std::shared_ptr<IGpuParticleBackend3D>&, const GpuParticleUpdate3D&) {
         return false;

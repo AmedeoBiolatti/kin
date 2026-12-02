@@ -10,6 +10,12 @@ set(_kin_gpu_shader_names_3D
     mesh_material.vert mesh_material.frag mesh_material_fog.frag mesh_material_light.frag mesh_material_light_fog.frag
     mesh_material_opaque.frag mesh_material_opaque_fog.frag mesh_material_opaque_light.frag mesh_material_opaque_light_fog.frag
     mesh_indexed.vert mesh_unlit_indexed.vert mesh_unlit_textured_indexed.vert prepass_indexed.vert mesh.vert
+    mesh_velocity_indexed.vert mesh_velocity_lightmap_indexed.vert mesh_material_velocity.vert prepass_velocity_indexed.vert
+    mesh_material_opaque_velocity.frag mesh_material_opaque_velocity_fog.frag mesh_material_opaque_velocity_light.frag
+    mesh_material_opaque_velocity_light_fog.frag
+    mesh_material_lightmap.vert mesh_material_velocity_lightmap.vert mesh_material_opaque_baked.frag
+    mesh_material_opaque_baked_fog.frag mesh_material_opaque_velocity_baked.frag mesh_material_opaque_velocity_baked_fog.frag
+    probe_copies.comp
     shadow_unclipped.vert shadow_mask_unclipped.vert
     mesh.frag shadow.vert shadow.frag shadow_restore.frag portal_shadow.frag shadow_mask.vert shadow_mask.frag pick_mask.frag visibility.frag visibility_mask.frag mesh_unlit.vert
     mesh_unlit_textured.vert mesh_unlit.frag mesh_unlit_textured.frag mesh_unlit_mask.frag
@@ -30,7 +36,7 @@ set(_kin_gpu_shader_names_3D
     particle_soft_shadow.frag particle_reactive_shadow.frag particle_soft_reactive_shadow.frag particle_cast.frag
     gi_clear.comp gi_voxelize.comp gi_voxelize_attributes.comp gi_flood.comp gi_view.frag gi_proxy.frag
     gi_light.comp gi_probe_place.comp gi_probe_trace.comp gi_probe_update.comp gi_resolve.comp gi_surface.comp gi_area.comp gi_area_fill.comp fog_sun.comp fog_sun_apply.frag
-    exposure_histogram.comp exposure_adapt.comp view_output_auto.frag view_output_dither_auto.frag decal.vert decal.frag morph_blend.comp
+    exposure_histogram.comp exposure_adapt.comp view_output_auto.frag view_output_dither_auto.frag decal.vert decal.frag decal_baked.frag decal_cover.frag morph_blend.comp
     prepass_velocity_morph.vert prepass_velocity_morph_skinned.vert
     fog_volume.comp fog_volume_integrate.comp fog_volume_apply.frag fog_volume_depth.comp
     motion_blur_prepare.comp motion_blur_tiles.comp motion_blur_neighbours.comp motion_blur.comp

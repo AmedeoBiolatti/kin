@@ -42,6 +42,10 @@ struct SceneEnvironment3D {
     f32 texture_lod_bias = 0.0f; // Scene3D::texture_lod_bias (-2 to 2)
     f32 specular_aa = 0.0f;      // Scene3D::specular_aa (0 to 1)
     Lod3D lod;
+    // With lod.enabled: the levels the scene's static models are loaded with (MeshOptions3D::levels), or their clusters
+    // (which lod.occlusion needs, and has made). Read as the scene's assets are resolved.
+    u32 lod_levels = 4;
+    bool lod_clusters = false;
     GlobalIllumination3D global_illumination; // Scene3D::global_illumination
     // The picture (samples, background, hdr, exposure, bloom). `pick` is not
     // authored and never applied: picking is the game's (see scene3d_view_options).

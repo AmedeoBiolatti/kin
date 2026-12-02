@@ -14,6 +14,13 @@ struct Instance {
     vec4 normal2;
     vec4 color;
 };
+
+// The normals' matrix of a copy, pointing out of its shape (the cofactors of a mirrored copy turn them in: the fragment
+// shaders turn them out again by gl_FrontFacing, which a mirror flips).
+mat3 kin_outward(Instance instance) {
+    const mat3 normals = mat3(instance.normal0.xyz, instance.normal1.xyz, instance.normal2.xyz);
+    return determinant(mat3(instance.model)) < 0.0 ? -normals : normals;
+}
 // (A surface's vertex variants bind its maps as the vertex samplers first: their storage bindings follow those.)
 #ifndef KIN_VS_SHIFT
 #define KIN_VS_SHIFT 0

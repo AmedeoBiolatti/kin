@@ -1586,6 +1586,21 @@ void gpu_probes(Renderer2D& renderer) {
     session.entity("room").get_mut<Transform3D>()->position = {0, 1.5f, 0};
     frame();
     check(captures({0, 1.5f, 0}) == 3, "moving the room's probe did not capture it again");
+    {
+        // A budget: one probe captured an update, the others in the next ones.
+        ReflectionProbes3D few{r3d, scratch.path};
+        few.max_captures = 1;
+        session.entity("shiny").get_mut<ReflectionProbe3D>()->every_frame = false;
+        u32 made[3]{};
+        for (u32& n : made) {
+            renderer.clear();
+            check(few.update(*session.world(), *session.scene()), "a budgeted update failed");
+            n = few.captures();
+            renderer.present();
+        }
+        check(made[0] == 1 && made[1] == 1 && made[2] == 0, "the capture budget was not kept");
+        session.entity("shiny").get_mut<ReflectionProbe3D>()->every_frame = true;
+    }
     // Baked: every probe captured and written to the content (probes/<authored id>.hdr), its `baked` set; a scene
     // naming that picture loads it instead of capturing it, and moving it does not capture it again.
     ReflectionProbes3D baker{r3d, scratch.path};
@@ -1857,6 +1872,56 @@ void gpu_baked_lighting(Renderer2D& renderer) {
     std::cerr << "baked lighting: lamp drawn " << drawn << ", baked (lamp off) " << baked << ", unbaked (lamp off) "
               << dark << '\n';
     check(drawn > 100 && baked > 100 && dark < 10, "the bake does not light the box as the lamp did");
+    // Baked again into the same folder: the running session draws the new bake. What is not baked this time loses the
+    // place it had (it would read another copy's).
+    const auto bake = [&] {
+        const auto made = bake_scene_lighting(*session.world(), r3d, scratch.path, "lighting");
+        if (!made)
+            for (const auto& e : made.diagnostics)
+                std::cerr << e << '\n';
+        check(made.ok(), "baking again failed");
+    };
+    auto lamp = session.entity("lamp");
+    const auto lamp_on = [&](bool on) { lamp.get_mut<PointLight3D>()->enabled = on; };
+    const auto look = [&](const char* what) {
+        lamp_on(false);
+        const int at = lit();
+        std::cerr << "baked lighting, " << what << ": " << at << '\n';
+        return at;
+    };
+    lamp_on(true);
+    lamp.get_mut<PointLight3D>()->color = {0.05f, 0.05f, 0.05f};
+    bake();
+    check(look("the lamp dimmed, baked again") < baked / 2, "the session kept the bake before");
+    lamp_on(true);
+    lamp.get_mut<PointLight3D>()->color = {8, 8, 8};
+    auto away = session.world()->entity();
+    away.set(Transform3D{.position = {50, 0, 0}})
+        .set(ModelRenderer3D{.model = session.entity("box").get<ModelRenderer3D>()->model, .visible = false})
+        .set(StaticLighting3D{.lightmap = 7});
+    bake();
+    check(look("bright, baked again") > baked - 6, "the session kept the bake before");
+    check(away.get<StaticLighting3D>()->lightmap == 0, "a copy that was not baked kept a place in the bake");
+    // Between the lamp and the box: a pane of clear glass and a cut-out with nothing left in it let the light through;
+    // the same card solid hides it.
+    const auto card_mesh = r3d.create_mesh(meshes::plane({6, 6})).value_or({});
+    auto card = session.world()->entity();
+    const auto with_card = [&](const Material3D& material, const char* what) {
+        card.set(Transform3D{.position = {0, 0, 1.2f}, .rotation = Quatf::axis_angle({1, 0, 0}, 90)})
+            .set(MeshRenderer3D{.mesh = card_mesh, .material = material})
+            .set(StaticLighting3D{.lightmapped = false});
+        lamp_on(true);
+        (void)lit();
+        bake();
+        card.remove<MeshRenderer3D>();
+        return look(what);
+    };
+    const int solid = with_card({.double_sided = true}, "behind a solid card");
+    const int glass =
+        with_card({.color = Color::rgba(255, 255, 255, 20), .double_sided = true, .blend = Blend3D::Alpha}, "glass");
+    const int cut = with_card({.color = Color::rgba(255, 255, 255, 0), .double_sided = true, .blend = Blend3D::Mask},
+                              "a cut-out, cut away");
+    check(solid < 20 && glass > baked - 30 && cut > baked - 12, "the bake takes glass or a cut-out as solid");
     std::cout << "baked lighting: baked from entities, drawn by the session\n";
 }
 

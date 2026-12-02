@@ -43,6 +43,10 @@ struct RenderDebugStats3D : RenderStats3D {
     // Live bounded GPU tables; per-render upload bytes (records exclude index lists).
     u64 retained_gpu_bytes = 0, retained_upload_bytes = 0, retained_index_bytes = 0, instance_upload_bytes = 0;
     u32 retained_instances = 0;
+    // Temporal anti-aliasing over retained tables: their rows of the frame before (device bytes kept, bytes uploaded).
+    u64 retained_previous_bytes = 0, retained_previous_upload_bytes = 0;
+    // Baked probes once a copy (Scene3D::baked_probes_per_copy): probe_copies.comp's dispatches and the rows they made.
+    u32 probe_copy_dispatches = 0, probe_copy_rows = 0;
     // Tables given up this render for other batches (least recently drawn first), and draws that wanted one but found
     // no room.
     u32 retained_evictions = 0, retained_refused = 0;
@@ -238,6 +242,7 @@ struct RenderDebugStats3D : RenderStats3D {
     // passes), and the CPU time of the cuts (choosing, compacting, handing over the upload).
     u32 cluster_copies = 0;
     u64 clusters_tested = 0;
+    u32 light_grid_entries = 0; // lights listed over all the light grid's cells (a light counts once a cell it reaches)
     u32 transparent_draw_runs = 0;         // main colour runs after global mesh/sprite ordering
     u64 particle_composition_bytes = 0;    // shared GPU records, keys, atlas, metadata and indirect arguments
     u32 particle_composition_segments = 0; // encoded intervals between CPU-owned transparent commands

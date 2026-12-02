@@ -16,7 +16,8 @@
 #endif
 // (Every mesh vertex shader writes the lightmap's place, none where the copy has no lightmap: every baked variant reads
 // it.)
-#if defined(KIN_BAKED) && !defined(KIN_LIGHTMAP)
+// (A decal has no lightmap's place of its surface's: it reads the probes.)
+#if defined(KIN_BAKED) && !defined(KIN_LIGHTMAP) && !defined(KIN_DECAL)
 #define KIN_LIGHTMAP
 #endif
 #ifndef KIN_NO_CUSTOM_PARAMS
@@ -100,7 +101,9 @@ layout(set = 2, binding = 14) uniform sampler2D uGiCoverage; // share of probe l
                                                              // the rest ambient; with frame.gi.y, rgb: the area
                                                              // lights' irradiance over pi (gi_area.comp)
 #endif
-#if defined(KIN_BAKED) && !defined(KIN_GI)
+#if defined(KIN_BAKED) && defined(KIN_DECAL)
+layout(set = 2, binding = 14) uniform sampler3D uBakedProbes; // after the pre-pass's depth and normals
+#elif defined(KIN_BAKED) && !defined(KIN_GI)
 // A custom shader's (KIN_BAKED_LIGHT): the bake's pages and probes in the two samplers after kin's twelve.
 layout(set = 2, binding = 12) uniform sampler2DArray uLightmap;
 layout(set = 2, binding = 13) uniform sampler3D uBakedProbes;
@@ -1083,6 +1086,40 @@ vec3 kin_baked_probes(vec3 p, vec3 n, out float cover) {
     return max(vec3(dot(r, d), dot(gr, d), dot(b, d)), vec3(0.0));
 }
 
+#ifdef KIN_PROBE_COPIES
+// The stock baked variants: each copy's light from the probes, made once a copy (probe_copies.comp, a copy smaller than
+// the probes' spacing: at its middle, without the facing and the point's own visibility that a pixel's evaluation
+// weighs), four vec4 a copy: red's, green's and blue's a + b.n, then x its cover (negative: none, its pixels take the
+// probes themselves). By the copy's row in its instances (vLightmapLayer: -2 minus it), in the buffer bound with them.
+layout(std430, set = 2, binding = KIN_SSR_BINDING + 1) readonly buffer KinProbeCopies {
+    vec4 kin_probe_copies[];
+};
+bool kin_probe_copy(vec3 n, out vec3 light, out float share) {
+    light = vec3(0.0);
+    share = 0.0;
+    if (vLightmapLayer > -1.5)
+        return false;
+    const uint i = 4u * uint(-2.0 - vLightmapLayer + 0.5);
+    if (i + 3u >= uint(kin_probe_copies.length()) || kin_probe_copies[i + 3u].x < 0.0)
+        return false;
+    const vec4 d = vec4(1.0, n);
+    light = max(vec3(dot(kin_probe_copies[i], d), dot(kin_probe_copies[i + 1u], d), dot(kin_probe_copies[i + 2u], d)),
+                vec3(0.0));
+    share = kin_probe_copies[i + 3u].x;
+    return true;
+}
+#endif
+
+// The probes' light facing `n` here: the copy's (KIN_PROBE_COPIES) where it was made, else the pixel's own.
+vec3 kin_probe_light(vec3 n, out float cover) {
+#ifdef KIN_PROBE_COPIES
+    vec3 light;
+    if (kin_probe_copy(n, light, cover))
+        return light;
+#endif
+    return kin_baked_probes(vWorld, n, cover);
+}
+
 // The bake's diffuse light facing `n` here (in the ambient light's units: a white surface shows it): the copy's lightmap
 // where it has one (`share` 1), else the probes' (`share` how far inside their grid it is: 1 inside, to 0 half a
 // spacing out); false with none (no bake, or outside the probes).
@@ -1097,7 +1134,7 @@ bool kin_baked_light(vec3 n, out vec3 light, out float share) {
     }
 #endif
     if (frame.baked[0].w > 0.5) {
-        light = kin_baked_probes(vWorld, n, share);
+        light = kin_probe_light(n, share);
         return share > 0.0;
     }
     return false;
@@ -1512,11 +1549,13 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_SUBSURFACE
     // Subsurface scattering's sunlight through thick parts, on the side facing away from it.
     // (Not where this pass writes none of the diffuse: the main pass of a material that scatters all of it.)
-    if (material.subsurface.w > 0.5 && keep.x > 0.0 && sun < 0.3 && dot(frame.sun_color.rgb, vec3(1.0)) > 0.0) {
+    if (material.subsurface.w > 0.5 && keep.x > 0.0 && sun < 0.3 && dot(frame.sun_color.rgb, vec3(1.0)) > 0.0 &&
+        frame.sun_color.w < 0.5) {
         light += kin_transmission(s, frame.sun_direction.xyz, frame.sun_color.rgb, kin_sun_thickness());
     }
 #endif
-    for (int i = 0; i < int(frame.portal_sun.x); ++i) {
+    // (A baked sun's light through them too: it is drawn nowhere, and has no shadow map.)
+    for (int i = 0; i < (frame.sun_color.w < 0.5 ? int(frame.portal_sun.x) : 0); ++i) {
         const KinPortalSun p = frame.portal[i];
         const vec3 portal_offset = shadow_offset_normal(n);
         const vec3 offset = dot(n, p.direction.xyz) <= 0.0 && kin_backlit(s) ? -portal_offset : portal_offset;
@@ -1676,11 +1715,16 @@ vec3 kin_lit_surface(KinSurface surface) {
         float share;
         if (kin_baked_light(n, baked, share)) {
             around = mix(around, baked, share);
-            if (share >= 1.0 && vLightmapLayer >= 0.0) {
+#ifdef KIN_LIGHTMAP
+            const bool mapped = share >= 1.0 && vLightmapLayer >= 0.0;
+#else
+            const bool mapped = false;
+#endif
+            if (mapped) {
                 behind = around; // (a lightmap has one side's)
             } else if (backlit || wrap > 0.5) {
                 float cover_behind;
-                behind = mix(behind, kin_baked_probes(vWorld, -n, cover_behind), cover_behind);
+                behind = mix(behind, kin_probe_light(-n, cover_behind), cover_behind);
             }
         }
     }
@@ -1730,9 +1774,10 @@ vec3 kin_lit_surface(KinSurface surface) {
     if (wrap > 0.5) {
         around = mix(around, 0.5 * (around + behind), 2.0 * wrap - 1.0);
     }
-    const vec3 dielectric = multiscatter ? sky_reflectance(vec3(f0_dielectric), ab) : vec3(f0_dielectric * ab.x + ab.y);
+    const vec3 dielectric = multiscatter ? sky_reflectance(vec3(f0_dielectric), ab)
+                                         : vec3(f0_dielectric * ab.x + ab.y * fresnel_edge(vec3(f0_dielectric)));
     const vec2 coat_ab = coat > 0.0 ? environment_brdf(coat_roughness, s.n_v) : vec2(0.0);
-    const vec3 reflectance = mix(dielectric, multiscatter ? sky_reflectance(base, ab) : base * ab.x + ab.y, metallic);
+    const vec3 reflectance = mix(dielectric, multiscatter ? sky_reflectance(base, ab) : base * ab.x + ab.y * fresnel_edge(base), metallic);
 #ifdef KIN_GI
     light += s.diffuse * (vec3(1.0) - dielectric) * area_light * keep.x;
 #ifdef KIN_LIGHT_GRID
@@ -1867,7 +1912,7 @@ vec3 kin_fog_apply(vec3 colour) {
 
 vec4 kin_output(vec3 colour, float alpha) {
 #ifdef KIN_CUSTOM_MATERIAL
-    if (material.params.w > 0.0) {
+    if (material.params.w != 0.0) { // (negative: opaque)
         if (alpha < material.params.w) discard;
         alpha = 1.0;
     }
@@ -1894,7 +1939,7 @@ vec4 kin_output(vec3 colour, float alpha) {
 #ifdef KIN_CUSTOM_MATERIAL
 // Explicitly bypass fog while retaining the target encoding and cutout contract.
 vec4 kin_output_unfogged(vec3 colour, float alpha) {
-    if (material.params.w > 0.0) {
+    if (material.params.w != 0.0) { // (negative: opaque)
         if (alpha < material.params.w) discard;
         alpha = 1.0;
     }

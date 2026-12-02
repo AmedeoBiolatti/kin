@@ -102,6 +102,7 @@ struct Corner {
     Vec2f uv;
     Vec2f lightmap_uv;
     LinearRgb color; // the vertex colour, linear
+    f32 alpha = 1.0f;
 };
 
 struct Triangle {
@@ -196,7 +197,8 @@ struct Scene {
     TriangleBvh bvh;
     BakeSky3D sky;
     Mat4f sky_turn = Mat4f::identity();
-    f32 epsilon = 1e-4f; // scene-scaled ray offset
+    f32 epsilon = 1e-4f;      // scene-scaled ray offset
+    bool see_through = false; // some surface lets light pass (a cut-out, glass)
 };
 
 LinearRgb sky_light(const Scene& s, Vec3f d) {
@@ -284,20 +286,87 @@ LinearRgb unshadowed(const Light& l, Vec3f p, Vec3f n, Vec3f& toward, f32& dista
     return k > 0.0f && nl > 0.0f ? l.color * (k * nl) : LinearRgb{};
 }
 
-// Whether the way from p (already pushed off its surface) toward a light is clear; for a point or spot light,
-// toward a point jittered over its body (its size) so that its shadows are soft.
-bool clear(const Scene& s, const Light& l, Vec3f p, Vec3f toward, f32 distance, Vec2f jitter) {
+// A picture's alpha, as texture_at reads its colour.
+f32 texture_alpha_at(const BakeTexture3D& t, Vec2f uv) {
+    uv = {uv.x * t.uv_scale.x + t.uv_offset.x, uv.y * t.uv_scale.y + t.uv_offset.y};
+    const f32 fx = uv.x * static_cast<f32>(t.size.x) - 0.5f, fy = uv.y * static_cast<f32>(t.size.y) - 0.5f;
+    const i32 x0 = static_cast<i32>(std::floor(fx)), y0 = static_cast<i32>(std::floor(fy));
+    const f32 tx = fx - static_cast<f32>(x0), ty = fy - static_cast<f32>(y0);
+    const auto at = [&](i32 x, i32 y) {
+        if (t.repeat) {
+            x = ((x % t.size.x) + t.size.x) % t.size.x;
+            y = ((y % t.size.y) + t.size.y) % t.size.y;
+        } else {
+            x = std::clamp(x, 0, t.size.x - 1);
+            y = std::clamp(y, 0, t.size.y - 1);
+        }
+        return static_cast<f32>(t.rgba[4 * (static_cast<std::size_t>(y) * t.size.x + x) + 3]) / 255.0f;
+    };
+    const f32 top = at(x0, y0) * (1.0f - tx) + at(x0 + 1, y0) * tx;
+    const f32 bottom = at(x0, y0 + 1) * (1.0f - tx) + at(x0 + 1, y0 + 1) * tx;
+    return top * (1.0f - ty) + bottom * ty;
+}
+
+// The share of the light that passes a surface where a ray meets it (BakeSurface3D::blend): 0, it stops there.
+f32 passes(const Scene& s, const RayHit& hit) {
+    const Triangle& tri = s.tris[hit.triangle];
+    const BakeSurface3D& surface = s.surfaces[tri.surface];
+    if (surface.blend == Blend3D::Opaque)
+        return 0.0f;
+    if (surface.blend == Blend3D::Additive)
+        return 1.0f;
+    f32 alpha = surface.alpha * interpolate(tri.c[0].alpha, tri.c[1].alpha, tri.c[2].alpha, hit.u, hit.v);
+    if (!surface.albedo_texture.empty())
+        alpha *=
+            texture_alpha_at(surface.albedo_texture, interpolate(tri.c[0].uv, tri.c[1].uv, tri.c[2].uv, hit.u, hit.v));
+    if (surface.blend == Blend3D::Mask)
+        return alpha < surface.alpha_cutoff ? 1.0f : 0.0f;
+    return std::clamp(1.0f - alpha, 0.0f, 1.0f);
+}
+
+// The nearest hit that stops light, and the share of it (`through`) left by what it passed on the way; a ray passes at
+// most 32 surfaces.
+bool nearest(const Scene& s, Vec3f o, Vec3f d, f32 t_max, RayHit& hit, f32& through) {
+    through = 1.0f;
+    if (!s.see_through)
+        return s.bvh.nearest(o, d, t_max, hit);
+    f32 from = 0.0f;
+    for (u32 k = 0; k < 32; ++k) {
+        if (!s.bvh.nearest(o + d * from, d, t_max - from, hit))
+            return false;
+        const f32 left = passes(s, hit);
+        hit.t += from;
+        if (left <= 0.0f)
+            return true;
+        through *= left;
+        from = hit.t + s.epsilon;
+        if (through < 1e-3f || !(from < t_max))
+            return false;
+    }
+    return true;
+}
+
+// The share of the light that gets from o along d to t_max.
+f32 reaches(const Scene& s, Vec3f o, Vec3f d, f32 t_max) {
+    if (!s.see_through)
+        return s.bvh.any(o, d, t_max) ? 0.0f : 1.0f;
+    RayHit hit;
+    f32 through = 1.0f;
+    return nearest(s, o, d, t_max, hit, through) ? 0.0f : through;
+}
+
+// The share of a light that gets to p (already pushed off its surface) from toward it; for a point or spot light, from
+// a point jittered over its body (its size), so that its shadows are soft.
+f32 clear(const Scene& s, const Light& l, Vec3f p, Vec3f toward, Vec2f jitter) {
     if (l.kind == Light::Kind::Directional) {
-        return !s.bvh.any(p, toward, std::numeric_limits<f32>::infinity());
+        return reaches(s, p, toward, std::numeric_limits<f32>::infinity());
     }
     const Vec3f on = l.at + sphere_direction(jitter) * (l.size * std::sqrt(jitter.x));
     const Vec3f to = on - p;
     const f32 d = length(to);
-    (void)toward;
-    (void)distance;
     if (!(d > s.epsilon))
-        return true;
-    return !s.bvh.any(p, to / d, d - s.epsilon);
+        return 1.0f;
+    return reaches(s, p, to / d, d - s.epsilon);
 }
 
 // --- Parallel loops -------------------------------------------------------------------------------------------------
@@ -590,8 +659,8 @@ LinearRgb hit_radiance(const Shading& sh, const RayHit& hit, Vec3f origin, Vec3f
         Vec3f toward;
         f32 distance;
         const LinearRgb c = unshadowed(l, p, n, toward, distance);
-        if (!black(c) && clear(s, l, from, toward, distance, jitter))
-            direct += c;
+        if (!black(c))
+            direct += c * clear(s, l, from, toward, jitter);
     }
     return out + albedo * direct;
 }
@@ -751,6 +820,10 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
         !(settings.probe_spacing > 0.0f) || settings.probe_samples < 1 || settings.max_probes < 8) {
         return refuse("invalid settings");
     }
+    if (settings.padding > settings.page_size / 2 ||
+        settings.page_size - 2 * settings.padding < std::max(settings.min_texels, 1u)) {
+        return refuse("a page has no room inside its padding");
+    }
     if (!sky.panorama.empty() &&
         (sky.panorama_size.x <= 0 || sky.panorama_size.y <= 0 ||
          sky.panorama.size() < 3 * static_cast<std::size_t>(sky.panorama_size.x) * sky.panorama_size.y)) {
@@ -776,6 +849,7 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
     Bounds3D all_bounds = lit_bounds;
     for (std::size_t si = 0; si < surfaces.size(); ++si) {
         const BakeSurface3D& surface = surfaces[si];
+        scene.see_through = scene.see_through || surface.blend != Blend3D::Opaque;
         first_tri[si] = static_cast<u32>(scene.tris.size());
         if (!surface.mesh) {
             return refuse("surface " + std::to_string(si) + " has no mesh");
@@ -811,6 +885,7 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                 tri.c[k].uv = v.uv;
                 tri.c[k].lightmap_uv = mesh.lightmapped() ? mesh.lightmap_uv[idx[k]] : Vec2f{};
                 tri.c[k].color = {lin[v.color.r], lin[v.color.g], lin[v.color.b]};
+                tri.c[k].alpha = static_cast<f32>(v.color.a) / 255.0f;
                 scene.corners.push_back(world[k]);
                 for (Bounds3D* b : {&all_bounds, surface.lightmapped ? &lit_bounds : nullptr}) {
                     if (!b)
@@ -910,16 +985,15 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                 const LinearRgb c = unshadowed(l, t.position, t.normal, toward, distance);
                 if (black(c))
                     continue;
-                u32 seen = 0;
+                f32 seen = 0.0f;
                 for (u32 k = 0; k < direct_samples; ++k) {
                     const Vec2f j = seq.jitter(k);
                     const Vec3f p = t.position + t.du * (j.x - 0.5f) + t.dv * (j.y - 0.5f) +
                                     t.geo * std::max(scene.epsilon, 0.01f * t.size);
-                    if (clear(scene, l, p, toward, distance, seq.dir(k)))
-                        ++seen;
+                    seen += clear(scene, l, p, toward, seq.dir(k));
                 }
                 local_rays += direct_samples;
-                const LinearRgb lit = c * (static_cast<f32>(seen) / static_cast<f32>(direct_samples));
+                const LinearRgb lit = c * (seen / static_cast<f32>(direct_samples));
                 all += lit;
                 if (l.baked)
                     baked += lit;
@@ -941,10 +1015,10 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
     for (u32 pass = 0; pass < passes; ++pass) {
         // The last pass's light where its texels are not valid (uncovered, inside), from their neighbours, for the
         // lookups; the page's arrays are read only while this pass runs.
-        for (Page& page : pages) {
-            dilate(page, page.bounce, 2);
-            dilate(page, page.indirect, 2);
-        }
+        runner.chunks(pages.size(), 1, [&](u64 p, u64) {
+            dilate(pages[p], pages[p].bounce, 2);
+            dilate(pages[p], pages[p].indirect, 2);
+        });
         Shading shading{&scene, &pages, &rects, settings.bounces > 0};
         runner.chunks(texels.size(), chunk, [&](u64 begin, u64 end) {
             u64 local_rays = 0;
@@ -961,12 +1035,13 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                     const Vec3f o = t.position + t.du * (j.x - 0.5f) + t.dv * (j.y - 0.5f) +
                                     t.geo * std::max(scene.epsilon, 0.01f * t.size);
                     RayHit hit;
-                    if (!scene.bvh.nearest(o, d, std::numeric_limits<f32>::infinity(), hit)) {
-                        sum += sky_light(scene, d);
+                    f32 through = 1.0f;
+                    if (!nearest(scene, o, d, std::numeric_limits<f32>::infinity(), hit, through)) {
+                        sum += sky_light(scene, d) * through;
                         continue;
                     }
                     bool back = false;
-                    sum += hit_radiance(shading, hit, o, d, back, j);
+                    sum += hit_radiance(shading, hit, o, d, back, j) * through;
                     backs += back ? 1 : 0;
                 }
                 local_rays += settings.samples;
@@ -999,52 +1074,74 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
     // valid texels of the same surface facing the same way and lying close.
     if (settings.denoise) {
         constexpr f32 kernel[3] = {3.0f / 8.0f, 1.0f / 4.0f, 1.0f / 16.0f};
+        const auto luminance = [](const LinearRgb& v) { return 0.2126f * v.r + 0.7152f * v.g + 0.0722f * v.b; };
+        // Whether two texels of a surface see each other over it: what stands on it between them (a wall on a floor)
+        // keeps the light of one side from the other.
+        const auto apart = [&](const Texel& a, const Texel& b) {
+            const f32 lift = std::max(scene.epsilon * 4.0f, 0.25f * std::max(a.size, b.size));
+            const Vec3f from = a.position + a.geo * lift, to = b.position + b.geo * lift - from;
+            const f32 d = length(to);
+            return d > scene.epsilon && scene.bvh.any(from, to / d, d - scene.epsilon);
+        };
         for (Page& page : pages) {
             std::vector<LinearRgb> next = page.indirect;
             for (u32 step = 1; step <= 4; step *= 2) {
-                for (u32 y = 0; y < page.h; ++y) {
-                    for (u32 x = 0; x < page.w; ++x) {
-                        const std::size_t at = static_cast<std::size_t>(y) * page.w + x;
-                        if (!page.valid[at])
-                            continue;
-                        const Texel& c = texels[static_cast<std::size_t>(page.texel[at])];
-                        const f32 sigma = 1.5f * c.size * static_cast<f32>(step);
-                        LinearRgb sum{};
-                        f32 weight = 0.0f;
-                        for (i32 dy = -2; dy <= 2; ++dy) {
-                            for (i32 dx = -2; dx <= 2; ++dx) {
-                                const i32 nx = static_cast<i32>(x) + dx * static_cast<i32>(step);
-                                const i32 ny = static_cast<i32>(y) + dy * static_cast<i32>(step);
-                                if (nx < 0 || ny < 0 || nx >= static_cast<i32>(page.w) ||
-                                    ny >= static_cast<i32>(page.h))
-                                    continue;
-                                const std::size_t n_at = static_cast<std::size_t>(ny) * page.w + nx;
-                                if (!page.valid[n_at])
-                                    continue;
-                                const Texel& q = texels[static_cast<std::size_t>(page.texel[n_at])];
-                                if (q.surface != c.surface)
-                                    continue;
-                                const f32 facing = std::max(0.0f, dot(q.normal, c.normal));
-                                const f32 nw = std::pow(facing, 32.0f);
-                                const f32 d2 = length_squared(q.position - c.position);
-                                const f32 pw = std::exp(-d2 / (2.0f * sigma * sigma));
-                                const f32 w = kernel[std::abs(dx)] * kernel[std::abs(dy)] * nw * pw;
-                                sum += page.indirect[n_at] * w;
-                                weight += w;
+                runner.chunks(page.h, 8, [&](u64 begin, u64 end) {
+                    for (u32 y = static_cast<u32>(begin); y < end; ++y) {
+                        for (u32 x = 0; x < page.w; ++x) {
+                            const std::size_t at = static_cast<std::size_t>(y) * page.w + x;
+                            if (!page.valid[at])
+                                continue;
+                            const Texel& c = texels[static_cast<std::size_t>(page.texel[at])];
+                            const f32 sigma = 1.5f * c.size * static_cast<f32>(step);
+                            const f32 own = luminance(page.indirect[at]);
+                            LinearRgb sum{};
+                            f32 weight = 0.0f;
+                            for (i32 dy = -2; dy <= 2; ++dy) {
+                                for (i32 dx = -2; dx <= 2; ++dx) {
+                                    const i32 nx = static_cast<i32>(x) + dx * static_cast<i32>(step);
+                                    const i32 ny = static_cast<i32>(y) + dy * static_cast<i32>(step);
+                                    if (nx < 0 || ny < 0 || nx >= static_cast<i32>(page.w) ||
+                                        ny >= static_cast<i32>(page.h))
+                                        continue;
+                                    const std::size_t n_at = static_cast<std::size_t>(ny) * page.w + nx;
+                                    if (!page.valid[n_at])
+                                        continue;
+                                    const Texel& q = texels[static_cast<std::size_t>(page.texel[n_at])];
+                                    if (q.surface != c.surface)
+                                        continue;
+                                    const f32 facing = std::max(0.0f, dot(q.normal, c.normal));
+                                    const f32 nw = std::pow(facing, 32.0f);
+                                    const f32 d2 = length_squared(q.position - c.position);
+                                    const f32 pw = std::exp(-d2 / (2.0f * sigma * sigma));
+                                    const f32 w = kernel[std::abs(dx)] * kernel[std::abs(dy)] * nw * pw;
+                                    if (w < 1e-5f)
+                                        continue;
+                                    // (Looked for only where the light differs by more than a tenth.)
+                                    const f32 there = luminance(page.indirect[n_at]);
+                                    if (std::fabs(there - own) > 0.1f * std::max(there, own) && apart(c, q))
+                                        continue;
+                                    sum += page.indirect[n_at] * w;
+                                    weight += w;
+                                }
                             }
+                            if (weight > 0.0f)
+                                next[at] = sum * (1.0f / weight);
                         }
-                        if (weight > 0.0f)
-                            next[at] = sum * (1.0f / weight);
                     }
-                }
+                });
+                if (runner.stopped)
+                    return refuse("stopped");
                 page.indirect = next;
             }
+            report(0.75f + 0.05f * static_cast<f32>(&page - pages.data() + 1) / static_cast<f32>(pages.size()),
+                   "denoise");
         }
     }
 
     // The pages: baked direct plus indirect, the gaps round each chart filled from inside it.
     result.pages.resize(pages.size());
-    for (std::size_t p = 0; p < pages.size(); ++p) {
+    runner.chunks(pages.size(), 1, [&](u64 p, u64) {
         Page& page = pages[p];
         dilate(page, page.direct, settings.padding + 2);
         dilate(page, page.indirect, settings.padding + 2);
@@ -1059,7 +1156,9 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
             out.rgb[3 * i + 2] = c.b;
         }
         // (Lookups by the probes below read `known`: the texels round the charts, filled.)
-    }
+    });
+    if (runner.stopped)
+        return refuse("stopped");
     report(0.8f, "lightmaps");
 
     // Probes.
@@ -1115,12 +1214,12 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                     const Vec3f d = sphere_direction(seq.dir(k));
                     RayHit hit;
                     LinearRgb c;
-                    f32 went = open;
-                    if (!scene.bvh.nearest(p, d, std::numeric_limits<f32>::infinity(), hit)) {
-                        c = sky_light(scene, d);
+                    f32 went = open, through = 1.0f;
+                    if (!nearest(scene, p, d, std::numeric_limits<f32>::infinity(), hit, through)) {
+                        c = sky_light(scene, d) * through;
                     } else {
                         bool back = false;
-                        c = hit_radiance(shading, hit, p, d, back, seq.jitter(k));
+                        c = hit_radiance(shading, hit, p, d, back, seq.jitter(k)) * through;
                         backs += back ? 1 : 0;
                         went = std::min(hit.t, open);
                     }
@@ -1162,12 +1261,12 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                     const LinearRgb c = unshadowed(l, p, Vec3f{0.0f, 1.0f, 0.0f}, toward, distance, false);
                     if (black(c))
                         continue;
-                    u32 seen = 0;
+                    f32 seen = 0.0f;
                     constexpr u32 shadow_rays = 8;
                     for (u32 k = 0; k < shadow_rays; ++k)
-                        seen += clear(scene, l, p, toward, distance, seq.jitter(k)) ? 1 : 0;
+                        seen += clear(scene, l, p, toward, seq.jitter(k));
                     local_rays += shadow_rays;
-                    const LinearRgb lit = c * (static_cast<f32>(seen) / static_cast<f32>(shadow_rays));
+                    const LinearRgb lit = c * (seen / static_cast<f32>(shadow_rays));
                     a += lit * 0.25f;
                     b[0] += toward * (lit.r * 0.5f);
                     b[1] += toward * (lit.g * 0.5f);
@@ -1266,6 +1365,8 @@ Status3D save_baked_lighting(const BakedLightingData3D& baked, const std::filesy
     JsonWriter w(json);
     w.begin_object();
     w.field("version", 1u);
+    if (baked.made_from != 0)
+        w.field("made_from", baked.made_from);
     w.key("pages").begin_array();
     for (std::size_t p = 0; p < baked.pages.size(); ++p) {
         const LightmapPage3D& page = baked.pages[p];
@@ -1348,6 +1449,7 @@ Result3D<BakedLightingData3D> load_baked_lighting(const std::filesystem::path& f
         return fail("unknown version " + std::to_string(doc.int_at("version", 0)));
     }
     BakedLightingData3D baked;
+    baked.made_from = static_cast<u32>(doc.int_at("made_from", 0));
     if (const JsonValue* pages = doc.find("pages")) {
         for (const JsonValue& page : pages->items()) {
             const std::string file = page.string_at("file");

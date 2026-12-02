@@ -1,15 +1,22 @@
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <kin/core/jobs.hpp>
 #include <kin/ecs/scene3d.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/render3d/material_asset3d.hpp>
+#include <kin/render3d/terrain3d.hpp>
 #include <kin/scene/baked_lighting_scene3d.hpp>
 #include <limits>
 #include <memory>
+#include <unordered_map>
 
 namespace kin {
 
 namespace {
+
+// Bakes made by this process: a running scene loads its bake again after one (into its folder or another).
+std::atomic<u64> bakes_made{0};
 
 // The active SceneEnvironment3D, as apply_scene3d_settings chooses it: the enabled one of the highest priority, ties
 // to the lowest id.
@@ -80,6 +87,55 @@ void material_light(const Material3D& m, Color tint, Pictures& pictures, BakeSur
     }
 }
 
+u32 mix(u32 hash, const void* bytes, std::size_t size) { // FNV-1a
+    const auto* p = static_cast<const unsigned char*>(bytes);
+    for (std::size_t i = 0; i < size; ++i)
+        hash = (hash ^ p[i]) * 16777619u;
+    return hash;
+}
+
+// What a bake of `world` is made from, as a number (never 0): the lights it takes in, and what stands still and where.
+// A sum over them, whatever their order.
+u32 bake_inputs(EcsWorld& world, const SceneEnvironment3D& settings) {
+    constexpr u32 seed = 2166136261u;
+    u32 sum = 0;
+    const auto add_light = [&](LightBake3D bake, LinearRgb color, Vec3f at, f32 radius, u32 kind) {
+        if (bake == LightBake3D::Realtime)
+            return;
+        u32 h = mix(seed, &kind, sizeof(kind));
+        h = mix(h, &bake, sizeof(bake));
+        h = mix(h, &color, sizeof(color));
+        h = mix(h, &radius, sizeof(radius));
+        const i32 place[3] = {static_cast<i32>(std::lround(at.x * 100.0f)),
+                              static_cast<i32>(std::lround(at.y * 100.0f)),
+                              static_cast<i32>(std::lround(at.z * 100.0f))};
+        sum += mix(h, place, sizeof(place));
+    };
+    add_light(settings.lights.sun.bake, settings.lights.sun.color, settings.lights.sun.direction, 0.0f, 1);
+    add_light(settings.lights.fill.bake, settings.lights.fill.color, settings.lights.fill.direction, 0.0f, 2);
+    world.each([&](flecs::entity, const WorldTransform3D& placed, const PointLight3D& light) {
+        if (light.enabled)
+            add_light(light.bake, light.color, placed.position(), light.radius, 3);
+    });
+    world.each([&](flecs::entity, const WorldTransform3D& placed, const SpotLight3D& light) {
+        if (light.enabled)
+            add_light(light.bake, light.color, placed.position(), light.radius, 4);
+    });
+    world.each([&](flecs::entity entity, const WorldTransform3D& placed, const StaticLighting3D& baked) {
+        const auto* mesh = entity.get<MeshRenderer3D>();
+        const auto* model = entity.get<ModelRenderer3D>();
+        if (!(baked.texel_scale > 0.0f) || !((mesh && mesh->visible && mesh->mesh) || (model && model->visible)))
+            return;
+        i32 place[16];
+        for (u32 k = 0; k < 16; ++k)
+            place[k] = static_cast<i32>(std::lround(placed.matrix.m[k] * 100.0f));
+        u32 h = mix(seed, place, sizeof(place));
+        const u32 parts = model && model->model ? static_cast<u32>(model->model->parts.size()) : 0u;
+        sum += mix(h, &parts, sizeof(parts));
+    });
+    return sum != 0 ? sum : 1u;
+}
+
 } // namespace
 
 SceneBakedLighting3D::SceneBakedLighting3D(Renderer3D& renderer, std::filesystem::path content)
@@ -94,8 +150,10 @@ Status3D SceneBakedLighting3D::update(EcsWorld& world, Scene3D& scene) {
     const flecs::entity environment = active_environment(world);
     const SceneEnvironment3D* settings = environment ? environment.get<SceneEnvironment3D>() : nullptr;
     const std::string name = settings ? settings->baked_lighting : std::string{};
-    if (name != _name) {
+    const u64 made = bakes_made.load(std::memory_order_acquire);
+    if (name != _name || made != _made) {
         _name = name;
+        _made = made;
         _tried = false;
         _baked = {};
     }
@@ -107,12 +165,17 @@ Status3D SceneBakedLighting3D::update(EcsWorld& world, Scene3D& scene) {
             scene.baked_lighting = {};
             return status3d(false, data.diagnostics);
         }
-        auto made = _renderer.create_baked_lighting(*data);
-        if (!made) {
+        auto uploaded = _renderer.create_baked_lighting(*data);
+        if (!uploaded) {
             scene.baked_lighting = {};
-            return status3d(false, made.diagnostics);
+            return status3d(false, uploaded.diagnostics);
         }
-        _baked = *made;
+        _baked = *uploaded;
+        if (data->made_from != 0 && data->made_from != bake_inputs(world, *settings))
+            KIN_LOG_WARN_F("render",
+                           "3D: the scene has changed since its lighting was baked (its baked lights, or what "
+                           "stands still): bake it again",
+                           (LogFields{{.name = "bake", .value = name}}));
     }
     scene.baked_lighting = _baked;
     return status3d(true);
@@ -166,26 +229,38 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
     };
     std::vector<Entity> entities;
     std::vector<std::unique_ptr<MeshData3D>> meshes;
+    // Read back once a mesh, however many copies of it stand about.
+    std::unordered_map<const IMeshBackend3D*, const MeshData3D*> read_meshes;
     std::vector<BakeSurface3D> surfaces;
     Pictures pictures{renderer, {}};
     const auto add = [&](Entity& owner, const Mesh3D& mesh, const Mat4f& transform, const Material3D& material,
                          Color tint, bool lightmapped, f32 texel_scale) -> bool {
-        auto data = renderer.read_mesh(mesh);
-        if (!data) {
+        // (A light's glow or a ghost drawn additively stops none of it, and gives none back.)
+        const auto known = read_meshes.find(mesh.backend().get());
+        Result3D<MeshData3D> data;
+        if (known == read_meshes.end())
+            data = renderer.read_mesh(mesh);
+        if (known == read_meshes.end() && !data) {
             KIN_LOG_WARN_F(
                 "render", "3D bake: a mesh could not be read back: left out",
                 (LogFields{{.name = "reason", .value = data.diagnostics.empty() ? "" : data.diagnostics[0]}}));
             owner.part_surface.push_back(-1);
             return false;
         }
-        meshes.push_back(std::make_unique<MeshData3D>(std::move(*data)));
+        if (known == read_meshes.end()) {
+            meshes.push_back(std::make_unique<MeshData3D>(std::move(*data)));
+            read_meshes.emplace(mesh.backend().get(), meshes.back().get());
+        }
         BakeSurface3D surface;
-        surface.mesh = meshes.back().get();
+        surface.mesh = known == read_meshes.end() ? meshes.back().get() : known->second;
         surface.transform = transform;
         material_light(material, tint, pictures, surface);
         surface.lightmapped = lightmapped && surface.mesh->lightmapped();
         surface.texel_scale = texel_scale;
         surface.double_sided = material.double_sided;
+        surface.blend = material.blend;
+        surface.alpha = static_cast<f32>(material.color.a) / 255.0f * static_cast<f32>(tint.a) / 255.0f;
+        surface.alpha_cutoff = material.alpha_cutoff;
         owner.part_surface.push_back(static_cast<i32>(surfaces.size()));
         surfaces.push_back(surface);
         return true;
@@ -197,13 +272,15 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
         if (const auto* r = entity.get<MeshRenderer3D>(); r && r->visible && r->mesh && !r->mesh.skinned()) {
             add(owner, r->mesh, placed.matrix, r->material, r->tint, baked.lightmapped, baked.texel_scale);
         } else if (const auto* m = entity.get<ModelRenderer3D>(); m && m->visible && m->model) {
-            for (const ModelPart3D& part : m->model->parts) {
+            const MaterialBinding3D* bound = bound_materials3d(entity, *m); // (the materials it is drawn with)
+            for (std::size_t p = 0; p < m->model->parts.size(); ++p) {
+                const ModelPart3D& part = m->model->parts[p];
                 if (!part.mesh || part.mesh.skinned() || part.skin >= 0) {
                     owner.part_surface.push_back(-1);
                     continue;
                 }
-                add(owner, part.mesh, placed.matrix * part.transform, part.material, m->tint, baked.lightmapped,
-                    baked.texel_scale);
+                add(owner, part.mesh, placed.matrix * part.transform, bound ? bound->materials[p] : part.material,
+                    m->tint, baked.lightmapped, baked.texel_scale);
             }
         } else {
             return;
@@ -213,6 +290,26 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
     if (surfaces.empty()) {
         return fail("no StaticLighting3D entity with a mesh or model to bake");
     }
+
+    // The terrains: no lightmap of their own (they read the probes), but they hide and bounce light.
+    world.each([&](flecs::entity entity, const TerrainRenderer3D& terrain) {
+        if (!terrain.enabled || terrain.terrain.id.empty())
+            return;
+        auto read = read_terrain_mesh3d(content / terrain.terrain.id);
+        if (!read) {
+            KIN_LOG_WARN_F("render", "3D bake: a terrain could not be read: left out",
+                           (LogFields{{.name = "reason", .value = read.diagnostics.front()}}));
+            return;
+        }
+        meshes.push_back(std::make_unique<MeshData3D>(std::move(read->mesh)));
+        const auto* placed = entity.get<WorldTransform3D>();
+        BakeSurface3D surface;
+        surface.mesh = meshes.back().get();
+        surface.transform = Mat4f::translation(placed ? placed->position() : Vec3f{});
+        surface.albedo = read->color;
+        surface.lightmapped = false;
+        surfaces.push_back(surface);
+    });
 
     LightBakeControl3D run = control;
     if (!run.jobs)
@@ -245,6 +342,7 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
     out.pages = std::move(baked->pages);
     out.probes = std::move(baked->probes);
     out.stats = baked->stats;
+    out.made_from = bake_inputs(world, settings);
     std::vector<u32> first(entities.size(), 0);
     for (std::size_t e = 0; e < entities.size(); ++e) {
         first[e] = static_cast<u32>(out.placements.size());
@@ -253,6 +351,17 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
     }
     if (Status3D saved = save_baked_lighting(out, content / folder); !saved) {
         return Result3D<LightBakeStats3D>{std::nullopt, saved.diagnostics};
+    }
+    // What was not baked this time (hidden, left out) keeps no place from a bake before: it would read another copy's.
+    std::vector<flecs::entity> stale;
+    world.each([&](flecs::entity entity, const StaticLighting3D& component) {
+        if (component.lightmap != 0 &&
+            std::ranges::none_of(entities, [&](const Entity& e) { return e.entity.id() == entity.id(); }))
+            stale.push_back(entity);
+    });
+    for (flecs::entity entity : stale) {
+        entity.ensure<StaticLighting3D>().lightmap = 0;
+        entity.modified<StaticLighting3D>();
     }
     for (std::size_t e = 0; e < entities.size(); ++e) {
         bool any = false;
@@ -266,6 +375,7 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
         environment.ensure<SceneEnvironment3D>().baked_lighting = folder.generic_string();
         environment.modified<SceneEnvironment3D>();
     }
+    bakes_made.fetch_add(1, std::memory_order_release);
     return result3d(out.stats);
 }
 

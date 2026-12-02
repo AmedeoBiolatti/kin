@@ -1,11 +1,16 @@
 #include <array>
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <kin/renderer/shader_compiler.hpp>
 #include <stdexcept>
 
 using namespace kin;
@@ -291,7 +296,10 @@ void check(Renderer2D& renderer) {
     scene.lod.enabled = false;
     compare();
     scene.taa.enabled = true;
-    assert(shoot(true).stats.direct_retained_instances == 0);
+    // Temporal anti-aliasing keeps the table for the draws whose passes have indexed velocity variants (not the posed
+    // one): taa_retained compares their pictures with streamed copies'.
+    if (r3d.capabilities().temporal_aa)
+        assert(shoot(true).stats.direct_retained_instances > 0);
     scene.taa.enabled = false;
 
     // Old add_instances spans may change without modified_instances(). They
@@ -820,6 +828,479 @@ void check(Renderer2D& renderer) {
 }
 } // namespace
 
+// Lights3D::cache_shadows saves work and changes no picture: a list of edits played with it and without it gives the
+// same pictures, step for step (each rendered three times, so that the maps are kept in between).
+void shadow_cache_edits(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto floor = r3d.create_mesh(meshes::plane({30, 30})).value_or({});
+    const auto box = r3d.create_mesh(meshes::box({1.5f, 1.0f, 1.5f})).value_or({});
+    const auto card = r3d.create_mesh(meshes::plane({3, 3})).value_or({});
+    assert(floor && box && card);
+    std::array<u8, 8 * 8 * 4> texels{};
+    for (u32 i = 0; i < 64; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 8 < 4 ? 255 : 0; // the left half there, the right half not
+    }
+    const auto halves = renderer.create_texture_from_rgba(texels.data(), {8, 8});
+    SurfaceShader3D fade; // its cut-out's alpha is its first parameter
+    if (shader_compiler_available()) {
+        const auto file = std::filesystem::temp_directory_path() / "kin_shadow_cache_fade.surface.glsl";
+        std::ofstream{file} << R"(#ifdef KIN_SURFACE_MASK
+float kin_surface_alpha(vec2 uv, vec3 position, float vertex_alpha) { return kin_surface_param(0).x; }
+#else
+void kin_surface(inout KinSurface s) { s.alpha = kin_surface_param(0).x; }
+#endif
+)";
+        fade = r3d.compile_surface_shader(file).value_or({});
+    }
+    struct Step {
+        const char* name;
+        bool first = true;       // the left light is there
+        bool sees_both = true;   // through the camera that sees both lights' reach (or the one that sees the right's)
+        u8 material_alpha = 255; // the cut-out card's
+        u8 tint_alpha = 255;
+        f32 slide = 0; // its map's offset
+        f32 graph = 1; // the surface's parameter
+    };
+    std::vector<Step> steps;
+    const auto add = [&](const char* name) -> Step& {
+        steps.push_back({});
+        steps.back().name = name;
+        return steps.back();
+    };
+    add("start");
+    add("the left light away").first = false;
+    add("the left light back");
+    add("a view of the right light's reach").sees_both = false;
+    add("both again");
+    add("the material's alpha").material_alpha = 40;
+    add("as it was");
+    add("the copy's tint").tint_alpha = 40;
+    add("as it was");
+    add("the map slid").slide = 0.5f;
+    add("as it was");
+    add("the surface's parameter").graph = 0;
+    struct Shot {
+        std::vector<u8> pixels;
+        u32 cached = 0;
+    };
+    const auto play = [&](bool cache, bool sun) {
+        View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        View3D side = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        std::vector<Shot> shots;
+        Scene3D scene;
+        for (const Step& step : steps) {
+            for (int frame = 0; frame < 3; ++frame) {
+                scene.clear();
+                scene.lights.spots.clear();
+                scene.camera = step.sees_both ? Camera3D::look_at({0, 22, 0.01f}, {}, 50.0f)
+                                              : Camera3D::look_at({24, 6, 0.01f}, {24, 0, 0}, 30.0f);
+                scene.lights.ambient = {0.02f, 0.02f, 0.02f};
+                scene.lights.cache_shadows = cache;
+                scene.lights.sun.color = sun ? LinearRgb{1, 1, 1} : LinearRgb{};
+                scene.lights.sun.direction = normalize(Vec3f{0.2f, 1, 0.1f});
+                scene.lights.shadow_area = {{-12, -1, -12}, {12, 8, 12}};
+                scene.lights.shadow_cascades = 1;
+                assert(scene.draw(floor, Mat4f::identity(), {.color = Color::rgb(200, 200, 200)}));
+                assert(scene.draw(box, Mat4f::translation({-4, 3, 2}), {.color = Color::rgb(200, 200, 200)}));
+                const Material3D leaf{.color = Color::rgba(255, 255, 255, step.material_alpha),
+                                      .double_sided = true,
+                                      .blend = Blend3D::Mask,
+                                      .texture = halves,
+                                      .uv_offset = {step.slide, 0}};
+                assert(
+                    scene.draw(card, Mat4f::translation({4, 3, 0}), leaf, Color::rgba(255, 255, 255, step.tint_alpha)));
+                if (fade) {
+                    Material3D graph{.double_sided = true, .blend = Blend3D::Mask};
+                    graph.surface = fade;
+                    graph.shader_params[0] = step.graph;
+                    assert(scene.draw(card, Mat4f::translation({-4, 3, -3}), graph));
+                }
+                for (int k = step.first ? 0 : 1; k < 2 && !sun; ++k) {
+                    SpotLightSource3D spot{.position = {k == 0 ? -4.0f : 4.0f, 8, 0},
+                                           .direction = {0, -1, 0},
+                                           .color = {30, 30, 30},
+                                           .radius = 14,
+                                           .size = 0.1f,
+                                           .inner_angle = 30,
+                                           .outer_angle = 42};
+                    spot.shadow_enabled = true;
+                    spot.shadow_resolution = 512;
+                    spot.id = u32(k + 1);
+                    scene.add_spot_light(spot);
+                }
+                View3D& target = step.sees_both ? view : side;
+                renderer.clear(colors::black);
+                assert(r3d.render(target, scene));
+                const auto& stats = r3d.debug_stats();
+                Shot shot{{}, sun ? u32(stats.shadow_cached) : stats.local_shadow_cached};
+                renderer.draw_texture(target.texture(), rect);
+                Vec2i size;
+                assert(renderer.read_rgba(rect, shot.pixels, size) && size == extent);
+                renderer.present();
+                shots.push_back(std::move(shot));
+            }
+        }
+        return shots;
+    };
+    for (const bool sun : {false, true}) {
+        const auto kept = play(true, sun), drawn = play(false, sun);
+        bool ok = true;
+        u32 cached = 0;
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            cached += kept[i].cached;
+            if (kept[i].pixels != drawn[i].pixels) {
+                std::cerr << "shadow cache (" << (sun ? "sun" : "spots") << "): \"" << steps[i / 3].name << "\", frame "
+                          << i % 3 << ": not the picture drawn without it\n";
+                ok = false;
+            }
+        }
+        std::cerr << "shadow cache (" << (sun ? "sun" : "spots") << "): " << cached << " maps kept over " << kept.size()
+                  << " renders\n";
+        assert(ok && cached > 0 && kept[2].cached > 0);
+    }
+}
+
+// Two scenes drawn in turn keep their draw layouts (each kept aside while the other draws): a render of either is the
+// one a renderer that only ever drew it makes, through edits made between their turns, and reuses its layout.
+// Two views of one scene taking turns (cameras looking opposite ways, each seeing other boxes and lamps), shadows
+// cached: once warm, neither draws the sun's single map or a lamp's again (the sun map is the same for both; each lamp
+// keeps its slot and its place in the array), each picture is the one a renderer drawing only that view makes, and a
+// camera that moves keeps the sun's map.
+void shadows_shared_by_views(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().local_shadows)
+        return;
+    const auto box = r3d.create_mesh(meshes::box({.6f, 1.2f, .6f})).value_or({});
+    const auto floor = r3d.create_mesh(meshes::box({60, .2f, 60})).value_or({});
+    assert(box && floor);
+    Scene3D scene;
+    scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .3f});
+    scene.lights.ambient = {.15f, .15f, .15f};
+    scene.lights.shadow_area = {{-25, -1, -25}, {25, 4, 25}};
+    scene.lights.shadow_resolution = 512;
+    scene.lights.cache_shadows = true;
+    scene.lights.max_shadowed_points = 4;
+    scene.lights.local_shadow_resolution = 256;
+    assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(150, 150, 150)}));
+    for (u32 i = 0; i < 160; ++i)
+        assert(scene.draw(box, Mat4f::translation({f32(i % 16) * 3.f - 22.5f, .6f, f32(i / 16) * 4.f - 18.f}),
+                          {.color = Color::rgb(u8(90 + i % 120), 160, 200)}, colors::white, i + 1));
+    for (u32 i = 0; i < 4; ++i) {
+        PointLightSource3D lamp{.position = {f32(i) * 14.f - 21.f, 3.f, 1.f}, .color = {6, 5, 4}, .radius = 9};
+        lamp.shadow_enabled = true;
+        scene.add_point_light(lamp);
+    }
+    const std::array cameras{Camera3D::look_at({0, 4, 2}, {-1, 3.5f, 2}, 70),
+                             Camera3D::look_at({0, 4, 2}, {1, 3.5f, 2}, 70)};
+    struct Shot {
+        std::vector<u8> pixels;
+        RenderDebugStats3D stats;
+    };
+    const auto shoot = [&](Renderer3D& with, View3D& target) {
+        renderer.clear(colors::black);
+        assert(with.render(target, scene));
+        Shot shot{{}, with.debug_stats()};
+        renderer.draw_texture(target.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.pixels, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    std::array<Shot, 2> alone;
+    for (u32 v = 0; v < 2; ++v) {
+        Renderer3D fresh{renderer};
+        auto target = fresh.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        scene.camera = cameras[v];
+        alone[v] = shoot(fresh, target);
+    }
+    std::array<View3D, 2> views{r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({}),
+                                r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({})};
+    for (u32 round = 0; round < 4; ++round)
+        for (u32 v = 0; v < 2; ++v) {
+            scene.camera = cameras[v];
+            const Shot shot = shoot(r3d, views[v]);
+            assert(shot.pixels == alone[v].pixels);
+            assert(shot.stats.local_shadow_maps > 0);
+            if (round >= 2)
+                assert(shot.stats.shadow_cached && shot.stats.shadow_draws == 0 && shot.stats.local_shadow_drawn == 0);
+        }
+    // One view whose camera moves: the sun's map stays (only the lamps it now sees may be drawn).
+    for (u32 step = 1; step <= 3; ++step) {
+        scene.camera = Camera3D::look_at({0, 4 + .3f * f32(step), 2}, {-1, 3.5f, 2.f - .2f * f32(step)}, 70);
+        const Shot moved = shoot(r3d, views[0]);
+        assert(moved.stats.shadow_cached && moved.stats.shadow_draws == 0);
+        Renderer3D fresh{renderer};
+        auto target = fresh.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        assert(moved.pixels == shoot(fresh, target).pixels);
+    }
+    std::printf("shadows shared by views: the sun's map and the lamps' kept across views and a moving camera\n");
+}
+
+// Sun-shadow casters that follow on are drawn as one run: the picture is the one the same copies make as a single
+// instanced draw (no runs to join), with 1 and 4 cascades, through draws that break a run (another facing, a cut-out,
+// another mesh) and copies the sun's reach leaves out of the middle of a run.
+void shadow_runs(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto mesh = r3d.create_mesh(meshes::box({.4f, .9f, .4f})).value_or({});
+    const auto other_mesh = r3d.create_mesh(meshes::box({.3f, .3f, .3f})).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 2 ? 0 : 255;
+    }
+    const auto mask = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    auto view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(mesh && other_mesh && mask && view);
+    const Material3D plain{.color = Color::rgb(200, 200, 200)};
+    std::vector<MeshInstance3D> copies;
+    for (u32 i = 0; i < 288; ++i) { // (256 copies or more: a scene's table is made only for that many)
+        // A few far off to one side: beyond the shadow area, out of the casters' lists between their neighbours.
+        const f32 x = i % 37 == 5 ? 80.0f : f32(i % 24) * .9f - 10.f;
+        copies.push_back({Mat4f::translation({x, .45f, f32(i / 24) * .9f - 7.f}), colors::white, i + 1});
+    }
+    const auto make = [&](bool singles, u32 cascades) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 9, 11}, {0, 0, -1});
+        scene.camera.z_far = 60;
+        scene.lights.sun.direction = normalize(Vec3f{.6f, 1, .3f});
+        scene.lights.ambient = {.15f, .15f, .15f};
+        scene.lights.shadow_area = {{-12, -1, -8}, {12, 3, 4}};
+        scene.lights.shadow_cascades = cascades;
+        scene.lights.shadow_resolution = 512;
+        assert(scene.draw(other_mesh, Mat4f::translation({0, -.5f, 0}) * Mat4f::scaling({200, .3f, 100}), plain));
+        // A colour each: a draw each (the scene joins draws of one mesh and material). The instanced copies have the
+        // same colours as tints (the same records: the two multiply).
+        const auto colour = [](u32 i) { return Color::rgb(u8(120 + i % 97), u8(150 + i % 61), 200); };
+        // Boxes that cast no shadow, between the others' draws in the singles (their copies are in the list between
+        // two casters' runs, which must not join over them), after the instanced draw in the other.
+        const auto shadowless = [&](u32 n) {
+            assert(scene.draw(mesh, Mat4f::translation({f32(n) * 2.0f - 5.0f, 2.5f, 3.0f}),
+                              {.color = Color::rgb(220, 90, 60), .casts_shadow = false}));
+        };
+        if (singles) {
+            for (u32 i = 0; i < copies.size(); ++i) {
+                assert(scene.draw(mesh, copies[i].transform, {.color = colour(i)}, colors::white, copies[i].id));
+                if (i % 48 == 47)
+                    shadowless(i / 48);
+            }
+        } else {
+            std::vector<MeshInstance3D> tinted = copies;
+            for (u32 i = 0; i < tinted.size(); ++i)
+                tinted[i].tint = colour(i);
+            assert(scene.draw_instanced(mesh, tinted, {.color = colors::white}));
+            for (u32 n = 0; n < copies.size() / 48; ++n)
+                shadowless(n);
+        }
+        // Breaks in the order: another facing, a cut-out, another mesh (each drawn after the boxes in both scenes).
+        assert(scene.draw(mesh, Mat4f::translation({-11, .45f, 3}),
+                          {.color = Color::rgb(90, 200, 90), .double_sided = true}));
+        assert(scene.draw(mesh, Mat4f::translation({-10, .45f, 3}),
+                          {.color = colors::white, .blend = Blend3D::Mask, .texture = mask}));
+        assert(scene.draw(other_mesh, Mat4f::translation({11, .3f, 3}), plain));
+        return scene;
+    };
+    const auto shoot = [&](const Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(r3d.render(view, scene));
+        std::pair<std::vector<u8>, RenderDebugStats3D> shot{{}, r3d.debug_stats()};
+        renderer.draw_texture(view.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.first, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    for (const u32 cascades : {1u, 4u}) {
+        // The singles drawn again keep their records in a table of the scene's (Scene3D kept): runs over its rows.
+        const Scene3D singles = make(true, cascades), one = make(false, cascades);
+        for (u32 i = 0; i < 2; ++i)
+            shoot(singles);
+        const auto [joined, joined_stats] = shoot(singles);
+        assert(joined_stats.direct_retained_instances > 0);
+        const auto [streamed, streamed_stats] = shoot(make(true, cascades));
+        const auto [instanced, instanced_stats] = shoot(one);
+
+        assert(joined == instanced);
+        assert(streamed == instanced && streamed_stats.shadow_casters == instanced_stats.shadow_casters);
+        assert(joined_stats.shadow_casters == instanced_stats.shadow_casters &&
+               joined_stats.cascade_casters == instanced_stats.cascade_casters);
+        // The 288 boxes' draws join into a few shadow draws (one a run between two boxes that cast none, each cascade's
+        // list too): not one each.
+        assert(joined_stats.shadow_draws <= instanced_stats.shadow_draws + 6 * cascades &&
+               streamed_stats.shadow_draws <= instanced_stats.shadow_draws + 6 * cascades);
+    }
+    std::printf("shadow runs: joined casters draw what one instanced draw does\n");
+}
+
+// Temporal anti-aliasing over retained tables: a scene's table (300 still boxes, a colour each: merged draws) and a
+// batch's (copies moving every frame) give, frame after frame, the picture the same copies streamed give, with the
+// velocity written by the main pass and by the pre-pass (the history shows a wrong velocity).
+void taa_retained(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().temporal_aa)
+        return;
+    const auto box = r3d.create_mesh(meshes::box({.5f, .5f, .5f})).value_or({});
+    const auto small = r3d.create_mesh(meshes::box({.3f, .3f, .3f})).value_or({});
+    const auto floor = r3d.create_mesh(meshes::box({30, .2f, 30})).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 2 ? 0 : 255;
+    }
+    const auto mask = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    assert(box && small && floor && mask);
+    std::vector<MeshInstance3D> moving(64);
+    const auto place = [&](u32 frame) {
+        for (u32 i = 0; i < moving.size(); ++i) {
+            const f32 t = f32(frame) * (i % 3 == 0 ? .3f : 0.f); // a third of them move
+            moving[i] = {Mat4f::translation({f32(i % 8) * .8f - 3.f + t, 1.2f, f32(i / 8) * .8f - 4.f}) *
+                             Mat4f::rotation_y(f32(frame * (i % 2)) * 9.f),
+                         colors::white, i % 5 == 0 ? 7u : 100 + i}; // (a pick id shared by several)
+        }
+    };
+    place(0);
+    auto batch = InstanceBatch3D::create(small, moving).value_or({});
+    assert(batch);
+    const auto stills = [&](Scene3D& scene) {
+        scene.camera.z_far = 60;
+        scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
+        scene.lights.ambient = {.2f, .2f, .2f};
+        scene.taa.enabled = true;
+        assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(120, 120, 130)}));
+        for (u32 i = 0; i < 300; ++i)
+            assert(scene.draw(box, Mat4f::translation({f32(i % 20) * .9f - 9.f, 0, f32(i / 20) * .9f - 10.f}),
+                              {.color = Color::rgb(u8(90 + i % 120), u8(140 + i % 70), 160)}, colors::white,
+                              i % 7 == 0 ? 3u : i + 1));
+        assert(scene.draw(box, Mat4f::translation({-2, 1.5f, 1}),
+                          {.color = colors::white, .blend = Blend3D::Mask, .texture = mask}));
+        assert(scene.draw(box, Mat4f::translation({2, 1.5f, 1}),
+                          {.color = Color::rgba(60, 120, 230, 120), .blend = Blend3D::Alpha}));
+    };
+    Scene3D kept; // never edited: its copies stay in its table
+    stills(kept);
+    assert(kept.draw_instanced(batch, {.color = Color::rgb(230, 160, 60)}));
+    auto retained = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    auto streamed = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(retained && streamed);
+    const auto shoot = [&](View3D& view, Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(r3d.render(view, scene));
+        std::pair<std::vector<u8>, RenderDebugStats3D> shot{{}, r3d.debug_stats()};
+        renderer.draw_texture(view.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.first, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    for (const bool pre_pass : {false, true}) {
+        retained.reset_history();
+        streamed.reset_history();
+        kept.ambient_occlusion = {.enabled = pre_pass, .intensity = 0}; // (the pre-pass then writes the velocity)
+        u32 merged = 0, tabled = 0;
+        for (u32 frame = 0; frame < 12; ++frame) {
+            place(frame);
+            assert(batch.update(0, moving));
+            const Camera3D camera = Camera3D::look_at({-1 + .25f * f32(frame), 7, 9}, {0, 0, -3});
+            kept.camera = camera;
+            Scene3D loose; // the same draws, every copy streamed
+            stills(loose);
+            assert(loose.draw_instanced(small, moving, {.color = Color::rgb(230, 160, 60)}));
+            loose.debug.retain_scene_instances = false;
+            loose.camera = camera;
+            loose.ambient_occlusion = kept.ambient_occlusion;
+            const auto [a, a_stats] = shoot(retained, kept);
+            const auto [b, b_stats] = shoot(streamed, loose);
+            assert(a == b);
+            assert(b_stats.retained_instances == 0 && a_stats.taa_main_velocity == !pre_pass);
+            merged += a_stats.main_merged_draws;
+            tabled += a_stats.direct_retained_instances > 0 && a_stats.retained_previous_upload_bytes > 0;
+        }
+        // The tables were drawn from (all but the first frames) and the scene's still boxes merged.
+        assert(tabled >= 9 && merged > 0);
+    }
+    std::printf("taa retained: retained tables under temporal anti-aliasing draw what streamed copies do\n");
+}
+
+void two_scenes_in_turn(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto mesh = r3d.create_mesh(meshes::box({.6f, .6f, .6f})).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 2 ? 0 : 255;
+    }
+    const auto mask = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    const std::array<Material3D, 3> materials{
+        Material3D{.color = Color::rgb(220, 40, 65)}, Material3D{.color = Color::rgb(30, 190, 95)},
+        Material3D{.color = colors::white, .blend = Blend3D::Mask, .texture = mask}};
+    auto batch =
+        InstanceBatch3D::create(mesh, std::vector<MeshInstance3D>(16, {Mat4f::translation({-6, -3, 0})})).value_or({});
+    const auto make = [&](u32 count, f32 shift) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 1, 13}, {});
+        scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
+        scene.lights.shadow_area = {{-12, -6, -3}, {12, 6, 3}};
+        scene.lights.ambient = {.2f, .2f, .2f};
+        for (u32 i = 0; i < count; ++i) {
+            const Vec3f at{f32(i % 32) * .65f - 10.f + shift, f32(i / 32) * .65f - 5.f, 0.f};
+            assert(scene.draw(mesh, Mat4f::translation(at), materials[i % 3], colors::white, i + 1));
+        }
+        assert(scene.draw_instanced(batch, materials[1]));
+        assert(scene.draw(mesh, Mat4f::translation({0, 0, 2}),
+                          {.color = Color::rgba(40, 80, 220, 90), .blend = Blend3D::Alpha}));
+        return scene;
+    };
+    Scene3D a = make(480, 0), b = make(96, .3f);
+    auto view = r3d.create_view(extent, {.samples = 1, .background = colors::black, .pick = true}).value_or({});
+    auto other = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(mesh && mask && batch && view && other);
+    struct Shot {
+        std::vector<u8> pixels;
+        RenderDebugStats3D stats;
+    };
+    const auto shoot = [&](Renderer3D& with, View3D& target, const Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(with.render(target, scene));
+        Shot shot{{}, with.debug_stats()};
+        renderer.draw_texture(target.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.pixels, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    // What a renderer that draws only the one scene makes of it.
+    const auto alone = [&](const Scene3D& scene) {
+        Renderer3D fresh{renderer};
+        auto target = fresh.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        for (u32 i = 0; i < 3; ++i)
+            shoot(fresh, target, scene);
+        return shoot(fresh, target, scene);
+    };
+    for (u32 round = 0; round < 4; ++round) {
+        if (round == 2) {
+            const MeshInstance3D moved{Mat4f::translation({-5, -2, 1}), Color::rgb(255, 80, 40)};
+            assert(batch.update(3, {&moved, 1})); // in both scenes, between their turns
+        }
+        if (round == 3) {
+            assert(a.set_draw_material(4, materials[0])); // the same kind (opaque): only its colour changes
+            assert(b.set_draw_material(7, {.color = Color::rgba(200, 200, 40, 120), .blend = Blend3D::Alpha}));
+        }
+        Shot in_a, in_b;
+        for (u32 turn = 0; turn < 3; ++turn) {
+            in_a = shoot(r3d, view, a);
+            in_b = shoot(r3d, other, b);
+        }
+        const Shot only_a = alone(a), only_b = alone(b);
+        assert(in_a.pixels == only_a.pixels && in_b.pixels == only_b.pixels);
+        assert(in_a.stats.draws == only_a.stats.draws && in_a.stats.instances == only_a.stats.instances &&
+               in_a.stats.shadow_casters == only_a.stats.shadow_casters && in_b.stats.draws == only_b.stats.draws &&
+               in_b.stats.instances == only_b.stats.instances);
+        // Each found its layout where it left it (the last of the three turns).
+        assert(in_a.stats.prepared_reused == 1 && in_b.stats.prepared_reused == 1);
+    }
+    std::printf("two scenes in turn: each keeps its layout, pictures as drawn alone\n");
+}
+
 int main() {
     const char* required = std::getenv("KIN_REQUIRE_GPU_TESTS");
     bool ready = false;
@@ -832,6 +1313,11 @@ int main() {
             throw std::runtime_error("SDL_GPU unavailable");
         Renderer2D renderer{std::move(backend)};
         ready = true;
+        shadow_cache_edits(renderer);
+        shadows_shared_by_views(renderer);
+        taa_retained(renderer);
+        shadow_runs(renderer);
+        two_scenes_in_turn(renderer);
         check(renderer);
         return 0;
     } catch (const std::exception& error) {

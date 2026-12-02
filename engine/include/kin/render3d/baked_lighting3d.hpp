@@ -47,6 +47,10 @@ struct LightmapUvOptions3D {
     u32 padding = 2;
 };
 
+// Whether a mesh's lightmap UVs overlap themselves (more than 2% of what they cover, over a square of 256 texels): they
+// are another map's, not a lightmap's. The glTF importer leaves such a set out.
+bool lightmap_uv_overlaps(const MeshData3D& mesh);
+
 // Lays out lightmap UVs (MeshData3D::lightmap_uv) for `mesh` with xatlas: cut into charts, flattened and packed into
 // [0, 1] x [0, 1]. Vertices on a chart's seam are split (the mesh gains vertices; its triangles and their order stay,
 // and every vertex keeps its other attributes). Refused for a skinned or morphed mesh.
@@ -85,6 +89,12 @@ struct BakeSurface3D {
     f32 texel_scale = 1.0f;
     // Light reaches both of its sides (a leaf, a sheet), as Material3D::double_sided; else its back hides and is dark.
     bool double_sided = false;
+    // How light meets it, as Material3D::blend: Opaque, it stops there; Mask, it passes where the surface's alpha (the
+    // vertex colours' times `alpha` times `albedo_texture`'s) is below `alpha_cutoff`; Alpha, the share its alpha
+    // leaves passes (and what it shows of itself is not added: a pane's own reflection); Additive, all of it.
+    Blend3D blend = Blend3D::Opaque;
+    f32 alpha = 1.0f;
+    f32 alpha_cutoff = 0.5f;
 };
 
 // Where the rays that leave the scene end: the sky. The hemisphere of Lights3D (ambient above, ground_ambient below:
@@ -199,6 +209,9 @@ struct BakedLightingData3D {
     std::vector<LightmapPlacement3D> placements;
     BakedProbes3D probes;
     LightBakeStats3D stats;
+    // What it was made from, where the baker knew (bake_scene_lighting: the lights it took in and what stands still),
+    // to tell a bake the scene has changed since; 0: not known.
+    u32 made_from = 0;
     bool empty() const { return pages.empty() && probes.empty(); }
 };
 

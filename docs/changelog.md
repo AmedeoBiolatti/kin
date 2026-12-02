@@ -9,6 +9,61 @@ releases may change APIs.
 
 ### Added
 
+- `Renderer3D::explain(view, scene)`, `Renderer3D::inactive()` and `RenderStats3D::inactive(Feature3D)`: what a scene
+  asks for that a render leaves out, and why ([3D rendering](rendering_3d.md#what-a-scene-asks-for-and-does-not-get)).
+- Scene files: `lod_levels` and `lod_clusters` on `SceneEnvironment3D`; with `lod_enabled` the scene's static models are
+  loaded with levels or clusters (the `lod_*` settings did nothing before). An invalid setting is named with its range.
+- `ReflectionProbes3D::max_captures` and `PlanarViews3D::max_views`: budgets for captures and planar pictures a frame.
+- `BakeSurface3D::blend`, `alpha` and `alpha_cutoff`: light passes cut-outs and blended surfaces in a bake.
+  `lightmap_uv_overlaps`, `read_terrain_mesh3d`, `SurfaceTraits3D::time`, `kin_render3d_bench frames`.
+
+### Changed
+
+- `Blend3D::Opaque` ignores alpha: it no longer darkens the surface nor makes holes in the view. Use `Mask` or `Alpha`
+  for those. (Not on WebGL2 yet.)
+- `KinSurface::specular` 0 reflects nothing at grazing angles either (its F90 fades below 2% reflectance, as Unreal's).
+- A draw whose material cannot be drawn with no longer fails the whole render: it is left out.
+- Scene files accept up to 8 `max_shadowed_points` and refuse a `local_shadow_resolution` above 4096, as the renderer.
+- ECS Tracked mode keeps its collected meshes in worlds with lights, emitters, decals and characters, and through edits
+  of components the meshes do not read.
+- A glTF mesh placed by several nodes is one mesh on the GPU; a node that mirrors no longer imports inside out, and a
+  second UV set whose islands overlap is not taken for lightmap UVs.
+- Laid-out lightmap UVs are kept in the bake cache. Sorted GPU emitters cost by their live particles, not their capacity.
+- A view's multisampled targets are made only by renders that draw into them (not under temporal anti-aliasing).
+- Less CPU a render ([measured](rendering_measurements.md#work-done-for-nothing-each-render-2026-12-02)): scenes drawn in
+  turn keep their draw layouts; sun-shadow casters that follow on are one draw (in every cascade); a cached sun map is found by the scenes'
+  revisions instead of comparing every caster, and its key is not made while the camera moves; what the materials ask
+  for is looked through once a draw revision, not every render; a batch's bounds are remade for the copies edited only.
+- `Lights3D::cache_shadows` works across views: a single sun map is camera-independent (every caster in the area is
+  drawn into it), so a moving camera and a frame's other views keep it; lamps keep their shadow slots and their places
+  in the map array while another view uses others (two cameras seeing different lamps redrew all their maps every
+  render: 24 maps to 0, 0.81 to 0.08 ms).
+- `Scene3D::baked_probes_per_copy` (default 1): copies no larger than a probe spacing take the bake's probes once a
+  copy, in a compute pass, instead of 48 texel fetches at every pixel; their light no longer varies across them but for
+  their normal. 0 keeps every pixel's own.
+- Baked lighting keeps merged draws (it drew every draw apart): discard-free opaque runs merge with the bake's variants
+  (lightmapped copies too). 8,000 probe-lit boxes a colour each: about 3,900 draws to 2.
+- Temporal anti-aliasing keeps retained instance tables and merged draws (it streamed every copy, one draw each): each
+  table has its rows' matrices of the frame before. 8,000 still boxes under TAA: 7,937 draws to 2, CPU 2.33 to 0.70 ms
+  ([measured](rendering_measurements.md#retained-tables-under-temporal-anti-aliasing-2026-12-02)).
+
+### Fixed (3D review of 2026-12-01)
+
+- `Lights3D::cache_shadows`: a local light could be drawn with another light's shadow map; cut-outs kept shadows of what
+  they had been (alpha, UV offset, tint, surface parameters, maps rewritten in place).
+- A glTF whose `.bin` is shorter than declared crashed the loader; non-finite key times, deep JSON, wrapping offsets in
+  cooked graphs and OpenEXR files, and lightmap padding that fills a page are refused.
+- Mirrors and portals: decals, the clouds' depth bound and the clouds' shadow were misplaced in part-rendered views;
+  clustered meshes lost the half beyond a portal's plane.
+- Mirrored double-sided copies were lit inside out; decals were washed out on scattering materials and took no Baked
+  light; the fog's shafts were added over the overlay; motion blur without temporal anti-aliasing left grain and
+  flicker; `reset_history()` kept the reflections' last picture; composed particles were fogged as under a clear sky;
+  box emitters' directions followed their particles' places; a Baked sun shone through scattering materials.
+- Baked lighting: a re-bake into the same folder was not loaded; new lightmap places did not reach retained batches nor
+  `draw_again`; the denoiser carried light under walls; the bake took the models' own materials for the bound ones.
+- An animated emission colour used up the GI's emitters; prefab instances shared one animator and one set of morph
+  weights; a raw flecs world crashed in `animate`; terrain files could not be read from packs.
+
 - Baked lighting ([3D rendering](rendering_3d.md#baked-lighting)): a deterministic, multithreaded CPU path tracer
   (`bake_lighting`) bakes lightmaps for static meshes (`MeshData3D::lightmap_uv`, imported from glTF `TEXCOORD_1` or
   laid out with xatlas: `generate_lightmap_uv`, `MeshOptions3D::lightmap_uv`) and a grid of light probes for what

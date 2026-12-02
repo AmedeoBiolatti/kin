@@ -56,11 +56,12 @@ void main() {
         return;
     }
     const vec4 own = texelFetch(uLight, p, 0);
-    if (own.a < 0.5) {
+    // (Negative: of a material that receives no decals, which decal_cover.frag leaves alone.)
+    if (abs(own.a) < 0.5) {
         imageStore(uScattered, p, vec4(0.0));
         return;
     }
-    const vec4 profile = params.profiles[clamp(int(own.a - 0.5), 0, 15)];
+    const vec4 profile = params.profiles[clamp(int(abs(own.a) - 0.5), 0, 15)];
     const vec3 here = view_position(p);
     const float distance = max(-here.z, 1e-4);
     const float pixels_a_unit = params.shape.w > 0.5 ? params.shape.z : params.shape.z / distance;
@@ -84,7 +85,7 @@ void main() {
             continue;
         }
         const vec4 there = texelFetch(uLight, q, 0);
-        if (abs(there.a - own.a) > 0.5) {
+        if (abs(abs(there.a) - abs(own.a)) > 0.5) {
             continue; // another profile, or not the material
         }
         // The profile at the sample's distance, over the density it was drawn with (the widest channel's at its radius).

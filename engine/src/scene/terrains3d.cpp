@@ -6,6 +6,14 @@
 
 namespace kin {
 
+namespace {
+std::filesystem::file_time_type modified(const std::filesystem::path& file) {
+    std::error_code ignored; // (an entry of a pack, or a file that is not there: the same time each time)
+    const auto time = std::filesystem::last_write_time(file, ignored);
+    return ignored ? std::filesystem::file_time_type{} : time;
+}
+} // namespace
+
 struct Terrains3D::State {
     Renderer3D* renderer = nullptr;
     std::filesystem::path content;
@@ -22,6 +30,12 @@ struct Terrains3D::State {
         bool seen = false;
     };
     std::unordered_map<u64, Entry> entries;
+    struct Failed {
+        std::string file;
+        std::filesystem::file_time_type time{};
+        Diagnostics3D why;
+    };
+    std::unordered_map<u64, Failed> failed; // by entity: what did not load
 
     void drop_body(Entry& e) {
         if (e.physics && e.body.valid())
@@ -53,6 +67,15 @@ Status3D Terrains3D::update(EcsWorld& world, Scene3D& scene, World3D* physics) {
         if (!c.enabled || c.terrain.id.empty())
             return;
         auto it = s.entries.find(entity.id());
+        // A file that did not load is read again when it changes, or the entity names another: until then its error
+        // stands.
+        if (const auto bad = s.failed.find(entity.id()); bad != s.failed.end()) {
+            if (bad->second.file == c.terrain.id && bad->second.time == modified(s.content / c.terrain.id)) {
+                errors.insert(errors.end(), bad->second.why.begin(), bad->second.why.end());
+                return;
+            }
+            s.failed.erase(bad);
+        }
         if (it == s.entries.end() || it->second.file != c.terrain.id) {
             if (!s.surface.valid() && !s.surface_tried) {
                 s.surface_tried = true;
@@ -67,6 +90,7 @@ Status3D Terrains3D::update(EcsWorld& world, Scene3D& scene, World3D* physics) {
             auto loaded = Terrain3D::load(*s.renderer, s.surface, s.content / c.terrain.id);
             if (!loaded) {
                 errors.insert(errors.end(), loaded.diagnostics.begin(), loaded.diagnostics.end());
+                s.failed[entity.id()] = {c.terrain.id, modified(s.content / c.terrain.id), loaded.diagnostics};
                 return;
             }
             if (it != s.entries.end())

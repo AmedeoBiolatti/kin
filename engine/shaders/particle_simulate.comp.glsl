@@ -51,10 +51,15 @@ void main() {
         vec3 at=vec3(0);
         vec3 dir=direction(mix(1.0,cos(u.time.w),a),b*6.28318530718);
         if (u.flags.z==1u) {
-            at=(vec3(a,b,c)*2.0-1.0)*u.extent.xyz;
+            // (Its own numbers: a and b are the direction's.)
+            vec3 place=vec3(random(birth,15u),random(birth,16u),random(birth,17u));
+            at=(place*2.0-1.0)*u.extent.xyz;
             if (u.flags.w!=0u) {
-                uint face=min(uint(random(birth,4u)*6.0),5u);
-                at[face/2u]=u.extent[face/2u]*((face%2u)==0u ? -1.0 : 1.0);
+                // A face, by area, as the CPU's emitter.
+                vec3 areas=u.extent.yxx*u.extent.zzy;
+                float pick=random(birth,4u)*max(areas.x+areas.y+areas.z,1e-12);
+                uint axis=pick<areas.x ? 0u : (pick<areas.x+areas.y ? 1u : 2u);
+                at[axis]=u.extent[axis]*(random(birth,18u)<0.5 ? -1.0 : 1.0);
             }
         } else if (u.flags.z==2u) {
             dir=direction(a*2.0-1.0,b*6.28318530718);

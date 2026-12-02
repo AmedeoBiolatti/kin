@@ -11,10 +11,13 @@
 #include <kin/ecs/scene3d.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/render3d/animation3d.hpp>
 #include <kin/render3d/assets3d.hpp>
+#include <kin/render3d/model_geometry3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -226,6 +229,71 @@ void profile(Renderer3D& renderer, bool gpu) {
     auto missing = quad;
     replace(missing, "\"TEXCOORD_0\": 1", "\"_UNUSED_UV\": 1");
     rejected("uv-missing.gltf", missing, "TEXCOORD");
+    {
+        // A buffer's file shorter than its declared byteLength (a half-copied file, a Git LFS pointer): refused before
+        // an accessor, which is checked against the declared length, reads past it. Collision shares the reader.
+        const std::string json =
+            R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "buffers": [{"uri": "short.bin", "byteLength": 67108864}],
+                "bufferViews": [{"buffer": 0, "byteOffset": 62914560, "byteLength": 36000}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3000, "type": "VEC3",
+                               "min": [0, 0, 0], "max": [1, 1, 1]}]})";
+        source.write("short.gltf", json);
+        source.write("short.bin", std::string(36, '\0'));
+        const auto data = read_model_data(json, source.root / "short.gltf");
+        check(!data && diagnostics3d_text(data.diagnostics).find("too short") != std::string::npos,
+              "a short external buffer was read");
+        check(!read_model_geometry3d(source.root / "short.gltf"), "a short collision buffer was read");
+    }
+    {
+        // A node that mirrors: its part's transform does not, and its triangles still face out of the shape. Two nodes
+        // placing one mesh share it on the GPU.
+        const std::string json =
+            R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1, 2]}],
+                "nodes": [{"mesh": 0}, {"mesh": 0, "scale": [-1, 1, 1], "translation": [4, 0, 0]},
+                          {"mesh": 0, "translation": [0, 3, 0]}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,)"
+            "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA"
+            R"("}], "bufferViews": [{"buffer": 0, "byteLength": 36}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                               "min": [0, 0, 0], "max": [1, 1, 0]}]})";
+        const auto data = read_model_data(json, source.root / "mirrored.gltf");
+        check(bool(data) && data->parts.size() == 3, "mirrored model rejected");
+        for (const auto& part : data->parts) {
+            check(part.transform.determinant() > 0, "a mirrored node's part kept a mirroring transform");
+            const auto corner = [&](std::size_t k) {
+                const std::size_t i = part.mesh.indices.empty() ? k : part.mesh.indices[k];
+                return part.transform.apply(part.mesh.vertices[i].position);
+            };
+            const Vec3f facing = cross(corner(1) - corner(0), corner(2) - corner(0));
+            check(facing.z > 0 && part.mesh.vertices[0].normal.z > 0, "a mirrored node's triangles are turned over");
+        }
+        const auto& mirrored = data->parts[1];
+        f32 left = 10;
+        for (const auto& v : mirrored.mesh.vertices)
+            left = std::min(left, mirrored.transform.apply(v.position).x);
+        check(left == 3, "a mirrored node's part is not at its place");
+        if (gpu) {
+            source.write("mirrored.gltf", json);
+            auto model = assets.load_model("mirrored.gltf").value_or({});
+            check(model && model->parts.size() == 3 && model->parts[0].mesh == model->parts[2].mesh &&
+                      !(model->parts[0].mesh == model->parts[1].mesh),
+                  "two nodes placing one mesh made two");
+        }
+    }
+    {
+        // Key times that are not numbers: the channel is refused, and a track made by hand stays inside its keys.
+        MorphChannel3D keys;
+        keys.targets = 1;
+        keys.times = {0.0f, std::numeric_limits<f32>::quiet_NaN()};
+        keys.values = {0.25f, 0.75f};
+        std::vector<f32> sampled;
+        sample_morph_channel(keys, 0.5f, sampled);
+        check(sampled.size() == 1 && (sampled[0] == 0.25f || sampled[0] == 0.75f),
+              "a key time that is not a number read past the keys");
+    }
     // A failed lookup must be repairable without clearing a cached partial model.
     source.write("multi.gltf", skin_fixtures::make_gltf().json);
     check(bool(assets.load_model("multi.gltf").value_or({})), "repaired model remained rejected in cache");

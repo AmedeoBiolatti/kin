@@ -30,8 +30,8 @@ void main() {
     if (alpha < material.params.w) {
         discard;
     }
-    if (material.params.w > 0.0) {
-        alpha = 1.0;
+    if (material.params.w != 0.0) {
+        alpha = 1.0; // a cut-out where it stays, or opaque: its alpha means nothing
     }
     vec3 c = material.params.y > 0.5
                  ? s.base_color + s.emission
@@ -48,11 +48,11 @@ void main() {
     if (alpha < material.params.w) {
         discard;
     }
-    // A cut-out is opaque where it stays.
-    if (material.params.w > 0.0) {
+#endif
+    // A cut-out is opaque where it stays; an opaque material (negative), whatever its alpha.
+    if (material.params.w != 0.0) {
         alpha = 1.0;
     }
-#endif
     vec3 c;
     if (material.params.y > 0.5) {
         // Keep the legacy no-map operation order identical to the minimal unlit shader.

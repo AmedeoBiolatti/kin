@@ -112,6 +112,9 @@ struct ModelMaterials3D {
     std::string variant;
     std::shared_ptr<const MaterialBinding3D> binding;
 };
+// The materials an entity's model is drawn with: its ModelMaterials3D binding, where it was made for this model (one
+// material a part); null: the model's own.
+const MaterialBinding3D* bound_materials3d(flecs::entity entity, const ModelRenderer3D& renderer);
 
 // A point light at the entity's WorldTransform3D (P3b; opt-in: no light components, no lights).
 // WorldRenderState3D::collect adds each to Scene3D::lights.points, with the entity's id as the light's id (so its

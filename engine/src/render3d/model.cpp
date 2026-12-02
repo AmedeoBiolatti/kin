@@ -1,12 +1,14 @@
 #include "history3d.hpp"
 #include "model_bounds3d.hpp"
 
+#include <kin/assets/bake_cache.hpp>
 #include <kin/assets/content.hpp>
 #include <kin/assets/image.hpp>
 #include <kin/assets/texture_file.hpp>
 #include <kin/core/json_value.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/render3d/assets3d.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/model3d.hpp>
 #include <kin/render3d/model_geometry3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
@@ -41,6 +43,10 @@ cgltf_result read_file(const cgltf_memory_options*, const cgltf_file_options* op
     auto& files = *static_cast<GltfFiles*>(options->user_data);
     files.contents.push_back(std::move(*bytes));
     const auto view = files.contents.back().bytes;
+    // `*size` asks for that many bytes (a buffer's declared byteLength; 0: the whole file). cgltf_validate checks the
+    // accessors against what was declared, so a shorter file must not pass.
+    if (*size != 0 && view.size() < *size)
+        return cgltf_result_data_too_short;
     *size = view.size();
     *data = const_cast<std::byte*>(view.data());
     return cgltf_result_success;
@@ -582,10 +588,20 @@ private:
                     part.transform = Mat4f{};
                     part.skin = static_cast<i32>(info.skeleton);
                 } else {
-                    part.mesh = std::move(data);
+                    // A node that mirrors: the mirror made in the mesh (its triangles turned back to face out), so that
+                    // the part's transform does not and its faces are culled and lit as any other's.
+                    const bool mirrored = world.determinant() < 0.0f;
+                    const Mat4f flip = mirrored ? Mat4f::scaling({-1.0f, 1.0f, 1.0f}) : Mat4f{};
+                    if (mirrored) {
+                        part.mesh.append(data, flip);
+                        part.mesh.morph_weights = data.morph_weights;
+                        part.transform = world * flip;
+                    } else {
+                        part.mesh = std::move(data);
+                    }
                     if (hang >= 0) {
                         part.node = hang;
-                        part.node_offset = below;
+                        part.node_offset = mirrored ? below * flip : below;
                         ++_node_parts;
                     }
                 }
@@ -917,7 +933,9 @@ private:
                          uv.x >= -1e-4f && uv.y >= -1e-4f && uv.x <= 1.0001f && uv.y <= 1.0001f;
                 uv = {std::clamp(uv.x, 0.0f, 1.0f), std::clamp(uv.y, 0.0f, 1.0f)};
             }
-            if (!inside)
+            // (A set whose islands overlap is another map's: light baked into it would show across unrelated
+            // triangles.)
+            if (!inside || lightmap_uv_overlaps(data))
                 data.lightmap_uv.clear();
         }
         if (!normals) {
@@ -1110,6 +1128,10 @@ private:
         for (std::size_t k = 0; k < keys; ++k) {
             cgltf_accessor_read_float(sampler.input, k, &times[k], 1);
         }
+        if (!std::ranges::all_of(times, [](f32 t) { return std::isfinite(t); })) {
+            unsupported("animation key times are not finite numbers", _label);
+            return;
+        }
         const std::size_t values = keys * per_key;
         if (channel.target_path == cgltf_animation_path_type_rotation) {
             Track3D<Quatf>& track = out.rotation;
@@ -1281,14 +1303,29 @@ public:
             error = diagnostics3d_text(_issues);
             return {};
         }
+        // A mesh that several nodes place is one mesh on the GPU (known by its bytes), whose copies are drawn together.
+        std::map<std::pair<u64, u64>, Mesh3D> made;
         for (std::size_t i = 0; i < pending.size(); ++i) {
             auto& item = pending[i];
             auto& part = item.part;
-            auto mesh = upload(part.mesh);
+            const bool shared = !part.mesh.skinned() && !part.mesh.morphed();
+            std::pair<u64, u64> key{0xcbf29ce484222325ull, 0x9e3779b97f4a7c15ull};
+            if (shared)
+                for (u64* half : {&key.first, &key.second}) {
+                    *half =
+                        bake_hash(part.mesh.vertices.data(), part.mesh.vertices.size() * sizeof(MeshVertex3D), *half);
+                    *half = bake_hash(part.mesh.indices.data(), part.mesh.indices.size() * sizeof(u32), *half);
+                    *half =
+                        bake_hash(part.mesh.lightmap_uv.data(), part.mesh.lightmap_uv.size() * sizeof(Vec2f), *half);
+                }
+            const auto known = shared ? made.find(key) : made.end();
+            Result3D<Mesh3D> mesh = known != made.end() ? result3d(Mesh3D{known->second}) : upload(part.mesh);
             if (!mesh) {
                 error = _path.string() + ": " + part.name + ": " + diagnostics3d_text(mesh.diagnostics);
                 return {};
             }
+            if (shared && known == made.end())
+                made.emplace(key, *mesh);
             model.parts.push_back({std::move(part.name), std::move(*mesh), std::move(materials[i]), part.transform,
                                    part.skin, part.node, part.node_offset});
             part.mesh = {};

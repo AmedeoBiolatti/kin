@@ -719,6 +719,7 @@ if(KIN_BUILD_BENCHMARKS)
         # kin/render3d CPU costs that need no window: instance batch edits, particle wind (docs/rendering_3d.md).
         add_executable(kin_render3d_bench render3d_bench.cpp)
         target_link_libraries(kin_render3d_bench PRIVATE kin::engine)
+        target_compile_definitions(kin_render3d_bench PRIVATE KIN_BENCH_LIGHT_GRID)
         # GPU and CPU costs of decals, auto exposure and morph targets (needs a GPU; not a test).
         add_executable(kin_render3d_surface_bench render3d_surface_bench.cpp)
         target_link_libraries(kin_render3d_surface_bench PRIVATE kin::engine)

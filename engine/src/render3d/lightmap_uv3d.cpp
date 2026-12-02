@@ -8,6 +8,49 @@
 
 namespace kin {
 
+bool lightmap_uv_overlaps(const MeshData3D& mesh) {
+    if (!mesh.lightmapped())
+        return false;
+    // Texels of a square whose middle is well inside more than one triangle: past a few in a hundred, islands overlap
+    // (neighbouring triangles share their edges' texels only).
+    constexpr i32 side = 256;
+    std::vector<u8> seen(static_cast<std::size_t>(side) * side, 0);
+    u32 covered = 0, twice = 0;
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        Vec2f p[3];
+        for (std::size_t k = 0; k < 3; ++k) {
+            const Vec2f uv = mesh.lightmap_uv[mesh.indices.empty() ? 3 * t + k : mesh.indices[3 * t + k]];
+            p[k] = {uv.x * static_cast<f32>(side), uv.y * static_cast<f32>(side)};
+        }
+        const f32 area = (p[1].x - p[0].x) * (p[2].y - p[0].y) - (p[2].x - p[0].x) * (p[1].y - p[0].y);
+        if (std::fabs(area) < 1e-6f)
+            continue;
+        const auto lo = [](f32 a, f32 b, f32 c) {
+            return std::clamp(static_cast<i32>(std::floor(std::min({a, b, c}))), 0, side - 1);
+        };
+        const auto hi = [](f32 a, f32 b, f32 c) {
+            return std::clamp(static_cast<i32>(std::ceil(std::max({a, b, c}))), 0, side - 1);
+        };
+        for (i32 y = lo(p[0].y, p[1].y, p[2].y); y <= hi(p[0].y, p[1].y, p[2].y); ++y)
+            for (i32 x = lo(p[0].x, p[1].x, p[2].x); x <= hi(p[0].x, p[1].x, p[2].x); ++x) {
+                const Vec2f c{static_cast<f32>(x) + 0.5f, static_cast<f32>(y) + 0.5f};
+                bool inside = true;
+                for (u32 k = 0; k < 3 && inside; ++k) {
+                    const Vec2f a = p[k], b = p[(k + 1) % 3], e{b.x - a.x, b.y - a.y};
+                    const f32 d = (e.x * (c.y - a.y) - e.y * (c.x - a.x)) * (area > 0.0f ? 1.0f : -1.0f);
+                    inside = d > 0.05f * std::sqrt(e.x * e.x + e.y * e.y); // a twentieth of a texel in
+                }
+                if (!inside)
+                    continue;
+                u8& n = seen[static_cast<std::size_t>(y) * side + static_cast<std::size_t>(x)];
+                covered += n == 0;
+                twice += n == 1;
+                n = static_cast<u8>(std::min(n + 1, 2));
+            }
+    }
+    return twice * 50 > covered;
+}
+
 Status3D generate_lightmap_uv(MeshData3D& mesh, const LightmapUvOptions3D& options) {
     const auto fail = [](std::string why) { return status3d(false, {"generate_lightmap_uv: " + std::move(why)}); };
     if (Status3D valid = mesh.validate(); !valid) {

@@ -3361,3 +3361,74 @@ The consolidated report and paired-block plots are under
 and individual range exports are under `gtao-locality`, `gtao-horizon`,
 `gtao-approx` and `gtao-compiler` beside that directory. All shader/pipeline
 selection hooks are diagnostic prototypes outside the engine.
+
+## Several views, scenes and emitters a frame (2026-12-01)
+
+`kin_render3d_bench frames` on `0a2ea08e` and on the review's fixes (branch `fix/3d-review`), 1280 x 720, RTX 4080 Laptop,
+powersave governor, pinned to one core, six pairs with the order alternated. The clock had two states 1.5 times apart
+(other work ran on the machine); the CPU times are the fast state's, which both builds reached. GPU times were not
+measured. The counters do not depend on the machine's load.
+
+| Case | CPU, before | after | What changed |
+|---|---:|---:|---|
+| 8,000 boxes, still | 0.53 ms | 0.54 ms | nothing |
+| the same with a mirror (two renders) | 9.45 ms | 1.06 ms | 2,032,128 B streamed a frame to 256; 15,876 draws to 6 |
+| two scenes (8,000 and 2,000 boxes) | 6.25 ms | 2.38 ms | 1,272,064 B to 0; 9,938 draws to 4 |
+| TAA in a 4x MSAA HDR view | 3.95 ms | 3.99 ms | the device's memory 106.8 MB to 64.7 |
+| 8 sorted GPU emitters, about 120 live each | 0.21 ms | 0.08 ms | 160,000 particle slots sorted to 960 |
+| 200 lamps of radius 10 round the camera | 0.91 ms | 0.66 ms | tighter cells (511,932 lights listed after) |
+
+## Work done for nothing each render (2026-12-02)
+
+The same bench (`kin_render3d_bench frames`; a case's name as a second argument runs only it, and `KIN_BENCH_FRAMES`
+sets the frames for a profiler) built against the review's first fixes (`511d2004`) and against this round's, pinned to
+two cores, four pairs with the order alternated, the "balanced" power profile (faster than the table above's power
+saver: compare within a table). Another program kept six cores busy, so each time is the fastest of the four; the
+medians gave the same ratios. GPU times come from the backend's frame timer and did not change but where said.
+
+| Case | CPU, before | after | What changed |
+|---|---:|---:|---|
+| 8,000 boxes, still | 0.32 ms | 0.11 ms | each draw's material no longer read every render to learn what it asks for |
+| the same with a mirror (two renders) | 0.64 ms | 0.29 ms | the same |
+| two scenes (8,000 and 2,000 boxes) | 1.17 ms | 0.14 ms | each scene keeps its draw layout while the other draws |
+| 8,000 boxes and a 5-draw scene (a HUD's) | 1.00 ms | 0.11 ms | the same: the world's layout is not made again for the HUD |
+| TAA in a 4x MSAA HDR view | 1.99 ms | 1.87 ms | (7,937 draws: temporal anti-aliasing still keeps no tables) |
+| one batch of 20,000 copies, 200 moved a frame | 0.41 ms | 0.21 ms | bounds remade for the 200 edited copies, not the span from the first to the last |
+| the same with TAA | 0.75 ms | 0.57 ms | the same (2.26 MB of copies still streamed a frame) |
+| sun shadows of the 8,000 boxes, drawn each frame | 0.85 ms | 0.46 ms | 7,958 shadow draws to 2: casters that follow on are one draw |
+| the same, 4 cascades | 1.47 ms | 1.19 ms | 6,749 shadow draws to 6 (the cascades' lists laid out a cascade's after another's) |
+| the same, `cache_shadows` | 1.00 ms | 0.41 ms | the cached map found by the scenes' revisions, not by comparing 560 KB of key and 700 KB of copies |
+| the same, two cameras | 2.22 ms | 0.89 ms | 15,417 shadow draws to 4; no key made while views take turns |
+| fog's shafts, 2,000 boxes | 0.19 ms | 0.09 ms | 2,001 shadow draws to 2 |
+| 200 lamps round the camera | 0.28 ms | 0.26 ms | |
+
+### Retained tables under temporal anti-aliasing (2026-12-02)
+
+The same bench on `fa07e6c8` (TAA streamed every copy, one draw each) and with the tables kept under TAA, four pairs
+alternated on two pinned cores; the other cases did not change. The GPU's clock was low during this run (its times are
+about seven times an earlier full-clock run's, where TAA's went from 0.48 to 0.33 ms): compare within the row.
+
+| Case | CPU, before | after | GPU, before | after | What changed |
+|---|---:|---:|---:|---:|---|
+| TAA in a 4x MSAA HDR view, 8,000 still boxes | 2.33 ms | 0.70 ms | 3.37 ms | 1.97 ms | 7,937 draws to 2; 1,015,936 B streamed a frame to 0; device memory 64.7 to 66.8 MB (the tables' rows of the frame before) |
+| one batch of 20,000 copies, 200 moved a frame, TAA | 0.63 ms | 0.54 ms | 3.70 ms | 3.22 ms | 2,258,176 B streamed to 128; the batch's rows of the frame before (1.28 MB) uploaded instead |
+
+### Shadow caches across views, merged draws with a bake (2026-12-02)
+
+The same bench on `56893527` and with this change, four pairs alternated on two pinned cores (medians; the GPU at full
+clock). New cases: four shadowed lamps in a row with four point-light maps, one camera looking along -x at two of them
+and another along +x at the other two; 8,000 boxes a colour each lit by a bake's probes (no lightmap UVs), filling a
+1280 x 720 HDR view.
+
+| Case | CPU, before | after | GPU, before | after | What changed |
+|---|---:|---:|---:|---:|---|
+| 8,000 boxes, `cache_shadows`, two cameras | 0.87 ms | 0.83 ms | 0.48 ms | 0.33 ms | the single sun map drawn 4 times a frame to 0 (camera-independent: kept for both) |
+| 4 lamps, `cache_shadows`, two cameras | 0.83 ms | 0.06 ms | 0.48 ms | 0.30 ms | 24 lamp maps drawn a frame to 0 (each keeps its slot and its place in the array) |
+| 8,000 probe-lit boxes, baked lighting | 0.56 ms | 0.08 ms | 0.59 ms | 0.43 ms | 3,938 draws to 2 (merged with the bake's variants) |
+
+Of the baked case's 0.43 ms GPU, about 0.28 ms is the probes' evaluation (`kin_baked_probes`, 48 texel fetches a
+fragment): measured with it replaced by a constant (0.15 ms, the same as without the bake). With the probes taken once
+a copy (`Scene3D::baked_probes_per_copy`, the boxes' radius 0.52 under a 2-unit spacing), three pairs alternated with
+`e5fb3c00`: GPU 0.44 to 0.27 ms, CPU 0.18 to 0.21 ms (the streamed floor's spheres and one small dispatch a render;
+the boxes' table is made once). What is left over the bake-less 0.17 ms is mostly the floor, larger than a spacing:
+its pixels take the probes themselves.

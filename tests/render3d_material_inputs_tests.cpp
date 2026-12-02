@@ -187,7 +187,8 @@ void types_and_feedback(Fixture& f) {
     assert(self);
     scene.clear();
     assert(scene.draw(f.box, {}, {.shader = f.texture_buffer, .inputs = self}));
-    assert(!f.r3d.render(view, scene));
+    // The draw whose input is the picture being drawn is left out; the rest of the scene is drawn.
+    assert(f.r3d.render(view, scene));
     Scene3D missing;
     assert(missing.draw(f.box, {}, {.shader = f.buffer}));
     assert(!f.r3d.warm_up(view, missing));

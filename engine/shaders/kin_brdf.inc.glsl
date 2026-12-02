@@ -16,9 +16,15 @@ float visibility(float n_l, float n_v, float alpha) {
     return 0.5 / max(v + l, 1e-5);
 }
 
+// What a surface of reflectance `f0` reflects at the edge (its F90): all of it, less below the 2% every real surface
+// has, down to none of one that reflects nothing head on (KinSurface::specular 0), as Unreal's.
+float fresnel_edge(vec3 f0) {
+    return min(50.0 * max(f0.x, max(f0.y, f0.z)), 1.0);
+}
+
 vec3 fresnel(vec3 f0, float v_h) {
     float k = pow(1.0 - v_h, 5.0);
-    return f0 + (vec3(1.0) - f0) * k;
+    return f0 + (vec3(fresnel_edge(f0)) - f0) * k;
 }
 
 // The specular albedo of a surface lit from everywhere, as the scale and the
@@ -37,8 +43,9 @@ vec2 environment_brdf(float roughness, float n_v) {
 // metal gives all of it back, as a furnace test wants.
 vec3 sky_reflectance(vec3 f0, vec2 ab) {
     float single = ab.x + ab.y;
-    vec3 one = f0 * ab.x + ab.y;
-    vec3 average = f0 + (vec3(1.0) - f0) / 21.0;
+    float edge = fresnel_edge(f0);
+    vec3 one = f0 * ab.x + ab.y * edge;
+    vec3 average = f0 + (vec3(edge) - f0) / 21.0;
     return one + (1.0 - single) * one * average / (vec3(1.0) - (1.0 - single) * average);
 }
 

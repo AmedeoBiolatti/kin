@@ -568,6 +568,15 @@ void pictures() {
                 CHECK(p[3] == 255);
             }
     }
+    // A block whose offset wraps around is past the end, whatever its low bits say.
+    {
+        auto bytes = exr_file(5, 1, false, [](int, int, int) { return 0.5f; });
+        const u64 wrapping = ~u64{0} - 3;
+        const size_t table = bytes.size() - (8 + 5 * 3 * 2) - 8; // before the one block: its header and 5 x 3 halves
+        std::memcpy(bytes.data() + table, &wrapping, 8);
+        std::string why;
+        CHECK(!material_import::decode_extra_image(bytes, &why) && why.find("past the end") != std::string::npos);
+    }
     {
         std::ifstream in(dir / "grey16_lzw.tif", std::ios::binary);
         const std::string bytes{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};

@@ -77,6 +77,9 @@ public:
     // The last render's planar views, and what it skipped (surfaces not on screen, or behind the camera).
     u32 views_rendered() const;
     u32 views_skipped() const;
+    // About the most pictures a render makes, 0: every one that shows. Past it the portals' deepest levels are left out
+    // (a portal seen that deep shows its stand-in), one by one, down to one level each; mirrors are always drawn.
+    u32 max_views = 0;
     // Drops every view.
     void clear();
 

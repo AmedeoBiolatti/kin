@@ -1,8 +1,52 @@
 #pragma once
 
+#include <array>
+#include <cstddef>
 #include <kin/core/types.hpp>
+#include <span>
 
 namespace kin {
+
+// What a scene or its view can ask for and not get (RenderStats3D::inactive).
+enum class Feature3D : u8 {
+    SunShadows,
+    LocalShadows,
+    ContactShadows,
+    SkyLight,
+    FogSkyColor,
+    FogSunShadows,
+    VolumetricFog,
+    Clouds,
+    AmbientOcclusion,
+    Reflections,
+    GlobalIllumination,
+    AreaLightInterleave,
+    Subsurface,
+    Decals,
+    TemporalAntiAliasing,
+    TemporalUpscaling,
+    MotionBlur,
+    DepthOfField,
+    LensFilmGrade,
+    Glow,
+    AutoExposure,
+    LevelsOfDetail,
+    OcclusionCulling,
+    Count
+};
+
+// A feature asked for that a render leaves out, and why: what else it needs. `why` is static text.
+struct FeatureNote3D {
+    Feature3D feature{};
+    const char* why = "";
+};
+// At most one note a feature.
+struct FeatureNotes3D {
+    std::array<FeatureNote3D, static_cast<std::size_t>(Feature3D::Count)> notes{};
+    u32 count = 0;
+    std::span<const FeatureNote3D> all() const { return {notes.data(), count}; }
+};
+static_assert(static_cast<u32>(Feature3D::Count) <= 32, "RenderStats3D::inactive_features");
 
 // Last render's game-facing summary. Reading it never waits for the GPU.
 // Counts cover the main scene and its overlay unless stated otherwise.
@@ -24,6 +68,10 @@ struct RenderStats3D {
     u32 pipelines_made = 0; // first-use work; warm_up() avoids these hitches
     // Reported feature-target/local-shadow allocations only, not total VRAM.
     u64 feature_bytes = 0, local_shadow_bytes = 0;
+    // What the scene and the view asked for that this render left out (a failed one too), a bit a Feature3D: an option
+    // that another option switches off, or that the device cannot do. Renderer3D::inactive() says why.
+    u32 inactive_features = 0;
+    bool inactive(Feature3D feature) const { return (inactive_features >> static_cast<u32>(feature)) & 1u; }
 };
 
 } // namespace kin

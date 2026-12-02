@@ -20,6 +20,7 @@ struct ReflectionProbes3D::Data {
         u32 recapture = 0;
         f32 captured_at = 0.0f;
         bool captured = false;
+        bool waiting = false;   // due, left for a later update (max_captures)
         u64 seen = 0;           // the update it was last in
         std::string baked;      // the picture it was loaded from (ReflectionProbe3D::baked), if any
         bool unsettled = false; // captured before the lighting view's GI had settled (captured again once it has)
@@ -109,9 +110,9 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
                          rotation.w * p.rotation.w;
         const bool moved = length(position - p.position) > 1e-4f || std::abs(std::abs(turn) - 1.0f) > 1e-6f;
         const bool clock = c.interval > 0.0f && scene.time - p.captured_at >= c.interval;
-        const bool live =
-            p.baked.empty() && (!p.captured || moved || clock || c.every_frame || (p.unsettled && settled));
-        if (live || c.recapture != p.recapture) {
+        const bool live = p.baked.empty() &&
+                          (!p.captured || p.waiting || moved || clock || c.every_frame || (p.unsettled && settled));
+        if (live || c.recapture != p.recapture || p.waiting) {
             Due job{entity.id(), c.hide_self ? static_cast<u32>(entity.id()) : 0u, std::max(c.z_near, 1e-4f)};
             // A live probe that has a whole picture already, nothing else asking for one: some faces, in turn, its
             // picture published when the round ends.
@@ -148,8 +149,18 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
     for (auto it = d.probes.begin(); it != d.probes.end();)
         it = it->second.seen == d.updates ? std::next(it) : d.probes.erase(it);
     // The captures, of the scene with every probe placed (so each sees the others, as last captured).
+    if (max_captures > 0 && due.size() > max_captures) {
+        std::ranges::stable_sort(due, [&](const Due& a, const Due& b) {
+            const Data::Probe &x = d.probes[a.id], &y = d.probes[b.id];
+            return x.captured != y.captured ? !x.captured : x.captured_at < y.captured_at;
+        });
+        for (std::size_t i = max_captures; i < due.size(); ++i)
+            d.probes[due[i].id].waiting = true;
+        due.resize(max_captures);
+    }
     for (const Due& c : due) {
         Data::Probe& p = d.probes[c.id];
+        p.waiting = false;
         if (!d.renderer.capture_reflection(p.capture, scene, p.position,
                                            {.z_near = c.z_near,
                                             .hidden_id = c.hidden,
