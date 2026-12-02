@@ -3401,3 +3401,14 @@ medians gave the same ratios. GPU times come from the backend's frame timer and 
 | the same, two cameras | 2.22 ms | 0.89 ms | 15,417 shadow draws to 4; no key made while views take turns |
 | fog's shafts, 2,000 boxes | 0.19 ms | 0.09 ms | 2,001 shadow draws to 2 |
 | 200 lamps round the camera | 0.28 ms | 0.26 ms | |
+
+### Retained tables under temporal anti-aliasing (2026-12-02)
+
+The same bench on `fa07e6c8` (TAA streamed every copy, one draw each) and with the tables kept under TAA, four pairs
+alternated on two pinned cores; the other cases did not change. The GPU's clock was low during this run (its times are
+about seven times an earlier full-clock run's, where TAA's went from 0.48 to 0.33 ms): compare within the row.
+
+| Case | CPU, before | after | GPU, before | after | What changed |
+|---|---:|---:|---:|---:|---|
+| TAA in a 4x MSAA HDR view, 8,000 still boxes | 2.33 ms | 0.70 ms | 3.37 ms | 1.97 ms | 7,937 draws to 2; 1,015,936 B streamed a frame to 0; device memory 64.7 to 66.8 MB (the tables' rows of the frame before) |
+| one batch of 20,000 copies, 200 moved a frame, TAA | 0.63 ms | 0.54 ms | 3.70 ms | 3.22 ms | 2,258,176 B streamed to 128; the batch's rows of the frame before (1.28 MB) uploaded instead |

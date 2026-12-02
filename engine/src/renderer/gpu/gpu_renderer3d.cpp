@@ -2123,6 +2123,34 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                 KIN_LOG_WARN_F("render", "3D: baked lighting unavailable",
                                (LogFields{{.name = "reason", .value = e.what()}}));
             }
+            // Temporal anti-aliasing over retained tables (each row's matrix of the frame before after the visible
+            // rows' indices): all of these, or TAA streams every copy as before.
+            if (_retained_enabled && _mesh_velocity_light_shader && _prepass_velocity_vertex_shader &&
+                _draw_materials_available) {
+                try {
+                    _velocity_indexed_vertex = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX,
+                                                                        "mesh_velocity_indexed.vert.spv", 1, 0, 3);
+                    _draw_material_velocity_vertex = GpuShader::from_embedded(
+                        device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_material_velocity.vert.spv", 1, 0, 3);
+                    _prepass_velocity_indexed_vertex = GpuShader::from_embedded(
+                        device, SDL_GPU_SHADERSTAGE_VERTEX, "prepass_velocity_indexed.vert.spv", 1, 0, 3);
+                    if (_baked_available)
+                        _velocity_lightmap_indexed_vertex = GpuShader::from_embedded(
+                            device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_velocity_lightmap_indexed.vert.spv", 1, 0, 4);
+                    const std::array<const char*, 4> names{"mesh_material_opaque_velocity.frag.spv",
+                                                           "mesh_material_opaque_velocity_fog.frag.spv",
+                                                           "mesh_material_opaque_velocity_light.frag.spv",
+                                                           "mesh_material_opaque_velocity_light_fog.frag.spv"};
+                    for (u32 i = 0; i < names.size(); ++i) // (mesh_material_opaque*.frag's resources)
+                        _opaque_material_velocity_fragments[i] = GpuShader::from_embedded(
+                            device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 2 + u32(i & 1) + u32(i >= 2),
+                            (i >= 2 ? 15 : 10) + u32(i & 1), i >= 2 ? 6 : 1);
+                    _taa_retained_available = true;
+                } catch (const std::exception& e) {
+                    KIN_LOG_WARN_F("render", "3D: retained instances under temporal anti-aliasing unavailable",
+                                   (LogFields{{.name = "reason", .value = e.what()}}));
+                }
+            }
             // What the light variants bind where they read nothing: no screen-space reflections (their last storage
             // buffer) and no reflection array (binding 6, a 2D array: a one-layer white one, never a 2D texture).
             _ssr_dummy = std::make_shared<GpuBuffer>(
@@ -2501,9 +2529,12 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(SDL_GPUTextureFormat format, u3
                                     : indexed ? SurfaceVariant3D::VertexMeshIndexed
                                               : SurfaceVariant3D::VertexMesh)
         : skinned ? (velocity && !custom ? _mesh_skinned_velocity_vertex_shader : _mesh_skinned_vertex_shader).handle()
-        : velocity && !custom ? _mesh_velocity_vertex_shader.handle()
+        : velocity && !custom ? (indexed ? _velocity_indexed_vertex : _mesh_velocity_vertex_shader).handle()
         : indexed             ? _indexed_vertex.handle()
                               : _vertex_shader.handle();
+    // (A retained table's copies under TAA: never a surface that moves its vertices, taa_retainable.)
+    if (moves && velocity && indexed)
+        return nullptr;
     // The fog's variants (P3a): only for a stock shader, and only where they were made.
     const bool fogged = fog && !custom && _fog_available && (!velocity || _mesh_velocity_fog_shader);
     // The light variants (P3b), likewise (they have their own fog variants).
@@ -2529,9 +2560,10 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(SDL_GPUTextureFormat format, u3
     // Baked lighting (Scene3D::baked_lighting): a stock lit material's light variant reading the bake; a lightmapped
     // mesh's with the lightmap UVs' stream (not skinned, not moved by a surface: those read the probes).
     if (baked != BakedVariant::Off && lit && !custom && unlit == Unlit::Off && _baked_available) {
-        const GpuShader& lightmap_vertex = velocity  ? _velocity_lightmap_vertex
-                                           : indexed ? _lightmap_indexed_vertex
-                                                     : _lightmap_vertex;
+        const GpuShader& lightmap_vertex =
+            velocity  ? (indexed ? _velocity_lightmap_indexed_vertex : _velocity_lightmap_vertex)
+            : indexed ? _lightmap_indexed_vertex
+                      : _lightmap_vertex;
         // (A surface's own baked variants; one that moves its vertices keeps its vertex variant and reads the probes.)
         const bool lightmap = baked == BakedVariant::Lightmap && !skinned && !moves && bool(lightmap_vertex);
         const u32 v = u32(fogged) + 2 * u32(velocity);
@@ -2600,6 +2632,24 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
         if (!_draw_materials_available || (m.surface && !m.surface->merges()))
             return nullptr;
         const u32 variant = u32(request.fog) + 2 * u32(request.lights);
+        if (request.velocity) {
+            // The velocity too (TAA with no pre-pass): only the discard-free opaque stock variants have velocity
+            // versions; the others' copies are drawn one draw each (as for a failed pipeline).
+            if (!_taa_retained_available || m.surface || !m.opaque_depth)
+                return nullptr;
+            return _owner->_pipelines.get(
+                GpuPipelineKey{.vertex = _draw_material_velocity_vertex.handle(),
+                               .fragment = _opaque_material_velocity_fragments[variant].handle(),
+                               .blend = GpuBlendMode::Replace,
+                               .format = request.format,
+                               .layout = GpuVertexLayout::MeshVertices,
+                               .depth_stencil = _depth_format,
+                               .depth = GpuDepthTest::TestWrite,
+                               .cull = m.cull ? GpuCull::Back : GpuCull::None,
+                               .samples = sample_count(request.samples),
+                               .extra_format = hdr_format,
+                               .extra_write = true});
+        }
         const auto ordinary =
             (m.surface ? m.surface->variants[surface_required_variants3d + variant] : _draw_material_fragments[variant])
                 .handle();
@@ -2715,16 +2765,19 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::sky_velocity_pipeline(SDL_GPUTextureForm
 }
 
 SDL_GPUGraphicsPipeline* GpuRenderer3D::velocity_pipeline(SDL_GPUTextureFormat depth, bool cull, bool mask,
-                                                          bool skinned, const GpuSurfaceShader3D* surface,
-                                                          bool morph) const {
+                                                          bool skinned, const GpuSurfaceShader3D* surface, bool morph,
+                                                          bool indexed) const {
     if (skinned && !_skinning_available) {
         return nullptr;
     }
     // The pre-pass with velocity: one sample, the normal and the velocity in four floats.
     const bool moves = surface && surface->offsets() && !skinned;
+    if (indexed && (skinned || morph || moves || !_prepass_velocity_indexed_vertex))
+        return nullptr; // (a retained table's copies are none of those: taa_retainable)
     const GpuShader& plain =
-        skinned ? (morph ? _prepass_velocity_morph_skinned_vertex_shader : _prepass_velocity_skinned_vertex_shader)
-                : (morph ? _prepass_velocity_morph_vertex_shader : _prepass_velocity_vertex_shader);
+        indexed   ? _prepass_velocity_indexed_vertex
+        : skinned ? (morph ? _prepass_velocity_morph_skinned_vertex_shader : _prepass_velocity_skinned_vertex_shader)
+                  : (morph ? _prepass_velocity_morph_vertex_shader : _prepass_velocity_vertex_shader);
     return _owner->_pipelines.get(
         GpuPipelineKey{.vertex = moves ? surface->vertex(SurfaceVariant3D::VertexPrepassVelocity) : plain.handle(),
                        .fragment = mask && surface && surface->masks()
@@ -11446,8 +11499,8 @@ constexpr u64 retained_budget = 32 * 1024 * 1024;
 void GpuRenderer3D::retain_instances(DrawRef& ref, FrameCtx& ctx) {
     const u32 previous = std::exchange(ref.retained, ~0u);
     const auto& draw = *ref.draw;
-    if (!_retained_enabled || !draw.batch || ctx.taa || ctx.scene.lod.occlusion.enabled || ref.skinned ||
-        ref.clustered || ref.levels != 1 || draw.material.shader.backend() ||
+    if (!_retained_enabled || !draw.batch || (ctx.taa && !taa_retainable(ref)) || ctx.scene.lod.occlusion.enabled ||
+        ref.skinned || ref.clustered || ref.levels != 1 || draw.material.shader.backend() ||
         (draw.material.blend != Blend3D::Opaque && draw.material.blend != Blend3D::Mask))
         return;
     const auto& batch = draw.batch;
@@ -11587,6 +11640,13 @@ void GpuRenderer3D::retain_instances(DrawRef& ref, FrameCtx& ctx) {
     ctx.stats.retained_instances += draw.count;
 }
 
+bool GpuRenderer3D::taa_retainable(const DrawRef& ref) const {
+    if (!_taa_retained_available || ref.mesh->dynamic)
+        return false; // (a morphing mesh's velocity is its vertices' too: the streamed pre-pass variant's)
+    const GpuSurfaceShader3D* surface = pass_surface(ref.draw->material);
+    return !(surface && surface->offsets());
+}
+
 bool GpuRenderer3D::scene_retention_eligible(const DrawRef& ref) {
     const auto& draw = *ref.draw;
     return !ref.batch && !ref.skinned && !ref.clustered && ref.levels == 1 && !draw.material.shader.backend() &&
@@ -11610,8 +11670,8 @@ void GpuRenderer3D::retain_scene_instances(FrameCtx& ctx) {
         _direct_bound_slots[s] = ~0u;
         _direct_bound_spheres[s] = nullptr;
     };
-    if (!_retained_enabled || ctx.prepared || ctx.taa || ctx.scene.lod.occlusion.enabled ||
-        !ctx.scene.debug.retain_scene_instances) {
+    if (!_retained_enabled || ctx.prepared || (ctx.taa && !_taa_retained_available) ||
+        ctx.scene.lod.occlusion.enabled || !ctx.scene.debug.retain_scene_instances) {
         for (u32 s = 0; s < ctx.scenes.size(); ++s)
             unbind(s);
         return;
@@ -11752,16 +11812,20 @@ void GpuRenderer3D::retain_scene_instances(FrameCtx& ctx) {
             table.direct_instances = copies;
             // Validate the current table after explicit batches have had their
             // normal opportunity to evict it. Only unchanged bindings skip writes.
-            if (!_ref_update_valid || _direct_bound_slots[s] != slot || _direct_bound_spheres[s] != table.bounds.data())
+            // (Under TAA only the draws whose passes have indexed velocity variants read the table; the others stream.)
+            if (!_ref_update_valid || _direct_bound_slots[s] != slot ||
+                _direct_bound_spheres[s] != table.bounds.data() || _direct_bound_taa[s] != ctx.taa)
                 visit([&](DrawRef& ref) {
-                    ref.retained = slot;
-                    ref.retained_first = ref.draw->first;
-                    ref.direct = true;
-                    ref.cached_spheres = table.bounds.data() + ref.draw->first;
+                    const bool bound = !ctx.taa || taa_retainable(ref);
+                    ref.retained = bound ? slot : ~0u;
+                    ref.retained_first = bound ? ref.draw->first : 0;
+                    ref.direct = bound;
+                    ref.cached_spheres = bound ? table.bounds.data() + ref.draw->first : nullptr;
                 });
             if (_ref_update_valid) {
                 _direct_bound_slots[s] = slot;
                 _direct_bound_spheres[s] = table.bounds.data();
+                _direct_bound_taa[s] = ctx.taa;
             }
             ctx.stats.retained_instances += copies;
             ctx.stats.direct_retained_instances += copies;
@@ -11779,6 +11843,7 @@ void GpuRenderer3D::drop_table(RetainedTable& table) {
     if (table.buffer)
         _retained_bytes -= table.buffer->size();
     _bounds_cache_bytes -= static_cast<u32>(table.bounds.capacity() * sizeof(Vec4f));
+    _retained_previous_bytes -= table.previous ? table.previous->size() : 0;
     table = {};
 }
 
@@ -13217,6 +13282,43 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
             _device->upload_storage_buffer(_previous->handle(), 0, previous_bytes, _taa_ordered.data(), /*cycle=*/true);
         }
     }
+    // Temporal anti-aliasing over retained tables: each table's rows of the frame before (the copy matching's, the same
+    // matrices the streamed copies' buffer has, each in its row), cycled: each view's render its own.
+    if (ctx.taa && _taa_retained_available) {
+        _previous_work.clear();
+        u32 flat = 0;
+        for (u32 r = 0; r < _refs.size(); ++r) {
+            if (_refs[r].retained != ~0u)
+                _previous_work.push_back({_refs[r].retained, r, flat});
+            flat += _refs[r].draw->count;
+        }
+        std::ranges::stable_sort(_previous_work, {}, [](const std::array<u32, 3>& w) { return w[0]; });
+        for (std::size_t w = 0; w < _previous_work.size();) {
+            RetainedTable& table = _retained[_previous_work[w][0]];
+            const std::size_t begin = w;
+            while (w < _previous_work.size() && _previous_work[w][0] == _previous_work[begin][0])
+                ++w;
+            const u32 rows = static_cast<u32>(table.buffer->size() / sizeof(GpuInstance3D));
+            const u32 bytes = rows * static_cast<u32>(sizeof(Mat4f));
+            if (!table.previous || table.previous->size() < bytes) {
+                _retained_previous_bytes -= table.previous ? table.previous->size() : 0;
+                table.previous = std::make_shared<GpuBuffer>(
+                    _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, nullptr, bytes));
+                _retained_previous_bytes += bytes;
+            }
+            // Straight into the upload (rows no ref of this render reads are left as they come: never read).
+            const std::function<void(std::span<u8>)> fill = [&](std::span<u8> out) {
+                for (std::size_t k = begin; k < w; ++k) {
+                    const DrawRef& ref = _refs[_previous_work[k][1]];
+                    std::memcpy(out.data() + std::size_t(ref.retained_first) * sizeof(Mat4f),
+                                _taa_prev.data() + _previous_work[k][2], std::size_t(ref.draw->count) * sizeof(Mat4f));
+                }
+            };
+            _device->upload_storage_buffer(table.previous->handle(), 0, bytes, nullptr, /*cycle=*/true, &fill);
+            stats.retained_previous_upload_bytes += bytes;
+        }
+    }
+    stats.retained_previous_bytes = _retained_previous_bytes;
     {
         // The cascades' lists: where each copy that casts into one went.
         if (ctx.cascades > 1 && listed > 0) {
@@ -14658,8 +14760,13 @@ void GpuRenderer3D::emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool mat
         if (!command) {
             command = main_command(ctx, r, true);
             command_ref = r;
+            // Under TAA the main pass may write the velocity (prepass() decides, after this): then only the
+            // discard-free opaque stock variants have velocity versions (pipeline(MeshPipelineRequest)), so only their
+            // spans merge. A span's rows share its mesh, maps, facing and surface, and all are opaque or not: its first
+            // row's command speaks for them all.
             if (!command || command->selection.unlit != Unlit::Off || !command->pipeline ||
-                command->selection.pass != Pass::Opaque) {
+                command->selection.pass != Pass::Opaque ||
+                (ctx.taa && !(command->selection.opaque_depth && !command->selection.surface))) {
                 command = nullptr; // allocation failures remain retryable
                 batch = ~0u;
                 _main_order.push_back({r, 0, 0, ref.scene, 0, false, false});
@@ -16311,9 +16418,7 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
     SDL_GPUBuffer* storage = ctx.storage;
     SDL_GPUBuffer* previous_storage = ctx.previous_storage;
     const GpuView3D* view = ctx.view;
-    if (!previous_storage) {
-        return;
-    }
+    // (Without a streamed copy this frame there is no streamed previous buffer: a retained table's copies have theirs.)
     VelocityUniforms u{};
     std::memcpy(u.view_projection, ctx.drawn[which].m, sizeof(u.view_projection));
     put_clip(u.clip, ctx.scenes[which]);
@@ -16336,16 +16441,19 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         if (ref.skinned && !(ctx.joints && ctx.joint_offsets && ctx.previous_joints && ctx.previous_joint_offsets)) {
             continue;
         }
+        const bool retained = ref.retained != ~0u;
+        if (retained ? !(_retained[ref.retained].previous && _retained_indices) : !previous_storage)
+            continue;
         const Material3D& occluder = ref.draw->material;
         const bool cutout = occluder.blend == Blend3D::Mask;
         // A mesh with morph targets blended on the GPU: its previous positions are the vertices as drawn the frame
         // before (kept by this frame's first blend), or its vertices as they are when it was not blended this frame.
         const GpuSurfaceShader3D* surface = pass_surface(occluder);
-        const bool morph = ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
+        const bool morph = !retained && ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
                            (ref.skinned ? bool(_prepass_velocity_morph_skinned_vertex_shader)
                                         : bool(_prepass_velocity_morph_vertex_shader));
         SDL_GPUGraphicsPipeline* p =
-            velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph);
+            velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph, retained);
         if (!p) {
             continue;
         }
@@ -16356,7 +16464,12 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         morph_buffers[2] = before;
         if (morph && which == 0 && before == ref.mesh->previous)
             ++stats.morph_velocity_draws;
-        if (morph && !ref.skinned)
+        if (retained) {
+            const std::array<SDL_GPUBuffer*, 3> rows{_retained[ref.retained].buffer->handle(),
+                                                     _retained_indices->handle(),
+                                                     _retained[ref.retained].previous->handle()};
+            binder.bind_pipeline(p, rows.data(), 3);
+        } else if (morph && !ref.skinned)
             binder.bind_pipeline(p, morph_buffers.data(), 3);
         else
             binder.bind_pipeline(p, buffers.data(), ref.skinned ? (morph ? 7 : 6) : 2);
@@ -17431,11 +17544,17 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                     : Textures{material.texture.backend().get(),          material.metallic_roughness.backend().get(),
                                material.normal.backend().get(),           material.occlusion.backend().get(),
                                material.emissive_texture.backend().get(), material.graph_maps.backend().get()};
-            const std::array<SDL_GPUBuffer*, 2> retained_buffers{
+            // (Its velocity variant, TAA with no pre-pass: then the table's rows of the frame before.)
+            const bool retained_velocity = ref.retained != ~0u && ctx.main_velocity && !custom;
+            const std::array<SDL_GPUBuffer*, 3> retained_buffers{
                 ref.retained != ~0u ? _retained[ref.retained].buffer->handle() : nullptr,
                 item.materials      ? _main_draw_indices->handle()
                 : _retained_indices ? _retained_indices->handle()
-                                    : nullptr};
+                                    : nullptr,
+                retained_velocity && _retained[ref.retained].previous ? _retained[ref.retained].previous->handle()
+                                                                      : nullptr};
+            if (retained_velocity && !retained_buffers[2])
+                continue;
             // Baked lighting: a lightmapped draw's placements follow its other vertex storage buffers.
             const BakedVariant baked = baked_variant(ctx, ref);
             const bool lightmapped = baked == BakedVariant::Lightmap;
@@ -17443,12 +17562,12 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                                                    : skinned_velocity  ? skinned_velocity_buffers.data()
                                                    : ref.skinned       ? skinned_buffers.data()
                                                                        : buffers.data();
-            u32 vertex_storage_count = ref.retained != ~0u            ? 2
+            u32 vertex_storage_count = ref.retained != ~0u            ? (retained_velocity ? 3u : 2u)
                                        : skinned_velocity             ? 6
                                        : ref.skinned                  ? 3
                                        : ctx.main_velocity && !custom ? 2
                                                                       : 1;
-            std::array<SDL_GPUBuffer*, 3> lightmap_storage{};
+            std::array<SDL_GPUBuffer*, 4> lightmap_storage{};
             if (lightmapped) {
                 std::copy_n(vertex_storage, vertex_storage_count, lightmap_storage.begin());
                 lightmap_storage[vertex_storage_count] = ctx.baked->placements.handle();

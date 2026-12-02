@@ -34,6 +34,9 @@ releases may change APIs.
   turn keep their draw layouts; sun-shadow casters that follow on are one draw (in every cascade); a cached sun map is found by the scenes'
   revisions instead of comparing every caster, and its key is not made while the camera moves; what the materials ask
   for is looked through once a draw revision, not every render; a batch's bounds are remade for the copies edited only.
+- Temporal anti-aliasing keeps retained instance tables and merged draws (it streamed every copy, one draw each): each
+  table has its rows' matrices of the frame before. 8,000 still boxes under TAA: 7,937 draws to 2, CPU 2.33 to 0.70 ms
+  ([measured](rendering_measurements.md#retained-tables-under-temporal-anti-aliasing-2026-12-02)).
 
 ### Fixed (3D review of 2026-12-01)
 

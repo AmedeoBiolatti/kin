@@ -43,6 +43,8 @@ struct RenderDebugStats3D : RenderStats3D {
     // Live bounded GPU tables; per-render upload bytes (records exclude index lists).
     u64 retained_gpu_bytes = 0, retained_upload_bytes = 0, retained_index_bytes = 0, instance_upload_bytes = 0;
     u32 retained_instances = 0;
+    // Temporal anti-aliasing over retained tables: their rows of the frame before (device bytes kept, bytes uploaded).
+    u64 retained_previous_bytes = 0, retained_previous_upload_bytes = 0;
     // Tables given up this render for other batches (least recently drawn first), and draws that wanted one but found
     // no room.
     u32 retained_evictions = 0, retained_refused = 0;

@@ -126,6 +126,55 @@ void test_lightmap_and_probes(Renderer2D& r, Renderer3D& r3d, bool taa) {
     std::cout << "baked lighting: lightmap and probes" << (taa ? " (taa)" : "") << "\n";
 }
 
+// Temporal anti-aliasing over a retained table of lightmapped copies (the indexed velocity lightmap variant): frame
+// after frame, with the camera moving, the picture the same copies streamed give.
+void test_taa_retained_lightmaps(Renderer2D& r, Renderer3D& r3d) {
+    if (!r3d.capabilities().temporal_aa)
+        return;
+    const MeshData3D floor = floor_data();
+    const Mesh3D floor_mesh = r3d.create_mesh(floor).value_or({});
+    BakedLighting3D baked = r3d.create_baked_lighting(green_bake(floor)).value_or({});
+    if (!baked)
+        return;
+    View3D tabled = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    View3D streamed = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(floor_mesh && tabled && streamed);
+    Scene3D scene;
+    scene.lights = dark();
+    scene.lights.ambient = {0.3f, 0.0f, 0.0f};
+    scene.taa.enabled = true;
+    scene.baked_lighting = baked;
+    // 40 draws of 7 copies (a colour each: 40 draws, 280 copies, enough for a table of the scene's).
+    for (u32 d = 0; d < 40; ++d) {
+        std::array<MeshInstance3D, 7> copies{};
+        for (u32 i = 0; i < copies.size(); ++i)
+            copies[i] = {.transform = Mat4f::translation({f32(i) * 4.2f - 12.6f, 0, f32(d) * -4.2f + 4}) *
+                                      Mat4f::scaling({1, 1, 1}),
+                         .lightmap = (d + i) % 3 == 0 ? 0u : 1u}; // (some lit by the probes instead)
+        assert(scene.draw_instanced(floor_mesh, copies, {.color = Color::rgb(u8(150 + d), 255, 255), .roughness = 1}));
+    }
+    for (u32 frame = 0; frame < 8; ++frame) {
+        scene.camera = Camera3D::look_at({0.3f * f32(frame), 6, 6}, {0, 0, -4}, 60);
+        std::array<std::vector<u8>, 2> pixels;
+        std::array<RenderDebugStats3D, 2> stats;
+        for (u32 v = 0; v < 2; ++v) {
+            scene.debug.retain_scene_instances = v == 0;
+            r.clear(colors::black);
+            assert(r3d.render(v == 0 ? tabled : streamed, scene));
+            stats[v] = r3d.debug_stats();
+            r.draw_texture((v == 0 ? tabled : streamed).texture(), rect);
+            Vec2i size;
+            assert(r.read_rgba(rect, pixels[v], size) && size == extent);
+            r.present();
+        }
+        assert(pixels[0] == pixels[1]);
+        assert(stats[1].direct_retained_instances == 0);
+        if (frame >= 2)
+            assert(stats[0].direct_retained_instances == 280);
+    }
+    std::cout << "baked lighting: retained lightmapped copies under temporal anti-aliasing\n";
+}
+
 // A Baked lamp over the floor is not drawn with the bake (whose lightmap does not have it: the floor stays as baked);
 // Mixed, it is drawn; without the bake, Baked or not, it is drawn. The sun alike.
 void test_baked_lights_not_drawn(Renderer2D& r, Renderer3D& r3d) {
@@ -478,4 +527,5 @@ int main() {
     test_probes_through_walls(r, r3d);
     test_terrain(r, r3d);
     test_bake_meets(r, r3d);
+    test_taa_retained_lightmaps(r, r3d);
 }

@@ -2,6 +2,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -295,7 +296,10 @@ void check(Renderer2D& renderer) {
     scene.lod.enabled = false;
     compare();
     scene.taa.enabled = true;
-    assert(shoot(true).stats.direct_retained_instances == 0);
+    // Temporal anti-aliasing keeps the table for the draws whose passes have indexed velocity variants (not the posed
+    // one): taa_retained compares their pictures with streamed copies'.
+    if (r3d.capabilities().temporal_aa)
+        assert(shoot(true).stats.direct_retained_instances > 0);
     scene.taa.enabled = false;
 
     // Old add_instances spans may change without modified_instances(). They
@@ -1054,6 +1058,95 @@ void shadow_runs(Renderer2D& renderer) {
     std::printf("shadow runs: joined casters draw what one instanced draw does\n");
 }
 
+// Temporal anti-aliasing over retained tables: a scene's table (300 still boxes, a colour each: merged draws) and a
+// batch's (copies moving every frame) give, frame after frame, the picture the same copies streamed give, with the
+// velocity written by the main pass and by the pre-pass (the history shows a wrong velocity).
+void taa_retained(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().temporal_aa)
+        return;
+    const auto box = r3d.create_mesh(meshes::box({.5f, .5f, .5f})).value_or({});
+    const auto small = r3d.create_mesh(meshes::box({.3f, .3f, .3f})).value_or({});
+    const auto floor = r3d.create_mesh(meshes::box({30, .2f, 30})).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 2 ? 0 : 255;
+    }
+    const auto mask = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    assert(box && small && floor && mask);
+    std::vector<MeshInstance3D> moving(64);
+    const auto place = [&](u32 frame) {
+        for (u32 i = 0; i < moving.size(); ++i) {
+            const f32 t = f32(frame) * (i % 3 == 0 ? .3f : 0.f); // a third of them move
+            moving[i] = {Mat4f::translation({f32(i % 8) * .8f - 3.f + t, 1.2f, f32(i / 8) * .8f - 4.f}) *
+                             Mat4f::rotation_y(f32(frame * (i % 2)) * 9.f),
+                         colors::white, i % 5 == 0 ? 7u : 100 + i}; // (a pick id shared by several)
+        }
+    };
+    place(0);
+    auto batch = InstanceBatch3D::create(small, moving).value_or({});
+    assert(batch);
+    const auto stills = [&](Scene3D& scene) {
+        scene.camera.z_far = 60;
+        scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
+        scene.lights.ambient = {.2f, .2f, .2f};
+        scene.taa.enabled = true;
+        assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(120, 120, 130)}));
+        for (u32 i = 0; i < 300; ++i)
+            assert(scene.draw(box, Mat4f::translation({f32(i % 20) * .9f - 9.f, 0, f32(i / 20) * .9f - 10.f}),
+                              {.color = Color::rgb(u8(90 + i % 120), u8(140 + i % 70), 160)}, colors::white,
+                              i % 7 == 0 ? 3u : i + 1));
+        assert(scene.draw(box, Mat4f::translation({-2, 1.5f, 1}),
+                          {.color = colors::white, .blend = Blend3D::Mask, .texture = mask}));
+        assert(scene.draw(box, Mat4f::translation({2, 1.5f, 1}),
+                          {.color = Color::rgba(60, 120, 230, 120), .blend = Blend3D::Alpha}));
+    };
+    Scene3D kept; // never edited: its copies stay in its table
+    stills(kept);
+    assert(kept.draw_instanced(batch, {.color = Color::rgb(230, 160, 60)}));
+    auto retained = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    auto streamed = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(retained && streamed);
+    const auto shoot = [&](View3D& view, Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(r3d.render(view, scene));
+        std::pair<std::vector<u8>, RenderDebugStats3D> shot{{}, r3d.debug_stats()};
+        renderer.draw_texture(view.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.first, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    for (const bool pre_pass : {false, true}) {
+        retained.reset_history();
+        streamed.reset_history();
+        kept.ambient_occlusion = {.enabled = pre_pass, .intensity = 0}; // (the pre-pass then writes the velocity)
+        u32 merged = 0, tabled = 0;
+        for (u32 frame = 0; frame < 12; ++frame) {
+            place(frame);
+            assert(batch.update(0, moving));
+            const Camera3D camera = Camera3D::look_at({-1 + .25f * f32(frame), 7, 9}, {0, 0, -3});
+            kept.camera = camera;
+            Scene3D loose; // the same draws, every copy streamed
+            stills(loose);
+            assert(loose.draw_instanced(small, moving, {.color = Color::rgb(230, 160, 60)}));
+            loose.debug.retain_scene_instances = false;
+            loose.camera = camera;
+            loose.ambient_occlusion = kept.ambient_occlusion;
+            const auto [a, a_stats] = shoot(retained, kept);
+            const auto [b, b_stats] = shoot(streamed, loose);
+            assert(a == b);
+            assert(b_stats.retained_instances == 0 && a_stats.taa_main_velocity == !pre_pass);
+            merged += a_stats.main_merged_draws;
+            tabled += a_stats.direct_retained_instances > 0 && a_stats.retained_previous_upload_bytes > 0;
+        }
+        // The tables were drawn from (all but the first frames) and the scene's still boxes merged.
+        assert(tabled >= 9 && merged > 0);
+    }
+    std::printf("taa retained: retained tables under temporal anti-aliasing draw what streamed copies do\n");
+}
+
 void two_scenes_in_turn(Renderer2D& renderer) {
     Renderer3D r3d{renderer};
     const auto mesh = r3d.create_mesh(meshes::box({.6f, .6f, .6f})).value_or({});
@@ -1147,6 +1240,7 @@ int main() {
         Renderer2D renderer{std::move(backend)};
         ready = true;
         shadow_cache_edits(renderer);
+        taa_retained(renderer);
         shadow_runs(renderer);
         two_scenes_in_turn(renderer);
         check(renderer);

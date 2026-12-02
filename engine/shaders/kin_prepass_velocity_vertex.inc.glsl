@@ -13,10 +13,20 @@ layout(location = 3) in vec4 aColor;
 #include "kin_instance.inc.glsl"
 // Last frame's model matrix of the copy at the same place in Instances. Its
 // [0][3] (a zero in any placing) is 1 for a copy with no past: new, or
-// matched to nothing believable.
+// matched to nothing believable. The indexed variant (prepass_velocity_indexed.vert: a retained table's copies, found
+// through the visible ones' rows at binding 1) has them by the table's rows, after the indices.
+#ifdef KIN_INDEXED
+#ifdef KIN_MORPH_PREVIOUS
+#error "a retained table's copies are never morphed"
+#endif
+layout(std430, set = 0, binding = 2 + KIN_VS_SHIFT) readonly buffer Previous {
+    mat4 previous[];
+};
+#else
 layout(std430, set = 0, binding = 1 + KIN_VS_SHIFT) readonly buffer Previous {
     mat4 previous[];
 };
+#endif
 #ifdef KIN_MORPH_PREVIOUS
 // A mesh with morph targets (prepass_velocity_morph.vert): its vertices as they were drawn the frame before (GpuMeshVertex,
 // 9 words each; the position first), so that a change of shape moves the pixels as the copy's own motion does.
@@ -52,7 +62,7 @@ layout(location = 6) out vec3 vWorld;
 layout(location = 7) out vec3 vOldInCurrent;
 
 void main() {
-    const uint at = draw.first.x + uint(gl_InstanceIndex);
+    const uint at = instance_at(draw.first.x + uint(gl_InstanceIndex));
     const Instance instance = instances[at];
     mat4 before = previous[at];
     vFresh = before[0][3];

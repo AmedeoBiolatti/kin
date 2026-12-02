@@ -904,7 +904,8 @@ private:
     // The pre-pass with velocity, into a target of the two-float normal's size
     // and four floats, over a depth of `depth`.
     SDL_GPUGraphicsPipeline* velocity_pipeline(SDL_GPUTextureFormat depth, bool cull, bool mask, bool skinned = false,
-                                               const GpuSurfaceShader3D* surface = nullptr, bool morph = false) const;
+                                               const GpuSurfaceShader3D* surface = nullptr, bool morph = false,
+                                               bool indexed = false) const;
     u32 usable_samples(u32 wanted, SDL_GPUTextureFormat format) const;
     // The shadow map at `resolution` with up to `layers` layers (one a cascade),
     // made or remade: how many it has (fewer if the device could not make
@@ -1293,6 +1294,15 @@ private:
     SDL_GPUTextureFormat _shadow_format = SDL_GPU_TEXTUREFORMAT_INVALID; // depth that can be sampled
     RendererCapabilities3D _capabilities;
     GpuShader _indexed_vertex, _indexed_unlit_vertex, _indexed_unlit_textured_vertex, _indexed_prepass_vertex;
+    // Temporal anti-aliasing over retained tables: the indexed velocity variants (each table row's matrix of the frame
+    // before in a buffer of the table's, RetainedTable::previous). All or none: without them TAA streams every copy.
+    GpuShader _velocity_indexed_vertex, _velocity_lightmap_indexed_vertex, _draw_material_velocity_vertex,
+        _prepass_velocity_indexed_vertex;
+    std::array<GpuShader, 4> _opaque_material_velocity_fragments;
+    bool _taa_retained_available = false;
+    // Under TAA, a draw whose copies may sit in a retained table: one whose pass has an indexed velocity variant (not a
+    // surface that moves its vertices, not a morphing mesh).
+    bool taa_retainable(const DrawRef& ref) const;
     GpuShader _draw_material_vertex;
     std::array<GpuShader, 4> _draw_material_fragments;   // base, fog, lights, lights+fog
     std::array<GpuShader, 4> _opaque_material_fragments; // same shading, no unreachable alpha discard
@@ -2073,6 +2083,9 @@ private:
     bool _ref_update_valid = false, _ref_update_shadows = false;
     std::array<u32, 2> _direct_bound_slots{~0u, ~0u};
     std::array<const Vec4f*, 2> _direct_bound_spheres{};
+    std::array<bool, 2> _direct_bound_taa{};        // (the refs a table binds depend on TAA: taa_retainable)
+    std::vector<std::array<u32, 3>> _previous_work; // (table, ref, the ref's first copy among the frame's)
+    u64 _retained_previous_bytes = 0;
     // Admission history is independent of the bounded draw-layout cache.
     // The scenes last looked at for a table of their records (identity, layout revision): one is made for a scene seen
     // twice unchanged, whatever others were drawn between.
@@ -2097,6 +2110,9 @@ private:
         u64 bounds_revision = 0;
         std::vector<Vec4f>
             bounds; // one of a batch's tables holds them; at most 1/8 of the live GPU-table budget (4 MiB total)
+        // Under temporal anti-aliasing: each row's matrix of the frame before (as the copy matching found it for the
+        // view being drawn: uploaded, cycled, by each render that draws the table's copies), 64 bytes a row.
+        std::shared_ptr<GpuBuffer> previous;
     };
     std::vector<RetainedTable> _retained;
     u64 _retained_epoch = 0, _retained_gc_frame = ~0ull, _retained_claims = 0;

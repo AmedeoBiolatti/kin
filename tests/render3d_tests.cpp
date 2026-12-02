@@ -18123,7 +18123,7 @@ void test_gpu_retained_instances() {
             const auto shoot = [&](bool retained, bool parallel) {
                 renderer.set_job_system(parallel ? &jobs : nullptr);
                 auto batch = kin::InstanceBatch3D::create(box, original, groups).value_or({});
-                const bool fallback = mode == 3 || mode == 4;
+                const bool fallback = mode == 3; // (blended: streamed; TAA keeps the table, mode 4)
                 auto view = r3d.create_view({160, 120}, {.samples = mode == 8 ? 4u : 1u, .pick = true}).value_or({});
                 std::vector<Pixels> images;
                 std::vector<kin::RenderDebugStats3D> counts;
@@ -18499,8 +18499,10 @@ void test_gpu_cached_instance_bounds() {
                                                                         : 0;
                     assert(stats.bounds_cache_rebuilt == rebuilt && stats.bounds_instance_tests <= rebuilt + 8);
                     assert(stats.bounds_scratch_bytes < 4096 * 16); // old immediate sphere allocation was released
-                    if (frame == 3 || frame == 4)
-                        assert(stats.retained_instances == 0); // CPU bounds survive GPU fallback
+                    if (frame == 4)
+                        assert(stats.retained_instances == 0); // CPU bounds survive GPU fallback (blended)
+                    if (frame == 3)
+                        assert(stats.retained_instances == 5600); // (temporal anti-aliasing keeps the table)
                 }
                 for (int y = 20; y < 110; y += 25)
                     for (int x = 20; x < 150; x += 25) {
@@ -19061,7 +19063,9 @@ void test_gpu_local_shadow_packing() {
                 scene.camera.z_far = 100;
                 scene.lod = {.enabled = true, .error_pixels = 1.5f};
                 scene.taa.enabled = frame == 3;
-                scene.lights.cache_shadows = frame != 3; // force streamed shadow upload while TAA disables retention
+                // Frame 3: the copies streamed (a span, not the batch: TAA keeps a batch's table) with the shadows
+                // drawn.
+                scene.lights.cache_shadows = frame != 3;
                 scene.lights.shadow_area = {{-50, -2, -50}, {50, 8, 50}};
                 scene.lights.shadow_resolution = 256;
                 scene.lights.shadow_cascades = 3;
@@ -19081,7 +19085,9 @@ void test_gpu_local_shadow_packing() {
                 scene.add_spot_light(spot);
                 (void)scene.draw(floor, Mat4f::translation({0, -0.1f, 0}));
                 (void)scene.draw(lod, Mat4f::translation({-8, 1, 2}));
-                if (frame != 6)
+                if (frame == 3)
+                    (void)scene.draw_instanced(mesh, batch.instances(), {.double_sided = true});
+                else if (frame != 6)
                     (void)scene.draw_instanced(batch, {.double_sided = true});
                 std::array<Mat4f, 21> rings;
                 for (kin::u32 i = 0; i < rings.size(); ++i)

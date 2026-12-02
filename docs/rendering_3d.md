@@ -338,9 +338,14 @@ in place; the entire table, cycled, goes instead for a new table, a colour or la
 table an earlier view of the same GPU frame draws from (that frame's uploads land before all its draws). At most one upload
 per table per GPU frame: changed data in a later view of that frame uses the immediate path. Each material colour a batch is drawn in has a table of
 its own, so two views (or draws) of one batch in different colours upload nothing once made; a colour without a table takes
-over the batch's table unused for a whole frame (an animated colour uploads once a frame), else a new one. TAA, blended
+over the batch's table unused for a whole frame (an animated colour uploads once a frame), else a new one. Blended
 materials, custom shaders, selected multi-level/cluster LOD, occlusion culling,
 unavailable shaders and capacity overflow keep the ordinary upload path. CPU batch handles work in these cases too.
+Under TAA the tables stay in use (and a scene's still copies merge into few draws as without it): each render also
+uploads, cycled, every drawn table's matrices of the frame before (64 bytes a row, as the copy matching found them for
+that view; kept with the table, outside its 32 MiB), so that the velocity is the streamed copies' to the bit. Surface shaders that move their vertices and
+morphing meshes stream instead under TAA, and when the main pass writes the velocity only discard-free opaque draws merge
+(cut-outs are drawn one draw each). Stats: `retained_previous_bytes`, `retained_previous_upload_bytes`.
 The budget covers live tables, not total GPU memory: streamed buffers, staging and in-flight buffer versions are additional.
 Expired batches' tables are released between GPU frames without waiting for the GPU (SDL frees a buffer once the work
 submitted with it is done). When the 128 tables or 32 MiB are full, tables not drawn for a whole frame are evicted, least
