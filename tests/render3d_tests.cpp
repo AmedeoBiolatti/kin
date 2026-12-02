@@ -18489,9 +18489,11 @@ void test_gpu_cached_instance_bounds() {
                 counts.push_back(stats);
                 if (retained && cached) {
                     assert(stats.bounds_cache_instances == 5600 && stats.bounds_cache_bytes == 5600 * 16);
-                    // Frame 4's 17 edits are past the batch's 16 exact ranges: what changed is then the edited 16-copy
-                    // blocks, 0 to 31.
-                    const kin::u64 rebuilt = frame == 0 || frame == 2   ? 5600
+                    // Frame 2's two edits at either end are two ranges (not the 5,600 copies between them); frame 4's
+                    // 17 edits are past the batch's 16 exact ranges: what changed is then the edited 16-copy blocks,
+                    // 0 to 31.
+                    const kin::u64 rebuilt = frame == 0                 ? 5600
+                                             : frame == 2               ? (incremental ? 2 : 5600)
                                              : frame == 1 || frame == 3 ? (incremental ? 1 : 5600)
                                              : frame == 4               ? (incremental ? 32 : 5600)
                                                                         : 0;
@@ -19281,8 +19283,10 @@ void test_gpu_prepared_scenes() {
             std::span<kin::MeshInstance3D> writable;
             std::optional<kin::Scene3D> recycled;
             for (int frame = 0; frame < 26; ++frame) {
+                // (Frames 12 and 24 draw `scene` again after `other` and `recycled`: its layout was kept aside
+                // meanwhile.)
                 bool expected = frame == 1 || frame == 2 || frame == 3 || frame == 5 || frame == 7 || frame == 10 ||
-                                frame == 16 || frame == 20 || frame == 21 || frame == 25;
+                                frame == 12 || frame == 16 || frame == 20 || frame == 21 || frame == 24 || frame == 25;
                 if (frame == 4)
                     expected = true;
                 if (frame == 4) {

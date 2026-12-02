@@ -2876,6 +2876,7 @@ bool GpuRenderer3D::set_morph_weights(IMeshBackend3D& base, std::span<const f32>
     SDL_EndGPUComputePass(pass);
     resume_2d();
     ++mesh->content; // the shadow caches see that its shape changed
+    ++_mesh_contents;
     return true;
 }
 
@@ -3515,6 +3516,7 @@ bool GpuRenderer3D::update_mesh_vertices(IMeshBackend3D& base, std::span<const M
         return false;
     }
     ++mesh->content; // the shadow caches see that its shape changed
+    ++_mesh_contents;
     return true;
 }
 
@@ -3806,72 +3808,90 @@ bool GpuRenderer3D::validate_material_inputs(const Scene3D& scene, std::span<con
     }
     const u64 epoch = ++_input_validation_epoch;
     u64 key = 0;
-    for (const auto* source : {&scene, scene.overlay_if_any()})
-        if (source)
-            for (const auto& draw : source->draws()) {
-                const auto* shader = dynamic_cast<const GpuMaterialShader3D*>(draw.material.shader.backend().get());
-                const auto* inputs = dynamic_cast<const GpuMaterialInputs3D*>(draw.material.inputs.backend().get());
-                if (draw.material.shader.backend() &&
-                    (!shader || !shader->valid() || !shader->shader.belongs_to(_device->handle()))) {
-                    if (!refuse(draw, "a material's custom shader is not a valid one of this device's"))
-                        return false;
-                    continue;
+    const Scene3D* overlay = scene.overlay_if_any();
+    const std::array<u64, 4> scan_key{scene.draw_identity(), scene.draw_revision(),
+                                      overlay ? overlay->draw_identity() : 0, overlay ? overlay->draw_revision() : 0};
+    auto scan = std::ranges::find_if(_input_scans, [&](const InputScan& s) { return s.key == scan_key; });
+    if (scan == _input_scans.end()) {
+        scan = _input_scans.begin() + (_input_scan_next++ % _input_scans.size());
+        scan->key = scan_key;
+        scan->draws.clear();
+        u32 at = 0;
+        for (const auto* source : {&scene, overlay})
+            if (source)
+                for (const auto& draw : source->draws()) {
+                    if (draw.material.shader.backend() || draw.material.surface.backend() ||
+                        draw.material.inputs.backend())
+                        scan->draws.push_back(at);
+                    ++at;
                 }
-                if (const auto& surface = draw.material.surface.backend()) {
-                    const auto* gpu = dynamic_cast<const GpuSurfaceShader3D*>(surface.get());
-                    if (!gpu || !gpu->valid() || !gpu->variants[0].belongs_to(_device->handle())) {
-                        if (!refuse(draw, "a material's surface shader is not a valid one of this device's"))
-                            return false;
-                        continue;
-                    }
-                }
-                if (draw.material.inputs.backend() && (!inputs || !inputs->valid() || inputs->shader.get() != shader ||
-                                                       *inputs->device != _device->handle())) {
-                    if (!refuse(draw, "a material's inputs were made for another shader or device"))
-                        return false;
-                    continue;
-                }
-                if (shader && (!shader->textures.empty() || !shader->buffers.empty()) && !inputs) {
-                    if (!refuse(draw, "a material's custom shader reads inputs and the material has none "
-                                      "(Material3D::inputs)"))
-                        return false;
-                    continue;
-                }
-                if (!inputs || inputs->validation_epoch == epoch)
-                    continue;
-                inputs->validation_epoch = epoch;
-                // Pending 2D target writes must publish their content revisions
-                // before the stock temporal signature observes these inputs.
-                if (signature && _owner->_frame && _owner->_batch.has_writes())
-                    _owner->flush_to_frame();
-                u64 value = 1469598103934665603ull;
-                taa_hash(value, shader);
-                bool feedback = false;
-                for (const auto& texture : inputs->input_textures)
-                    for (const auto& output : outputs)
-                        feedback = feedback || texture == output;
-                if (feedback) {
-                    if (!refuse(draw, "a material's input is the picture being drawn"))
-                        return false;
-                    inputs->validation_epoch = 0; // (looked at again for another draw that reads it)
-                    continue;
-                }
-                for (const auto& texture : inputs->input_textures) {
-                    const auto* backend = static_cast<const GpuTextureBackend*>(texture.backend().get());
-                    taa_hash(value, backend);
-                    taa_hash(value, backend->version());
-                    taa_hash(value, backend->scale_mode());
-                }
-                for (const auto& buffer : inputs->input_buffers) {
-                    const auto* backend = buffer.backend().get();
-                    taa_hash(value, backend);
-                    taa_hash(value, backend->version());
-                }
-                inputs->signature = value;
-                if (key == 0)
-                    key = 1469598103934665603ull;
-                taa_hash(key, value);
+    }
+    const std::size_t own = scene.draws().size();
+    for (const u32 at : scan->draws) {
+        const Scene3D::Draw& draw = at < own ? scene.draws()[at] : overlay->draws()[at - own];
+        const auto* shader = dynamic_cast<const GpuMaterialShader3D*>(draw.material.shader.backend().get());
+        const auto* inputs = dynamic_cast<const GpuMaterialInputs3D*>(draw.material.inputs.backend().get());
+        if (draw.material.shader.backend() &&
+            (!shader || !shader->valid() || !shader->shader.belongs_to(_device->handle()))) {
+            if (!refuse(draw, "a material's custom shader is not a valid one of this device's"))
+                return false;
+            continue;
+        }
+        if (const auto& surface = draw.material.surface.backend()) {
+            const auto* gpu = dynamic_cast<const GpuSurfaceShader3D*>(surface.get());
+            if (!gpu || !gpu->valid() || !gpu->variants[0].belongs_to(_device->handle())) {
+                if (!refuse(draw, "a material's surface shader is not a valid one of this device's"))
+                    return false;
+                continue;
             }
+        }
+        if (draw.material.inputs.backend() &&
+            (!inputs || !inputs->valid() || inputs->shader.get() != shader || *inputs->device != _device->handle())) {
+            if (!refuse(draw, "a material's inputs were made for another shader or device"))
+                return false;
+            continue;
+        }
+        if (shader && (!shader->textures.empty() || !shader->buffers.empty()) && !inputs) {
+            if (!refuse(draw, "a material's custom shader reads inputs and the material has none "
+                              "(Material3D::inputs)"))
+                return false;
+            continue;
+        }
+        if (!inputs || inputs->validation_epoch == epoch)
+            continue;
+        inputs->validation_epoch = epoch;
+        // Pending 2D target writes must publish their content revisions
+        // before the stock temporal signature observes these inputs.
+        if (signature && _owner->_frame && _owner->_batch.has_writes())
+            _owner->flush_to_frame();
+        u64 value = 1469598103934665603ull;
+        taa_hash(value, shader);
+        bool feedback = false;
+        for (const auto& texture : inputs->input_textures)
+            for (const auto& output : outputs)
+                feedback = feedback || texture == output;
+        if (feedback) {
+            if (!refuse(draw, "a material's input is the picture being drawn"))
+                return false;
+            inputs->validation_epoch = 0; // (looked at again for another draw that reads it)
+            continue;
+        }
+        for (const auto& texture : inputs->input_textures) {
+            const auto* backend = static_cast<const GpuTextureBackend*>(texture.backend().get());
+            taa_hash(value, backend);
+            taa_hash(value, backend->version());
+            taa_hash(value, backend->scale_mode());
+        }
+        for (const auto& buffer : inputs->input_buffers) {
+            const auto* backend = buffer.backend().get();
+            taa_hash(value, backend);
+            taa_hash(value, backend->version());
+        }
+        inputs->signature = value;
+        if (key == 0)
+            key = 1469598103934665603ull;
+        taa_hash(key, value);
+    }
     if (signature)
         *signature = key;
     return true;
@@ -8416,11 +8436,22 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     }
     // Subsurface scattering: its materials' profiles (distinct radii, 16 at most), and whether it runs: a float picture
     // (HDR or TAA), the pre-pass's depth in the main pass's format (the subsurface pass draws over it).
+    // (Found once for each of a few scenes at their draws' revision: not every draw's material read every render.)
     ctx.sss_profile_count = 0;
-    if (_capabilities.subsurface && (ctx.taa || view->_hdr) && _ao_depth_format == _depth_format)
-        for (const Scene3D::Draw& draw : scene.draws())
-            if (subsurface_material(draw.material))
-                (void)subsurface_profile(ctx.sss_profiles, ctx.sss_profile_count, draw.material.subsurface_radius);
+    if (_capabilities.subsurface && (ctx.taa || view->_hdr) && _ao_depth_format == _depth_format) {
+        auto found = std::ranges::find_if(_sss_scans, [&](const SubsurfaceScan& scan) {
+            return scan.identity == scene.draw_identity() && scan.revision == scene.draw_revision();
+        });
+        if (found == _sss_scans.end()) {
+            found = _sss_scans.begin() + (_sss_scan_next++ % _sss_scans.size());
+            *found = {scene.draw_identity(), scene.draw_revision()};
+            for (const Scene3D::Draw& draw : scene.draws())
+                if (subsurface_material(draw.material))
+                    (void)subsurface_profile(found->profiles, found->count, draw.material.subsurface_radius);
+        }
+        ctx.sss_profiles = found->profiles;
+        ctx.sss_profile_count = found->count;
+    }
     ctx.sss_wanted = ctx.sss_profile_count > 0;
     stats.subsurface_profiles = ctx.sss_profile_count;
     const bool needs_prepass = scene.ambient_occlusion.enabled || ctx.contact_wanted || scene.lod.occlusion.enabled ||
@@ -11596,7 +11627,7 @@ void GpuRenderer3D::retain_scene_instances(FrameCtx& ctx) {
                         consume(_refs[r]);
                 } else {
                     for (auto& ref : _refs)
-                        if (ref.scene == s && scene_retention_eligible(ref))
+                        if (ref.scene == s && ref.retainable)
                             consume(ref);
                 }
             };
@@ -11839,21 +11870,51 @@ void GpuRenderer3D::cache_instance_bounds(DrawRef& ref, RenderDebugStats3D& stat
         _bounds_cache_grew = true;
     }
     if (table.bounds_revision != ref.draw->batch.revision()) {
-        const auto changed = ref.draw->batch.changed_since(table.bounds_revision);
-        for (u32 i = changed.first; i < changed.first + changed.count; ++i) {
-            Vec3f centre;
-            f32 radius;
-            sphere_of(ref.instances[i].transform, ref.center, ref.radius, centre, radius);
-            table.bounds[i] = {centre.x, centre.y, centre.z, radius};
+        // Only the copies edited (a few scattered over a big batch: not the span from the first to the last).
+        _bounds_ranges.clear();
+        ref.draw->batch.changed_ranges_since(table.bounds_revision, _bounds_ranges);
+        for (const auto& changed : _bounds_ranges) {
+            for (u32 i = changed.first; i < changed.first + changed.count; ++i) {
+                Vec3f centre;
+                f32 radius;
+                sphere_of(ref.instances[i].transform, ref.center, ref.radius, centre, radius);
+                table.bounds[i] = {centre.x, centre.y, centre.z, radius};
+            }
+            stats.bounds_cache_rebuilt += changed.count;
+            stats.bounds_instance_tests += changed.count;
         }
         table.bounds_revision = ref.draw->batch.revision();
-        stats.bounds_cache_rebuilt += changed.count;
-        stats.bounds_instance_tests += changed.count;
     }
     // Updating CPU bounds is independent of the GPU record version/material colour.
     // A later view that must stream GPU records can still use these current bounds.
     ref.cached_spheres = table.bounds.data();
     stats.bounds_cache_instances += ref.draw->count;
+}
+
+void GpuRenderer3D::swap_layout(ParkedLayout& p) {
+    // (Swapped, not copied: the refs' pointers into their result words move with them.)
+    std::swap(p.keys, _prepared_keys);
+    std::swap(p.valid, _prepared_valid);
+    std::swap(p.total, _prepared_total);
+    std::swap(p.piece_cascades, _piece_cascades);
+    std::swap(p.refs, _refs);
+    std::swap(p.ref_results, _ref_results);
+    std::swap(p.piece_results, _piece_results);
+    std::swap(p.tasks, _tasks);
+    std::swap(p.pieces, _pieces);
+    std::swap(p.draws, _prepared_draws);
+    std::swap(p.groups, _prepared_groups);
+    std::swap(p.batches, _prepared_batches);
+    std::swap(p.update_keys, _ref_update_keys);
+    std::swap(p.live_updates, _live_ref_updates);
+    std::swap(p.direct_updates, _direct_ref_updates);
+    std::swap(p.update_cull, _ref_update_cull);
+    std::swap(p.update_valid, _ref_update_valid);
+    std::swap(p.update_shadows, _ref_update_shadows);
+    std::swap(p.bound_slots, _direct_bound_slots);
+    std::swap(p.bound_spheres, _direct_bound_spheres);
+    std::swap(p.local_static, _local_static_refs);
+    std::swap(p.local_static_valid, _local_static_refs_valid);
 }
 
 void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
@@ -11875,6 +11936,31 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                        submitted->draw_layout_revision()};
             eligible = eligible && !submitted->lod.enabled;
         }
+    // Another scene's than the layout's (two scenes drawn in turn): the layout kept for it swapped in, this one kept
+    // aside in its place (or in that of the one drawn longest ago).
+    {
+        const auto same_scenes = [&](const std::array<PreparedKey, 2>& other) {
+            return other[0].identity == keys[0].identity && other[1].identity == keys[1].identity;
+        };
+        if (!same_scenes(_prepared_keys)) {
+            auto parked = std::ranges::find_if(_layouts_parked,
+                                               [&](const ParkedLayout& p) { return p.valid && same_scenes(p.keys); });
+            if (parked == _layouts_parked.end() && _prepared_valid)
+                parked = std::ranges::min_element(_layouts_parked, {}, &ParkedLayout::used);
+            if (parked != _layouts_parked.end()) {
+                swap_layout(*parked);
+                parked->used = ++_layout_use;
+                // (Up to 4 MiB a layout kept aside, 12 MiB in all; a bigger one is made again when its turn comes.)
+                const ParkedLayout& p = *parked;
+                const u64 bytes =
+                    p.refs.capacity() * sizeof(DrawRef) + p.pieces.capacity() * sizeof(Piece) +
+                    (p.ref_results.capacity() + p.piece_results.capacity() + p.tasks.capacity()) * sizeof(u32) +
+                    p.draws.capacity() * sizeof(PreparedDraw) + p.groups.capacity() * sizeof(Scene3D::InstanceGroup);
+                if (bytes > 4 * 1024 * 1024)
+                    *parked = ParkedLayout{.used = parked->used};
+            }
+        }
+    }
     std::size_t draw_count = 0, group_count = 0;
     for (const auto* submitted : ctx.scenes)
         if (submitted) {
@@ -12084,6 +12170,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                                                        : &_ref_whole_frustums[s],
                      caster, b.center(), b.radius()});
                 _refs.back().batch = bool(draw.batch);
+                _refs.back().subsurface = subsurface_material(draw.material);
                 if (draw.skinned) {
                     DrawRef& ref = _refs.back();
                     ref.skinned = true;
@@ -12116,6 +12203,9 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                 if (!draw.skinned && ((has_groups && draw.group_count) || (draw.batch && !draw.batch.groups().empty())))
                     classify_groups(_refs.back());
                 bind_prepared(_refs.back());
+                _refs.back().retainable = scene_retention_eligible(_refs.back()); // (its material is in the cache now)
+                _refs.back().sun_kind = sun_kind_of(draw, _refs.back().skinned);
+                _refs.back().live = draw.material_live();
                 if (draw.batch) {
                     if (eligible) {
                         if (_prepared_batches.size() < 128)
@@ -12137,6 +12227,11 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
         ref.caster = ctx.shadows && ref.scene == 0 &&
                      (ref.draw->material.blend == Blend3D::Opaque || ref.draw->material.blend == Blend3D::Mask) &&
                      ref.draw->material.casts_shadow && !ref.draw->material.wireframe;
+        // A layout kept through new commands keeps its draws, not their materials.
+        ref.subsurface = subsurface_material(ref.draw->material);
+        ref.retainable = scene_retention_eligible(ref);
+        ref.sun_kind = sun_kind_of(*ref.draw, ref.skinned);
+        ref.live = ref.draw->material_live();
     };
     const auto refresh_live = [&](DrawRef& ref, bool keep_direct) {
         if (!keep_direct || !ref.direct) {
@@ -12190,7 +12285,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                 const DrawRef& ref = _refs[r];
                 if (ref.batch || ref.skinned || ref.group_count)
                     _live_ref_updates.push_back(r);
-                if (scene_retention_eligible(ref))
+                if (ref.retainable)
                     _direct_ref_updates[ref.scene].push_back(r);
             }
             _ref_update_keys = keys;
@@ -12287,7 +12382,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
             piece.resident_end = 0;
         const auto resident_piece = [&](const Piece& piece) {
             const DrawRef& ref = _refs[piece.ref];
-            return piece.group == ~0u && piece.begin == 0 && ref.draw->count == 1 && scene_retention_eligible(ref);
+            return piece.group == ~0u && piece.begin == 0 && ref.draw->count == 1 && ref.retainable;
         };
         for (u32 t = 0; t + 1 < _tasks.size(); ++t)
             for (u32 p = _tasks[t]; p < _tasks[t + 1];) {
@@ -12785,7 +12880,11 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                 }
                 ctx.stats.lod_copies_by_level[l] += ref.level_seen[l];
             }
-            for (u32 k = 0; k < ctx.cascades && ctx.cascades > 1; ++k) {
+        }
+        // The cascades' lists, a cascade's after another's: within one, the casters' runs follow on from draw to draw,
+        // so that the shadow pass draws those of one pipeline and mesh together.
+        for (u32 k = 0; k < ctx.cascades && ctx.cascades > 1; ++k)
+            for (DrawRef& ref : _refs) {
                 ref.cascade_first[k] = listed;
                 for (u32 l = 0; l < ref.levels; ++l) {
                     ref.cascade_level_first[k][l] = listed;
@@ -12793,7 +12892,6 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                     ref.cascade_count[k] += ref.cascade_level_count[k][l];
                 }
             }
-        }
         {
             u32 current = ~0u;
             std::array<u32, max_mesh_levels> seen{}, extra{};
@@ -14552,7 +14650,7 @@ void GpuRenderer3D::emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool mat
         // (A scattering material keeps a draw of its own: its subsurface block is not in the materials' table; baked
         // lighting's variants have no material-table counterparts either: those draws go one by one.)
         if (!(materials && span.materials && ref.direct && ref.levels == 1 && !ref.clustered && !ctx.baked &&
-              _draw_material_slots[ref.scene] != ~0u && !subsurface_material(ref.draw->material))) {
+              _draw_material_slots[ref.scene] != ~0u && !ref.subsurface)) {
             _main_order.push_back({r, 0, 0, ref.scene, 0, false, false});
             batch = ~0u;
             continue;
@@ -15664,32 +15762,65 @@ bool GpuRenderer3D::shadow_pass(FrameCtx& ctx) {
             set_viewport(pass, ctx.sun_size, ctx.sun_size);
             ShadowUniforms uniforms{commands, ctx.cascades > 1 ? ctx.plan.cascade[k].view_projection : ctx.light_vp};
             DrawBinder binder{pass};
+            // Casters one after another with the same pipeline, table and mesh whose copies follow on in the list (a
+            // scene of many single copies): one draw for the run, recorded when it ends.
+            struct Run {
+                SDL_GPUGraphicsPipeline* pipeline = nullptr;
+                u32 retained = ~0u;
+                const GpuMesh3D* mesh = nullptr;
+                bool listed = false;
+                u32 first = 0, count = 0;
+            } run;
+            const auto flush = [&] {
+                if (run.count == 0)
+                    return;
+                binder.draw(run.mesh->levels[0].index_count, run.count, run.mesh->levels[0].first_index, run.first);
+                ++stats.shadow_draws;
+                run.count = 0;
+            };
             for (const DrawRef& ref : _refs) {
                 const u32 total = ctx.cascades > 1 ? ref.cascade_count[k] : ref.out_count() + ref.out_extra();
                 if (!ref.caster || total == 0) {
                     continue;
                 }
+                // (The material is read only for a cut-out's picture or a surface shader's pipeline: sun_kind has the
+                // rest.)
                 const Material3D& caster = ref.draw->material;
-                const bool cutout = caster.blend == Blend3D::Mask;
+                const u8 kind = ref.live ? sun_kind_of(*ref.draw, ref.skinned) : ref.sun_kind;
+                const bool cutout = (kind & 2) != 0, one_sided = (kind & 1) != 0;
                 if (ref.skinned && (!storage || !ctx.joints || !ctx.joint_offsets)) {
                     continue;
                 }
-                const GpuSurfaceShader3D* own = caster.surface.backend() ? pass_surface(caster) : nullptr;
-                const Pass stock = stock_sun_pass(ref.skinned, ref.draw->clip);
-                const u32 variant = u32(!caster.double_sided) | (u32(cutout) << 1) | (u32(ref.skinned) << 2) |
-                                    (u32(stock == Pass::UnclippedSunShadow) << 3);
+                const GpuSurfaceShader3D* own = (kind & 16) ? pass_surface(caster) : nullptr;
+                const Pass stock = (kind & 8) ? Pass::UnclippedSunShadow : Pass::Shadow;
+                const u32 variant = kind & 15u;
                 SDL_GPUGraphicsPipeline*& cached = pipelines[variant];
                 if (!own && !cached)
-                    cached = pipeline(SDL_GPU_TEXTUREFORMAT_INVALID, 1, !caster.double_sided, stock, cutout, nullptr,
-                                      false, ref.skinned);
+                    cached = pipeline(SDL_GPU_TEXTUREFORMAT_INVALID, 1, one_sided, stock, cutout, nullptr, false,
+                                      ref.skinned);
                 SDL_GPUGraphicsPipeline* p =
-                    own ? pipeline(SDL_GPU_TEXTUREFORMAT_INVALID, 1, !caster.double_sided, Pass::Shadow, cutout,
-                                   nullptr, false, ref.skinned, false, false, Unlit::Off, false, own)
+                    own ? pipeline(SDL_GPU_TEXTUREFORMAT_INVALID, 1, one_sided, Pass::Shadow, cutout, nullptr, false,
+                                   ref.skinned, false, false, Unlit::Off, false, own)
                         : cached;
                 if (!p) {
                     complete = false;
                     continue;
                 }
+                const bool joinable = !own && !cutout && !ref.skinned && !ref.clustered && ref.levels == 1;
+                if (joinable && run.count) {
+                    const u32 list = ctx.cascades > 1      ? ref.cascade_level_first[k][0] + 1
+                                     : ref.retained != ~0u ? ref.level_first[0] + 1
+                                                           : 0;
+                    if (run.pipeline == p && run.retained == ref.retained && run.mesh == ref.mesh &&
+                        run.listed == (list != 0) &&
+                        (list != 0 ? list - 1 : ref.level_first[0]) == run.first + run.count) {
+                        run.count += total;
+                        stats.shadow_casters += total;
+                        stats.cascade_casters[k] += total;
+                        continue;
+                    }
+                }
+                flush();
                 // A skinned copy's shader also reads the frame's joint matrices and each copy's first.
                 SDL_GPUBuffer* const skinned_storage[4] = {storage, shadow_storage[1], ctx.joints, ctx.joint_offsets};
                 SDL_GPUBuffer* const retained_storage[2] = {
@@ -15752,12 +15883,17 @@ bool GpuRenderer3D::shadow_pass(FrameCtx& ctx) {
                     binder.bind_mesh(ref.mesh, l == 0 && !own ? ref.mesh->sun_indices.handle() : nullptr);
                     if (ref.skinned)
                         binder.bind_skin(ref.mesh);
-                    binder.draw(ref.mesh->levels[l].index_count, count, ref.mesh->levels[l].first_index, first);
-                    ++stats.shadow_draws;
                     stats.shadow_casters += count;
                     stats.cascade_casters[k] += count;
+                    if (joinable) { // (drawn when the run ends)
+                        run = {p, ref.retained, ref.mesh, list != 0, first, count};
+                        continue;
+                    }
+                    binder.draw(ref.mesh->levels[l].index_count, count, ref.mesh->levels[l].first_index, first);
+                    ++stats.shadow_draws;
                 }
             }
+            flush();
             // Public mesh shadows exclude particles, including scratch retained
             // from a preceding stock render of another scene.
             if (!ctx.public_shadow)
@@ -15868,6 +16004,21 @@ bool GpuRenderer3D::shadow_unchanged(FrameCtx& ctx) {
             payload.frustum(ctx.slice_frustums[k]);
         }
     }
+    // Most renders of a cached map change nothing: the same head, revisions and watched casters say so at once.
+    c.head = key.size();
+    c.after_head_only = c.head_only;
+    c.head_only = false;
+    if (ctx.scene.lights.cache_shadows && shadow_fast_hit(ctx))
+        return true;
+    // A camera or map that changed since the last render (one that moves, or views taking turns): no map to find, and
+    // none to keep (the key must hold still over two renders first), so the casters' part of it is not made. The next
+    // render compares its head with this one.
+    if (!c.valid && (c.prev_key.size() < c.head || std::memcmp(c.prev_key.data(), key.data(), c.head) != 0)) {
+        c.prev_key.assign(key.begin(), key.end());
+        c.prev_sample = 0;
+        c.head_only = true;
+        return false;
+    }
     u64 sample = 0x9E3779B97F4A7C15ull;
     const auto mix = [&](u64 w) {
         sample = ((sample ^ w) * 0xFF51AFD7ED558CCDull);
@@ -15958,6 +16109,7 @@ bool GpuRenderer3D::shadow_unchanged(FrameCtx& ctx) {
             return true;
         });
         if (same && at == c.copies.size()) {
+            shadow_fast_record(ctx);
             return ctx.scene.lights.cache_shadows;
         }
         c.valid = false;
@@ -15989,11 +16141,17 @@ void GpuRenderer3D::shadow_drawn(FrameCtx& ctx, bool complete) {
     }
     if (!c.eligible || !complete) {
         c.valid = false;
-        c.prev_key.clear();
-        c.prev_sample = 0;
+        if (!c.head_only || !complete) { // (a head kept to compare the next render's with)
+            c.prev_key.clear();
+            c.prev_sample = 0;
+        }
         return;
     }
-    const bool still = !c.prev_key.empty() && c.prev_sample == c.now && c.prev_key == c.scratch;
+    // Two renders agreed on the key; or the last one stopped at a head this one has (a camera that came to rest): what
+    // is copied is this render's, so either is safe, and the second keeps the cache as quick to warm as before.
+    const bool still = (!c.prev_key.empty() && c.prev_sample == c.now && c.prev_key == c.scratch) ||
+                       (c.after_head_only && c.prev_key.size() == c.head && c.head <= c.scratch.size() &&
+                        std::memcmp(c.prev_key.data(), c.scratch.data(), c.head) == 0);
     if (still && c.backoff == 0) {
         c.copies.clear();
         CacheBytes payload{c.copies};
@@ -16004,12 +16162,93 @@ void GpuRenderer3D::shadow_drawn(FrameCtx& ctx, bool complete) {
         c.key = c.scratch;
         c.sample = c.now;
         c.valid = true;
+        shadow_fast_record(ctx);
     } else {
         c.valid = false;
         c.backoff -= c.backoff > 0 ? 1u : 0u;
     }
     c.prev_key = c.scratch;
     c.prev_sample = c.now;
+}
+
+// The scenes' identities and revisions (their draws, copies, materials and poses) and every mesh's shape: false for a
+// scene whose copies may be edited without its knowing (add_instances).
+bool GpuRenderer3D::shadow_revisions(const FrameCtx& ctx, std::vector<u64>& out) const {
+    out.clear();
+    for (const Scene3D* s : ctx.scenes) {
+        if (!s) {
+            out.push_back(0);
+            continue;
+        }
+        if (s->instances_exposed())
+            return false;
+        out.insert(out.end(), {s->draw_identity(), s->draw_revision(), s->pose_revision()});
+    }
+    out.push_back(_mesh_contents);
+    return true;
+}
+
+// A caster's part of the key that changes with none of shadow_revisions': a batch's copies, a cut-out's picture, a
+// surface's time and maps. False if it cannot be watched (as shadow_unchanged gives up on it).
+bool GpuRenderer3D::shadow_watched(const FrameCtx& ctx, const DrawRef& ref, std::vector<u8>& out) {
+    CacheBytes payload{out};
+    const Material3D& m = ref.draw->material;
+    if (ref.draw->batch) {
+        payload.value(ref.draw->batch.identity());
+        payload.value(ref.draw->batch.revision());
+    }
+    if (m.blend == Blend3D::Mask) {
+        const auto* texture = dynamic_cast<const GpuTextureBackend*>(m.texture.backend().get());
+        payload.value(texture);
+        payload.value(texture ? texture->version() : u64{0});
+    }
+    if (const auto* surface = shadow_surface(m, ref.skinned))
+        return surface_key(payload, m, surface, shadow_time(ctx.scene, m), _offset_eye, _offset_forward,
+                           surface_maps(m));
+    return true;
+}
+
+// After the cache was found (or made) valid the slow way: what shadow_fast_hit compares from then on.
+void GpuRenderer3D::shadow_fast_record(const FrameCtx& ctx) {
+    ShadowCache& c = _shadow_cache;
+    c.fast = c.head <= c.scratch.size() && shadow_revisions(ctx, c.fast_revisions);
+    if (!c.fast)
+        return;
+    c.fast_head.assign(c.scratch.begin(), c.scratch.begin() + static_cast<std::ptrdiff_t>(c.head));
+    c.fast_refs = _refs.size();
+    c.watch.clear();
+    c.watched.clear();
+    for (u32 r = 0; r < _refs.size(); ++r) {
+        const DrawRef& ref = _refs[r];
+        if (!ref.caster)
+            continue;
+        const Material3D& m = ref.draw->material;
+        if (!ref.draw->batch && m.blend != Blend3D::Mask && !shadow_surface(m, ref.skinned))
+            continue;
+        c.watch.emplace_back(r, ref.draw);
+        if (!shadow_watched(ctx, ref, c.watched)) {
+            c.fast = false;
+            return;
+        }
+    }
+}
+
+// The same scenes at the same revisions, seen from the same place into the same maps, and the watched casters as they
+// were: the same casters and copies, so the maps are what this render would draw.
+bool GpuRenderer3D::shadow_fast_hit(const FrameCtx& ctx) {
+    ShadowCache& c = _shadow_cache;
+    if (!c.valid || !c.fast || _refs.size() != c.fast_refs || c.head != c.fast_head.size() ||
+        std::memcmp(c.scratch.data(), c.fast_head.data(), c.head) != 0)
+        return false;
+    if (!shadow_revisions(ctx, c.revisions_now) || c.revisions_now != c.fast_revisions)
+        return false;
+    c.watched_now.clear();
+    for (const auto& [r, draw] : c.watch) {
+        const DrawRef& ref = _refs[r];
+        if (ref.draw != draw || !ref.caster || !shadow_watched(ctx, ref, c.watched_now))
+            return false;
+    }
+    return c.watched_now == c.watched;
 }
 
 bool GpuRenderer3D::phase_skips(const DrawRef& ref) const {

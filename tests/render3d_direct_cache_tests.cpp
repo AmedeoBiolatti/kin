@@ -1,5 +1,6 @@
 #include <array>
 #include <cassert>
+#include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -956,6 +957,183 @@ void kin_surface(inout KinSurface s) { s.alpha = kin_surface_param(0).x; }
     }
 }
 
+// Two scenes drawn in turn keep their draw layouts (each kept aside while the other draws): a render of either is the
+// one a renderer that only ever drew it makes, through edits made between their turns, and reuses its layout.
+// Sun-shadow casters that follow on are drawn as one run: the picture is the one the same copies make as a single
+// instanced draw (no runs to join), with 1 and 4 cascades, through draws that break a run (another facing, a cut-out,
+// another mesh) and copies the sun's reach leaves out of the middle of a run.
+void shadow_runs(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto mesh = r3d.create_mesh(meshes::box({.4f, .9f, .4f})).value_or({});
+    const auto other_mesh = r3d.create_mesh(meshes::box({.3f, .3f, .3f})).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 2 ? 0 : 255;
+    }
+    const auto mask = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    auto view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(mesh && other_mesh && mask && view);
+    const Material3D plain{.color = Color::rgb(200, 200, 200)};
+    std::vector<MeshInstance3D> copies;
+    for (u32 i = 0; i < 288; ++i) { // (256 copies or more: a scene's table is made only for that many)
+        // A few far off to one side: beyond the shadow area, out of the casters' lists between their neighbours.
+        const f32 x = i % 37 == 5 ? 80.0f : f32(i % 24) * .9f - 10.f;
+        copies.push_back({Mat4f::translation({x, .45f, f32(i / 24) * .9f - 7.f}), colors::white, i + 1});
+    }
+    const auto make = [&](bool singles, u32 cascades) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 9, 11}, {0, 0, -1});
+        scene.camera.z_far = 60;
+        scene.lights.sun.direction = normalize(Vec3f{.6f, 1, .3f});
+        scene.lights.ambient = {.15f, .15f, .15f};
+        scene.lights.shadow_area = {{-12, -1, -8}, {12, 3, 4}};
+        scene.lights.shadow_cascades = cascades;
+        scene.lights.shadow_resolution = 512;
+        assert(scene.draw(other_mesh, Mat4f::translation({0, -.5f, 0}) * Mat4f::scaling({200, .3f, 100}), plain));
+        // A colour each: a draw each (the scene joins draws of one mesh and material). The instanced copies have the
+        // same colours as tints (the same records: the two multiply).
+        const auto colour = [](u32 i) { return Color::rgb(u8(120 + i % 97), u8(150 + i % 61), 200); };
+        // Boxes that cast no shadow, between the others' draws in the singles (their copies are in the list between
+        // two casters' runs, which must not join over them), after the instanced draw in the other.
+        const auto shadowless = [&](u32 n) {
+            assert(scene.draw(mesh, Mat4f::translation({f32(n) * 2.0f - 5.0f, 2.5f, 3.0f}),
+                              {.color = Color::rgb(220, 90, 60), .casts_shadow = false}));
+        };
+        if (singles) {
+            for (u32 i = 0; i < copies.size(); ++i) {
+                assert(scene.draw(mesh, copies[i].transform, {.color = colour(i)}, colors::white, copies[i].id));
+                if (i % 48 == 47)
+                    shadowless(i / 48);
+            }
+        } else {
+            std::vector<MeshInstance3D> tinted = copies;
+            for (u32 i = 0; i < tinted.size(); ++i)
+                tinted[i].tint = colour(i);
+            assert(scene.draw_instanced(mesh, tinted, {.color = colors::white}));
+            for (u32 n = 0; n < copies.size() / 48; ++n)
+                shadowless(n);
+        }
+        // Breaks in the order: another facing, a cut-out, another mesh (each drawn after the boxes in both scenes).
+        assert(scene.draw(mesh, Mat4f::translation({-11, .45f, 3}),
+                          {.color = Color::rgb(90, 200, 90), .double_sided = true}));
+        assert(scene.draw(mesh, Mat4f::translation({-10, .45f, 3}),
+                          {.color = colors::white, .blend = Blend3D::Mask, .texture = mask}));
+        assert(scene.draw(other_mesh, Mat4f::translation({11, .3f, 3}), plain));
+        return scene;
+    };
+    const auto shoot = [&](const Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(r3d.render(view, scene));
+        std::pair<std::vector<u8>, RenderDebugStats3D> shot{{}, r3d.debug_stats()};
+        renderer.draw_texture(view.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.first, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    for (const u32 cascades : {1u, 4u}) {
+        // The singles drawn again keep their records in a table of the scene's (Scene3D kept): runs over its rows.
+        const Scene3D singles = make(true, cascades), one = make(false, cascades);
+        for (u32 i = 0; i < 2; ++i)
+            shoot(singles);
+        const auto [joined, joined_stats] = shoot(singles);
+        assert(joined_stats.direct_retained_instances > 0);
+        const auto [streamed, streamed_stats] = shoot(make(true, cascades));
+        const auto [instanced, instanced_stats] = shoot(one);
+
+        assert(joined == instanced);
+        assert(streamed == instanced && streamed_stats.shadow_casters == instanced_stats.shadow_casters);
+        assert(joined_stats.shadow_casters == instanced_stats.shadow_casters &&
+               joined_stats.cascade_casters == instanced_stats.cascade_casters);
+        // The 288 boxes' draws join into a few shadow draws (one a run between two boxes that cast none, each cascade's
+        // list too): not one each.
+        assert(joined_stats.shadow_draws <= instanced_stats.shadow_draws + 6 * cascades &&
+               streamed_stats.shadow_draws <= instanced_stats.shadow_draws + 6 * cascades);
+    }
+    std::printf("shadow runs: joined casters draw what one instanced draw does\n");
+}
+
+void two_scenes_in_turn(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto mesh = r3d.create_mesh(meshes::box({.6f, .6f, .6f})).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = 255;
+        texels[4 * i + 3] = i % 2 ? 0 : 255;
+    }
+    const auto mask = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    const std::array<Material3D, 3> materials{
+        Material3D{.color = Color::rgb(220, 40, 65)}, Material3D{.color = Color::rgb(30, 190, 95)},
+        Material3D{.color = colors::white, .blend = Blend3D::Mask, .texture = mask}};
+    auto batch =
+        InstanceBatch3D::create(mesh, std::vector<MeshInstance3D>(16, {Mat4f::translation({-6, -3, 0})})).value_or({});
+    const auto make = [&](u32 count, f32 shift) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 1, 13}, {});
+        scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
+        scene.lights.shadow_area = {{-12, -6, -3}, {12, 6, 3}};
+        scene.lights.ambient = {.2f, .2f, .2f};
+        for (u32 i = 0; i < count; ++i) {
+            const Vec3f at{f32(i % 32) * .65f - 10.f + shift, f32(i / 32) * .65f - 5.f, 0.f};
+            assert(scene.draw(mesh, Mat4f::translation(at), materials[i % 3], colors::white, i + 1));
+        }
+        assert(scene.draw_instanced(batch, materials[1]));
+        assert(scene.draw(mesh, Mat4f::translation({0, 0, 2}),
+                          {.color = Color::rgba(40, 80, 220, 90), .blend = Blend3D::Alpha}));
+        return scene;
+    };
+    Scene3D a = make(480, 0), b = make(96, .3f);
+    auto view = r3d.create_view(extent, {.samples = 1, .background = colors::black, .pick = true}).value_or({});
+    auto other = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(mesh && mask && batch && view && other);
+    struct Shot {
+        std::vector<u8> pixels;
+        RenderDebugStats3D stats;
+    };
+    const auto shoot = [&](Renderer3D& with, View3D& target, const Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(with.render(target, scene));
+        Shot shot{{}, with.debug_stats()};
+        renderer.draw_texture(target.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.pixels, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    // What a renderer that draws only the one scene makes of it.
+    const auto alone = [&](const Scene3D& scene) {
+        Renderer3D fresh{renderer};
+        auto target = fresh.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+        for (u32 i = 0; i < 3; ++i)
+            shoot(fresh, target, scene);
+        return shoot(fresh, target, scene);
+    };
+    for (u32 round = 0; round < 4; ++round) {
+        if (round == 2) {
+            const MeshInstance3D moved{Mat4f::translation({-5, -2, 1}), Color::rgb(255, 80, 40)};
+            assert(batch.update(3, {&moved, 1})); // in both scenes, between their turns
+        }
+        if (round == 3) {
+            assert(a.set_draw_material(4, materials[0])); // the same kind (opaque): only its colour changes
+            assert(b.set_draw_material(7, {.color = Color::rgba(200, 200, 40, 120), .blend = Blend3D::Alpha}));
+        }
+        Shot in_a, in_b;
+        for (u32 turn = 0; turn < 3; ++turn) {
+            in_a = shoot(r3d, view, a);
+            in_b = shoot(r3d, other, b);
+        }
+        const Shot only_a = alone(a), only_b = alone(b);
+        assert(in_a.pixels == only_a.pixels && in_b.pixels == only_b.pixels);
+        assert(in_a.stats.draws == only_a.stats.draws && in_a.stats.instances == only_a.stats.instances &&
+               in_a.stats.shadow_casters == only_a.stats.shadow_casters && in_b.stats.draws == only_b.stats.draws &&
+               in_b.stats.instances == only_b.stats.instances);
+        // Each found its layout where it left it (the last of the three turns).
+        assert(in_a.stats.prepared_reused == 1 && in_b.stats.prepared_reused == 1);
+    }
+    std::printf("two scenes in turn: each keeps its layout, pictures as drawn alone\n");
+}
+
 int main() {
     const char* required = std::getenv("KIN_REQUIRE_GPU_TESTS");
     bool ready = false;
@@ -969,6 +1147,8 @@ int main() {
         Renderer2D renderer{std::move(backend)};
         ready = true;
         shadow_cache_edits(renderer);
+        shadow_runs(renderer);
+        two_scenes_in_turn(renderer);
         check(renderer);
         return 0;
     } catch (const std::exception& error) {

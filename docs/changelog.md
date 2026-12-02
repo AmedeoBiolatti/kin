@@ -30,6 +30,10 @@ releases may change APIs.
   second UV set whose islands overlap is not taken for lightmap UVs.
 - Laid-out lightmap UVs are kept in the bake cache. Sorted GPU emitters cost by their live particles, not their capacity.
 - A view's multisampled targets are made only by renders that draw into them (not under temporal anti-aliasing).
+- Less CPU a render ([measured](rendering_measurements.md#work-done-for-nothing-each-render-2026-12-02)): scenes drawn in
+  turn keep their draw layouts; sun-shadow casters that follow on are one draw (in every cascade); a cached sun map is found by the scenes'
+  revisions instead of comparing every caster, and its key is not made while the camera moves; what the materials ask
+  for is looked through once a draw revision, not every render; a batch's bounds are remade for the copies edited only.
 
 ### Fixed (3D review of 2026-12-01)
 

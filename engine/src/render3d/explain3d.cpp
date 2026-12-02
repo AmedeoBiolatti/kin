@@ -1,6 +1,7 @@
 #include "explain3d.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace kin {
 
@@ -196,13 +197,29 @@ void explain3d(const Scene3D& scene, const ViewOptions3D& view, const RendererCa
         else if (!scene.debug.gpu_culling)
             note(Feature3D::OcclusionCulling, "needs the GPU's cut (Scene3D::debug.gpu_culling)");
     }
-    // What the draws ask for, looked through only where something could be missing.
-    if (scene.lod.enabled && !scene.draws().empty() && std::ranges::none_of(scene.draws(), [](const Scene3D::Draw& d) {
-            return d.mesh.level_count() > 1 || d.mesh.has_clusters();
-        }))
+    // What the draws ask for, looked through only where something could be missing, and once for each of a few scenes
+    // at their draws' revision (not every draw's material every render).
+    struct DrawScan {
+        u64 identity = 0, revision = 0;
+        bool levels = false, subsurface = false;
+    };
+    thread_local std::array<DrawScan, 4> draw_scans{};
+    thread_local u32 draw_scan_next = 0;
+    auto known = std::ranges::find_if(draw_scans, [&](const DrawScan& a) {
+        return a.identity == scene.draw_identity() && a.revision == scene.draw_revision();
+    });
+    if (known == draw_scans.end()) {
+        known = draw_scans.begin() + (draw_scan_next++ % draw_scans.size());
+        *known = {
+            scene.draw_identity(), scene.draw_revision(),
+            std::ranges::any_of(
+                scene.draws(),
+                [](const Scene3D::Draw& d) { return d.mesh.level_count() > 1 || d.mesh.has_clusters(); }),
+            std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return d.material.subsurface > 0.0f; })};
+    }
+    if (scene.lod.enabled && !scene.draws().empty() && !known->levels)
         note(Feature3D::LevelsOfDetail, "no mesh drawn has levels or clusters (MeshOptions3D::levels, clusters)");
-    if ((!float_picture || !can.subsurface) &&
-        std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return d.material.subsurface > 0.0f; }))
+    if ((!float_picture || !can.subsurface) && known->subsurface)
         note(Feature3D::Subsurface, can.subsurface ? needs_float : no_device);
 }
 

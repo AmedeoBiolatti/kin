@@ -3377,3 +3377,27 @@ measured. The counters do not depend on the machine's load.
 | TAA in a 4x MSAA HDR view | 3.95 ms | 3.99 ms | the device's memory 106.8 MB to 64.7 |
 | 8 sorted GPU emitters, about 120 live each | 0.21 ms | 0.08 ms | 160,000 particle slots sorted to 960 |
 | 200 lamps of radius 10 round the camera | 0.91 ms | 0.66 ms | tighter cells (511,932 lights listed after) |
+
+## Work done for nothing each render (2026-12-02)
+
+The same bench (`kin_render3d_bench frames`; a case's name as a second argument runs only it, and `KIN_BENCH_FRAMES`
+sets the frames for a profiler) built against the review's first fixes (`511d2004`) and against this round's, pinned to
+two cores, four pairs with the order alternated, the "balanced" power profile (faster than the table above's power
+saver: compare within a table). Another program kept six cores busy, so each time is the fastest of the four; the
+medians gave the same ratios. GPU times come from the backend's frame timer and did not change but where said.
+
+| Case | CPU, before | after | What changed |
+|---|---:|---:|---|
+| 8,000 boxes, still | 0.32 ms | 0.11 ms | each draw's material no longer read every render to learn what it asks for |
+| the same with a mirror (two renders) | 0.64 ms | 0.29 ms | the same |
+| two scenes (8,000 and 2,000 boxes) | 1.17 ms | 0.14 ms | each scene keeps its draw layout while the other draws |
+| 8,000 boxes and a 5-draw scene (a HUD's) | 1.00 ms | 0.11 ms | the same: the world's layout is not made again for the HUD |
+| TAA in a 4x MSAA HDR view | 1.99 ms | 1.87 ms | (7,937 draws: temporal anti-aliasing still keeps no tables) |
+| one batch of 20,000 copies, 200 moved a frame | 0.41 ms | 0.21 ms | bounds remade for the 200 edited copies, not the span from the first to the last |
+| the same with TAA | 0.75 ms | 0.57 ms | the same (2.26 MB of copies still streamed a frame) |
+| sun shadows of the 8,000 boxes, drawn each frame | 0.85 ms | 0.46 ms | 7,958 shadow draws to 2: casters that follow on are one draw |
+| the same, 4 cascades | 1.47 ms | 1.19 ms | 6,749 shadow draws to 6 (the cascades' lists laid out a cascade's after another's) |
+| the same, `cache_shadows` | 1.00 ms | 0.41 ms | the cached map found by the scenes' revisions, not by comparing 560 KB of key and 700 KB of copies |
+| the same, two cameras | 2.22 ms | 0.89 ms | 15,417 shadow draws to 4; no key made while views take turns |
+| fog's shafts, 2,000 boxes | 0.19 ms | 0.09 ms | 2,001 shadow draws to 2 |
+| 200 lamps round the camera | 0.28 ms | 0.26 ms | |

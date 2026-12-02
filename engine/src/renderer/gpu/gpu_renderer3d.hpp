@@ -787,6 +787,15 @@ private:
     std::vector<const Scene3D::Draw*> _refused_draws; // of the render being made
     bool _refused_warned = false;
     mutable u64 _input_validation_epoch = 0;
+    // validate_material_inputs' draws with a custom shader, surface shader or inputs (the others have nothing to
+    // check), for a few scenes by their and their overlays' draw identities and revisions: indices into the scene's
+    // draws, then the overlay's after them.
+    struct InputScan {
+        std::array<u64, 4> key{};
+        std::vector<u32> draws;
+    };
+    mutable std::array<InputScan, 4> _input_scans{};
+    mutable u32 _input_scan_next = 0;
     bool render_scene(IViewBackend3D&, const Scene3D&, RenderDebugStats3D&, GpuPreparedScene3D*);
     bool render_geometry_scene(const GeometryTargets3D&, const Scene3D&, RenderDebugStats3D&, GpuPreparedScene3D*);
     // In the order a scene's draws are made (shadow, pick and the occlusion's pre-pass are passes of their own).
@@ -808,6 +817,13 @@ private:
     static Pass stock_sun_pass(bool skinned, DrawClip3D clip) {
         return !skinned && (clip == DrawClip3D::camera || clip == DrawClip3D::whole) ? Pass::UnclippedSunShadow
                                                                                      : Pass::Shadow;
+    }
+    // A caster's sun-shadow variant (DrawRef::sun_kind), read from its material once with its ref, not every render.
+    static u8 sun_kind_of(const Scene3D::Draw& draw, bool skinned) {
+        const Material3D& m = draw.material;
+        return static_cast<u8>(u32(!m.double_sided) | (u32(m.blend == Blend3D::Mask) << 1) | (u32(skinned) << 2) |
+                               (u32(stock_sun_pass(skinned, draw.clip) == Pass::UnclippedSunShadow) << 3) |
+                               (u32(bool(m.surface.backend())) << 4));
     }
     enum class Unlit : u8 { Off, Colour, Textured };
     // A main-pass draw's baked lighting (Scene3D::baked_lighting): none, the probes' (mesh_baked*.frag), or its
@@ -1602,13 +1618,38 @@ private:
         bool valid = false;
         bool eligible = false; // this render's pass can be cached on
         u32 backoff = 0;       // renders to wait before copying again after a snapshot that did not hold
+        // Once valid, what says nothing changed without comparing every caster and copy again: the key's part before
+        // the casters (`head` of `scratch`'s bytes this render), the scenes' identities and revisions with every mesh's
+        // shape (fast_revisions), and the casters whose part of the key can change with none of those (a batch's
+        // copies, a cut-out's picture, a surface's time): which ones (by place in _refs and draw) and their bytes.
+        std::size_t head = 0;
+        bool head_only = false;       // this render's key stopped at the head (it differed from the last render's)
+        bool after_head_only = false; // and the last render's did
+        bool fast = false;
+        std::vector<u8> fast_head, watched, watched_now;
+        std::vector<u64> fast_revisions, revisions_now;
+        std::vector<std::pair<u32, const void*>> watch;
+        std::size_t fast_refs = 0;
     } _shadow_cache;
+    // The subsurface materials' profiles of a few scenes (setup_frame), by their draws' identity and revision.
+    struct SubsurfaceScan {
+        u64 identity = 0, revision = ~u64{0};
+        std::array<LinearRgb, 16> profiles{};
+        u32 count = 0;
+    };
+    std::array<SubsurfaceScan, 4> _sss_scans{};
+    u32 _sss_scan_next = 0;
     u64 _shadow_revision = 0;
     u64 _shadow_generation = 0; // changes whenever _shadow_map is made again
+    u64 _mesh_contents = 0;     // changes whenever any mesh's shape does (each one's GpuMesh3D::content)
     u64 _next_mesh_serial = 1;
     template <class Consume> bool visit_shadow_copy_bytes(Consume&& consume) const;
     bool shadow_unchanged(FrameCtx& ctx);
     void shadow_drawn(FrameCtx& ctx, bool complete);
+    bool shadow_revisions(const FrameCtx& ctx, std::vector<u64>& out) const;
+    bool shadow_watched(const FrameCtx& ctx, const DrawRef& ref, std::vector<u8>& out);
+    void shadow_fast_record(const FrameCtx& ctx);
+    bool shadow_fast_hit(const FrameCtx& ctx);
     bool _chain_ready = false; // the occlusion built the linear depth chain this render: the blurs read it
     SDL_GPUSampler* _point_sampler = nullptr;             // texel by texel, for compute
     SDL_GPUSampler* _compare_sampler = nullptr;           // the shadow map's
@@ -1907,7 +1948,13 @@ private:
         // `instances`), the scene's matrices, and where the scene's start in the frame's joint buffer. `center` and
         // `radius` are then only a start: a copy's own bound comes from its pose.
         bool skinned = false;
-        bool batch = false; // immutable submission kind, reused with the validated ref layout
+        bool batch = false;      // immutable submission kind, reused with the validated ref layout
+        bool subsurface = false; // subsurface_material(draw->material), as the ref layout was made (a live material's
+                                 // draw is never direct: it is not read for one)
+        bool retainable = false; // scene_retention_eligible, as the ref layout was made (its inputs are the layout's)
+        // Its sun-shadow pipeline (sun_kind_of): 1 one-sided, 2 cut out, 4 skinned, 8 unclipped, 16 a surface shader's.
+        u8 sun_kind = 0;
+        bool live = false; // Draw::material_live (once live, always: its material is read each render instead)
         const u32* skin_first = nullptr;
         const Mat4f* joints = nullptr;
         u32 joint_base = 0;
@@ -2068,6 +2115,7 @@ private:
     RetainedWant _retained_wanted, _retained_reserved;
     std::vector<u32> _retained_victims;                          // scratch
     std::vector<InstanceBatch3D::ChangedRange> _retained_ranges; // an edited table's changed copies (scratch)
+    std::vector<InstanceBatch3D::ChangedRange> _bounds_ranges;   // cache_instance_bounds' scratch
     std::vector<std::array<u32, 2>> _retained_spans;             // and their bytes in the table
     std::vector<u32> _retained_starts;                           // each range's first among the changed copies
     void drop_table(RetainedTable& table);
@@ -2254,7 +2302,34 @@ private:
     };
     std::vector<PackPiece> _pack_pieces; // only selected streamed output work
     std::vector<u32> _pack_tasks;
-    std::vector<u32> _tasks;  // where each task's pieces start
+    std::vector<u32> _tasks; // where each task's pieces start
+    // The draw layouts (refs, their pieces and result words, the admission's descriptors and the update lists) of the
+    // scenes drawn before this one in the frame, kept aside by their identities (cull_and_upload swaps one back in), so
+    // that two scenes drawn in turn do not make each other's anew every render. Validated as the current one is.
+    struct ParkedLayout {
+        std::array<PreparedKey, 2> keys{};
+        bool valid = false;
+        u32 total = 0, piece_cascades = ~0u;
+        std::vector<DrawRef> refs;
+        std::vector<u32> ref_results, piece_results, tasks;
+        std::vector<Piece> pieces;
+        std::vector<PreparedDraw> draws;
+        std::vector<Scene3D::InstanceGroup> groups;
+        std::vector<PreparedBatch> batches;
+        std::array<PreparedKey, 2> update_keys{};
+        std::vector<u32> live_updates;
+        std::array<std::vector<u32>, 2> direct_updates;
+        std::array<bool, 2> update_cull{};
+        bool update_valid = false, update_shadows = false;
+        std::array<u32, 2> bound_slots{~0u, ~0u};
+        std::array<const Vec4f*, 2> bound_spheres{};
+        std::vector<u8> local_static;
+        bool local_static_valid = false;
+        u64 used = 0;
+    };
+    std::array<ParkedLayout, 3> _layouts_parked;
+    u64 _layout_use = 0;
+    void swap_layout(ParkedLayout& parked);
     std::vector<u8> _visible; // a copy: the bits of camera_bit, sun_bit and cascade_bit(k) (gpu_renderer3d.cpp)
     std::vector<u8>
         _level_of; // a copy: its level of detail (only filled with Scene3D::lod, for the meshes that have levels)
