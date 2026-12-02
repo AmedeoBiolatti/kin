@@ -1404,6 +1404,14 @@ alternative to global illumination where it costs too much, and static light of 
   probe on the far side of a wall gives nothing (a point inside a dark room by a wall the grid straddles took 14% of
   the sky's light through it without, 1.3% with). Fading to the ambient light half a spacing outside the grid. Probes
   inside something (most of their rays meet backs) take their neighbours' light and see nothing.
+  **Once a copy:** copies no larger than `Scene3D::baked_probes_per_copy` spacings (their bounding radius; 1 by
+  default, 0 off) take the probes once (a compute pass, `probe_copies.comp`): at the copy's middle, weighed
+  trilinearly and by visibility, without the facing and the shift along the normal (a copy has not one normal), and
+  each pixel then reads three values (a + b.n by its normal) in place of the 48 texel fetches. The light is the same
+  over the whole copy but for its normal, as most engines' per-object probes; a retained table's copies are made
+  again only when the table's records, the bake or the limit change. Larger copies, lightmapped ones, surface and
+  custom shaders take the probes at every pixel as before. 8,000 small boxes filling a 1280 x 720 view: 0.44 ms of
+  GPU to 0.27 (`debug_stats().probe_copy_dispatches`, `probe_copy_rows`).
 - **Lights** choose their part (`LightBake3D`, on `DirectionalLight3D`, `PointLightSource3D` and
   `SpotLightSource3D`): `Realtime` (the default: drawn, left out of the bake), `Mixed` (drawn each frame with its
   shadows on everything; its bounced light is baked) and `Baked` (all of it baked; with `Scene3D::baked_lighting` it

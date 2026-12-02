@@ -38,6 +38,9 @@ releases may change APIs.
   drawn into it), so a moving camera and a frame's other views keep it; lamps keep their shadow slots and their places
   in the map array while another view uses others (two cameras seeing different lamps redrew all their maps every
   render: 24 maps to 0, 0.81 to 0.08 ms).
+- `Scene3D::baked_probes_per_copy` (default 1): copies no larger than a probe spacing take the bake's probes once a
+  copy, in a compute pass, instead of 48 texel fetches at every pixel; their light no longer varies across them but for
+  their normal. 0 keeps every pixel's own.
 - Baked lighting keeps merged draws (it drew every draw apart): discard-free opaque runs merge with the bake's variants
   (lightmapped copies too). 8,000 probe-lit boxes a colour each: about 3,900 draws to 2.
 - Temporal anti-aliasing keeps retained instance tables and merged draws (it streamed every copy, one draw each): each

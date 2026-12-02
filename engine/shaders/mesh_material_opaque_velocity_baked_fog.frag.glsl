@@ -7,5 +7,6 @@
 #define KIN_GI
 #define KIN_LIGHT_GRID
 #define KIN_BAKED
+#define KIN_PROBE_COPIES
 #define KIN_FOG
 #include "kin_mesh_fragment.inc.glsl"

@@ -231,6 +231,100 @@ void test_merged_draws_with_bake(Renderer2D& r, Renderer3D& r3d) {
     std::cout << "baked lighting: merged draws as the draws one by one\n";
 }
 
+// Baked probes once a copy (Scene3D::baked_probes_per_copy): under a baked red lamp at one side, 280 small boxes take
+// the probes' light at their middles; the picture is near the probes' at every pixel (not the same: no facing, no
+// shift along the normal) and varies across the boxes; a retained table's copies (merged draws) and streamed copies
+// find their own rows (the same picture to the bit); copies larger than a spacing take the probes at every pixel as
+// before (the same picture as with none taken once a copy).
+void test_probes_per_copy(Renderer2D& r, Renderer3D& r3d) {
+    const MeshData3D floor = floor_data();
+    const BakeSurface3D surfaces[] = {{.mesh = &floor}};
+    Lights3D lights = dark();
+    PointLightSource3D lamp{.position = {-2.5f, 1.0f, 0}, .color = {6, 0.5f, 0.3f}, .radius = 6};
+    lamp.bake = LightBake3D::Baked;
+    lights.points.push_back(lamp);
+    LightBakeSettings3D settings;
+    settings.texels_per_unit = 4;
+    settings.samples = 16;
+    settings.bounces = 1;
+    settings.probe_area = {{-3, -1, -3}, {3, 3, 3}};
+    settings.probe_samples = 64;
+    BakeSky3D sky;
+    sky.above = sky.below = {0.05f, 0.05f, 0.08f};
+    auto data = bake_lighting(surfaces, lights, sky, settings);
+    assert(data.ok());
+    BakedLighting3D baked = r3d.create_baked_lighting(*data).value_or({});
+    if (!baked)
+        return;
+    const Mesh3D small = r3d.create_mesh(meshes::box({0.4f, 0.4f, 0.4f})).value_or({});
+    const Mesh3D large = r3d.create_mesh(meshes::box({2.6f, 0.4f, 2.6f})).value_or({});
+    View3D view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(small && large && view);
+    const auto scene_of = [&](bool big) {
+        Scene3D scene;
+        scene.lights = dark();
+        scene.lights.points.push_back(lamp); // (Baked: in the bake, not drawn)
+        scene.baked_lighting = baked;
+        scene.camera = Camera3D::look_at({0, 6, 4.5f}, {0, 0, -0.3f}, 60);
+        if (big) {
+            assert(scene.draw(large, Mat4f::translation({-1.4f, 0.2f, 0}), {.color = colors::white, .roughness = 1}));
+            assert(scene.draw(large, Mat4f::translation({1.4f, 0.2f, 0}), {.color = colors::white, .roughness = 1}));
+            return scene;
+        }
+        for (u32 d = 0; d < 40; ++d) {
+            std::array<MeshInstance3D, 7> copies{};
+            for (u32 i = 0; i < copies.size(); ++i)
+                copies[i] = {.transform = Mat4f::translation(
+                                 {f32(i) * 0.8f - 2.4f, 0.2f, f32(d % 8) * 0.7f - 2.5f + 0.05f * f32(d / 8)})};
+            assert(scene.draw_instanced(small, copies, {.color = Color::rgb(255, 255, u8(200 + d)), .roughness = 1}));
+        }
+        return scene;
+    };
+    const auto shoot = [&](Scene3D& scene) {
+        std::vector<u8> pixels;
+        for (u32 frame = 0; frame < 3; ++frame) { // (the third: the scene's table made and merged)
+            r.clear(colors::black);
+            assert(r3d.render(view, scene));
+            r.draw_texture(view.texture(), rect);
+            Vec2i size;
+            assert(r.read_rgba(rect, pixels, size) && size == extent);
+            r.present();
+        }
+        return pixels;
+    };
+    Scene3D boxes = scene_of(false);
+    boxes.baked_probes_per_copy = 0;
+    const std::vector<u8> per_pixel = shoot(boxes);
+    boxes.baked_probes_per_copy = 1;
+    const std::vector<u8> per_copy = shoot(boxes);
+    const RenderDebugStats3D stats = r3d.debug_stats();
+    assert(stats.direct_retained_instances == 280 && stats.main_merged_draws > 0);
+    boxes.debug.retain_scene_instances = false;
+    const std::vector<u8> streamed = shoot(boxes);
+    assert(r3d.debug_stats().direct_retained_instances == 0 && r3d.debug_stats().probe_copy_rows >= 280);
+    assert(streamed == per_copy);
+    double difference = 0;
+    u32 lit = 0, red_min = 255, red_max = 0;
+    for (std::size_t i = 0; i < per_copy.size(); i += 4) {
+        difference += std::abs(int(per_copy[i]) - int(per_pixel[i]));
+        if (per_copy[i + 2] > 0) { // (a box: the background is black)
+            ++lit;
+            red_min = std::min<u32>(red_min, per_copy[i]);
+            red_max = std::max<u32>(red_max, per_copy[i]);
+        }
+    }
+    difference /= double(per_copy.size() / 4);
+    std::cerr << "probes per copy: mean red difference " << difference << ", red " << red_min << " to " << red_max
+              << " over " << lit << " pixels\n";
+    assert(per_copy != per_pixel && difference < 6.0 && red_max - red_min > 60);
+    Scene3D big = scene_of(true);
+    big.baked_probes_per_copy = 0;
+    const std::vector<u8> big_per_pixel = shoot(big);
+    big.baked_probes_per_copy = 1;
+    assert(shoot(big) == big_per_pixel);
+    std::cout << "baked lighting: probes once a copy\n";
+}
+
 // A Baked lamp over the floor is not drawn with the bake (whose lightmap does not have it: the floor stays as baked);
 // Mixed, it is drawn; without the bake, Baked or not, it is drawn. The sun alike.
 void test_baked_lights_not_drawn(Renderer2D& r, Renderer3D& r3d) {
@@ -585,4 +679,5 @@ int main() {
     test_bake_meets(r, r3d);
     test_taa_retained_lightmaps(r, r3d);
     test_merged_draws_with_bake(r, r3d);
+    test_probes_per_copy(r, r3d);
 }

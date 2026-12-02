@@ -45,6 +45,8 @@ struct RenderDebugStats3D : RenderStats3D {
     u32 retained_instances = 0;
     // Temporal anti-aliasing over retained tables: their rows of the frame before (device bytes kept, bytes uploaded).
     u64 retained_previous_bytes = 0, retained_previous_upload_bytes = 0;
+    // Baked probes once a copy (Scene3D::baked_probes_per_copy): probe_copies.comp's dispatches and the rows they made.
+    u32 probe_copy_dispatches = 0, probe_copy_rows = 0;
     // Tables given up this render for other batches (least recently drawn first), and draws that wanted one but found
     // no room.
     u32 retained_evictions = 0, retained_refused = 0;

@@ -1591,6 +1591,7 @@ private:
     SDL_GPUComputePipeline* _cloud_noise_pipeline = nullptr;    // cloud_noise.comp
     SDL_GPUComputePipeline* _clouds_trace_pipeline = nullptr;   // clouds_trace.comp
     SDL_GPUComputePipeline* _clouds_resolve_pipeline = nullptr; // clouds_resolve.comp
+    SDL_GPUComputePipeline* _probe_copy_pipeline = nullptr;     // probe_copies.comp
     SDL_GPUComputePipeline* _cloud_shadow_pipeline = nullptr;   // cloud_shadow.comp
     SDL_GPUComputePipeline* _cloud_screen_pipeline = nullptr;   // cloud_shadow_screen.comp
     GpuShader _clouds_apply_shader;                             // clouds_apply.frag
@@ -2095,6 +2096,20 @@ private:
     std::array<const Vec4f*, 2> _direct_bound_spheres{};
     std::array<bool, 2> _direct_bound_taa{};        // (the refs a table binds depend on TAA: taa_retainable)
     std::vector<std::array<u32, 3>> _previous_work; // (table, ref, the ref's first copy among the frame's)
+    // Baked probes once a copy (Scene3D::baked_probes_per_copy): the frame's streamed copies' spheres and light (by
+    // their place in _instances), the retained tables' spheres to make theirs from, the dispatches this render owes
+    // (probe_copies_pass), and a buffer with no copy in it (each pixel takes the probes).
+    std::vector<Vec4f> _probe_spheres, _probe_table_spheres;
+    std::shared_ptr<GpuBuffer> _probe_sphere_buffer, _probe_table_sphere_buffer, _probe_copy_buffer, _probe_copy_dummy;
+    struct ProbeCopyJob {
+        SDL_GPUBuffer* out = nullptr;
+        u32 table = ~0u; // the retained table's (~0: the streamed copies')
+        u32 first = 0, rows = 0;
+    };
+    std::vector<ProbeCopyJob> _probe_jobs;
+    bool _probe_copies_streamed = false;
+    void probe_copies_pass(FrameCtx& ctx);
+    SDL_GPUBuffer* probe_copies_for(const FrameCtx& ctx, const DrawRef& ref) const;
     u64 _retained_previous_bytes = 0;
     // Admission history is independent of the bounded draw-layout cache.
     // The scenes last looked at for a table of their records (identity, layout revision): one is made for a scene seen
@@ -2123,6 +2138,12 @@ private:
         // Under temporal anti-aliasing: each row's matrix of the frame before (as the copy matching found it for the
         // view being drawn: uploaded, cycled, by each render that draws the table's copies), 64 bytes a row.
         std::shared_ptr<GpuBuffer> previous;
+        // With baked probes taken once a copy (Scene3D::baked_probes_per_copy): each row's (probe_copies.comp, 64 bytes
+        // a row), made for the table's records at `probes_revision`, that bake and that size limit.
+        std::shared_ptr<GpuBuffer> probes;
+        u64 probes_revision = ~0ull;
+        const void* probes_bake = nullptr;
+        f32 probes_limit = -1.0f;
     };
     std::vector<RetainedTable> _retained;
     u64 _retained_epoch = 0, _retained_gc_frame = ~0ull, _retained_claims = 0;

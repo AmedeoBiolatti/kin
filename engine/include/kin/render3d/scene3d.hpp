@@ -1085,6 +1085,12 @@ public:
     // The stock materials, surface shaders and custom shaders made with KIN_BAKED_LIGHT read it (not unlit materials),
     // with the light variants. Empty: none.
     BakedLighting3D baked_lighting{};
+    // The bake's probes taken once a copy for copies no larger than this many probe spacings (their bounding radius):
+    // at the copy's middle, three reads a pixel in place of the probes' 48 texel fetches. Such a copy's light is the
+    // same all over it but for its normal (no change across it, no probe on the far side of a wall weighed out at each
+    // pixel); larger copies, lightmapped ones, surface and custom shaders take the probes at every pixel as ever.
+    // 0: every pixel.
+    f32 baked_probes_per_copy = 1.0f;
     std::vector<PortalLink3D> portals; // this frame's apertures; clear() drops them with the scene's draws
     RenderDebugOptions3D debug{};      // diagnostic overrides; never GPU-read back by default
     // A sky behind the opaque meshes, and fog over them that agrees with it (render3d/sky3d.hpp, P3a). Off by default:

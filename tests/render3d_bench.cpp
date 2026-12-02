@@ -195,14 +195,15 @@ struct Frames {
             targets.push_back(r3d.create_view({1280, 720}, options).value_or({}));
         std::vector<double> cpu, gpu;
         u64 direct = 0, instances = 0, hits = 0, features = 0, slots = 0, pipelines = 0, draws = 0, merged = 0,
-            shadow = 0, local_drawn = 0, local_cached = 0;
+            shadow = 0, local_drawn = 0, local_cached = 0, probe_rows = 0;
         u64 sampled = renderer.backend_stats().gpu_frames_sampled;
         const char* count = std::getenv("KIN_BENCH_FRAMES"); // more for a profiler
         const u32 frames = count ? static_cast<u32>(std::max(2, std::atoi(count))) : 60;
         for (u32 f = 0; f < frames; ++f) {
             renderer.clear(colors::black);
             double ms = 0;
-            direct = instances = hits = features = slots = draws = merged = shadow = local_drawn = local_cached = 0;
+            direct = instances = hits = features = slots = draws = merged = shadow = local_drawn = local_cached =
+                probe_rows = 0;
             for (u32 v = 0; v < views; ++v) {
                 const bool ok = each(targets[v], v, f);
                 if (!ok)
@@ -219,6 +220,7 @@ struct Frames {
                 shadow += s.shadow_draws;
                 local_drawn += s.local_shadow_drawn;
                 local_cached += s.local_shadow_cached;
+                probe_rows += s.probe_copy_rows;
                 if (f == 0 && v == 0)
                     pipelines = s.pipelines_made;
             }
@@ -233,14 +235,16 @@ struct Frames {
         }
         std::printf(
             "%-28s cpu %7.3f ms  gpu %7.3f ms  records %9llu B  streamed %9llu B  plan hits %llu  draws %5llu (merged "
-            "%5llu, shadow %5llu, local maps drawn %llu cached %llu)  targets %6.1f MB  particle slots %6llu  first "
+            "%5llu, shadow %5llu, local maps drawn %llu cached %llu, probe rows %llu)  targets %6.1f MB  particle "
+            "slots %6llu  first "
             "frame's pipelines %llu  device %6.1f "
             "MB\n",
             name, median(cpu), gpu.empty() ? 0.0 : median(gpu), (unsigned long long)direct,
             (unsigned long long)instances, (unsigned long long)hits, (unsigned long long)draws,
             (unsigned long long)merged, (unsigned long long)shadow, (unsigned long long)local_drawn,
-            (unsigned long long)local_cached, double(features) / 1e6, (unsigned long long)slots,
-            (unsigned long long)pipelines, double(renderer.backend_stats().gpu_memory.payload_bytes()) / 1e6);
+            (unsigned long long)local_cached, (unsigned long long)probe_rows, double(features) / 1e6,
+            (unsigned long long)slots, (unsigned long long)pipelines,
+            double(renderer.backend_stats().gpu_memory.payload_bytes()) / 1e6);
     }
 };
 

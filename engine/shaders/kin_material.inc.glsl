@@ -1086,6 +1086,40 @@ vec3 kin_baked_probes(vec3 p, vec3 n, out float cover) {
     return max(vec3(dot(r, d), dot(gr, d), dot(b, d)), vec3(0.0));
 }
 
+#ifdef KIN_PROBE_COPIES
+// The stock baked variants: each copy's light from the probes, made once a copy (probe_copies.comp, a copy smaller than
+// the probes' spacing: at its middle, without the facing and the point's own visibility that a pixel's evaluation
+// weighs), four vec4 a copy: red's, green's and blue's a + b.n, then x its cover (negative: none, its pixels take the
+// probes themselves). By the copy's row in its instances (vLightmapLayer: -2 minus it), in the buffer bound with them.
+layout(std430, set = 2, binding = KIN_SSR_BINDING + 1) readonly buffer KinProbeCopies {
+    vec4 kin_probe_copies[];
+};
+bool kin_probe_copy(vec3 n, out vec3 light, out float share) {
+    light = vec3(0.0);
+    share = 0.0;
+    if (vLightmapLayer > -1.5)
+        return false;
+    const uint i = 4u * uint(-2.0 - vLightmapLayer + 0.5);
+    if (i + 3u >= uint(kin_probe_copies.length()) || kin_probe_copies[i + 3u].x < 0.0)
+        return false;
+    const vec4 d = vec4(1.0, n);
+    light = max(vec3(dot(kin_probe_copies[i], d), dot(kin_probe_copies[i + 1u], d), dot(kin_probe_copies[i + 2u], d)),
+                vec3(0.0));
+    share = kin_probe_copies[i + 3u].x;
+    return true;
+}
+#endif
+
+// The probes' light facing `n` here: the copy's (KIN_PROBE_COPIES) where it was made, else the pixel's own.
+vec3 kin_probe_light(vec3 n, out float cover) {
+#ifdef KIN_PROBE_COPIES
+    vec3 light;
+    if (kin_probe_copy(n, light, cover))
+        return light;
+#endif
+    return kin_baked_probes(vWorld, n, cover);
+}
+
 // The bake's diffuse light facing `n` here (in the ambient light's units: a white surface shows it): the copy's lightmap
 // where it has one (`share` 1), else the probes' (`share` how far inside their grid it is: 1 inside, to 0 half a
 // spacing out); false with none (no bake, or outside the probes).
@@ -1100,7 +1134,7 @@ bool kin_baked_light(vec3 n, out vec3 light, out float share) {
     }
 #endif
     if (frame.baked[0].w > 0.5) {
-        light = kin_baked_probes(vWorld, n, share);
+        light = kin_probe_light(n, share);
         return share > 0.0;
     }
     return false;
@@ -1690,7 +1724,7 @@ vec3 kin_lit_surface(KinSurface surface) {
                 behind = around; // (a lightmap has one side's)
             } else if (backlit || wrap > 0.5) {
                 float cover_behind;
-                behind = mix(behind, kin_baked_probes(vWorld, -n, cover_behind), cover_behind);
+                behind = mix(behind, kin_probe_light(-n, cover_behind), cover_behind);
             }
         }
     }

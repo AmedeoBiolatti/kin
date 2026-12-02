@@ -2106,8 +2106,9 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                 for (u32 i = 0; i < 4; ++i) {
                     if (i >= 2 && !_mesh_velocity_light_shader)
                         continue;
+                    // (Six storage buffers: the light variants' five and the copies' probe light, KinProbeCopies.)
                     _baked_fragments[i] = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, baked[i],
-                                                                   3 + (i & 1), 15 + (i & 1), 5);
+                                                                   3 + (i & 1), 15 + (i & 1), 6);
                 }
                 auto none = std::make_shared<GpuBakedLighting3D>();
                 const std::array<u16, 4> black{};
@@ -2118,6 +2119,18 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                 none->placements =
                     device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, nowhere.data(), sizeof(nowhere));
                 _no_baked_lighting = std::move(none);
+                // The copies' probe light (probe_copies.comp) and a buffer with none in it (cover -1).
+                std::array<f32, 16> no_copy;
+                no_copy.fill(-1.0f);
+                _probe_copy_dummy = std::make_shared<GpuBuffer>(
+                    device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, no_copy.data(), sizeof(no_copy)));
+                _probe_copy_pipeline = make_compute(handle, "probe_copies.comp.spv",
+                                                    {.samplers = 1,
+                                                     .readonly_buffers = 1,
+                                                     .readwrite_buffers = 1,
+                                                     .readwrite_textures = 0,
+                                                     .threads_x = 64,
+                                                     .threads_y = 1});
                 _baked_available = true;
             } catch (const std::exception& e) {
                 KIN_LOG_WARN_F("render", "3D: baked lighting unavailable",
@@ -2164,7 +2177,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                                                            "mesh_material_opaque_velocity_baked_fog.frag.spv"};
                     for (u32 i = 0; i < names.size(); ++i) // (mesh_material_opaque_light*.frag's resources)
                         _opaque_material_baked_fragments[i] = GpuShader::from_embedded(
-                            device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 3 + (i & 1), 15 + (i & 1), 6);
+                            device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 3 + (i & 1), 15 + (i & 1), 7);
                     _baked_materials_available = true;
                 } catch (const std::exception& e) {
                     KIN_LOG_WARN_F("render", "3D: merged draws with baked lighting unavailable",
@@ -2243,7 +2256,8 @@ GpuRenderer3D::~GpuRenderer3D() {
     if (_environment_sampler) {
         SDL_ReleaseGPUSampler(_device->handle(), _environment_sampler);
     }
-    for (SDL_GPUComputePipeline* compute : {_filter_pipeline,
+    for (SDL_GPUComputePipeline* compute : {_probe_copy_pipeline,
+                                            _filter_pipeline,
                                             _panorama_pipeline,
                                             _ssr_pipeline,
                                             _ssr_pyramid_pipeline,
@@ -6174,6 +6188,9 @@ struct GpuRenderer3D::FrameCtx {
     // detail): every caster in the light's view is drawn into it, not only those whose shadow reaches this camera's, so
     // that the views of a frame (a mirror's, a split screen's) and a camera that moves keep the map cached.
     bool sun_shared = false;
+    // Baked probes taken once a copy this render (Scene3D::baked_probes_per_copy), for copies no larger than this.
+    bool probe_copies = false;
+    f32 probe_limit = 0.0f;
     bool shadows = false;
     u32 cascades = 0; // the maps to draw
     Mat4f light_vp{};
@@ -6880,6 +6897,7 @@ bool GpuRenderer3D::render_surface(const SurfaceTargets3D& targets, IPreparedSce
         prepare_particles(ctx);
     order_draws(ctx);
     begin_commands(ctx);
+    probe_copies_pass(ctx);
     _owner->retain(colour_texture);
     _owner->retain(targets.depth);
     colour->mark_material_read(_owner->_frame_serial);
@@ -12030,6 +12048,65 @@ void GpuRenderer3D::cache_instance_bounds(DrawRef& ref, RenderDebugStats3D& stat
     stats.bounds_cache_instances += ref.draw->count;
 }
 
+// Baked probes once a copy (probe_copies.comp): each owed table's and the streamed copies' light from their spheres,
+// before the passes that read it.
+void GpuRenderer3D::probe_copies_pass(FrameCtx& ctx) {
+    if (!ctx.probe_copies || _probe_jobs.empty() || !ctx.commands)
+        return;
+    const SDL_GPUTextureSamplerBinding probes{ctx.baked->probes.handle(), _point_sampler};
+    struct Params {
+        f32 lo[4], size[4];
+        u32 count[4], at[4];
+    } u{};
+    const Vec3f lo = ctx.baked->probe_area.min, size = ctx.baked->probe_area.size();
+    put(u.lo, lo, ctx.probe_limit);
+    put(u.size, size, 0.0f);
+    u.count[0] = ctx.baked->probes.width();
+    u.count[1] = ctx.baked->probes.height();
+    u.count[2] = ctx.baked->probe_depth;
+    for (const ProbeCopyJob& job : _probe_jobs) {
+        const SDL_GPUStorageBufferReadWriteBinding out{.buffer = job.out, .cycle = true};
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(ctx.commands, nullptr, 0, &out, 1);
+        if (!pass)
+            continue;
+        SDL_BindGPUComputePipeline(pass, _probe_copy_pipeline);
+        SDL_BindGPUComputeSamplers(pass, 0, &probes, 1);
+        SDL_GPUBuffer* spheres =
+            job.table == ~0u ? _probe_sphere_buffer->handle() : _probe_table_sphere_buffer->handle();
+        SDL_BindGPUComputeStorageBuffers(pass, 0, &spheres, 1);
+        u.count[3] = job.rows;
+        u.at[0] = job.first;
+        SDL_PushGPUComputeUniformData(ctx.commands, 0, &u, sizeof(u));
+        SDL_DispatchGPUCompute(pass, (job.rows + 63) / 64, 1, 1);
+        SDL_EndGPUComputePass(pass);
+        ++ctx.stats.probe_copy_dispatches;
+        ctx.stats.probe_copy_rows += job.rows;
+        if (job.table != ~0u) {
+            RetainedTable& table = _retained[job.table];
+            table.probes_revision = table.revision;
+            table.probes_bake = ctx.baked;
+            table.probes_limit = ctx.probe_limit;
+        }
+    }
+    _probe_jobs.clear();
+}
+
+// The buffer a copy's probe light is in for the stock baked variants (KinProbeCopies): its table's, the streamed
+// copies', or none (each pixel takes the probes).
+SDL_GPUBuffer* GpuRenderer3D::probe_copies_for(const FrameCtx& ctx, const DrawRef& ref) const {
+    if (ctx.probe_copies) {
+        if (ref.retained != ~0u) {
+            const RetainedTable& table = _retained[ref.retained];
+            if (table.probes && table.probes_revision == table.revision && table.probes_bake == ctx.baked &&
+                table.probes_limit == ctx.probe_limit)
+                return table.probes->handle();
+        } else if (_probe_copies_streamed && _probe_copy_buffer) {
+            return _probe_copy_buffer->handle();
+        }
+    }
+    return _probe_copy_dummy ? _probe_copy_dummy->handle() : nullptr;
+}
+
 void GpuRenderer3D::swap_layout(ParkedLayout& p) {
     // (Swapped, not copied: the refs' pointers into their result words move with them.)
     std::swap(p.keys, _prepared_keys);
@@ -13175,6 +13252,21 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
         _prepared_valid = false;
     _main_order.clear();
     // Pack transparent copies by camera depth; the main pass merges their order across every ref and sprite.
+    // Baked probes once a copy: for copies no larger than baked_probes_per_copy probe spacings (the smallest of the
+    // grid's three), their spheres for probe_copies_pass.
+    _probe_jobs.clear();
+    _probe_copies_streamed = false;
+    ctx.probe_copies =
+        ctx.baked && ctx.baked->probe_depth > 0 && _probe_copy_pipeline && ctx.scene.baked_probes_per_copy > 0.0f;
+    if (ctx.probe_copies) {
+        const Vec3f size = ctx.baked->probe_area.size();
+        const Vec3f count{f32(ctx.baked->probes.width()), f32(ctx.baked->probes.height()), f32(ctx.baked->probe_depth)};
+        const Vec3f spacing{size.x / std::max(count.x - 1, 1.0f), size.y / std::max(count.y - 1, 1.0f),
+                            size.z / std::max(count.z - 1, 1.0f)};
+        ctx.probe_limit = ctx.scene.baked_probes_per_copy * std::min({spacing.x, spacing.y, spacing.z});
+        if (written > 0)
+            _probe_spheres.assign(written, Vec4f{0, 0, 0, std::numeric_limits<f32>::infinity()});
+    }
     if (written > 0) {
         const u32 bytes = static_cast<u32>(written * sizeof(GpuInstance3D));
         ensure_buffer(_instances, bytes, min_instance_buffer,
@@ -13194,6 +13286,12 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
         const auto write = [&](const DrawRef& ref, const MeshInstance3D& instance, u8* out, u32 at, u32 flat) {
             if (ctx.taa) {
                 _taa_ordered[at] = _taa_prev[flat]; // each copy's own slot: safe from the workers
+            }
+            if (ctx.probe_copies) { // (a posed copy's at rest: where its root is)
+                Vec3f c;
+                f32 r;
+                sphere_of(instance.transform, ref.center, ref.radius, c, r);
+                _probe_spheres[at] = {c.x, c.y, c.z, r};
             }
             if (any_skinned) {
                 // The copy's first joint matrix in the frame's buffer (0 for a copy that has none), in its place among
@@ -13356,6 +13454,16 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
             ensure_buffer(_previous, previous_bytes, min_previous_buffer);
             _device->upload_storage_buffer(_previous->handle(), 0, previous_bytes, _taa_ordered.data(), /*cycle=*/true);
         }
+        if (ctx.probe_copies) {
+            const u32 sphere_bytes = written * static_cast<u32>(sizeof(Vec4f));
+            ensure_buffer(_probe_sphere_buffer, sphere_bytes, 4096);
+            _device->upload_storage_buffer(_probe_sphere_buffer->handle(), 0, sphere_bytes, _probe_spheres.data(),
+                                           /*cycle=*/true);
+            ensure_buffer(_probe_copy_buffer, written * 64u, 16384,
+                          SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+            _probe_jobs.push_back({_probe_copy_buffer->handle(), ~0u, 0, written});
+            _probe_copies_streamed = true;
+        }
     }
     // Temporal anti-aliasing over retained tables: each table's rows of the frame before (the copy matching's, the same
     // matrices the streamed copies' buffer has, each in its row), cycled: each view's render its own.
@@ -13394,6 +13502,48 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
         }
     }
     stats.retained_previous_bytes = _retained_previous_bytes;
+    // Baked probes once a copy, a retained table's: made again for a table whose records, bake or limit changed since.
+    if (ctx.probe_copies) {
+        _probe_table_spheres.clear();
+        // (Only the refs of tables owed: a still scene's tables cost a look each, no list.)
+        const auto made = [&](const RetainedTable& table) {
+            return table.probes && table.probes_revision == table.revision && table.probes_bake == ctx.baked &&
+                   table.probes_limit == ctx.probe_limit;
+        };
+        std::vector<std::array<u32, 2>> tables; // (table, ref)
+        for (u32 r = 0; r < _refs.size(); ++r)
+            if (_refs[r].retained != ~0u && !made(_retained[_refs[r].retained]))
+                tables.push_back({_refs[r].retained, r});
+        std::ranges::stable_sort(tables, {}, [](const std::array<u32, 2>& t) { return t[0]; });
+        for (std::size_t w = 0; w < tables.size();) {
+            const u32 slot = tables[w][0];
+            const std::size_t begin = w;
+            while (w < tables.size() && tables[w][0] == slot)
+                ++w;
+            RetainedTable& table = _retained[slot];
+            const u32 rows = static_cast<u32>(table.buffer->size() / sizeof(GpuInstance3D));
+            const u32 first = static_cast<u32>(_probe_table_spheres.size());
+            _probe_table_spheres.resize(first + rows, Vec4f{0, 0, 0, std::numeric_limits<f32>::infinity()});
+            for (std::size_t k = begin; k < w; ++k) {
+                const DrawRef& ref = _refs[tables[k][1]];
+                if (ref.cached_spheres)
+                    std::copy_n(ref.cached_spheres, ref.draw->count,
+                                _probe_table_spheres.begin() + first + ref.retained_first);
+            }
+            if (!table.probes || table.probes->size() < rows * 64u)
+                table.probes = std::make_shared<GpuBuffer>(_device->create_buffer(
+                    SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr,
+                    rows * 64u));
+            table.probes_revision = ~0ull; // (made by probe_copies_pass)
+            _probe_jobs.push_back({table.probes->handle(), slot, first, rows});
+        }
+        if (!_probe_table_spheres.empty()) {
+            const u32 bytes = static_cast<u32>(_probe_table_spheres.size() * sizeof(Vec4f));
+            ensure_buffer(_probe_table_sphere_buffer, bytes, 4096);
+            _device->upload_storage_buffer(_probe_table_sphere_buffer->handle(), 0, bytes, _probe_table_spheres.data(),
+                                           /*cycle=*/true);
+        }
+    }
     {
         // The cascades' lists: where each copy that casts into one went.
         if (ctx.cascades > 1 && listed > 0) {
@@ -17753,6 +17903,15 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                     fragment_storage[slot] = ssr_buffer;
                 }
             }
+            // The stock baked variants' copies' probe light (KinProbeCopies), after the reflections.
+            if (lit_variant && baked != BakedVariant::Off && !selection.surface) {
+                const u32 slot = item.materials ? 6u : 5u;
+                SDL_GPUBuffer* copies = probe_copies_for(ctx, ref);
+                if (copies && fragment_storage[slot] != copies) {
+                    SDL_BindGPUFragmentStorageBuffers(pass, slot, &copies, 1);
+                    fragment_storage[slot] = copies;
+                }
+            }
             if (custom)
                 if (const auto* inputs = dynamic_cast<const GpuMaterialInputs3D*>(material.inputs.backend().get());
                     inputs && inputs != bound_inputs) {
@@ -19729,6 +19888,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     begin_commands(ctx);
+    probe_copies_pass(ctx);
     struct Resume2D { // on every way out: the 2D draws that follow go on in this frame
         GpuRenderer3D& renderer;
         ~Resume2D() { renderer.resume_2d(); }

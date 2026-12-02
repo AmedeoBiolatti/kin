@@ -3427,5 +3427,8 @@ and another along +x at the other two; 8,000 boxes a colour each lit by a bake's
 | 8,000 probe-lit boxes, baked lighting | 0.56 ms | 0.08 ms | 0.59 ms | 0.43 ms | 3,938 draws to 2 (merged with the bake's variants) |
 
 Of the baked case's 0.43 ms GPU, about 0.28 ms is the probes' evaluation (`kin_baked_probes`, 48 texel fetches a
-fragment): measured with it replaced by a constant (0.15 ms, the same as without the bake). Not changed here: the
-fetches are what each fragment's own weights need (see the review's P15 for the options).
+fragment): measured with it replaced by a constant (0.15 ms, the same as without the bake). With the probes taken once
+a copy (`Scene3D::baked_probes_per_copy`, the boxes' radius 0.52 under a 2-unit spacing), three pairs alternated with
+`e5fb3c00`: GPU 0.44 to 0.27 ms, CPU 0.18 to 0.21 ms (the streamed floor's spheres and one small dispatch a render;
+the boxes' table is made once). What is left over the bake-less 0.17 ms is mostly the floor, larger than a spacing:
+its pixels take the probes themselves.

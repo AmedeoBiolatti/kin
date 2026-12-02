@@ -146,7 +146,9 @@ void main() {
     vId = floatBitsToUint(instance.normal0.w);
     vObject = instance.model[3].xyz;
     vLightmapUV = vec2(0.0);
-    vLightmapLayer = -1.0;
+    // No lightmap: -2 minus the copy's row in its instances (the stock baked variants find its probes' light there,
+    // probe_copies.comp's; every other reader takes any negative layer for none).
+    vLightmapLayer = -2.0 - float(at);
 #ifdef KIN_LIGHTMAP
     const uint placed = floatBitsToUint(instance.normal2.w);
     if (placed != 0u && 2u * placed <= uint(kin_lightmaps.length())) {
