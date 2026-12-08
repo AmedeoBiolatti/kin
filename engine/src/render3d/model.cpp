@@ -223,6 +223,43 @@ const char* unreadable(const cgltf_accessor* accessor) {
     return nullptr;
 }
 
+// Whether `count` elements of `size` bytes, `stride` apart from `offset`, lie inside `available` bytes, worked out
+// with no sum or product that can wrap.
+bool range_fits(cgltf_size available, cgltf_size offset, cgltf_size stride, cgltf_size size, cgltf_size count) {
+    if (count == 0)
+        return offset <= available;
+    if (offset > available || size > available - offset)
+        return false;
+    return count == 1 || stride == 0 || count - 1 <= (available - offset - size) / stride;
+}
+
+// cgltf_validate works out each range as offset + stride * (count - 1) + size in size_t: a byteStride or count from
+// the file can wrap that past its check, and a wrapped index count makes it scan far outside the buffer itself. So
+// buffer views, accessors and sparse ranges are checked here first, without wrapping.
+bool ranges_fit(const cgltf_data* data) {
+    for (cgltf_size i = 0; i < data->buffer_views_count; ++i) {
+        const cgltf_buffer_view& view = data->buffer_views[i];
+        if (view.buffer && !range_fits(view.buffer->size, view.offset, 0, view.size, 1))
+            return false;
+    }
+    for (cgltf_size i = 0; i < data->accessors_count; ++i) {
+        const cgltf_accessor& accessor = data->accessors[i];
+        const cgltf_size element = cgltf_calc_size(accessor.type, accessor.component_type);
+        if (accessor.buffer_view &&
+            !range_fits(accessor.buffer_view->size, accessor.offset, accessor.stride, element, accessor.count))
+            return false;
+        if (accessor.is_sparse) {
+            const cgltf_accessor_sparse& sparse = accessor.sparse;
+            const cgltf_size index = cgltf_component_size(sparse.indices_component_type);
+            if (!sparse.indices_buffer_view || !sparse.values_buffer_view ||
+                !range_fits(sparse.indices_buffer_view->size, sparse.indices_byte_offset, index, index, sparse.count) ||
+                !range_fits(sparse.values_buffer_view->size, sparse.values_byte_offset, element, element, sparse.count))
+                return false;
+        }
+    }
+    return true;
+}
+
 // Reads a glTF's nodes, meshes, skins and animations into ModelData3D (no GPU): the loader for a renderer (Loader,
 // below) and read_model_data share it. Each primitive is handed to `sink` as it is read. The GPU asset loader stages
 // CPU parts until the complete profile is checked, then uploads and releases them.
@@ -595,6 +632,9 @@ private:
                     if (mirrored) {
                         part.mesh.append(data, flip);
                         part.mesh.morph_weights = data.morph_weights;
+                        // append drops lightmap UVs (charts of several meshes would overlap); this part is the one
+                        // primitive, its vertices in the same order, so the authored charts still hold.
+                        part.mesh.lightmap_uv = std::move(data.lightmap_uv);
                         part.transform = world * flip;
                     } else {
                         part.mesh = std::move(data);
@@ -1224,7 +1264,7 @@ GltfData parse_gltf(std::string_view bytes, const std::filesystem::path& path, s
         result = cgltf_load_buffers(&options, data, path.string().c_str());
     }
     if (result == cgltf_result_success && refused.empty()) {
-        result = cgltf_validate(data);
+        result = ranges_fit(data) ? cgltf_validate(data) : cgltf_result_data_too_short;
     }
     if (result != cgltf_result_success || !refused.empty()) {
         error = path.string() + ": " + (refused.empty() ? describe(result) : refused);
@@ -1657,7 +1697,7 @@ static bool read_model_geometry3d_impl(const std::filesystem::path& path, ModelG
         check(parts && vertices && triangles, "collision model contains no triangles");
         check(cgltf_load_buffers(&options, data, path.string().c_str()) == cgltf_result_success,
               "collision buffers missing or exceed byte budget");
-        check(cgltf_validate(data) == cgltf_result_success, "invalid collision geometry accessors");
+        check(ranges_fit(data) && cgltf_validate(data) == cgltf_result_success, "invalid collision geometry accessors");
         ModelGeometry3D geometry;
         geometry.vertices.reserve(vertices);
         geometry.indices.reserve(triangles * 3);

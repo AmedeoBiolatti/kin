@@ -1221,6 +1221,76 @@ void taa_retained(Renderer2D& renderer) {
     std::printf("taa retained: retained tables under temporal anti-aliasing draw what streamed copies do\n");
 }
 
+// A scene drawn with TAA, then without: the draws TAA streams (a mesh with morph targets, here) read the scene's
+// material table once it is off, and find their own rows there, though the layout did not change.
+void taa_switched_off(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().temporal_aa)
+        return;
+    const auto box = r3d.create_mesh(meshes::box({.5f, .5f, .5f})).value_or({});
+    const auto floor = r3d.create_mesh(meshes::box({30, .2f, 30})).value_or({});
+    auto shape = meshes::box({.8f, .8f, .8f});
+    shape.morph_targets.push_back(
+        {.name = "tall", .positions = std::vector<Vec3f>(shape.vertices.size(), {0, .3f, 0})});
+    const auto morph = r3d.create_mesh(shape).value_or({});
+    std::array<u8, 4 * 4 * 4> texels{};
+    for (u32 i = 0; i < 16; ++i) {
+        texels[4 * i] = texels[4 * i + 1] = texels[4 * i + 2] = (i % 4 + i / 4) % 2 ? 255 : 60;
+        texels[4 * i + 3] = 255;
+    }
+    const auto checker = renderer.create_texture_from_rgba(texels.data(), {4, 4});
+    assert(box && floor && morph && checker);
+    const auto fill = [&](Scene3D& scene) {
+        scene.camera = Camera3D::look_at({0, 7, 9}, {0, 0, -3});
+        scene.camera.z_far = 60;
+        scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
+        scene.lights.ambient = {.2f, .2f, .2f};
+        assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(120, 120, 130)}));
+        for (u32 i = 0; i < 300; ++i)
+            assert(scene.draw(box, Mat4f::translation({f32(i % 20) * .9f - 9.f, 0, f32(i / 20) * .9f - 10.f}),
+                              {.color = Color::rgb(u8(90 + i % 120), u8(140 + i % 70), 160)}));
+        assert(scene.draw(morph, Mat4f::translation({0, 1.6f, 1}) * Mat4f::scaling({2, 2, 2}),
+                          {.color = Color::rgb(240, 140, 30), .texture = checker, .roughness = .6f}));
+    };
+    auto toggled_view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    auto plain_view = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(toggled_view && plain_view);
+    const auto shoot = [&](View3D& view, Scene3D& scene) {
+        renderer.clear(colors::black);
+        assert(r3d.render(view, scene));
+        std::pair<std::vector<u8>, RenderDebugStats3D> shot{{}, r3d.debug_stats()};
+        renderer.draw_texture(view.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, shot.first, size) && size == extent);
+        renderer.present();
+        return shot;
+    };
+    Scene3D plain; // the same draws, never with TAA
+    fill(plain);
+    std::vector<u8> expected;
+    for (u32 frame = 0; frame < 3; ++frame)
+        expected = shoot(plain_view, plain).first;
+    // (Nothing drawn between the renders with TAA and those without: another scene has the table made again.)
+    Scene3D toggled;
+    fill(toggled);
+    toggled.taa.enabled = true;
+    u32 tabled = 0;
+    for (u32 frame = 0; frame < 6; ++frame)
+        tabled += shoot(toggled_view, toggled).second.direct_retained_instances > 0;
+    assert(tabled > 0); // (the table was made while TAA was on)
+    toggled.taa.enabled = false;
+    for (u32 frame = 0; frame < 3; ++frame) {
+        const auto [pixels, stats] = shoot(toggled_view, toggled);
+        assert(stats.direct_retained_instances > 0 && stats.draw_material_upload_bytes == 0); // (the same table)
+        u32 off = 0;
+        for (std::size_t i = 0; i < pixels.size(); i += 4)
+            off += std::abs(int(pixels[i]) - int(expected[i])) > 2 ||
+                   std::abs(int(pixels[i + 1]) - int(expected[i + 1])) > 2;
+        assert(off == 0);
+    }
+    std::printf("taa switched off: the table's rows serve the draws TAA had streamed\n");
+}
+
 void two_scenes_in_turn(Renderer2D& renderer) {
     Renderer3D r3d{renderer};
     const auto mesh = r3d.create_mesh(meshes::box({.6f, .6f, .6f})).value_or({});
@@ -1316,6 +1386,7 @@ int main() {
         shadow_cache_edits(renderer);
         shadows_shared_by_views(renderer);
         taa_retained(renderer);
+        taa_switched_off(renderer);
         shadow_runs(renderer);
         two_scenes_in_turn(renderer);
         check(renderer);

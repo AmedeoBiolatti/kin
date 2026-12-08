@@ -4318,7 +4318,15 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
     const u32 side = capture->side;
     params.size[0] = static_cast<f32>(capture->source.width());
     params.size[1] = static_cast<f32>(capture->source.height());
-    bool ok = true;
+    bool ok = true, flushed = false;
+    struct Resume2D { // on every way out after a flush: the 2D draws made after the capture go on in this frame
+        GpuRenderer3D& renderer;
+        const bool& flushed;
+        ~Resume2D() {
+            if (flushed)
+                renderer.resume_2d();
+        }
+    } resume{*this, flushed};
     for (u32 f = 0; f < 6 && ok; ++f) {
         Camera3D eye = Camera3D::look_at(position, position + faces[f].forward, 90.0f, faces[f].up);
         eye.z_near = options.z_near;
@@ -4335,6 +4343,7 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
             break;
         _owner->ensure_frame();
         _owner->flush_to_frame();
+        flushed = true;
         SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
         if (SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(commands)) {
             const SDL_GPUTextureLocation from{.texture = view->_scene.handle()};
@@ -4355,7 +4364,11 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
         ++stats.reflection_captures;
         return true; // (the faces kept for a later capture to publish)
     }
-    // The faces into the panorama, then its mips (the filter reads them as an environment's).
+    // The faces into the panorama, then its mips (the filter reads them as an environment's). (With no face asked for
+    // this time there may be no frame yet.)
+    _owner->ensure_frame();
+    _owner->flush_to_frame();
+    flushed = true;
     SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
     const SDL_GPUStorageTextureReadWriteBinding output{.texture = capture->source.handle()};
     SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, &output, 1, nullptr, 0);
@@ -14807,7 +14820,7 @@ void GpuRenderer3D::retain_draw_materials(FrameCtx& ctx) {
         if (table.buffer)
             _draw_material_bytes -= table.buffer->size();
         if (table.surface)
-            _draw_material_bytes -= table.surface->size();
+            _draw_material_surface_bytes -= table.surface->size();
         table = {};
     };
     for (auto& table : _draw_material_tables) {
@@ -14879,10 +14892,13 @@ void GpuRenderer3D::retain_draw_materials(FrameCtx& ctx) {
         }
         auto& table = _draw_material_tables[slot];
         if (!table.valid || table.revision != revision) {
+            // Rows for every ref the scene's table may serve, bound this render or not: which of them read it depends
+            // on the render (under TAA a morphing mesh or a surface that moves vertices streams instead), and the
+            // table is made again only when the layout changes, so a render without TAA must find their rows filled.
             const std::function<void(std::span<u8>)> fill = [&](std::span<u8> out) {
                 std::memset(out.data(), 0, out.size());
                 for (const auto& ref : _refs)
-                    if (ref.scene == s && ref.direct) {
+                    if (ref.scene == s && ref.retainable) {
                         const auto material = material_uniforms(ref.draw->material, Unlit::Off);
                         for (u32 i = 0; i < ref.draw->count; ++i)
                             std::memcpy(out.data() + std::size_t(ref.draw->first + i) * sizeof(material), &material,
@@ -14891,26 +14907,27 @@ void GpuRenderer3D::retain_draw_materials(FrameCtx& ctx) {
             };
             _device->upload_storage_buffer(table.buffer->handle(), 0, static_cast<u32>(bytes), nullptr, true, &fill);
             // Surface shaders' parameters, for a scene with any: surface_param_count3d floats a copy, in the same
-            // places.
+            // places. They come on top of the budget, which caps the records (at most 3.2 times as many bytes): counted
+            // in it, a scene past the records' share would lose its table on every render and make it again.
             const bool surfaces = std::any_of(_refs.begin(), _refs.end(), [&](const DrawRef& ref) {
-                return ref.scene == s && ref.direct && ref.draw->material.surface.backend();
+                return ref.scene == s && ref.retainable && ref.draw->material.surface.backend();
             });
             const u64 surface_bytes = source->instances().size() * sizeof(f32) * surface_param_count3d;
             if (!surfaces || (table.surface && table.surface->size() != surface_bytes)) {
                 if (table.surface)
-                    _draw_material_bytes -= table.surface->size();
+                    _draw_material_surface_bytes -= table.surface->size();
                 table.surface.reset();
             }
             if (surfaces) {
                 if (!table.surface) {
                     table.surface = std::make_shared<GpuBuffer>(_device->create_buffer(
                         SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, nullptr, static_cast<u32>(surface_bytes)));
-                    _draw_material_bytes += surface_bytes;
+                    _draw_material_surface_bytes += surface_bytes;
                 }
                 const std::function<void(std::span<u8>)> params = [&](std::span<u8> out) {
                     std::memset(out.data(), 0, out.size());
                     for (const auto& ref : _refs)
-                        if (ref.scene == s && ref.direct && ref.draw->material.surface.backend())
+                        if (ref.scene == s && ref.retainable && ref.draw->material.surface.backend())
                             for (u32 i = 0; i < ref.draw->count; ++i)
                                 std::memcpy(
                                     out.data() + std::size_t(ref.draw->first + i) * sizeof(f32) * surface_param_count3d,
@@ -14928,7 +14945,7 @@ void GpuRenderer3D::retain_draw_materials(FrameCtx& ctx) {
         table.used_frame = frame;
         _draw_material_slots[s] = slot;
     }
-    ctx.stats.draw_material_gpu_bytes = _draw_material_bytes;
+    ctx.stats.draw_material_gpu_bytes = _draw_material_bytes + _draw_material_surface_bytes;
 }
 
 bool GpuRenderer3D::prepare_main_indices(FrameCtx& ctx) {

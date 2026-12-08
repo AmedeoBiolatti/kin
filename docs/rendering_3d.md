@@ -538,7 +538,8 @@ mode is forced, and no new quality setting or render target is introduced.
 
 `debug.cache_draw_commands = false` selects ordinary main draw preparation and
 submission; `debug.draw_command_budget` reduces the CPU and GPU-material caps,
-each clamped to 4 MiB. The immutable batch-kind flag reused by culling is common
+each clamped to 4 MiB (the material cap covers the records; surface-shader
+parameters, a quarter of a kilobyte a copy, sit beside them). The immutable batch-kind flag reused by culling is common
 to both controls. `draw_plan_hits/builds/bytes`, `draw_pipeline_hits/misses`,
 `main_batched_draws`, `main_merged_draws`, `draw_material_gpu_bytes/upload_bytes`
 and `draw_index_gpu_bytes/upload_bytes` expose the work and logical payload.
@@ -3577,7 +3578,9 @@ late; the atrium's chrome ball does it, 0.6 ms of the GPU less); `hide_self` lea
 entity's own copies out of its picture (a shiny statue's own probe). With global illumination on, the session's view
 lends its GI to the captures, and a probe captured before that GI settled (`ReflectionProbes3D::gi_settle` updates of
 light, 60) is captured once more when it has. With `baked` (a picture in the content) it is loaded
-from there instead and captured only when `recapture` changes; `ReflectionProbes3D::bake(world, scene, content)` captures
+from there instead and captured only when `recapture` changes (a picture that cannot be read fails one update, then
+the probe is left out until `baked` names another; where captures cannot be made, probes are left out, said once in the
+log); `ReflectionProbes3D::bake(world, scene, content)` captures
 every probe, writes `probes/<authored id>.hdr` and sets their `baked` (save the scene to keep it; the gallery's `atrium
 --bake-probes` does it for the atrium):
 

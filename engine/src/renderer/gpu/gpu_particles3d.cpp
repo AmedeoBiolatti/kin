@@ -118,6 +118,10 @@ bool GpuRenderer3D::update_gpu_particles(const std::shared_ptr<IGpuParticleBacke
     s.atlas[3] = d.rate > 0 ? 1.f / d.rate : 0;
     _owner->ensure_frame();
     _owner->flush_to_frame();
+    struct Resume2D { // on every way out: the 2D draws made after the update go on in this frame
+        GpuRenderer3D& renderer;
+        ~Resume2D() { renderer.resume_2d(); }
+    } resume{*this};
     auto* commands = _owner->_frame->command_buffer();
     SDL_GPUStorageBufferReadWriteBinding outputs[]{{p->state->handle(), false}, {p->sprites->handle(), false}};
     auto* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, outputs, 2);

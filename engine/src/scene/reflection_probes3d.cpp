@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <kin/ecs/render3d.hpp>
+#include <kin/platform/log.hpp>
 #include <kin/scene/reflection_probes3d.hpp>
 #include <string>
 #include <unordered_map>
@@ -20,11 +21,14 @@ struct ReflectionProbes3D::Data {
         u32 recapture = 0;
         f32 captured_at = 0.0f;
         bool captured = false;
-        bool waiting = false;   // due, left for a later update (max_captures)
-        u64 seen = 0;           // the update it was last in
-        std::string baked;      // the picture it was loaded from (ReflectionProbe3D::baked), if any
-        bool unsettled = false; // captured before the lighting view's GI had settled (captured again once it has)
-        u32 next_face = 0;      // a live probe's next face to render (ReflectionProbe3D::faces_per_frame)
+        bool waiting = false;     // due, left for a later update (max_captures)
+        u64 seen = 0;             // the update it was last in
+        std::string baked;        // the picture it was loaded from (ReflectionProbe3D::baked), if any
+        bool unsettled = false;   // captured before the lighting view's GI had settled (captured again once it has)
+        u32 next_face = 0;        // a live probe's next face to render (ReflectionProbe3D::faces_per_frame)
+        bool whole = false;       // a whole capture was due when the budget left it for later: the next one is whole
+        std::string failed_baked; // a picture that could not be loaded: not read again, the probe left out
+        u32 failed_side = 0;      // a capture size that could not be made (none where unsupported): the probe left out
     };
     std::unordered_map<u64, Probe> probes;
     u64 updates = 0;
@@ -59,6 +63,7 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
         f32 z_near;
         u32 faces = 0x3F;
         bool publish = true;
+        u32 next_face = 0; // the probe's next face once this job is rendered
     };
     std::vector<Due> due;
     world.each([&](flecs::entity entity, const ReflectionProbe3D& c) {
@@ -79,13 +84,18 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
         p.seen = d.updates;
         const u32 side = std::clamp(c.resolution, 16u, 1024u);
         // Baked: loaded from its picture (once), captured only when asked to (`recapture`).
+        // A picture that cannot be read fails one update, then the probe is left out until `baked` names another.
         if (!c.baked.id.empty() && p.baked != c.baked.id) {
+            if (p.failed_baked == c.baked.id)
+                return;
             auto loaded = d.renderer.load_reflection_capture(d.content.empty() ? std::filesystem::path(c.baked.id)
                                                                                : d.content / c.baked.id);
             if (!loaded) {
+                p.failed_baked = c.baked.id;
                 errors.insert(errors.end(), loaded.diagnostics.begin(), loaded.diagnostics.end());
                 return;
             }
+            p.failed_baked.clear();
             p.capture = *loaded;
             p.side = side;
             p.baked = c.baked.id;
@@ -96,12 +106,20 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
         }
         if (c.baked.id.empty() && !p.baked.empty())
             p = Data::Probe{.seen = d.updates}; // (no longer baked: captured from now)
+        // Where captures cannot be made (a back end without them, the browser's) the probe is not drawn, as Lights3D's
+        // probes are not there: said once, not tried again until its size changes.
         if (!p.capture || (p.baked.empty() && p.side != side)) {
+            if (p.failed_side == side)
+                return;
             auto made = d.renderer.create_reflection_capture(side);
             if (!made) {
-                errors.insert(errors.end(), made.diagnostics.begin(), made.diagnostics.end());
+                p.failed_side = side;
+                KIN_LOG_WARN_F("render", "3D: a reflection probe is not drawn: its capture cannot be made",
+                               (LogFields{{.name = "entity", .value = std::to_string(entity.id())},
+                                          {.name = "error", .value = diagnostics3d_text(made.diagnostics)}}));
                 return;
             }
+            p.failed_side = 0;
             p.capture = *made;
             p.side = side;
             p.captured = false;
@@ -116,16 +134,16 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
             Due job{entity.id(), c.hide_self ? static_cast<u32>(entity.id()) : 0u, std::max(c.z_near, 1e-4f)};
             // A live probe that has a whole picture already, nothing else asking for one: some faces, in turn, its
             // picture published when the round ends.
+            // The faces move on when the job is rendered: one the budget leaves for later is asked for again as it is.
             const u32 per = std::clamp(c.faces_per_frame, 1u, 6u);
-            if (c.every_frame && per < 6 && p.captured && !moved && !clock && c.recapture == p.recapture &&
+            if (c.every_frame && per < 6 && p.captured && !p.whole && !moved && !clock && c.recapture == p.recapture &&
                 !(p.unsettled && settled)) {
                 job.faces = 0;
                 for (u32 k = 0; k < per; ++k)
                     job.faces |= 1u << ((p.next_face + k) % 6);
-                p.next_face = (p.next_face + per) % 6;
-                job.publish = p.next_face < per; // (the round wrapped: every face rendered since the last)
-            } else
-                p.next_face = 0;
+                job.next_face = (p.next_face + per) % 6;
+                job.publish = job.next_face < per; // (the round wrapped: every face rendered since the last)
+            }
             due.push_back(job);
         }
         p.position = position;
@@ -154,8 +172,11 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
             const Data::Probe &x = d.probes[a.id], &y = d.probes[b.id];
             return x.captured != y.captured ? !x.captured : x.captured_at < y.captured_at;
         });
-        for (std::size_t i = max_captures; i < due.size(); ++i)
-            d.probes[due[i].id].waiting = true;
+        for (std::size_t i = max_captures; i < due.size(); ++i) {
+            Data::Probe& left = d.probes[due[i].id];
+            left.waiting = true;
+            left.whole = left.whole || due[i].faces == 0x3F; // (it moved, or was asked: its place is stored below)
+        }
         due.resize(max_captures);
     }
     for (const Due& c : due) {
@@ -174,6 +195,9 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
         p.captured = true;
         p.captured_at = scene.time;
         p.unsettled = gi && !settled;
+        p.next_face = c.next_face;
+        if (c.faces == 0x3F)
+            p.whole = false;
         ++d.captured;
     }
     return status3d(errors.empty(), std::move(errors));

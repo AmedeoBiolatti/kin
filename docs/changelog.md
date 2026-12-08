@@ -7,6 +7,30 @@ releases may change APIs.
 
 ## [Unreleased]
 
+### Fixed
+
+- 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
+  targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
+  was added or removed. The same held in reflection captures of a scene drawn with TAA.
+- 3D: a scene with more than about 12,500 copies drawn with surface-shader materials no longer uploads its material
+  table again on every render: the surface parameters sit beside the `debug.draw_command_budget` cap, which covers the
+  material records (`draw_material_gpu_bytes` counts both).
+- 3D: a glTF node that mirrors keeps the lightmap UVs its file gives (`TEXCOORD_1`), as its other nodes do.
+- 3D: a glTF whose `byteStride` or accessor count makes a range wrap round is refused instead of read outside its
+  buffer, and a picture too large to copy (tens of thousands of pixels a side) decodes as an empty image instead of
+  throwing or writing past its buffer.
+- 3D: with `ReflectionProbes3D::max_captures`, live probes that render `faces_per_frame` faces at a time no longer skip
+  the faces of captures the budget leaves for later, so each renders all six in turn and is published once a round;
+  a probe that moves while it waits is captured whole.
+- 3D: a probe whose `baked` picture cannot be read fails one update and is then left out (it was read again, and failed
+  the session's render, every frame). Where reflection captures or baked lighting cannot be made (a back end without
+  them), the probes or the bake are left out with one line in the log, instead of failing the render.
+- 3D: 2D draws made after `Renderer3D::update_gpu_particles` (or `create_gpu_particles`) or a reflection capture, in
+  the same frame, are drawn instead of dropped; a capture asked to publish with no face to render no longer reads a
+  frame that may not exist.
+- 3D: in a content folder (not a pack), a material graph whose source is newer than its cooked file is no longer
+  refused where the source cannot be compiled (no glslc): the cooked file is used, with a warning.
+
 ## [0.4.0] — 2026-12-02
 
 A release for 3D lighting, cameras and speed, and the first networking. The native 3D renderer bakes lighting

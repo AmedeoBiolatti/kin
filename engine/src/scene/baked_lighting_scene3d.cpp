@@ -165,10 +165,15 @@ Status3D SceneBakedLighting3D::update(EcsWorld& world, Scene3D& scene) {
             scene.baked_lighting = {};
             return status3d(false, data.diagnostics);
         }
+        // A bake this device cannot draw (a back end without baked lighting, the browser's): drawn without it, said
+        // once (a bake that cannot be read, above, fails the update that tries it).
         auto uploaded = _renderer.create_baked_lighting(*data);
         if (!uploaded) {
             scene.baked_lighting = {};
-            return status3d(false, uploaded.diagnostics);
+            KIN_LOG_WARN_F("render", "3D: the scene's baked lighting is not drawn: it cannot be made here",
+                           (LogFields{{.name = "bake", .value = name},
+                                      {.name = "error", .value = diagnostics3d_text(uploaded.diagnostics)}}));
+            return status3d(true);
         }
         _baked = *uploaded;
         if (data->made_from != 0 && data->made_from != bake_inputs(world, *settings))
