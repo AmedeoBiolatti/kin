@@ -247,6 +247,23 @@ void profile(Renderer3D& renderer, bool gpu) {
         check(!read_model_geometry3d(source.root / "short.gltf"), "a short collision buffer was read");
     }
     {
+        // A byteStride (or count) whose range wraps size_t: refused, not read far outside the buffer.
+        const std::string zeros(80, 'A'); // 60 zero bytes
+        for (const char* view : {R"({"buffer": 0, "byteLength": 60, "byteStride": 4611686018427387904})",
+                                 R"({"buffer": 0, "byteLength": 60, "byteStride": 12})"}) {
+            const bool wraps = std::string_view{view}.find("4611") != std::string_view::npos;
+            const std::string count = wraps ? "5" : "4611686018427387905";
+            const std::string json =
+                R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{"mesh": 0}],
+                    "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+                    "buffers": [{"byteLength": 60, "uri": "data:application/octet-stream;base64,)" +
+                zeros + R"("}], "bufferViews": [)" + view + R"(],
+                    "accessors": [{"bufferView": 0, "componentType": 5126, "count": )" +
+                count + R"(, "type": "VEC3", "min": [0, 0, 0], "max": [0, 0, 0]}]})";
+            check(!read_model_data(json, source.root / "wrapping.gltf"), "a wrapping accessor range was read");
+        }
+    }
+    {
         // A node that mirrors: its part's transform does not, and its triangles still face out of the shape. Two nodes
         // placing one mesh share it on the GPU.
         const std::string json =
@@ -282,6 +299,25 @@ void profile(Renderer3D& renderer, bool gpu) {
                       !(model->parts[0].mesh == model->parts[1].mesh),
                   "two nodes placing one mesh made two");
         }
+    }
+    {
+        // A mirrored node keeps the lightmap UVs its file gives (TEXCOORD_1), as the others do.
+        const std::string json =
+            R"({"asset": {"version": "2.0"}, "scene": 0, "scenes": [{"nodes": [0, 1]}],
+                "nodes": [{"mesh": 0}, {"mesh": 0, "scale": [-1, 1, 1], "translation": [4, 0, 0]}],
+                "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "TEXCOORD_1": 1}}]}],
+                "buffers": [{"byteLength": 60, "uri": "data:application/octet-stream;base64,)"
+            "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAzczMPc3MzD1mZmY/zczMPc3MzD1mZmY/"
+            R"("}], "bufferViews": [{"buffer": 0, "byteLength": 36}, {"buffer": 0, "byteOffset": 36, "byteLength": 24}],
+                "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                               "min": [0, 0, 0], "max": [1, 1, 0]},
+                              {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}]})";
+        const auto data = read_model_data(json, source.root / "mirrored_lightmap.gltf");
+        check(bool(data) && data->parts.size() == 2, "mirrored lightmapped model rejected");
+        for (const auto& part : data->parts)
+            check(part.mesh.lightmapped() && part.mesh.lightmap_uv.size() == part.mesh.vertices.size() &&
+                      part.mesh.lightmap_uv[1].x > 0.89f && part.mesh.lightmap_uv[1].x < 0.91f,
+                  "a part lost the lightmap UVs its file gives");
     }
     {
         // Key times that are not numbers: the channel is refused, and a track made by hand stays inside its keys.

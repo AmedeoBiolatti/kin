@@ -2062,7 +2062,8 @@ private:
         bool valid = false;
     };
     std::array<DrawMaterials, 8> _draw_material_tables;
-    u64 _draw_material_bytes = 0;
+    u64 _draw_material_bytes = 0;         // records, held to the budget
+    u64 _draw_material_surface_bytes = 0; // surface parameters, beside them
     std::array<u32, 2> _draw_material_slots{~0u, ~0u};
     std::vector<u32> _main_draw_list;
     std::shared_ptr<GpuBuffer> _main_draw_indices;

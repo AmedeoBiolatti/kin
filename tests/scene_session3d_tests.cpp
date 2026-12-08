@@ -1601,6 +1601,42 @@ void gpu_probes(Renderer2D& renderer) {
         check(made[0] == 1 && made[1] == 1 && made[2] == 0, "the capture budget was not kept");
         session.entity("shiny").get_mut<ReflectionProbe3D>()->every_frame = true;
     }
+    {
+        // A budget with live probes that render some of their faces an update: the faces of a capture the budget
+        // leaves for later are not skipped, so each probe renders all six in turn and publishes once a round.
+        ReflectionProbes3D few{r3d, scratch.path};
+        few.max_captures = 1;
+        for (const char* id : {"room", "shiny"}) {
+            auto* c = session.entity(id).get_mut<ReflectionProbe3D>();
+            c->every_frame = true;
+            c->faces_per_frame = 3;
+        }
+        std::vector<ReflectionProbeSource3D>& placed_now = session.scene()->lights.reflection_probes;
+        const auto update = [&] {
+            session.scene()->time += 0.1f; // (as a session's steps do: the oldest capture goes first)
+            placed_now.clear();
+            renderer.clear();
+            check(few.update(*session.world(), *session.scene()), "a budgeted update failed");
+            renderer.present();
+        };
+        const auto published = [&](Vec3f at) {
+            const auto found = std::find_if(placed_now.begin(), placed_now.end(),
+                                            [&](const ReflectionProbeSource3D& p) { return p.position == at; });
+            check(found != placed_now.end() && found->capture, "a budgeted probe was not placed");
+            return found->capture.backend()->generation();
+        };
+        update(); // (the first captures, whole: one an update)
+        update();
+        const Vec3f room = session.entity("room").get<Transform3D>()->position, shiny{2, 1, 0};
+        const u64 room_before = published(room), shiny_before = published(shiny);
+        for (u32 i = 0; i < 8; ++i) // four renders of three faces each probe: two rounds
+            update();
+        check(published(room) == room_before + 2 && published(shiny) == shiny_before + 2,
+              "a budget skipped live probes' faces");
+        session.entity("room").get_mut<ReflectionProbe3D>()->every_frame = false;
+        for (const char* id : {"room", "shiny"})
+            session.entity(id).get_mut<ReflectionProbe3D>()->faces_per_frame = 6;
+    }
     // Baked: every probe captured and written to the content (probes/<authored id>.hdr), its `baked` set; a scene
     // naming that picture loads it instead of capturing it, and moving it does not capture it again.
     ReflectionProbes3D baker{r3d, scratch.path};

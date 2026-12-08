@@ -20,7 +20,9 @@ public:
 
     // Lists `world`'s enabled probes in `scene.lights.reflection_probes` and captures those that need it (first shown,
     // moved, resized, `recapture` changed, their `interval` past by Scene3D::time, or `every_frame`). The captures are
-    // six renders each of `scene` as it is (its camera put back after).
+    // six renders each of `scene` as it is (its camera put back after). A probe whose `baked` picture cannot be read
+    // fails one update and is then left out until `baked` names another; where captures cannot be made (a back end
+    // without them) probes are left out, each said once in the log.
     //
     // `lighting`: the view whose global illumination lights the captures (ReflectionCaptureOptions3D's; the scene's own
     // view: SceneSession3D passes its). Its GI takes renders to settle: a probe captured before it had had light for
