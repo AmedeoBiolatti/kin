@@ -41,13 +41,13 @@ Set it OFF to omit both apps and their optional `kin_bench` cases.
 
 ## Signal Siege desktop export
 
-Use `signal-siege-shipping` for a larger-game shipping test:
+Use `signal-siege-size` for a larger game's size and speed baseline (a build for players is the `ship` preset, `docs/shipping.md`):
 
 ```sh
-cmake --preset signal-siege-shipping
-cmake --build --preset signal-siege-shipping --target signal_siege kin_example_tests
-ctest --preset signal-siege-shipping -R '^kin-examples$'
-cmake --build --preset signal-siege-shipping --target signal_siege_package
+cmake --preset signal-siege-size
+cmake --build --preset signal-siege-size --target signal_siege kin_example_tests
+ctest --preset signal-siege-size -R '^kin-examples$'
+cmake --build --preset signal-siege-size --target signal_siege_package
 ```
 
 This preserves the existing GPU renderer and SDL fallback, audio, font shaping,

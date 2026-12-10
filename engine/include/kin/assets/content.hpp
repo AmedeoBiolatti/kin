@@ -106,13 +106,35 @@ struct ContentPackWriteResult {
     bool ok = false;
     std::size_t files = 0;
     u64 bytes = 0;
+    std::size_t excluded = 0; // files left out by content_pack_excludes
+    u64 excluded_bytes = 0;
     std::string error;
 };
 
+struct ContentPackOptions {
+    // More files to leave out: patterns where '*' is any run of characters and
+    // '?' any one. A pattern with a '/' is matched against the file's path in
+    // the pack ("docs/*", "models/draft.glb"), one without against its name
+    // ("README.md", "*.txt"). Case matters, as in pack lookups.
+    std::vector<std::string> exclude;
+};
+
+// An editor's source file or its backup, which no game reads: Blender's .blend
+// (and its .blend1, .blend2 backups), Photoshop, GIMP, Krita, Aseprite,
+// Substance Painter, ZBrush, Maya and 3ds Max files. The extension's case
+// does not matter.
+bool is_editor_source_file(std::string_view file_name);
+
+// Whether write_content_pack leaves out the file at `path` (its path in the
+// pack): an editor source file, or one `exclude` names (ContentPackOptions).
+bool content_pack_excludes(std::string_view path, std::span<const std::string> exclude = {});
+
 // Writes every file under `dir` into a new pack at `out`. Files and folders
-// whose names start with '.' are left out. The pack is written beside `out`
-// and renamed into place, so a failed write leaves any old pack as it was.
-ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, const std::filesystem::path& out);
+// whose names start with '.' are left out, and so are the files
+// content_pack_excludes names. The pack is written beside `out` and renamed
+// into place, so a failed write leaves any old pack as it was.
+ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, const std::filesystem::path& out,
+                                          const ContentPackOptions& options = {});
 
 // Makes `pack` stand in for the folder `mount_point`: content reads under that
 // folder come from the pack, whether or not the folder exists. Mounting again

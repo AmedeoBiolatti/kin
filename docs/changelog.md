@@ -7,6 +7,26 @@ releases may change APIs.
 
 ## [Unreleased]
 
+### Added
+
+- `ship-3d` and `ship-3d-vs` presets: a shipping build with kin's 3D engine, in `build-ship-3d/`. CI now builds a 3D
+  game (Camp walk) this way in the Steam Runtime, checks it needs nothing newer than glibc 2.31, starts it there and
+  draws it on Mesa's software Vulkan driver under Vulkan's validation layer; it also packages it for Windows, and builds
+  the starter as a game in its own project, for players, on Linux and with MSVC.
+- Packs leave out editors' source files (`.blend` and its `.blend1` backups, `.psd`, `.xcf`, `.kra`, `.aseprite`,
+  and the like), and `kin_game(... PACK_EXCLUDE <pattern>...)` / `kin_pack create ... --exclude <pattern>` leave out
+  more (`kin::content_pack_excludes`). `kin_pack` says how many files it left out.
+
+### Changed
+
+- A game in its own project needs only `KIN_SHIPPING` for a build to give players: `KIN_PACKAGE_STRIP` is on by
+  default in shipping builds, kin's tools no longer add tests to a project that does not build kin's tests
+  (`KIN_BUILD_TESTS`), and with MSVC `kin_game` puts the game and the libraries of its own it links on kin's static
+  runtime (a shipping game in its own project failed to link, LNK2038).
+- `kin_game` warns about arguments it does not know (they were ignored silently).
+- The `desktop-shipping`, `hex-shipping` and `signal-siege-shipping` presets, which are not `KIN_SHIPPING` builds, are
+  now `desktop-size`, `hex-size` and `signal-siege-size`.
+
 ### Fixed
 
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph

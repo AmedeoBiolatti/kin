@@ -34,6 +34,7 @@ kin_game(my_game TITLE "My Game")   # content/ beside this CMakeLists.txt
 | `VERSION <x.y.z>` | the project's | Version info, and the package's name |
 | `ICON <file.ico>` | none | The Windows executable's icon |
 | `FILES <file>...` | none | More files to ship beside the executable (a readme) |
+| `PACK_EXCLUDE <pattern>...` | none | Content files to leave out of the package, besides editor sources ([Packs](#packs)) |
 | `INFO <file>` | none | A game info file (`project.kin`): `TITLE`, `VERSION` and `ICON` default to its `title`, `version` and `icon` |
 | `NO_CONTENT` | | The game has no content folder |
 
@@ -119,12 +120,19 @@ mistake on the machine where it was made.
 A `.kinpak` holds a folder's files uncompressed, each aligned to 16 bytes,
 with an index and a CRC-32 per file. The game maps it into memory: opening it
 reads only the index, and a file costs nothing until it is read. Files and
-folders whose names start with `.` are left out.
+folders whose names start with `.` are left out, and so are editors' source
+files, which no game reads: Blender's `.blend` and its `.blend1` backups,
+`.psd`, `.psb`, `.xcf`, `.kra`, `.aseprite`, `.ase`, `.spp`, `.ztl`, `.zpr`,
+`.ma`, `.mb` and `.max`. `kin_game(... PACK_EXCLUDE "README.md" "docs/*")`
+leaves out more: a pattern with a `/` is matched against the file's path in the
+content, one without against its name; `*` is any run of characters and `?` any
+one. The same files stay out of a loose `<name>/` folder (`KIN_PACK_CONTENT=OFF`).
 
 `kin_pack` makes and checks them:
 
 ```sh
 kin_pack create content/ my_game.kinpak   # skipped when the pack is up to date (--force)
+kin_pack create content/ my_game.kinpak --exclude "docs/*"   # more files left out
 kin_pack list my_game.kinpak              # size and path of each file
 kin_pack verify my_game.kinpak            # every file against its checksum
 kin_pack extract my_game.kinpak out/      # back to a folder
@@ -154,6 +162,33 @@ cmake --build --preset ship --target my_game_package
 
 On Windows use the `ship-vs` preset (Visual Studio 2022), or `ship` from a
 developer prompt. It makes `my_game-1.0.0-windows-x86_64.zip`.
+
+`ship` leaves kin's 3D engine out. A 3D game uses `ship-3d` (or `ship-3d-vs`),
+the same with `KIN_EXPERIMENTAL_3D` on, in `build-ship-3d/`:
+
+```sh
+cmake --preset ship-3d
+cmake --build --preset ship-3d --target my_game_package
+```
+
+### A game in its own project
+
+These presets live in kin's repository. A game with its own CMake project, which
+adds kin with `add_subdirectory` or `FetchContent`, needs only `KIN_SHIPPING`
+(and `KIN_EXPERIMENTAL_3D` for a 3D game): the rest of what `ship` sets is the
+default there, since kin's tests, samples and benchmarks are built only when kin
+is the top-level project, and a shipping build strips its package.
+
+```sh
+cmake -S . -B build-ship -G Ninja -DCMAKE_BUILD_TYPE=Release -DKIN_SHIPPING=ON -DKIN_EXPERIMENTAL_3D=ON
+cmake --build build-ship --target my_game_package
+```
+
+With MSVC, `kin_game` puts the game, and the libraries of its own that it links,
+on the static runtime kin uses in a shipping build. A library the game links
+after calling `kin_game` is not reached: link first, or set
+`CMAKE_MSVC_RUNTIME_LIBRARY` to `MultiThreaded$<$<CONFIG:Debug>:Debug>` in the
+game's project.
 
 `<game>_content` builds only the pack, beside the executable. `cmake --install
 build-ship --component my_game --prefix <dir>` installs the executable, content
@@ -251,7 +286,12 @@ docker run --rm -v "$PWD:/src" -w /src -e CC=gcc-14 -e CXX=g++-14 \
 
 CI builds Signal Siege this way (`.github/workflows/ci.yml`, `ship-linux`),
 checks that it asks for nothing newer than glibc 2.31, and runs it in the
-runtime.
+runtime. It builds Camp walk, a 3D game, the same way with `ship-3d`
+(`ship-3d-linux`; `kin_spirv.cmake` with `-DKIN_EXPERIMENTAL_3D=ON` compiles the
+3D engine's SPIR-V as well), starts it in the runtime, and draws it on Mesa's
+software Vulkan driver under Vulkan's validation layer. `ship-3d-windows`
+packages it for Windows, and `own-project` builds the starter as a game in its
+own project, for players, on Linux and with MSVC.
 
 **Steam.** The package's folder is a depot as it is: the executable, its pack
 and `licenses/`, and with `kin_game(... STEAM_REDIST <dir>)` Steam's API library.
@@ -274,9 +314,11 @@ If a dependency moves a license file, configuring fails and names it.
 
 ## Optional components and release optimization
 
-The existing `ship`, `ship-vs`, `2d` and `3d` presets retain their roles. The
-`desktop-*`, `hex-*` and `signal-siege-*` presets offer explicit component,
-renderer, size and profiling configurations. Each build has one component
+The existing `ship`, `ship-vs`, `ship-3d`, `ship-3d-vs`, `2d` and `3d` presets
+retain their roles. The `desktop-*`, `hex-*` and `signal-siege-*` presets offer
+explicit component, renderer, size and profiling configurations; they are not
+`KIN_SHIPPING` builds (`desktop-size`, `hex-size` and `signal-siege-size` are
+the smallest). Each build has one component
 selection; the generated `kin/components.hpp` exposes `KIN_HAS_*` and
 `kin::components` constants. Disabled scripting, physics and audio omit their
 sources, external dependencies and owned tests. `KIN_EXPERIMENTAL_3D` currently

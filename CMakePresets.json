@@ -83,7 +83,7 @@
     {
       "name": "ship",
       "displayName": "Shipping (Ninja)",
-      "description": "Games for players: KIN_SHIPPING, Release, no tests, no experimental 3D engine. On Windows, run from a Visual Studio developer prompt.",
+      "description": "Games for players: KIN_SHIPPING, Release, no tests. 2D only: ship-3d adds kin's 3D engine. On Windows, run from a Visual Studio developer prompt.",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build-ship",
       "cacheVariables": {
@@ -99,6 +99,28 @@
       "name": "ship-vs",
       "displayName": "Shipping (Visual Studio 2022)",
       "inherits": "ship",
+      "generator": "Visual Studio 17 2022",
+      "architecture": "x64",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Windows"
+      }
+    },
+    {
+      "name": "ship-3d",
+      "displayName": "Shipping with 3D (Ninja)",
+      "description": "ship, with kin's 3D engine (KIN_EXPERIMENTAL_3D): what a 3D game ships with. On Windows, run from a Visual Studio developer prompt.",
+      "inherits": "ship",
+      "binaryDir": "${sourceDir}/build-ship-3d",
+      "cacheVariables": {
+        "KIN_EXPERIMENTAL_3D": "ON"
+      }
+    },
+    {
+      "name": "ship-3d-vs",
+      "displayName": "Shipping with 3D (Visual Studio 2022)",
+      "inherits": "ship-3d",
       "generator": "Visual Studio 17 2022",
       "architecture": "x64",
       "condition": {
@@ -156,8 +178,8 @@
       }
     },
     {
-      "name": "desktop-shipping",
-      "displayName": "Desktop: minimal size, LTO, stripped package",
+      "name": "desktop-size",
+      "displayName": "Desktop: minimal size, LTO, stripped package (not a KIN_SHIPPING build: use ship)",
       "inherits": "desktop-minimal",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "MinSizeRel",
@@ -180,7 +202,7 @@
     {
       "name": "desktop-software",
       "displayName": "Desktop: software renderer only",
-      "inherits": "desktop-shipping",
+      "inherits": "desktop-size",
       "cacheVariables": {
         "KIN_RENDERER": "software"
       }
@@ -188,7 +210,7 @@
     {
       "name": "desktop-gpu",
       "displayName": "Desktop: gpu renderer only",
-      "inherits": "desktop-shipping",
+      "inherits": "desktop-size",
       "cacheVariables": {
         "KIN_RENDERER": "gpu"
       }
@@ -253,8 +275,8 @@
       }
     },
     {
-      "name": "hex-shipping",
-      "displayName": "Hex demo: recommended SDL software shipping baseline",
+      "name": "hex-size",
+      "displayName": "Hex demo: smallest SDL software build (not a KIN_SHIPPING build)",
       "description": "Retains SDL software rendering kernels; removes optional subsystems unused by this demo.",
       "inherits": "hex-small-platform",
       "cacheVariables": {
@@ -315,8 +337,8 @@
       }
     },
     {
-      "name": "signal-siege-shipping",
-      "displayName": "Signal Siege: shipping with existing GPU/SDL rendering, audio and multilingual UI",
+      "name": "signal-siege-size",
+      "displayName": "Signal Siege: size and speed baseline with GPU/SDL rendering, audio and multilingual UI (not a KIN_SHIPPING build)",
       "inherits": "signal-siege-reference",
       "cacheVariables": {
         "KIN_ENABLE_SCRIPTING": "OFF",
@@ -328,7 +350,7 @@
     {
       "name": "signal-siege-pgo-generate",
       "displayName": "Signal Siege: instrument compiler PGO training",
-      "inherits": "signal-siege-shipping",
+      "inherits": "signal-siege-size",
       "binaryDir": "${sourceDir}/build/signal-siege-pgo",
       "cacheVariables": {
         "KIN_PGO_MODE": "generate"
@@ -345,7 +367,7 @@
     {
       "name": "signal-siege-release-base",
       "hidden": true,
-      "inherits": "signal-siege-shipping",
+      "inherits": "signal-siege-size",
       "cacheVariables": {
         "KIN_RELEASE_CONTRACT": "ON",
         "KIN_ENABLE_ASSET_COOKING": "ON",
@@ -508,6 +530,16 @@
       "configuration": "Release"
     },
     {
+      "name": "ship-3d",
+      "configurePreset": "ship-3d",
+      "configuration": "Release"
+    },
+    {
+      "name": "ship-3d-vs",
+      "configurePreset": "ship-3d-vs",
+      "configuration": "Release"
+    },
+    {
       "name": "2d",
       "configurePreset": "2d",
       "jobs": 4
@@ -526,8 +558,8 @@
       "configurePreset": "desktop-minimal"
     },
     {
-      "name": "desktop-shipping",
-      "configurePreset": "desktop-shipping"
+      "name": "desktop-size",
+      "configurePreset": "desktop-size"
     },
     {
       "name": "desktop-profile",
@@ -574,16 +606,16 @@
       "configurePreset": "hex-minimal-x11"
     },
     {
-      "name": "hex-shipping",
-      "configurePreset": "hex-shipping"
+      "name": "hex-size",
+      "configurePreset": "hex-size"
     },
     {
       "name": "signal-siege-reference",
       "configurePreset": "signal-siege-reference"
     },
     {
-      "name": "signal-siege-shipping",
-      "configurePreset": "signal-siege-shipping"
+      "name": "signal-siege-size",
+      "configurePreset": "signal-siege-size"
     },
     {
       "name": "signal-siege-pgo-generate",
@@ -701,8 +733,8 @@
       }
     },
     {
-      "name": "desktop-shipping",
-      "configurePreset": "desktop-shipping",
+      "name": "desktop-size",
+      "configurePreset": "desktop-size",
       "output": {
         "outputOnFailure": true
       },
@@ -836,8 +868,8 @@
       }
     },
     {
-      "name": "hex-shipping",
-      "configurePreset": "hex-shipping",
+      "name": "hex-size",
+      "configurePreset": "hex-size",
       "configuration": "MinSizeRel",
       "output": {
         "outputOnFailure": true
@@ -860,8 +892,8 @@
       }
     },
     {
-      "name": "signal-siege-shipping",
-      "configurePreset": "signal-siege-shipping",
+      "name": "signal-siege-size",
+      "configurePreset": "signal-siege-size",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true

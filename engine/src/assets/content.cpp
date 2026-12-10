@@ -510,7 +510,61 @@ bool ContentPack::verify(std::string* error) const {
 
 // --- Writing ---------------------------------------------------------------
 
-ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, const std::filesystem::path& out) {
+namespace {
+
+// `text` matched by `pattern`: '*' any run of characters, '?' any one.
+bool glob_matches(std::string_view pattern, std::string_view text) {
+    std::size_t p = 0, t = 0, star = std::string_view::npos, resume = 0;
+    while (t < text.size()) {
+        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+            ++p;
+            ++t;
+        } else if (p < pattern.size() && pattern[p] == '*') {
+            star = p++;
+            resume = t;
+        } else if (star != std::string_view::npos) {
+            p = star + 1;
+            t = ++resume;
+        } else {
+            return false;
+        }
+    }
+    while (p < pattern.size() && pattern[p] == '*') {
+        ++p;
+    }
+    return p == pattern.size();
+}
+
+} // namespace
+
+bool is_editor_source_file(std::string_view file_name) {
+    const std::size_t dot = file_name.rfind('.');
+    if (dot == std::string_view::npos || dot == 0) {
+        return false;
+    }
+    std::string ext{file_name.substr(dot + 1)};
+    std::ranges::transform(ext, ext.begin(), [](char c) { return c >= 'A' && c <= 'Z' ? char(c - 'A' + 'a') : c; });
+    if (ext.starts_with("blend") && std::ranges::all_of(ext.substr(5), [](char c) { return c >= '0' && c <= '9'; })) {
+        return true; // Blender's file, and its numbered backups (.blend1, .blend2)
+    }
+    static constexpr std::array<std::string_view, 12> sources{"psd", "psb", "xcf", "kra", "aseprite", "ase",
+                                                              "spp", "ztl", "zpr", "ma", "mb", "max"};
+    return std::ranges::find(sources, ext) != sources.end();
+}
+
+bool content_pack_excludes(std::string_view path, std::span<const std::string> exclude) {
+    const std::size_t slash = path.rfind('/');
+    const std::string_view name = slash == std::string_view::npos ? path : path.substr(slash + 1);
+    if (is_editor_source_file(name)) {
+        return true;
+    }
+    return std::ranges::any_of(exclude, [&](const std::string& pattern) {
+        return glob_matches(pattern, pattern.find('/') != std::string::npos ? path : name);
+    });
+}
+
+ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, const std::filesystem::path& out,
+                                          const ContentPackOptions& options) {
     ContentPackWriteResult result;
     std::error_code error;
     if (!std::filesystem::is_directory(dir, error)) {
@@ -536,6 +590,12 @@ ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, cons
             continue;
         }
         const std::string path = utf8(it->path().lexically_relative(dir));
+        if (content_pack_excludes(path, options.exclude)) {
+            ++result.excluded;
+            result.excluded_bytes += it->file_size(error);
+            error.clear();
+            continue;
+        }
         if (!valid_entry_path(path)) {
             result.error = "cannot pack " + it->path().string() + ": its path cannot be stored";
             return result;
