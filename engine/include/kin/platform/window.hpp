@@ -119,6 +119,7 @@ private:
     friend class CompactRenderer2DBackend;
     friend class gpu::GpuDevice;
     friend class FileDialogs;
+    friend bool show_error_dialog(std::string_view title, std::string_view text, const Window* window);
 
     void* native_handle() const { return _handle; }
 

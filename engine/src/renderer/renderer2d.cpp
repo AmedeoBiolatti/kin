@@ -32,6 +32,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iterator>
+#include <mutex>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -76,6 +77,21 @@ struct Renderer2D::OpenClip {
 };
 
 
+namespace {
+std::mutex g_gpu_backend_error_mutex;
+std::string g_gpu_backend_error;
+
+[[maybe_unused]] void set_gpu_backend_error(std::string error) { // (unused where SDL_GPU is not built)
+    const std::lock_guard lock{g_gpu_backend_error_mutex};
+    g_gpu_backend_error = std::move(error);
+}
+} // namespace
+
+std::string gpu_backend_error() {
+    const std::lock_guard lock{g_gpu_backend_error_mutex};
+    return g_gpu_backend_error;
+}
+
 std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsync, bool allow_gpu) {
     const auto choice = requested_renderer();
 #if defined(__ANDROID__)
@@ -95,11 +111,14 @@ std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsy
 #else
     if ((allow_gpu || choice == RendererRequest::Gpu) && choice != RendererRequest::Sdl) {
         try {
-            return std::make_unique<GpuRenderer2DBackend>(window, vsync);
+            auto backend = std::make_unique<GpuRenderer2DBackend>(window, vsync);
+            set_gpu_backend_error({});
+            return backend;
         } catch (const std::exception& e) {
             KIN_LOG_ERROR_F("render",
                             "SDL_GPU backend unavailable; falling back to SDL_Renderer",
                             (LogFields{{.name = "error", .value = e.what()}}));
+            set_gpu_backend_error(e.what());
         }
     }
     return std::make_unique<SdlRenderer2DBackend>(window, vsync);

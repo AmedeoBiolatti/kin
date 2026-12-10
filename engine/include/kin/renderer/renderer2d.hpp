@@ -47,6 +47,12 @@ struct CompressedImage;
 std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsync = false,
                                                         bool allow_gpu = true);
 
+// Why make_render_backend's last try at the SDL_GPU backend failed (no Vulkan
+// driver, a device too old...), where it then fell back to SDL_Renderer; empty
+// when that backend was made or not tried. For telling a player why a game
+// that needs the GPU (3D) cannot run.
+std::string gpu_backend_error();
+
 class PooledTarget; // defined below; a render target checked out of the pool
 
 class Renderer2D {

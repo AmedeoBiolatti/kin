@@ -213,10 +213,29 @@ new build folder):
 | Windows | Console app, shared runtime | Windowed app, static runtime |
 | Linux | | libstdc++ and libgcc linked in |
 | Runtime GLSL compiles (`shader_compiler.hpp`) | With the glslc found at build time, or `KIN_GLSLC` | Only with `KIN_GLSLC` |
+| A windowed game that stops on an error or cannot start | Logged | Logged, and told to the player in a message box |
 
 `--headless`, `--seed`, `--frames` and `--report` stay, so a player's bug can
 still be replayed from a seed. Code that links `kin::engine` sees `KIN_SHIPPING`
 defined in a shipping build, for a game's own developer tools.
+
+## When it goes wrong on a player's machine
+
+`run_scene_app` turns an error that escapes a frame into an orderly stop: a
+lost GPU device (a driver reset or update while the game runs) is logged, put
+in the run report and ends the game with exit code 1, instead of ending the
+process in `std::terminate`. A windowed game that asks for 3D
+(`SceneAppConfig::rendering_3d`) and gets no 3D renderer stops before its first
+frame in the same way, naming the cause: no Vulkan driver, or a device too old.
+One whose 3D is drawn by a software Vulkan driver (llvmpipe, SwiftShader) runs,
+with a warning in the log. An error nothing catches is logged before the
+process ends.
+
+In a shipping build with a window, the player is also told, in the system's
+message box (`show_error_dialog`, `kin/platform/error_dialog.hpp`), with the
+log's path when the game keeps a log. Nothing is shown under SDL's dummy or
+offscreen video driver, or with `KIN_NO_ERROR_DIALOG=1`: automated runs of a
+shipping build set it, as CI's do.
 
 ## GPU shaders
 

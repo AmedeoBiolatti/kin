@@ -447,15 +447,26 @@ void GpuRenderer2DBackend::warm_pipelines() {
 }
 
 GpuRenderer2DBackend::~GpuRenderer2DBackend() {
-    if (_frame) {
-        _frame->submit();
-        end_frame();
+    // A lost device (a driver reset) fails these: the frame and the waits go with it, and the destructor must not
+    // throw (it runs while the error that found the loss unwinds, and a second exception ends the process).
+    try {
+        if (_frame) {
+            _frame->submit();
+            end_frame();
+        }
+        _device.wait_idle();
+    } catch (const std::exception& error) {
+        KIN_LOG_WARN_F("render", "the GPU's last frame was not finished",
+                       (LogFields{{.name = "error", .value = error.what()}}));
     }
-    _device.wait_idle();
     release_unshown_fences(true);
     std::vector<u8> dropped;
     for (PendingRgbaRead& pending : _pending_reads) {
-        (void)_device.finish_read(pending.read, dropped, true);
+        try {
+            (void)_device.finish_read(pending.read, dropped, true);
+        } catch (const std::exception&) {
+            // (the read is dropped with the device)
+        }
     }
     _gpu_timer.reset();
     _pipelines.destroy();

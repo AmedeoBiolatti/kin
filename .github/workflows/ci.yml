@@ -514,6 +514,24 @@ jobs:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
         run: xvfb-run -a -s "-screen 0 1280x800x24" bash .github/scripts/run-shipped-3d.sh "$PWD/build-ship-3d/packages" "$RUNNER_TEMP/run3d"
 
+      # No Vulkan driver (the loader is pointed at none): the game, run as a
+      # player runs it (windowed: --frames and --report would make it
+      # headless), must stop before its first frame and say why
+      # (KIN_NO_ERROR_DIALOG: no message box for nobody to close).
+      - name: Says why without Vulkan
+        env:
+          SDL_VIDEO_DRIVER: x11
+          SDL_AUDIO_DRIVER: dummy
+          VK_DRIVER_FILES: /nonexistent.json
+          VK_ICD_FILENAMES: /nonexistent.json
+          KIN_NO_ERROR_DIALOG: "1"
+        run: |
+          cd "$RUNNER_TEMP/run3d"
+          status=0
+          timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" ./camp_walk-*/camp_walk > novulkan.log 2>&1 || status=$?
+          cat novulkan.log
+          test "$status" -eq 1
+          grep -q 'needs a graphics card and driver that support Vulkan' novulkan.log
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -573,6 +591,24 @@ jobs:
           grep -q "Camp walk" info.json
           test -f camp_walk-*/licenses/SDL.txt
 
+      # The runner has no Vulkan driver (and the loader is pointed at none): the
+      # game, run as a player runs it (windowed: --frames and --report would
+      # make it headless), must stop before its first frame and say why
+      # (KIN_NO_ERROR_DIALOG: no message box for nobody to close).
+      - name: Says why without Vulkan
+        shell: bash
+        env:
+          SDL_AUDIO_DRIVER: dummy
+          VK_DRIVER_FILES: C:/nonexistent.json
+          VK_ICD_FILENAMES: C:/nonexistent.json
+          KIN_NO_ERROR_DIALOG: "1"
+        run: |
+          cd "$RUNNER_TEMP/run3d"
+          status=0
+          timeout 120 ./camp_walk-*/camp_walk.exe > novulkan.log 2>&1 || status=$?
+          cat novulkan.log
+          test "$status" -eq 1
+          grep -q 'needs a graphics card and driver that support Vulkan' novulkan.log
 
       - uses: actions/upload-artifact@v4
         with:
