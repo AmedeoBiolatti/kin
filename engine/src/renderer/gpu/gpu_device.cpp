@@ -32,7 +32,7 @@ constexpr SDL_GPUShaderFormat SupportedShaderFormats = SDL_GPU_SHADERFORMAT_SPIR
 constexpr u32 DefaultUploadRingSize = 1024u * 1024u;
 // Texture uploads share a staging buffer of this size. It grows to fit a bigger
 // upload (fresh transfer memory each time writes several times slower, its
-// pages faulting in), and shrinks back once none has come for a while.
+// pages faulting in). Loading boundaries can trim it after demand drops.
 constexpr u32 InitialAdaptiveStagingSize = 4u * 1024u * 1024u;
 constexpr u32 MinimumStagingSize = 1024u * 1024u;
 constexpr u32 MaximumGrownStagingSize =
@@ -233,6 +233,7 @@ GpuDevice::GpuDevice(GpuDevice&& other) noexcept
       _staging_used(std::exchange(other._staging_used, 0)), _staging_size(std::exchange(other._staging_size, 0)),
       _staging_recent_peak(std::exchange(other._staging_recent_peak, 0)),
       _staging_recent_batches(std::exchange(other._staging_recent_batches, 0)),
+      _staging_trim_target(std::exchange(other._staging_trim_target, 0)),
       _staging_overflow(std::exchange(other._staging_overflow, false)),
       _staging_spilled(std::exchange(other._staging_spilled, 0)),
       _staging_allocations(std::exchange(other._staging_allocations, 0)),
@@ -648,9 +649,7 @@ void GpuDevice::stage_upload(const UploadDestination& to, u32 bytes, const void*
         }
         SDL_UnmapGPUTransferBuffer(_device, transfer);
     };
-    // A small scene should not cycle 16 MiB backings throughout startup,
-    // before the first observation window can shrink them. Large writes grow
-    // immediately; after a window retain its observed working-set floor.
+    // Start small so lightly loaded scenes cycle smaller backings. Large writes grow immediately.
     const u32 floor = _staging_size ? _staging_size : InitialAdaptiveStagingSize;
     const u32 needed = std::max(floor, next_power_of_two(bytes));
     if (_upload_commands && (align_up(_staging_used, TextureStagingAlignment) + bytes > _staging_size)) {
@@ -978,8 +977,7 @@ void GpuDevice::flush_uploads() {
         _staging_spilled += batch_bytes; // the batch goes on in the next part
     } else {
         // Use aggregate batch occupancy, not the largest individual upload:
-        // many small writes can together need a large buffer. Delayed shrinking
-        // and a 2x size threshold avoid resizing after isolated quiet frames.
+        // many small writes can together need a large buffer.
         // A batch that had to be sent in parts grows the buffer to what it needed
         // (up to MaximumGrownStagingSize), so that the next one like it is one
         // submission: the parts cycled as many backings as one buffer that size.
@@ -988,27 +986,38 @@ void GpuDevice::flush_uploads() {
         const u32 peak = static_cast<u32>(std::min<u64>(needed, MaximumGrownStagingSize));
         _staging_recent_peak = std::max(_staging_recent_peak, peak);
         if (needed > _staging_size && _staging_size < MaximumGrownStagingSize) {
-            // As when shrinking: SDL frees the old buffer once its copies are done, and the next upload makes the new
-            // one.
+            // SDL retires the old buffer once its copies are done.
             if (_staging)
                 tracked_release_transfer(_device, _staging);
             _staging = nullptr;
             _staging_size = next_power_of_two(peak);
         }
         if (++_staging_recent_batches == StagingWindowBatches) {
-            const u32 target = std::max(MinimumStagingSize, next_power_of_two(_staging_recent_peak));
-            if (_staging && target <= _staging_size / 2) {
-                // SDL defers disposal until submitted copies finish. The next
-                // upload allocates the smaller buffer; no new GPU wait is needed.
-                tracked_release_transfer(_device, _staging);
-                _staging = nullptr;
-                _staging_size = target;
-            }
+            // Remember a size to trim to at a loading boundary. Releasing the
+            // buffer here can make SDL free all of its cycle backings in one present.
+            _staging_trim_target = std::max(MinimumStagingSize, next_power_of_two(_staging_recent_peak));
             _staging_recent_peak = _staging_recent_batches = 0;
         }
     }
     if (!submitted) {
         throw sdl_error("SDL_SubmitGPUCommandBuffer failed");
+    }
+}
+
+void GpuDevice::trim_upload_staging() {
+    flush_uploads();
+    const std::lock_guard lock{_uploads_mutex};
+    if (_upload_commands || _staging_spilled != 0 || !_staging || !_staging_trim_target) {
+        return;
+    }
+
+    // Include batches since the last complete window in case activity picked up again.
+    const u32 target = std::max(_staging_trim_target, next_power_of_two(_staging_recent_peak));
+    if (target <= _staging_size / 2) {
+        tracked_release_transfer(_device, _staging);
+        _staging = nullptr;
+        _staging_size = target;
+        _staging_trim_target = 0;
     }
 }
 

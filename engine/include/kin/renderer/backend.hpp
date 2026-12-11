@@ -363,6 +363,8 @@ public:
     // Per-texture sampling override (one SDL_SetTextureScaleMode call). No-op by
     // default. Lets effects bilinear-sample a texture created Nearest.
     virtual void set_scale_mode(const Texture&, ScaleMode) {}
+
+    virtual void trim_upload_staging() {}
 };
 
 } // namespace kin

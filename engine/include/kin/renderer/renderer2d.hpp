@@ -200,6 +200,9 @@ public:
     IRendererBackend3D* renderer_3d();
     RendererBackendStats backend_stats() const;
     void reset_backend_stats();
+    // Retire oversized shared upload staging after sustained lower demand.
+    // Call at a loading boundary where backend cleanup can run on submission.
+    void trim_upload_staging();
     // GPU time per frame in backend_stats().last_gpu_frame_ms (SDL_GPU only; off
     // by default, as it costs a fence per frame and a waiting thread).
     void set_gpu_timing_enabled(bool enabled);

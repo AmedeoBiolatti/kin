@@ -9,6 +9,8 @@ releases may change APIs.
 
 ### Fixed
 
+- GPU: keep upload staging reusable across frames. `Renderer2D::trim_upload_staging()` moves optional shrinking to
+  app-selected loading boundaries, where a submission can reclaim the old Vulkan allocations.
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
   targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
   was added or removed. The same held in reflection captures of a scene drawn with TAA.

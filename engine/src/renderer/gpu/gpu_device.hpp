@@ -122,6 +122,7 @@ public:
     // frame sees them. Recording at once keeps the order of uploads and draws:
     // a draw recorded before a cycled upload reads the old texels.
     void flush_uploads();
+    void trim_upload_staging();
     // A copy of `source` (RGBA8) with a mip chain of complete_mip_levels() levels, made on the GPU
     // with the uploads (the copies before the frame that draws it).
     GpuTexture make_mipmapped(const GpuTexture& source);
@@ -256,6 +257,7 @@ private:
     u32 _staging_used = 0;
     u32 _staging_size = 0;     // current or next capacity; initially uses the bulk-upload floor
     u32 _staging_recent_peak = 0, _staging_recent_batches = 0;
+    u32 _staging_trim_target = 0;
     // A batch that filled the staging buffer is sent in parts: `_staging_overflow` marks the flush that sends one, and
     // `_staging_spilled` adds up the parts sent so far, so that the batch's whole need is known at its last flush.
     bool _staging_overflow = false;

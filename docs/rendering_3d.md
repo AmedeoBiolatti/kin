@@ -633,13 +633,16 @@ predicates on the tested build. Compact tasks remain 32 bytes and existing diagn
 object is 464 bytes on the tested x86-64 build, temporary per active worker task, without per-renderer override state.
 
 The GPU device's shared texture/storage upload staging starts at 4 MiB, growing immediately for larger
-writes. This limits startup cycle backings before the first observation window. Every 120 completed
-upload batches, it can shrink to the next power of two of that window's maximum aggregate batch occupancy, with a 1 MiB
-minimum and a factor-of-two size threshold. It grows immediately when an individual upload needs more space, and when a
-batch of smaller writes overflowed it (sent as several submissions) it grows to the next power of two of that batch's total,
-up to 64 MiB, so the next such batch is one submission. Bursts can
-therefore take up to two windows of subsequent quiet batches to reach the minimum. Idle frames without upload submissions
-do not advance the window. SDL retires old transfer buffers after their submitted copies finish; this adds no GPU wait.
+writes. This limits startup cycle backings before the first observation window. When a batch of smaller writes overflows
+it (sent as several submissions), it grows to the next power of two of that batch's total, up to 64 MiB, so the next such
+batch is one submission.
+
+The renderer keeps the staging buffer warm across frames. At a loading boundary, call `Renderer2D::trim_upload_staging()`
+to retire it once sustained demand fits a buffer at most half its size. The next upload allocates the smaller buffer.
+Kin sizes it from the maximum aggregate occupancy of the last complete 120-batch window and any batches since then,
+rounded up to a power of two with a 1 MiB minimum. Quiet frames without uploads do not advance the window.
+SDL retires the old transfer buffer once its copies finish, and a subsequent submission can run the Vulkan cleanup.
+Without an explicit trim, the renderer keeps the buffer available for reuse and releases it at device teardown.
 
 The policy is device-wide, covering 2D
 textures and 3D storage uploads; the separate vertex/index upload ring is unchanged. `RendererBackendStats` exposes

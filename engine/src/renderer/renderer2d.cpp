@@ -294,6 +294,10 @@ void Renderer2D::reset_backend_stats() {
     _backend->reset_stats();
 }
 
+void Renderer2D::trim_upload_staging() {
+    _backend->trim_upload_staging();
+}
+
 Renderer2D::GpuScope::~GpuScope() {
     if (_renderer) {
         _renderer->_backend->end_gpu_scope();

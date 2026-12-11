@@ -120,6 +120,7 @@ public:
         return stats;
     }
     void set_gpu_timing_enabled(bool enabled) override;
+    void trim_upload_staging() override;
     std::string pipeline_record() const override;
     void prewarm_pipelines(std::string_view record) override;
     void set_overdraw_view(bool enabled) override { _overdraw_view = enabled; }
