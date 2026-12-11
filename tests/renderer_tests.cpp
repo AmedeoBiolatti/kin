@@ -1896,8 +1896,8 @@ void test_gpu_big_uploads() {
     }
 }
 
-// Staging shrinks after sustained small batches, regrows for a burst, and measures
-// aggregate occupancy when several individually small writes share a batch.
+// Quiet frames keep the staging buffer warm. A loading boundary can shrink it
+// using the aggregate occupancy of recent batches.
 void test_gpu_adaptive_upload_staging() {
     constexpr std::string_view test_name = "test_gpu_adaptive_upload_staging";
     bool gpu_ready = false;
@@ -1925,13 +1925,24 @@ void test_gpu_adaptive_upload_staging() {
             assert(pixel_near(image,size,32,32,expected,1));
         };
         renderer->present();
+        const auto warm_staging_bytes = renderer->backend_stats().upload_staging_bytes;
+        const auto warm_staging_allocations = renderer->backend_stats().upload_staging_allocations;
         for (int f=0;f<260;++f) {
             for (std::size_t i=0;i<tiny_pixels.size();i+=4) {tiny_pixels[i]=kin::u8(f);tiny_pixels[i+1]=81;tiny_pixels[i+2]=197;tiny_pixels[i+3]=255;}
             assert(renderer->update_texture(tiny,{0,0},{2,2},tiny_pixels.data()));
             renderer->clear(kin::colors::black);renderer->draw_texture(tiny,{0,0,64,64});renderer->present();
         }
+        assert(renderer->backend_stats().upload_staging_bytes == warm_staging_bytes);
+        assert(renderer->backend_stats().upload_staging_allocations == warm_staging_allocations);
+        for (std::size_t i = 0; i < tiny_pixels.size(); i += 4) {
+            tiny_pixels[i] = 9;
+        }
+        assert(renderer->update_texture(tiny, {0, 0}, {2, 2}, tiny_pixels.data()));
+        renderer->trim_upload_staging();
+        assert(renderer->backend_stats().upload_staging_bytes == 0);
+        check(tiny, kin::Color::rgb(9, 81, 197));
+        assert(renderer->update_texture(tiny, {0, 0}, {2, 2}, tiny_pixels.data()));
         assert(renderer->backend_stats().upload_staging_bytes==mib);
-        check(tiny,kin::Color::rgb(3,81,197));
         check(big,kin::Color::rgb(211,67,29));
         const auto allocations=renderer->backend_stats().upload_staging_allocations;
         assert(renderer->update_texture(big,{0,0},{1024,1024},pixels.data()));
@@ -1942,10 +1953,15 @@ void test_gpu_adaptive_upload_staging() {
             renderer->create_texture_from_rgba(pixels.data(),{512,256}),
             renderer->create_texture_from_rgba(pixels.data(),{512,256}),
             renderer->create_texture_from_rgba(pixels.data(),{512,256})}};
+        const auto regrown_staging_bytes = renderer->backend_stats().upload_staging_bytes;
         for (int f=0;f<260;++f) {
             for (const auto& texture:textures) assert(renderer->update_texture(texture,{0,0},{512,256},pixels.data()));
             renderer->clear(kin::colors::black);renderer->draw_texture(textures[2],{0,0,64,64});renderer->present();
         }
+        assert(renderer->backend_stats().upload_staging_bytes == regrown_staging_bytes);
+        renderer->trim_upload_staging();
+        assert(renderer->backend_stats().upload_staging_bytes == 0);
+        assert(renderer->update_texture(textures[0], {0, 0}, {512, 256}, pixels.data()));
         assert(renderer->backend_stats().upload_staging_bytes==2*mib);
         for (const auto& texture:textures) check(texture,kin::Color::rgb(211,67,29));
         check(big,kin::Color::rgb(211,67,29));

@@ -919,6 +919,10 @@ void GpuRenderer2DBackend::release_unshown_fences(bool wait) {
     }
 }
 
+void GpuRenderer2DBackend::trim_upload_staging() {
+    _device.trim_upload_staging();
+}
+
 void GpuRenderer2DBackend::set_gpu_timing_enabled(bool enabled) {
     if (enabled && !_gpu_timer) {
         _gpu_timer = std::make_unique<gpu::GpuFrameTimer>(_device.handle());
