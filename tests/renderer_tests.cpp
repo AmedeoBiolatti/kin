@@ -1925,8 +1925,12 @@ void test_gpu_adaptive_upload_staging() {
             assert(pixel_near(image,size,32,32,expected,1));
         };
         renderer->present();
+        // The first batch can grow staging and leave allocation to the next upload.
+        assert(renderer->update_texture(tiny, {0, 0}, {2, 2}, tiny_pixels.data()));
+        renderer->present();
         const auto warm_staging_bytes = renderer->backend_stats().upload_staging_bytes;
         const auto warm_staging_allocations = renderer->backend_stats().upload_staging_allocations;
+        assert(warm_staging_bytes >= 4 * mib);
         for (int f=0;f<260;++f) {
             for (std::size_t i=0;i<tiny_pixels.size();i+=4) {tiny_pixels[i]=kin::u8(f);tiny_pixels[i+1]=81;tiny_pixels[i+2]=197;tiny_pixels[i+3]=255;}
             assert(renderer->update_texture(tiny,{0,0},{2,2},tiny_pixels.data()));
