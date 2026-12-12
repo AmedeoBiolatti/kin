@@ -24,41 +24,17 @@ int main(int argc, char** argv) {
             app.create_window({.title = "Kin depth/normal graph", .width = 640, .height = 448, .hidden = test});
         Renderer2D renderer{make_render_backend(window, false, true)};
         Renderer3D r3d{renderer};
-        const auto features = available_graph_features(renderer);
-        if (!r3d.capabilities().geometry_pass || !(features & graph_feature::attachments)) {
-            std::cerr << "Outline graph requires standalone geometry and sampled float/depth attachments\n";
-            return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
-        }
         const auto bytes = outline3d_shader("outline.frag.spv");
-        const auto shader = renderer.create_shader(
-            {.spirv = {bytes.data(), static_cast<u32>(bytes.size())}, .num_samplers = 2, .num_uniform_buffers = 1});
-        check(bool(shader), "outline shader unavailable");
         auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
         check(bool(cube), "mesh unavailable");
-        ResourceGraphDesc graph;
-        graph.resources = {
-            {.name = "depth",
-             .kind = GraphResourceKind::RenderAttachment,
-             .format = TextureFormat::Depth32Float,
-             .size = {640, 448}},
-            {.name = "normals",
-             .kind = GraphResourceKind::RenderAttachment,
-             .format = TextureFormat::Rg16Float,
-             .size = {640, 448}},
-            {.name = "outline", .kind = GraphResourceKind::ColorTarget, .size = {640, 448}},
-            {.name = "output", .kind = GraphResourceKind::ColorTarget, .size = {640, 448}, .exported = true}};
-        graph.passes = {
-            {.name = "geometry",
-             .writes = {0, 1},
-             .required_features = graph_feature::rendering3d | graph_feature::attachments},
-            {.name = "outline", .reads = {0, 1}, .writes = {2}, .required_features = graph_feature::shaders},
-            {.name = "output", .reads = {2}, .writes = {3}, .required_features = graph_feature::raster}};
-        ResourceGraphCompiler compiler;
-        GraphResources resources;
         Scene3D scene;
         scene.camera = Camera3D::look_at({4, 3, 6}, {});
         // --stock reuses the view's prepass. The standalone graph below owns its attachments.
         if (test || (argc > 1 && std::string_view(argv[1]) == "--stock")) {
+            if (!r3d.capabilities().camera_filter) {
+                std::cerr << "The stock outline requires a native camera filter and sampled depth and normals\n";
+                return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
+            }
             auto view = r3d.create_view({640, 448}, {.samples = 1, .hdr = true}).value_or({});
             ViewEffects3D effects{.filter = outline3d_shader("ink.frag.spv"), .filter_params = {2, .04f, .8f, 1}};
             scene.ambient_occlusion.enabled = false;
@@ -88,6 +64,8 @@ int main(int argc, char** argv) {
                         });
                 return 0;
             }
+            auto sdr = r3d.create_view({160, 120}, {.hdr = false}).value_or({});
+            check(sdr && !r3d.set_view_effects(sdr, effects), "camera filter accepted on an SDR view");
             auto& debug = r3d.debug_stats();
             check(shoot() != original && debug.graph_plan, "filter did not draw edges");
             check(!r3d.set_view_effects(view, {.filter = bytes}), "wrong sampler layout accepted");
@@ -105,12 +83,55 @@ int main(int argc, char** argv) {
                 shoot();
                 check(debug.graph_reused && !debug.pipelines_made && !debug.device_waits, "filter frame churn");
             }
+            if (r3d.capabilities().temporal_upscaling) {
+                auto scaled =
+                    r3d.create_view({359, 203}, {.samples = 1, .hdr = true, .render_scale = .5f}).value_or({});
+                for (const bool before : {true, false}) {
+                    effects.before_temporal = before;
+                    check(bool(r3d.set_view_effects(scaled, effects)), "scaled filter refused");
+                    renderer.clear(colors::black);
+                    check(bool(r3d.render(scaled, scene)), "scaled filter render");
+                    renderer.present();
+                    const auto& resources = debug.graph_plan->source.resources;
+                    const auto output = std::ranges::find(resources, "filtered_colour", &GraphResourceDesc::name);
+                    check(output != resources.end() && output->size == (before ? Vec2i{180, 102} : Vec2i{359, 203}),
+                          "filter did not follow temporal resolution");
+                }
+            }
             check(bool(r3d.resize(view, {359, 203})), "filter resize");
             shoot();
             check(bool(r3d.set_view_effects(view, {})), "clear camera filter");
             scene.taa.enabled = false;
             check(bool(r3d.resize(view, {640, 448})) && shoot() == original, "stock output changed after removal");
         }
+        const auto features = available_graph_features(renderer);
+        if (!r3d.capabilities().geometry_pass || !(features & graph_feature::attachments)) {
+            std::cerr << "Outline graph requires standalone geometry and sampled float/depth attachments\n";
+            return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
+        }
+        const auto shader = renderer.create_shader(
+            {.spirv = {bytes.data(), static_cast<u32>(bytes.size())}, .num_samplers = 2, .num_uniform_buffers = 1});
+        check(bool(shader), "outline shader unavailable");
+        ResourceGraphDesc graph;
+        graph.resources = {
+            {.name = "depth",
+             .kind = GraphResourceKind::RenderAttachment,
+             .format = TextureFormat::Depth32Float,
+             .size = {640, 448}},
+            {.name = "normals",
+             .kind = GraphResourceKind::RenderAttachment,
+             .format = TextureFormat::Rg16Float,
+             .size = {640, 448}},
+            {.name = "outline", .kind = GraphResourceKind::ColorTarget, .size = {640, 448}},
+            {.name = "output", .kind = GraphResourceKind::ColorTarget, .size = {640, 448}, .exported = true}};
+        graph.passes = {
+            {.name = "geometry",
+             .writes = {0, 1},
+             .required_features = graph_feature::rendering3d | graph_feature::attachments},
+            {.name = "outline", .reads = {0, 1}, .writes = {2}, .required_features = graph_feature::shaders},
+            {.name = "output", .reads = {2}, .writes = {3}, .required_features = graph_feature::raster}};
+        ResourceGraphCompiler compiler;
+        GraphResources resources;
         ShaderParams params;
         params.uniforms[0] = 2;
         params.uniforms[1] = 0.04f;

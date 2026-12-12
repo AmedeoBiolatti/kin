@@ -26,20 +26,13 @@ int main(int argc, char** argv) {
             app.create_window({.title = "Kin shadow/surface graph", .width = size.x, .height = size.y, .hidden = test});
         Renderer2D renderer{make_render_backend(window, false, true)};
         Renderer3D r3d{renderer};
-        const auto features = available_graph_features(renderer);
-        if (!r3d.capabilities().gpu_particles || !r3d.capabilities().surface_stages ||
-            !r3d.capabilities().surface_particles || !r3d.capabilities().sun_shadow_pass ||
-            !r3d.capabilities().local_shadow_pass || !r3d.capabilities().material_inputs ||
-            !r3d.capabilities().bloom_pass || !r3d.capabilities().output_pass ||
-            !(features & graph_feature::attachment_arrays) || !(features & graph_feature::compute) ||
-            !(features & graph_feature::buffers)) {
-            std::cerr
-                << "Surface graph requires native material inputs, shadows, attachment arrays and compute buffers\n";
-            return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
-        }
         const auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
         // --stock keeps Kin's scene, exposure and output and replaces just the bloom image.
         if (test || (argc > 1 && std::string_view(argv[1]) == "--stock")) {
+            if (!r3d.capabilities().custom_bloom) {
+                std::cerr << "The stock view example requires a native bloom replacement shader\n";
+                return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
+            }
             auto view =
                 r3d.create_view(size, {.samples = 1, .hdr = true, .auto_exposure = {.enabled = true}, .bloom = .8f})
                     .value_or({});
@@ -71,6 +64,8 @@ int main(int argc, char** argv) {
                         });
                 return 0;
             }
+            auto disabled = r3d.create_view(size, {.hdr = true}).value_or({});
+            check(disabled && !r3d.set_view_effects(disabled, effects), "replacement accepted without bloom");
             const auto custom = shoot();
             const auto& debug = r3d.debug_stats();
             check(original != custom && debug.bloom_draws == 1 && debug.output_draws == 1 &&
@@ -91,6 +86,17 @@ int main(int argc, char** argv) {
             shoot();
             check(debug.graph_reused && debug.bloom_draws == 5, "stock bloom scratch was not restored");
             check(bool(r3d.resize(view, size)) && shoot() == original, "stock bloom was not restored");
+        }
+        const auto features = available_graph_features(renderer);
+        if (!r3d.capabilities().gpu_particles || !r3d.capabilities().surface_stages ||
+            !r3d.capabilities().surface_particles || !r3d.capabilities().sun_shadow_pass ||
+            !r3d.capabilities().local_shadow_pass || !r3d.capabilities().material_inputs ||
+            !r3d.capabilities().bloom_pass || !r3d.capabilities().output_pass ||
+            !(features & graph_feature::attachment_arrays) || !(features & graph_feature::compute) ||
+            !(features & graph_feature::buffers)) {
+            std::cerr
+                << "Surface graph requires native material inputs, shadows, attachment arrays and compute buffers\n";
+            return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
         }
         const auto ground = r3d.create_mesh(meshes::box({12, .1f, 12})).value_or({});
         const auto ascii = renderer.builtin_shader(BuiltinShader::Ascii);
