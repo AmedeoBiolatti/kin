@@ -119,6 +119,7 @@ without that header. Changes to shared frame state still rebuild its direct cons
 | R8 | `gpu_draw3d.cpp` | Ordering, batching, geometry, fused surface draws, velocity and picking |
 | R9 | `gpu_shadows3d.cpp`, `gpu_shadow_pass3d.cpp` | Sun and local map allocation, caster gathering, cache keys, atlas placement and pass recording |
 | R10 | `gpu_lighting3d.cpp`, `gpu_reflections3d.cpp` | Light selection and grids, GI stage recording, AO and contact shadows, subsurface scattering, environments, captures and screen-space reflections |
+| R11 | `gpu_atmosphere3d.cpp` | Sky lighting, fog integration, cloud tracing, weather and cloud shadows |
 
 ### Remaining migration
 
