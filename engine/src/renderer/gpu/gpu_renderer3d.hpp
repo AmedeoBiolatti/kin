@@ -1968,7 +1968,8 @@ private:
     u64 _draw_plan_use = 0;
     bool _draw_plan_valid = false;
     u64 draw_plan_bytes() const;
-    void prepare_draw_plan(FrameCtx& ctx);
+    // True when a previously seen scene changed commands and can batch its immediate draws.
+    bool prepare_draw_plan(FrameCtx& ctx);
     DrawCommand* main_command(FrameCtx& ctx, u32 ref, bool materials);
     // A main-pass draw's baked lighting variant (BakedVariant): Off without the scene's bake, for the overlay, and for
     // what reads no light or reads it its own way (unlit, wireframe, custom and surface shaders).
@@ -1978,7 +1979,7 @@ private:
     const GpuBakedLighting3D* baked_lighting(const Scene3D& scene) const;
     // Whether nothing in a scene with a bake would read the GI (its every lit material has baked variants).
     bool gi_unread(const Scene3D& scene) const;
-    bool prepare_main_indices(FrameCtx& ctx);
+    bool prepare_main_indices(FrameCtx& ctx, u32 streamed_rows = 0);
     void emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool materials);
     void retain_draw_materials(FrameCtx& ctx);
     struct DrawMaterials {
@@ -2321,6 +2322,7 @@ private:
         f32 depth;
         bool particle, transparent;
         bool materials = false;
+        bool streamed_batch = false; // indexed rows in the current instance upload, one shared material
     };
     std::vector<MainItem> _main_order;
     std::vector<MainItem> _main_transparent;  // camera-dependent copies, separate from compiled opaque spans

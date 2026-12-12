@@ -509,8 +509,16 @@ Current visibility and retention still determine adjacency: a hidden incompatibl
 span is no barrier, while a visible fallback or instance-table change splits a
 batch. Transparent mesh copies and particles retain a separate stream sorted by
 current depth. World opaque/transparent and overlay opaque/transparent blocks
-keep their original stable order, including equal-depth ties. Sources resubmitted
-every render retain the immediate path rather than repeatedly build this plan.
+keep their original stable order, including equal-depth ties.
+
+A scene that rebuilds its commands each frame stays on the immediate path. After observing the scene once,
+Kin can combine adjacent visible single-copy draws in the sorted main pass when they share the mesh, scene,
+clip and full stock material. The draw reads the current streamed instances through a list of row indices
+(four bytes per batched copy). The same index selects its previous transform under TAA. This leaves the
+original instance order available for picking, depth and shadows. The index list shares the draw-command
+budget and upload buffer with the static path. No persistent material table is needed for these runs.
+Skinned, clustered, multi-level, custom, subsurface and transparent draws keep individual submissions.
+This optimization also requires indexed shader support and skips baked, prepared and standalone surface views.
 
 For eligible static direct draws, a stock shader can read its material constants
 from a retained GPU table: 80 bytes per source row, at most 4 MiB across eight
@@ -527,7 +535,7 @@ is separate from the material cap (at most 256 KiB with the current material-row
 limit). Material tables upload only when source commands change. Moving batches,
 skinning, unlit specialization, custom shaders, wireframes, LOD, exposed
 instance spans and budget/feature fallbacks use their existing main shaders and
-draws. Under TAA and with baked lighting only discard-free opaque runs merge
+draws. For material-table batching under TAA and with baked lighting only discard-free opaque runs merge
 (their velocity and bake variants are those runs'); cut-outs are drawn one draw each. Camera, light, pose and texture-content edits remain live. Legacy texture
 scale/mip changes and global sampling settings are resolved when binding each
 current texture class. No new public shader ABI is required. `warm_up()` prepares
