@@ -63,15 +63,11 @@ public:
               const RendererCapabilities3D& capabilities)
         : _owner(&owner), _device(&device), _fullscreen_shader(fullscreen_shader), _capabilities(capabilities) {}
     SDL_GPUGraphicsPipeline* fullscreen(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const;
-    // The view's passes after the picture is drawn: bloom (HDR), then out to what 2D draws.
-    // `source` is the picture (the view's float scene, or the temporal resolve's);
-    // `plain` is an 8-bit view's resolved picture (temporal anti-aliasing), which only needs encoding.
-    // `dither`: the output shader with a dither of an 8-bit step (a view with a sky; falls back to the plain one
-    // without it).
-    // `time` is Scene3D::time (auto exposure's step between renders).
-    // `effects`: the scene's lens, film and grade (CameraEffects3D), through view_output_effects.frag when any is on.
-    bool finish_view(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view, const GpuTexture& source, bool plain,
-                     bool dither, f32 time, RenderDebugStats3D&, const CameraEffects3D* effects = nullptr);
+    void warm_up(GpuPostFrame3D view, bool hdr, const CameraEffects3D& effects, bool dither);
+    const GpuTexture* bloom(SDL_GPUCommandBuffer*, GpuPostFrame3D, const GpuTexture&, RenderDebugStats3D&,
+                            const CameraEffects3D&);
+    bool finish_view(SDL_GPUCommandBuffer*, GpuPostFrame3D, const GpuTexture&, bool plain, bool dither,
+                     RenderDebugStats3D&, const CameraEffects3D&, const GpuTexture* bloom, bool metered);
     // The output with the lens, film and grade on (finish_view's when any is).
     bool record_output_effects(SDL_GPUCommandBuffer*, GpuPostFrame3D view, const GpuTexture& source,
                                const GpuTexture* bloom, const OutputOptions3D&, const CameraEffects3D& effects,

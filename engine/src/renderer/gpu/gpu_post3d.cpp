@@ -341,11 +341,26 @@ bool GpuPost3D::record_output_effects(SDL_GPUCommandBuffer* commands, GpuPostFra
     return true;
 }
 
-bool GpuPost3D::finish_view(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view, const GpuTexture& source, bool plain,
-                            bool dither, f32 time, RenderDebugStats3D& stats, const CameraEffects3D* effects) {
-    const bool bloom = !plain && view.options.bloom > 0 && view.state._bloom_a && view.state._bloom_b;
+void GpuPost3D::warm_up(GpuPostFrame3D view, bool hdr, const CameraEffects3D& effects, bool dither) {
+    if (hdr && view.options.bloom > 0)
+        fullscreen(_bloom_shader.handle(), hdr_format);
+    const auto output = view.target.format();
+    const bool automatic =
+        hdr && view.options.auto_exposure.enabled && output != hdr_format && _capabilities.auto_exposure;
+    if (effects.lens_film_or_grade() && _output_effects_shader)
+        fullscreen(_output_effects_shader.handle(), output);
+    else if (automatic)
+        fullscreen(dither && _output_dither_auto_shader ? _output_dither_auto_shader.handle()
+                                                        : _output_auto_shader.handle(),
+                   output);
+    else
+        fullscreen(dither && _output_dither_shader ? _output_dither_shader.handle() : _output_shader.handle(), output);
+}
+
+const GpuTexture* GpuPost3D::bloom(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view, const GpuTexture& source,
+                                   RenderDebugStats3D& stats, const CameraEffects3D& effects) {
     // Glow3D shapes the glow (and needs it); else kin's own bloom, as ever.
-    const Glow3D* glow = bloom && effects && effects->glow.shapes_glow() ? &effects->glow : nullptr;
+    const Glow3D* glow = effects.glow.shapes_glow() ? &effects.glow : nullptr;
     if (glow && !_capabilities.glow) {
         warn_once(_glow_warned, "3D: the glow's shape and the lens' flares asked for, but this device cannot: off");
         glow = nullptr;
@@ -353,29 +368,29 @@ bool GpuPost3D::finish_view(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view,
     const GpuTexture* glowing = nullptr;
     if (glow && glow->wide)
         glowing = record_glow(commands, view, source, *glow, nullptr, view.options.bloom_threshold, stats);
-    if (bloom && !glowing &&
+    if (!glowing &&
         !record_bloom(commands, source, view.state._bloom_a, view.state._bloom_b, view.options.bloom_threshold, stats))
-        return false;
+        return nullptr;
     if (glow && !glow->wide)
         glowing = record_glow(commands, view, source, *glow, &view.state._bloom_a, view.options.bloom_threshold, stats);
-    const GpuTexture* bloom_texture = !bloom ? nullptr : glowing ? glowing : &view.state._bloom_a;
-    // Auto exposure meters the picture before the bloom is added (the glow follows the exposure as the scene does).
-    // An HDR 2D pipeline (mode 2) tonemaps itself: there is nothing to expose here.
-    const bool tonemapped = !plain && view.target.format() != hdr_format;
-    const bool metered =
-        view.options.auto_exposure.enabled && tonemapped && meter_exposure(commands, view, source, time, stats);
-    if (effects && effects->lens_film_or_grade()) {
+    return glowing ? glowing : &view.state._bloom_a;
+}
+
+bool GpuPost3D::finish_view(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view, const GpuTexture& source, bool plain,
+                            bool dither, RenderDebugStats3D& stats, const CameraEffects3D& effects,
+                            const GpuTexture* bloom_texture, bool metered) {
+    if (effects.lens_film_or_grade()) {
         if (_output_effects_shader)
             return record_output_effects(commands, view, source, bloom_texture,
-                                         {.bloom_strength = bloom ? view.options.bloom : 0.f,
+                                         {.bloom_strength = bloom_texture ? view.options.bloom : 0.f,
                                           .exposure = view.options.exposure,
                                           .tone_map_sdr = !plain,
                                           .dither = dither},
-                                         *effects, metered ? view.state._exposure->handle() : nullptr, stats);
+                                         effects, metered ? view.state._exposure->handle() : nullptr, stats);
         warn_once(_effects_warned, "3D: the camera's lens, film and grade asked for, but this device cannot: off");
     }
     return record_output(commands, source, view.target, bloom_texture,
-                         {.bloom_strength = bloom ? view.options.bloom : 0.f,
+                         {.bloom_strength = bloom_texture ? view.options.bloom : 0.f,
                           .exposure = view.options.exposure,
                           .tone_map_sdr = !plain,
                           .dither = dither},

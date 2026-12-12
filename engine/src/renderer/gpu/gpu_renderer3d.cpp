@@ -19263,6 +19263,13 @@ bool GpuRenderer3D::render_geometry_scene(const GeometryTargets3D& targets, cons
     return complete;
 }
 
+detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool taa) {
+    return {.size = view.size(),
+            .linear = view._hdr || taa,
+            .bloom = view._hdr && view._options.bloom > 0 && view._post._bloom_a && view._post._bloom_b,
+            .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format};
+}
+
 bool GpuRenderer3D::render(IViewBackend3D& base, const Scene3D& scene, RenderDebugStats3D& stats) {
     return render_scene(base, scene, stats, nullptr);
 }
@@ -19373,8 +19380,9 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     auto& frame = view->_frame_plan;
-    stats.graph_reused = static_cast<bool>(frame.graph);
-    if (!frame.prepare())
+    const auto config = frame_config(*view, ctx.taa);
+    stats.graph_reused = frame.graph && frame.config == config;
+    if (!frame.prepare(config))
         return false;
     stats.graph_plan = frame.graph;
     const auto& plan = *frame.graph;
@@ -19387,6 +19395,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         GpuRenderer3D& renderer;
         ~Resume2D() { renderer.resume_2d(); }
     } resume{*this};
+    GpuPostFrame3D post{view->_post, view->_options, view->_resolved->texture()};
+    const GpuTexture* bloom = nullptr;
+    bool metered = false;
+    const auto picture = [&]() -> const GpuTexture& { return ctx.shown ? *ctx.shown : view->_scene; };
     using detail::FrameStage3D;
     const auto record = [&](FrameStage3D stage) -> bool {
         switch (stage) {
@@ -19487,17 +19499,15 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
             pick_pass(ctx);
             return true;
         }
-        case FrameStage3D::Output: {
-            if (ctx.taa)
-                return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
-                                         *ctx.shown, /*plain=*/!view->_hdr, ctx.sky_pass, scene.time, stats,
-                                         &scene.camera_effects);
-            else if (view->_hdr)
-                return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
-                                         ctx.shown ? *ctx.shown : view->_scene, /*plain=*/false, ctx.sky_pass,
-                                         scene.time, stats, &scene.camera_effects);
-            return true;
-        }
+        case FrameStage3D::Bloom:
+            bloom = _post.bloom(ctx.commands, post, picture(), stats, scene.camera_effects);
+            return bloom != nullptr;
+        case FrameStage3D::Exposure:
+            metered = _post.meter_exposure(ctx.commands, post, picture(), scene.time, stats);
+            return true; // manual exposure remains available
+        case FrameStage3D::Output:
+            return !config.linear || _post.finish_view(ctx.commands, post, picture(), !view->_hdr, ctx.sky_pass, stats,
+                                                       scene.camera_effects, bloom, metered);
         }
         return false;
     };
@@ -19619,6 +19629,12 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                decals || cloud_shadow || ssr_wanted) {
         ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ao, contact, /*velocity=*/false);
     }
+    const auto config = frame_config(*view, taa);
+    if (!view->_frame_plan.prepare(config))
+        return false;
+    if (config.linear)
+        _post.warm_up({view->_post, view->_options, view->_resolved->texture()}, view->_hdr, scene.camera_effects,
+                      scene.sky.enabled);
     if (!taa)
         (void)ensure_drawn_targets(*view);
     if (sss)

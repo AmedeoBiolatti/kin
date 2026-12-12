@@ -194,6 +194,16 @@ void output_sequence(Renderer2D& renderer) {
         const auto pixels = shoot(renderer, r3d, a, scene);
         const auto& stats = r3d.debug_stats();
         assert(stats.bloom_draws == 5 && stats.output_draws == 1 && stats.device_waits == 0);
+        assert(stats.graph_plan && stats.graph_reused == (i != 0 && i != 6));
+        const auto& plan = *stats.graph_plan;
+        const auto& passes = plan.source.passes;
+        const auto bloom = std::ranges::find(passes, "bloom", &GraphPassDesc::name);
+        const auto meter = std::ranges::find(passes, "exposure", &GraphPassDesc::name);
+        assert(bloom != passes.end() && meter != passes.end() && bloom->writes.size() == 2);
+        assert(bloom->reads.front() == meter->reads.front());
+        const auto result = bloom->writes[0], scratch = bloom->writes[1];
+        assert(plan.lifetimes[result].slot != plan.lifetimes[scratch].slot);
+        assert(plan.source.resources[result].size == (i < 6 ? Vec2i{80, 60} : Vec2i{64, 48}));
         if (r3d.capabilities().auto_exposure)
             assert(stats.exposure_dispatches > 0);
         scene.debug.graph_reference = true;
@@ -237,6 +247,7 @@ void stock_graph_parity(Renderer2D& renderer) {
     const auto& plan = shown.compile(stock_frame_graph3d(), ~u64{0});
     assert(plan && plan.order.size() == frame_graph_passes3d && plan.culled_passes == 0);
     const auto& actual = *r3d.debug_stats().graph_plan;
+    assert(std::ranges::find(actual.source.passes, "bloom", &GraphPassDesc::name) == actual.source.passes.end());
     const auto& timed = r3d.debug_stats().graph_pass_ms;
     const auto main = std::ranges::find(actual.source.passes, "main", &GraphPassDesc::name);
     assert(main != actual.source.passes.end());

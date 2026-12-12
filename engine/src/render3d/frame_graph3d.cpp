@@ -1,5 +1,7 @@
 #include "frame_recipe3d.hpp"
 
+#include <algorithm>
+
 namespace kin {
 namespace {
 using detail::FrameStage3D;
@@ -17,7 +19,7 @@ struct Recipe {
     }
 };
 
-Recipe build_frame() {
+Recipe build_frame(detail::FrameConfig3D config = {}) {
     Recipe f;
     // Tokens keep the existing ownership of backend resources and their histories.
     const auto geometry = f.resource({.name = "geometry", .imported = true});
@@ -35,7 +37,12 @@ Recipe build_frame() {
     const auto pick = f.resource({.name = "pick"});
     const auto output = f.resource({.name = "output", .exported = true});
     const auto portal_sun_shadow = f.resource({.name = "portal_sun_shadow"});
-    const auto camera_effects = f.resource({.name = "camera_effects"});
+    const auto camera_effects = config.linear ? f.resource({.name = "camera_effects",
+                                                            .kind = GraphResourceKind::RenderAttachment,
+                                                            .format = TextureFormat::Rgba16Float,
+                                                            .size = config.size,
+                                                            .persistent = true})
+                                              : f.resource({.name = "camera_effects"});
     const auto focused = f.resource({.name = "focused"});
     const auto scattered = f.resource({.name = "scattered"});
     const auto clouds = f.resource({.name = "clouds"});
@@ -69,7 +76,34 @@ Recipe build_frame() {
     f.add(FrameStage3D::MotionBlur, {.name = "motion_blur", .reads = {focused}, .writes = {camera_effects}});
     f.add(FrameStage3D::Picking,
           {.name = "picking", .reads = {geometry, clusters}, .writes = {pick}, .after = {"motion_blur"}});
-    f.add(FrameStage3D::Output, {.name = "output", .reads = {camera_effects, pick}, .writes = {output}});
+    GraphPassDesc finish{.name = "output", .reads = {camera_effects, pick}, .writes = {output}};
+    if (config.bloom) {
+        const Vec2i half{std::max(1, config.size.x / 2), std::max(1, config.size.y / 2)};
+        const auto result = f.resource({.name = "bloom",
+                                        .kind = GraphResourceKind::RenderAttachment,
+                                        .format = TextureFormat::Rgba16Float,
+                                        .size = half});
+        const auto scratch = f.resource({.name = "bloom_scratch",
+                                         .kind = GraphResourceKind::RenderAttachment,
+                                         .format = TextureFormat::Rgba16Float,
+                                         .size = half});
+        f.add(FrameStage3D::Bloom, {.name = "bloom",
+                                    .reads = {camera_effects},
+                                    .writes = {result, scratch},
+                                    .required_features = graph_feature::attachments});
+        finish.reads.push_back(result);
+    }
+    if (config.exposure) {
+        // One backend-owned adaptation buffer. Its old and new contents are ordered tokens.
+        const auto history = f.resource({.name = "previous_exposure", .imported = true});
+        const auto adapted = f.resource({.name = "adapted_exposure", .persistent = true});
+        f.add(FrameStage3D::Exposure, {.name = "exposure",
+                                       .reads = {camera_effects, history},
+                                       .writes = {adapted},
+                                       .required_features = graph_feature::compute});
+        finish.reads.push_back(adapted);
+    }
+    f.add(FrameStage3D::Output, std::move(finish));
     return f;
 }
 } // namespace
@@ -79,16 +113,18 @@ const ResourceGraphDesc& stock_frame_graph3d() {
     return recipe;
 }
 
-bool detail::FramePlan3D::prepare() {
-    if (graph)
+bool detail::FramePlan3D::prepare(FrameConfig3D requested) {
+    if (graph && config == requested)
         return true;
-    auto recipe = build_frame();
+    auto recipe = build_frame(requested);
     ResourceGraphCompiler compiler;
-    const auto& plan = compiler.compile(recipe.graph, graph_feature::rendering3d);
+    const auto& plan = compiler.compile(recipe.graph, graph_feature::rendering3d | graph_feature::attachments |
+                                                          graph_feature::compute);
     // Reference recording uses declaration order. Every declared operation must be reachable.
-    if (!plan || plan.order.size() != recipe.operations.size() || plan.order.size() > frame_graph_passes3d)
+    if (!plan || plan.order.size() != recipe.operations.size() || plan.order.size() > max_frame_graph_passes3d)
         return false;
     graph = std::make_shared<const CompiledResourceGraph>(plan);
+    config = requested;
     operations = std::move(recipe.operations);
     compile_ms = compiler.stats().last_compile_ms;
     return true;

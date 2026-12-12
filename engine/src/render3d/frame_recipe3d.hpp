@@ -23,6 +23,8 @@ enum class FrameStage3D : u8 {
     DepthOfField,
     MotionBlur,
     Picking,
+    Bloom,
+    Exposure,
     Output
 };
 
@@ -31,11 +33,20 @@ struct FrameOperation3D {
     std::string marker;
 };
 
+// Structural choices only. Time, camera and the contents of history are per-frame inputs.
+struct FrameConfig3D {
+    Vec2i size{};
+    bool linear = false, bloom = false, exposure = false;
+    bool operator==(const FrameConfig3D&) const = default;
+};
+
 struct FramePlan3D {
+    FrameConfig3D config;
+
     std::shared_ptr<const CompiledResourceGraph> graph;
     std::vector<FrameOperation3D> operations;
     f64 compile_ms = 0;
-    bool prepare();
+    bool prepare(FrameConfig3D requested);
 };
 
 } // namespace kin::detail

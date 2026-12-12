@@ -23,7 +23,7 @@ struct RenderDebugStats3D : RenderStats3D {
     u32 shared_uploads = 0, shared_joint_uploads = 0;
     // Immutable plan and CPU recording times in its declaration order. Safe across view destruction.
     std::shared_ptr<const CompiledResourceGraph> graph_plan;
-    std::array<f64, frame_graph_passes3d> graph_pass_ms{};
+    std::array<f64, max_frame_graph_passes3d> graph_pass_ms{};
     bool graph_reused = false;
     u32 graph_passes = 0, graph_culled_passes = 0;
     f64 graph_compile_ms = 0, graph_record_ms = 0; // CPU, never GPU timestamps
