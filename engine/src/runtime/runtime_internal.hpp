@@ -34,15 +34,14 @@ bool state_lockstep_step(SceneManager& scenes, i32 frame, StateCoverage& coverag
 void state_lockstep_finish(const StateCoverage& coverage);
 #endif
 
-// Both front-ends advance scenes through the same asset-pump policy: rendered
-// loops stay non-blocking, while headless/server loops drain so simulation
-// steps see a complete asset graph.
-inline void pump_scene_assets(AssetServer* asset_server, bool render) {
+// Windowed and rendered realtime loops stay non-blocking. Headless runs
+// and driven servers drain even when drawing frames.
+inline void pump_scene_assets(AssetServer* asset_server, bool budgeted) {
     if (asset_server == nullptr) {
         return;
     }
-    asset_server->pump(render ? AssetServer::PumpMode::Budgeted
-                              : AssetServer::PumpMode::DrainToQuiescent);
+    asset_server->pump(budgeted ? AssetServer::PumpMode::Budgeted
+                                : AssetServer::PumpMode::DrainToQuiescent);
 }
 
 // Both front-ends advance development sessions the same way, before a step:

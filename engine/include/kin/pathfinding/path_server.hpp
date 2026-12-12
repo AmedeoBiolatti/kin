@@ -6,6 +6,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -83,7 +84,9 @@ struct NavGridSnapshot {
     // tile_size * 0.25 world units with a clearance_tiles halo, touches no
     // blocked tile. ignore_a/ignore_b (typically the segment's start and goal
     // tiles) are excluded from the blocked test; pass {-1, -1} to ignore none.
-    bool segment_clear(Vec2f a, Vec2f b, Vec2i ignore_a = {-1, -1}, Vec2i ignore_b = {-1, -1}) const;
+    // Direct connections must also respect the grid's diagonal and corner rules.
+    bool segment_clear(Vec2f a, Vec2f b, Vec2i ignore_a = {-1, -1}, Vec2i ignore_b = {-1, -1},
+                       GridPathOptions options = {}) const;
 };
 
 enum class PathStatus : u8 {
@@ -245,7 +248,8 @@ public:
 
     // Start-of-tick delivery: applies the barrier for `mode`, inserts cacheable
     // results into the cache, and invokes `sink` for each non-cancelled result
-    // in ascending request-id order.
+    // in ascending request-id order. If a solve throws, deliver the successful
+    // results first, then rethrow the first non-cancelled error in that order.
     void drain(DrainMode mode, const ResultSink& sink);
 
     PathStatus status(u64 request_id) const;
@@ -294,7 +298,7 @@ private:
         PathQuery query{};
         std::shared_ptr<const NavGridSnapshot> snapshot{};
         std::vector<Vec2f> path{};
-        bool computed = false;
+        std::exception_ptr error;
     };
 
     CacheKey cache_key_for(const PathQuery& query) const;
@@ -304,10 +308,10 @@ private:
     // each taking requests until none are left. Call with _mutex held.
     void start_tasks_locked();
     void run_task();
-    // Solves one admitted request on the calling thread; false when none is left.
-    bool solve_one_admitted();
+    // Workers and drain share the same completion and failure bookkeeping.
+    void solve_one_admitted(std::unique_lock<std::mutex>& lock);
     void wait_admitted_complete(std::unique_lock<std::mutex>& lock);
-    std::vector<PathServerResult> collect_completed_locked();
+    std::vector<PathServerResult> collect_completed_locked(std::exception_ptr& error);
 
     PathServerConfig _config;
     JobSystem* _jobs = nullptr;

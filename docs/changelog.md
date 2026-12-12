@@ -9,6 +9,14 @@ releases may change APIs.
 
 ### Fixed
 
+- Workers can wait for a queued child job even with a single background slot. Pathfinding reports exceptions
+  from cost and post-processing hooks without hanging, and direct paths respect diagonal and corner settings.
+- Scene saves preserve their creation time, refresh their update time and refuse to overwrite a slot during a
+  scene change before the new scene has entered.
+- Async assets finish loading in the language originally requested. Unloading selects the current language's
+  file. Driven servers finish loading assets before each tick even when drawing frames.
+- The caret in `ui2::TextEdit` can move across soft wraps with the arrow keys.
+- Terrain collision reports failed physics updates and retries them.
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
   targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
   was added or removed. The same held in reflection captures of a scene drawn with TAA.
