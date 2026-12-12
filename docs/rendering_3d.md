@@ -1284,7 +1284,8 @@ the plan's G5b results.
   surface in the way: none), and the probes' light (the bounce of the render before), plus its emission. A double-sided
   voxel has each side's own light, so a wall between a lit room and a dark one is dark on the dark side. Each render
   lights the blocks it made and an eighth of all the others in turn (a light that changes is in all of it within eight
-  renders).
+  renders). This pass accepts up to 256 local lights, including point and spot images through
+  [linked portals](#mirrors-and-portals-on-entities). Ordinary lamps take the first slots.
 - **The GI's sun map:** the sun's light reaches a voxel through the sun's own view of the meshes, as the main pass's
   shadows, not through the voxels: an orthographic map (`gi_sun_map_side`, 4096, a side) along the sun over the whole
   of `area` (whatever the camera sees), drawn as the local lights' maps are, before the GI, and kept while nothing in
@@ -1640,6 +1641,8 @@ square, no brighter than at the light's `size`, a spot's cone), through its shad
 frames average the rest), times a Henyey-Greenstein lobe of `anisotropy` (0.3) over 4 pi. The air is the fog's own
 (`density` from `start`, `height_density`), and scatters all it takes out, times `intensity` and each light's own
 `volumetric` (`PointLightSource3D`, `SpotLightSource3D` and their ECS components; 0 leaves a light out of the fog).
+For [linked portals](#mirrors-and-portals-on-entities), the fog uses the same lamp images and shadow maps as
+the visible surfaces. The aperture test runs at each cell's sample point, so small openings benefit from finer tiles.
 `fog_volume_integrate.comp` sums each column front to back (each slice's light over its length in closed form, times the
 share that gets through the air before it, held at no less than `1 - max_opacity`), and after the main pass
 `fog_volume_apply.frag` adds the sum at the depth the pre-pass (which it turns on) drew at each pixel (the whole
@@ -3535,11 +3538,20 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   the source side outside the camera view. Both clipped passes share its depth, and a second opening
   can block the beam in this map. The cache reuses the map only when both passes are unchanged. Without
   a map, the aperture and range still apply but geometry and further openings on the source side cannot
-  cast shadows. A lamp without a free light entry contributes no linked light.
+  cast shadows. Without a free light entry the lamp contributes no linked light to surfaces or fog.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
-  the original point or spot kind and the mapped position. This addition covers direct surface lighting.
-  GI voxel lighting, particles and volumetric fog still evaluate local lamps in their original positions.
+  the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,
+  including the source lamp's `volumetric` multiplier. No extra shadow map is needed for fog.
+  Particle lighting still uses the original lamp positions.
+
+  GI voxel lighting selects lamp images separately so an off-screen wall can bounce light into view
+  even when all 16 visible spot entries are taken. Each image uses one spare entry in the GI pass's
+  256-light list. The voxel shadow ray walks to the entry and continues from the exit to the lamp,
+  even with local shadow maps off. Both segments share the ray's 512-step limit. Keep the lamp and
+  both ends of the link inside the GI windows. A missing segment, an exhausted budget or another
+  opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
+  their own four-crossing limit.
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.

@@ -1057,8 +1057,7 @@ private:
     // `to_environment`. True when the probes' light is in the picture this render.
     bool gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                    const GpuEnvironment3D* environment, const Mat4f& to_environment, RenderDebugStats3D& stats,
-                   std::span<const PortalSunLight> portals = {}, SDL_GPUTexture* portal_depth = nullptr,
-                   f32 portal_texel = 0);
+                   const PortalSunPlan& portals, SDL_GPUTexture* portal_depth, f32 portal_texel);
     // What the light variants bind for global illumination (samplers 12 and 13: the probes' light on the view, when
     // `resolved`), dummies without; and the probes' three atlases as the compute and the debug view read them.
     std::array<SDL_GPUTextureSamplerBinding, 3> gi_bindings(const GpuView3D& view, bool resolved) const;

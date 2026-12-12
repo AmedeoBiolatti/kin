@@ -58,6 +58,12 @@ ivec3 kin_gi_stored(KinGiScene g, int k, ivec3 local) {
 }
 
 #ifdef KIN_GI_SCENE
+bool kin_gi_inside(KinGiScene g, vec3 at) {
+    const int last = int(g.size.w) - 1;
+    const vec3 q = at / g.level[last].w - g.level[last].xyz;
+    return all(greaterThanEqual(q, vec3(0.0))) && all(lessThan(q, g.size.xyz));
+}
+
 // Walks from `o` along the unit `way` (world) through the GI scene, up to `far` (world): true at the first voxel a
 // surface is in (its stored place `hit`, its level `level`, and `t` where the ray reached it, world). It starts in the
 // finest level whose window holds `o` and goes on in the next one up when it leaves a window. In a level: one voxel at

@@ -448,18 +448,19 @@ void GpuRenderer3D::blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuVi
     dispatch(view._ao_raw, view._ao_across, view._contact_raw, view._contact_across);
 }
 
-namespace {
-// An image of a lamp in the receiving room. Its distance to the receiver is the length of the
-// two real segments together. Even a point needs only one shadow projection through the opening.
-struct PortalLamp {
-    SpotLightSource3D image;
-    u32 link;
-    bool point;
-    f32 importance;
-    i32 slot = -1;
-};
+GridLight PortalLamp::packed() const {
+    GridLight g;
+    put(g.at, image.position, image.radius);
+    const f32 size = std::max(image.size, .01f);
+    put_color(g.colour, image.color, size * size);
+    const auto cone = spot_cone(image);
+    // A projected point has constant angular weight and uses a single perspective map.
+    put(g.axis, point ? Vec3f{} : cone.axis, point ? -1.f : cone.cos_outer);
+    put(g.cone, {point ? 1.f : cone.scale, f32(slot), f32(link + 1)}, point ? 1.f : 0.f);
+    return g;
+}
 
-std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum& camera,
+std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum* camera,
                                      bool baked, std::size_t limit) {
     std::vector<PortalLamp> lamps;
     if (!limit)
@@ -480,7 +481,7 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
             if (distance >= source.radius)
                 return;
             const Vec3f position = entry.position + turn.rotate(source.position - exit.position);
-            if (scene.cull && !sphere_in(camera, position, source.radius))
+            if (camera && scene.cull && !sphere_in(*camera, position, source.radius))
                 return;
             SpotLightSource3D image;
             constexpr bool spot = requires { source.direction; };
@@ -496,6 +497,7 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
                 image.color = source.color;
                 image.radius = source.radius;
                 image.size = source.size;
+                image.volumetric = source.volumetric;
                 image.shadow_enabled = source.shadow_enabled;
                 image.shadow_resolution = source.shadow_resolution;
                 image.shadow_bias = source.shadow_bias;
@@ -524,6 +526,7 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
     return lamps;
 }
 
+namespace {
 // Off-axis perspective centred on the aperture, independent of the actual spot's cone. The square
 // circumscribes the smaller opening with a guard band for PCF. The shader clips the exact rectangle.
 LocalShadowView3D portal_lamp_view(const PortalLamp& lamp, const PortalSunPlan& plan, u32 resolution) {
@@ -701,7 +704,7 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     // Keep ordinary lights and their shadow assignments first. Both types of portal lamp use
     // spare spot entries, including when the light grid falls back to the fixed block.
     auto lamps =
-        portal_lamps(scene, ctx.portal_sun, ctx.frustums[0], ctx.baked != nullptr,
+        portal_lamps(scene, ctx.portal_sun, &ctx.frustums[0], ctx.baked != nullptr,
                      _lights_available && ctx.spots.size() < max_spot_lights ? max_spot_lights - ctx.spots.size() : 0);
     std::array<u32, max_spot_shadow_maps> portal_sizes{};
     u32 slot = 0;
@@ -862,13 +865,9 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     for (std::size_t k = 0; k < lamps.size(); ++k) {
         const auto& lamp = lamps[k];
         const auto& l = lamp.image;
-        auto* o = lu.spots + 16 * (ctx.spots.size() + k);
-        put(o, l.position, l.radius);
-        const f32 size = std::max(l.size, .01f);
-        put_color(o + 4, l.color, size * size);
-        const auto cone = spot_cone(l);
-        put(o + 8, lamp.point ? Vec3f{} : cone.axis, lamp.point ? -1.f : cone.cos_outer);
-        put(o + 12, {lamp.point ? 1.f : cone.scale, f32(lamp.slot), f32(lamp.link + 1)}, lamp.point ? 1.f : 0.f);
+        const GridLight g = lamp.packed();
+        std::memcpy(lu.spots + 16 * (ctx.spots.size() + k), &g, sizeof(g));
+        ctx.portal_volumetric[k] = l.volumetric;
         if (lamp.slot < 0)
             continue;
         // The lamp may be the only map in this view. The two clipped phases are recorded with
@@ -1065,8 +1064,7 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
             spheres.push_back({c, r});
         }
         for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
-            GridLight g;
-            std::memcpy(&g, ctx.lu.spots + 16 * (ctx.spots.size() + i), sizeof(g));
+            const GridLight g = ctx.lu.portal_lamp(i);
             list.push_back(g);
             spheres.push_back({{g.at[0], g.at[1], g.at[2]}, g.at[3]});
         }
@@ -1591,10 +1589,10 @@ void GpuRenderer3D::record_gi_probes(FrameCtx& ctx) {
     } else if (ctx.gi) {
         const Mat4f to_environment =
             Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -ctx.scene.lights.environment_rotation);
-        ctx.gi_lit = _lights_available && gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment,
-                                                    ctx.stats, {ctx.portal_sun.lights.data(), ctx.portal_sun.count},
-                                                    ctx.sun_depth ? ctx.sun_depth->handle() : nullptr,
-                                                    ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
+        ctx.gi_lit =
+            _lights_available &&
+            gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment, ctx.stats, ctx.portal_sun,
+                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
         ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
     }
 }

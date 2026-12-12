@@ -6,6 +6,22 @@
 
 namespace kin::gpu {
 
+// An image of a lamp in the receiving room. Its distance to the receiver is the length of the
+// two real segments together. Even a point needs only one shadow projection through the opening.
+struct PortalLamp {
+    SpotLightSource3D image;
+    u32 link;
+    bool point;
+    f32 importance;
+    i32 slot = -1;
+
+    GridLight packed() const;
+};
+
+// Voxel lighting also needs lamp images outside the frustum (camera == nullptr).
+std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum* camera,
+                                     bool baked, std::size_t limit);
+
 // The shaders' output flag (FrameUniforms flags.x): 0 as it is, 1 sRGB-encoded (a gamma target), 2 compressed
 // (ViewOptions3D::compress: x / (1 + x)) then encoded, 3 compressed only.
 inline f32 output_flag(bool encode, bool compress) {

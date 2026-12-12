@@ -26,7 +26,7 @@ struct FogLight {
     vec4 at;     // position, radius
     vec4 colour; // linear rgb, the square of the light's size
     vec4 axis;   // a spot's way and the cosine of its outer angle (a point light: w is -2)
-    vec4 cone;   // x: 1 / (cos inner - cos outer), y: its shadow's layer (a point light's cube's first; -1: none)
+    vec4 cone;   // x: 1 / (cos inner - cos outer), y: shadow layer (-1: none), z: one-based link (0: ordinary)
 };
 layout(set = 0, binding = 5) uniform sampler2D uCloudShadow; // the clouds' shadow map (kin_cloud_shadow)
 layout(std430, set = 0, binding = 6) readonly buffer FogLights { FogLight lights[]; };
@@ -35,6 +35,7 @@ layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D uOut; // rgb: th
                                                                       // per unit of length, a: the air's extinction
 
 #include "kin_fog.inc.glsl"
+#include "kin_portal_sun.inc.glsl"
 
 layout(std140, set = 2, binding = 0) uniform Params {
     vec4 eye;       // xyz: the camera; w: the volume's depth (view depth of its last slice's far edge)
@@ -60,7 +61,12 @@ layout(std140, set = 2, binding = 0) uniform Params {
     vec4 sun_shadow; // x: cascades (0: no map), y: the view depth they reach
     vec4 cloud_map;    // the clouds' shadow (kin_cloud_shadow's map and toward; toward.w 0: none)
     vec4 cloud_toward;
+    vec4 portal_sun;
+    KinPortalSun portal[8];
 } params;
+
+#define KIN_LAMP_FRAME params
+#include "kin_portal_lamp.inc.glsl"
 
 #include "kin_cloud_shadow.inc.glsl"
 
@@ -247,7 +253,7 @@ vec3 in_scattered(vec3 p, vec3 dir) {
             const float step_in_cone = clamp((dot(-toward, l.axis.xyz) - l.axis.w) * l.cone.x, 0.0, 1.0);
             k *= step_in_cone * step_in_cone;
         }
-        if (k <= 0.0) {
+        if (k <= 0.0 || kin_lamp_path(p, to, int(l.cone.z)) < 0.0) {
             continue;
         }
         if (l.cone.y >= 0.0) {

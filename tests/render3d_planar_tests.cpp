@@ -250,6 +250,21 @@ struct Gpu {
         assert(r.read_rgba(rect, pixels, size) && size == extent);
         r.present();
     }
+    // Give each probe or fog comparison fresh history and read only its final frame.
+    void accumulate(const Scene3D& scene, int frames, bool hdr = false) {
+        auto view = r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = hdr}).value_or({});
+        assert(view);
+        for (int frame = 0; frame < frames; ++frame) {
+            r.clear(colors::black);
+            assert(r3d.render(view, scene));
+            if (frame + 1 == frames) {
+                r.draw_texture(view.texture(), rect);
+                Vec2i size;
+                assert(r.read_rgba(rect, pixels, size) && size == extent);
+            }
+            r.present();
+        }
+    }
     Rgb at(Vec2f p) const {
         const int x = std::clamp(int(p.x), 0, extent.x - 1), y = std::clamp(int(p.y), 0, extent.y - 1);
         const u8* c = &pixels[std::size_t(y * extent.x + x) * 4];
@@ -945,6 +960,134 @@ void test_portal_lamps(Gpu& g) {
     std::cout << "planar: point and spot lamps through portals\n";
 }
 
+// The same quarter turn for fog and diffuse bounce. In the unfolded reference the real lamp
+// sits where its image would be, with no portal. Neither camera sees the light hitting a wall.
+void test_portal_lamp_transport(Gpu& g) {
+    const PortalPose3D entry{{}, {}, {2, 2}}, exit{{8, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}};
+    enum class Path {
+        Reference,
+        Unlinked,
+        Linked,
+        SourceBlocked,
+        ReceiverBlocked,
+        SecondLink,
+        Narrow,
+        Disabled,
+        Intercepted,
+        FullSpots
+    };
+    const auto room = [&](bool fog, bool spot, Path path) {
+        Scene3D scene;
+        scene.lights.sun.color = scene.lights.ambient = {0, 0, 0};
+        scene.lights.local_shadow_resolution = 256;
+        const Material3D black{.color = colors::black};
+        if (fog) {
+            scene.camera = Camera3D::look_at({0, 0, 1.15f}, {0, 0, 3}, 60);
+            scene.fog = {.enabled = true, .density = .3f, .colour = {0, 0, 0}};
+            scene.fog.volumetric = {.enabled = true,
+                                    .anisotropy = 0,
+                                    .distance = 3,
+                                    .tile = 4,
+                                    .slices = 48,
+                                    .history = 0,
+                                    .sun_and_moon = false};
+            assert(scene.draw(g.box, Mat4f::trs({0, 0, 5}, {}, {12, 10, .25f}), unlit(colors::black)));
+        } else {
+            // The wall behind the camera bounces onto the front of a panel beside the entry.
+            // Both the real lamp and its image are behind that panel. No shadow map is needed.
+            scene.camera = Camera3D::look_at({2, 0, 1.35f}, {2, 0, 0});
+            scene.global_illumination = {.enabled = path != Path::Disabled,
+                                         .area = {{-6, -4, -6}, {14, 4, 6}},
+                                         .cell = .25f,
+                                         .levels = 1,
+                                         .side = 96,
+                                         .height = 32};
+            scene.global_illumination.probes.per_render = 2048;
+            scene.global_illumination.probes.rays = 128;
+            assert(scene.draw(g.box, Mat4f::trs({0, 0, 2.125f}, {}, {3.5f, 3.5f, .25f}), {.color = colors::white}));
+            assert(scene.draw(g.box, Mat4f::trs({2, 0, .25f}, {}, {1.5f, 1.5f, .25f}), {.color = colors::white}));
+        }
+        SpotLightSource3D lamp{.position = {10, 0, 0},
+                               .direction = {-1, 0, 0},
+                               .color = {12, 48, 4},
+                               .radius = 7,
+                               .inner_angle = 6,
+                               .outer_angle = 24,
+                               .volumetric = path == Path::Disabled ? 0.f : 2.f,
+                               .shadow_enabled = fog};
+        if (path == Path::Reference || path == Path::Intercepted) {
+            lamp.position = portal_point(exit, entry, lamp.position);
+            lamp.direction = portal_rotation(exit, entry).rotate(lamp.direction);
+        }
+        if (path != Path::Reference && path != Path::Unlinked) {
+            scene.portals.push_back({entry, exit});
+            if (path == Path::Narrow)
+                scene.portals.back().exit.size = {.15f, .15f};
+        }
+        if (spot)
+            scene.add_spot_light(lamp);
+        else
+            scene.add_point_light({.position = lamp.position,
+                                   .color = lamp.color,
+                                   .radius = lamp.radius,
+                                   .volumetric = lamp.volumetric,
+                                   .shadow_enabled = lamp.shadow_enabled});
+        if (path == Path::FullSpots) {
+            // Fill the view's spot block with lamps too short to light either surface.
+            for (int i = 0; i < 16; ++i)
+                scene.add_spot_light({.position = scene.camera.position, .direction = {0, 0, -1}, .radius = .25f});
+        }
+        if (path == Path::SourceBlocked)
+            assert(scene.draw(g.box, Mat4f::trs({9, 0, 0}, {}, {.25f, 3, 3}), black));
+        if (path == Path::ReceiverBlocked)
+            assert(scene.draw(g.box, Mat4f::trs({0, 0, .75f}, {}, {3, 3, .25f}), black));
+        if (path == Path::SecondLink) {
+            // A second opening interrupts the source segment even with no geometry in its way.
+            scene.portals.push_back(
+                {{{9, 0, 0}, Quatf::axis_angle({0, 1, 0}, -90), {3, 3}}, {{25, 0, 0}, exit.rotation, {3, 3}}});
+        }
+        return scene;
+    };
+    for (bool fog : {true, false}) {
+        if (fog && !g.r3d.capabilities().local_shadows)
+            continue;
+        for (bool spot : {false, true}) {
+            const auto shot = [&](Path path, const char* name) {
+                auto scene = room(fog, spot, path);
+                g.accumulate(scene, scene.global_illumination.enabled ? 64 : 1, fog);
+                if (path == Path::FullSpots)
+                    assert(g.r3d.debug_stats().spots >= 16);
+                const std::string label = std::string(fog ? "fog-" : "bounce-") + (spot ? "spot-" : "point-") + name;
+                g.capture(label);
+                const auto centre = g.at({80, 60});
+                std::cerr << label << " " << centre.r << ',' << centre.g << ',' << centre.b << " edge "
+                          << g.at({140, 60}).g << '\n';
+                return centre.g;
+            };
+            const int reference = shot(Path::Reference, "reference");
+            const int linked = shot(Path::Linked, "linked");
+            const int edge = g.at({140, 60}).g;
+            const int unlinked = shot(Path::Unlinked, "unlinked");
+            const int intercepted = shot(Path::Intercepted, "intercepted");
+            const int source = shot(Path::SourceBlocked, "source");
+            const int receiver = shot(Path::ReceiverBlocked, "receiver");
+            const int second = shot(Path::SecondLink, "second-link");
+            const int disabled = shot(Path::Disabled, "disabled");
+            const int narrow = shot(Path::Narrow, "narrow");
+            assert(linked > 25 && std::abs(linked - reference) <= 12);
+            assert(unlinked < 8 && disabled < 8 && source < 8 && receiver < 8 && intercepted < 8 && second < 8);
+            if (fog) {
+                assert(std::abs(narrow - linked) <= 3 && g.at({140, 60}).g < edge / 2);
+            } else {
+                assert(narrow < linked / 2);
+                const int full = shot(Path::FullSpots, "full-spots");
+                assert(std::abs(full - linked) <= 3);
+            }
+        }
+    }
+    std::cout << "planar: local lamps through portals in fog and GI\n";
+}
+
 // No GI or ambient light: a roof blocks ordinary sunlight on the floor. The rotated portal supplies a different
 // solar direction from a source opening outside the camera. Its shadow must stop at each opening's plane.
 void test_portal_sun(Gpu& g) {
@@ -1072,18 +1215,7 @@ void test_portal_gi(Gpu& g) {
         assert(planar.render(world, scene, extent));
         assert(scene.portals.size() == (linked ? 1u : 0u));
         assert(planar.views_rendered() == 0); // lighting crosses an off-screen portal without needing its picture
-        auto view = g.r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
-        assert(view);
-        for (int frame = 0; frame < 128; ++frame) {
-            g.r.clear(colors::black);
-            assert(g.r3d.render(view, scene));
-            if (frame == 127) {
-                g.r.draw_texture(view.texture(), rect);
-                Vec2i size;
-                assert(g.r.read_rgba(rect, g.pixels, size) && size == extent);
-            }
-            g.r.present();
-        }
+        g.accumulate(scene, 128);
         const Rgb value = g.at({80, 60});
         g.capture(name);
         std::cerr << "portal GI " << name << ": " << value.r << ',' << value.g << ',' << value.b << '\n';
@@ -1148,6 +1280,7 @@ int main() {
 #endif
     test_portal_sun(g);
     test_portal_lamps(g);
+    test_portal_lamp_transport(g);
 #if KIN_ENABLE_PHYSICS3D
     test_portal_gi(g);
 #endif

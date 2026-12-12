@@ -8,6 +8,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q4](#q4-materials) follows backlighting through the material import and checks sharpening during a pan.
 [Q5](#q5-linked-portals) compares a linked portal with a direct view of the same room as the eye crosses.
 [Q5.1](#q51-point-and-spot-lights-through-one-link) checks local lamps against the same path unfolded into one room.
+[Q5.2](#q52-lamp-light-in-gi-and-volumetric-fog) follows that light into a diffuse bounce and the air.
 
 ## What was measured
 
@@ -626,6 +627,58 @@ The local viewer at `out/runs/renderer-q51/index.html` compares the linked pictu
 unfolded references and differences. See the [rendering guide](rendering_3d.md#mirrors-and-portals-on-entities)
 for the light and shadow budgets.
 
+## Q5.2 lamp light in GI and volumetric fog
+
+The [planar test](../tests/render3d_planar_tests.cpp) places a lamp 2 m beyond a 90° turn.
+In the reference, the lamp sits at its unfolded position 2 m behind the entry. For GI the
+camera sees a panel facing away from both lamp positions. A white wall behind the camera
+lights the panel indirectly. For fog the camera looks into black air against a black backdrop.
+Both scenes have the sun and ambient light off.
+
+| Scene | Centre RGB, linked and unfolded | Mean absolute RGB error | Peak error |
+|---|---:|---:|---:|
+| GI, point | 103 / 195 / 60 | 0.967 | 8 |
+| GI, spot | 54 / 107 / 29 | 0 | 0 |
+| Fog, point | 57 / 145 / 21 | 0 | 0 |
+| Fog, spot | 57 / 145 / 21 | 0 | 0 |
+
+Errors cover all 160 × 120 pixels in 8-bit levels. Each GI capture uses a fresh view,
+64 frames, 25 cm voxels and 128 rays per probe. Splitting the voxel shadow ray at its
+actual crossing keeps its normal offset consistent with the unfolded lamp. Aiming that
+offset ray back at the original crossing had raised the point light's centre green
+from 195 to 209. Filling the visible spot list with 16 short-range lamps left both
+GI pictures unchanged.
+
+Blocking either segment, placing a second portal before the lamp or disabling the link
+brought the centre to black in all four cases. Narrowing just the exit from 2 m to 15 cm
+lowered GI centre green to 18 for both lamps. Fog kept its bright centre while green
+60 pixels to the right fell from 151 to 58
+for the point and from 144 to 58 for the spot. Fog uses 4-pixel tiles, 48 slices over
+3 m and no temporal history. The 18 earlier portal captures matched Q5.1 byte for byte.
+Open `out/runs/renderer-q52/index.html` locally to compare the captures and differences.
+
+### Cost with GI or fog active
+
+| Scene | Point, all passes | Spot, all passes | Point, compute only | Spot, compute only |
+|---|---:|---:|---:|---:|
+| GI, fixed | +30 µs | +25 µs | +5 µs | +6 µs |
+| GI, moving | +29 µs | +27 µs | +4 µs | +5 µs |
+| Fog, cached shadows | +18 µs | +18 µs | +14 µs | +14 µs |
+| Fog, moving and redrawn | +30 µs | +28 µs | +14 µs | +14 µs |
+
+These are median paired changes when enabling the link at 960 × 720 on the RTX 4080
+Laptop GPU. The all-pass columns include direct lighting and shadow work. The compute
+columns sum all compute passes in the same renders, including probe traversal in the GI
+scene. The control keeps the effect running with the same settings. In fog a second,
+dim point light keeps the volume active on both sides of the comparison. The timed fog
+uses 8-pixel tiles and one 256 × 256 projected map. GI uses voxel occlusion with shadow
+maps off. Moving lamps travel up to 60 cm sideways.
+
+Each pair uses separate views for linked and unlinked histories. After a warm-up run,
+eight warm-up groups precede 24 measured groups of four renders (off, on, on, off).
+Vulkan timestamps cover GPU passes without readbacks. These small Kin scenes measure
+one light path. Bistro has no equivalent portal for a cross-engine comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -639,9 +692,9 @@ for the light and shadow budgets.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
 5. **Linked portals.** Check many visible lamps competing for the last shadow slot and compare
-   soft aperture edges with the [unfolded reference](#one-link-lamp-reference). Direct sunlight
-   and local lamps cross one link. GI rays can cross up to four. Local lamp transport into
-   volumetric fog and GI voxel lighting remains open.
+   soft aperture edges with the [unfolded reference](#one-link-lamp-reference). Check how
+   quickly fog history and probe lighting settle when a moving door closes the beam.
+   Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
 check the cost with paired runs without readbacks. Keep sample settings and shader changes in separate

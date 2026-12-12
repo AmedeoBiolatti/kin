@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace kin::gpu {
 
@@ -122,6 +123,12 @@ struct LocalLightUniforms {
     f32 local_b[(max_spot_shadow_maps + max_point_shadow_maps) * 4];
     f32 local_c[max_local_shadow_layers * 4]; // per map: its corner in its layer (uv), its layer
     f32 local_p[max_point_shadow_maps * 4];   // per cube: the light's position, its faces' half angle's tangent
+
+    GridLight portal_lamp(u32 i) const {
+        GridLight g;
+        std::memcpy(&g, spots + 16 * (u32(counts[0]) + i), sizeof(g));
+        return g;
+    }
 };
 // SDL_GPU binds at most 4 KiB of a uniform block (MAX_UBO_SECTION_SIZE).
 static_assert(sizeof(LocalLightUniforms) <= 4096);
@@ -237,6 +244,7 @@ struct GpuRenderer3D::FrameCtx {
     bool geometry_only = false, surface_only = false, public_shadow = false, public_local = false;
     bool portal_shadow_pass = false;
     PortalSunPlan portal_sun;
+    f32 portal_volumetric[max_spot_lights]{}; // scales for the lamp images in lu
     std::vector<LocalView> portal_lamp_views; // clipped receiver/source pairs sharing a perspective map
     SurfaceStage3D surface_stage = SurfaceStage3D::All;
     const GpuTexture* particle_depth = nullptr;

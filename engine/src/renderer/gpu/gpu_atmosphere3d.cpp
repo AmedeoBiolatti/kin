@@ -43,8 +43,10 @@ struct FogVolumeUniforms {
     f32 sun_shadow[4]; // cascades (0: none), the view depth they reach
     f32 cloud_map[4];  // the clouds' shadow (kin_cloud_shadow's map and toward; toward.w 0: none)
     f32 cloud_toward[4];
+    f32 portal_sun[4]; // x: opening count
+    PortalSunLight portal[max_portal_sun_maps];
 };
-static_assert(sizeof(FogVolumeUniforms) == 672);
+static_assert(sizeof(FogVolumeUniforms) == 1840);
 // fog_volume_depth.comp's.
 struct FogReachUniforms {
     f32 unproject_zw[4];
@@ -550,7 +552,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     // fog's intensity and their own `volumetric`.
     const f32 intensity = std::max(settings.intensity, 0.0f);
     std::vector<GridLight> list;
-    list.reserve(ctx.chosen.size() + ctx.spots.size());
+    list.reserve(ctx.chosen.size() + ctx.spots.size() + u32(ctx.lu.local[1]));
     for (std::size_t j = 0; j < ctx.chosen.size(); ++j) {
         const PointLightSource3D& l = *ctx.chosen[j].second;
         const f32 k = intensity * std::max(l.volumetric, 0.0f);
@@ -580,6 +582,17 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         put(g.axis, cone.axis, cone.cos_outer);
         const f32 layer = local_maps && s < ctx.spot_layers.size() ? ctx.spot_layers[s] : -1.0f;
         put(g.cone, {cone.scale, layer, 0.0f}, 0.0f);
+        list.push_back(g);
+    }
+    for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
+        const f32 k = intensity * std::max(ctx.portal_volumetric[i], 0.f);
+        if (k <= 0)
+            continue;
+        GridLight g = ctx.lu.portal_lamp(i);
+        for (int c = 0; c < 3; ++c)
+            g.colour[c] *= k;
+        if (!local_maps)
+            g.cone[1] = -1;
         list.push_back(g);
     }
     // The sun and the fill light (VolumetricFog3D::sun_and_moon), scattered as the main pass's fog scatters the sun.
@@ -659,6 +672,8 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
                                std::fmod(0.5f + n * 0.5497004779f, 1.0f)}
                        : Vec3f{0.5f, 0.5f, 0.5f};
     FogVolumeUniforms u{};
+    u.portal_sun[0] = f32(ctx.portal_sun.count);
+    std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.count, u.portal);
     put(u.eye, eye, depth);
     put(u.forward, forward, static_cast<f32>(list.size()));
     put(u.ray00, ray00, 0.0f);

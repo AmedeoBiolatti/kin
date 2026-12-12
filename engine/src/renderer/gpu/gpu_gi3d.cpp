@@ -5,6 +5,7 @@
 #include "gpu_area_lights3d.hpp"
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
+#include "gpu_lighting3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
 
@@ -108,14 +109,9 @@ struct GiLightUniforms {
                         // first triangle, 1 when there is one (bits are floats: exact below 2^24)
     f32 portal_sun[4];
     PortalSunLight portal[max_portal_sun_maps];
+    Mat4f through[max_portal_sun_maps]; // receiving side to source side
 };
-struct GiLight {
-    f32 at[4];     // place, reach
-    f32 colour[4]; // linear, the square of the size
-    f32 axis[4];   // a spot's way, the cosine of its outer angle (-2: a point light)
-    f32 cone[4];   // 1 / (cos inner - cos outer)
-};
-static_assert(sizeof(GiLight) == 64);
+static_assert(sizeof(GiLightUniforms) <= 4096);
 constexpr u32 max_gi_lights = 256;
 
 // gi_probe_place.comp's Params.
@@ -2297,8 +2293,8 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
 
 bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                               const GpuEnvironment3D* environment, const Mat4f& to_environment,
-                              RenderDebugStats3D& stats, std::span<const PortalSunLight> portals,
-                              SDL_GPUTexture* portal_depth, f32 portal_texel) {
+                              RenderDebugStats3D& stats, const PortalSunPlan& portals, SDL_GPUTexture* portal_depth,
+                              f32 portal_texel) {
     GpuView3D::Gi& g = view._gi;
     const GiProbes3D& settings = scene.global_illumination.probes;
     if (!g.valid || !settings.enabled) {
@@ -2490,14 +2486,14 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // gi_light_turns renders), lit by the sun, the fill, the lamps and the probes (as they were: the bounce of the
     // render before).
     const Lights3D& lights = scene.lights;
-    std::vector<GiLight> list;
+    std::vector<GridLight> list;
     list.reserve(std::min<std::size_t>(lights.points.size() + lights.spots.size(), max_gi_lights));
     for (const PointLightSource3D& l : lights.points) {
         if (list.size() >= max_gi_lights) {
             break;
         }
         const f32 extent = std::max(l.size, 0.01f);
-        GiLight q{};
+        GridLight q{};
         put4(q.at, l.position.x, l.position.y, l.position.z, std::max(l.radius, 1e-3f));
         put4(q.colour, l.color.r, l.color.g, l.color.b, extent * extent);
         put4(q.axis, 0.0f, -1.0f, 0.0f, -2.0f);
@@ -2512,15 +2508,18 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         constexpr f32 to_radians = 3.14159265f / 180.0f;
         const f32 outer = std::min(l.outer_angle, 89.9f), inner = std::clamp(l.inner_angle, 0.0f, outer - 0.1f);
         const f32 cos_outer = std::cos(outer * to_radians), cos_inner = std::cos(inner * to_radians);
-        GiLight q{};
+        GridLight q{};
         put4(q.at, l.position.x, l.position.y, l.position.z, std::max(l.radius, 1e-3f));
         put4(q.colour, l.color.r, l.color.g, l.color.b, extent * extent);
         put4(q.axis, way.x, way.y, way.z, cos_outer);
         put4(q.cone, 1.0f / std::max(cos_inner - cos_outer, 1e-4f), 0.0f, 0.0f, 0.0f);
         list.push_back(q);
     }
-    const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GiLight));
-    ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GiLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+    // Keep the entire ordinary light budget, then fill spare entries independently of the visible spots.
+    for (const auto& lamp : portal_lamps(scene, portals, nullptr, false, max_gi_lights - list.size()))
+        list.push_back(lamp.packed());
+    const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GridLight));
+    ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GridLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
     if (!list.empty()) {
         _device->upload_storage_buffer(_gi_lights->handle(), 0, light_bytes, list.data(), /*cycle=*/true);
     }
@@ -2544,10 +2543,15 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         ensure_buffer(g.light_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(g.light_list->handle(), 0, bytes, lit_blocks.data(), /*cycle=*/true);
         GiLightUniforms u{};
-        u.portal_sun[0] = f32(portals.size());
+        u.portal_sun[0] = f32(portals.count);
         u.portal_sun[1] = portal_texel;
         u.portal_sun[2] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
-        std::copy(portals.begin(), portals.end(), u.portal);
+        std::copy_n(portals.lights.data(), portals.count, u.portal);
+        for (u32 i = 0; i < portals.count; ++i) {
+            const auto& [entry, exit] = portals.links[i];
+            u.through[i] = Mat4f::translation(exit.position) * Mat4f::rotation(portal_rotation(entry, exit)) *
+                           Mat4f::translation(-entry.position);
+        }
         u.scene = scene_u;
         u.count[0] = static_cast<u32>(list.size());
         u.count[1] = static_cast<u32>(lit_blocks.size());
