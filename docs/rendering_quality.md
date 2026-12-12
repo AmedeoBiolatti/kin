@@ -4,6 +4,7 @@
 sharper than in Cycles. Doubling each map's side helped the chairs but hurt the cobbles.
 [Q1](#q1-sun-shadows) compares three approaches to softening distant shadows while keeping contacts crisp.
 [Q2](#q2-indirect-light) checks where probe rays hit, how their light is averaged and how it changes over time.
+[Q3](#q3-reflections) measures how reflections change when the camera loses or regains sight of an object.
 
 ## What was measured
 
@@ -326,6 +327,92 @@ Both rooms showed lower lit-side error with triangles. The two Cycles seeds diff
 It also skips voxel lighting, so a shorter view time can coincide with a slower gather.
 These results support testing triangle hits on a larger scene before considering integration.
 
+## Q3 reflections
+
+The [screen-space reflection](rendering_3d.md#screen-space-reflections) trace finds a hit in
+the current frame but reads colour from the previous one. When a blocker moved away, the newly
+visible surface could reflect the blocker's old colour for one frame.
+
+The first fix checked one depth at the projected hit. It removed the flash but also lost
+one edge of a reflected box. The final version keeps the nearest surface depth in the spare
+half of the blue channel's word at the first colour pyramid level. It checks the four
+neighbouring depths with bilinear weights against the hit depth in the previous camera.
+This also applies to a distance borrowed from the roughness filter's rings. A wider fade
+at the previous picture's edges (13% of each dimension, up from 8%) lets probes take over
+earlier. The current trace retains its 8% fade. SSR remains opt-in.
+
+### Visibility and motion
+
+The [GPU test](../tests/render3d_reflection_probe_tests.cpp) uses a red box, a mirror floor
+and a green box probe. A blue blocker hides the box from the camera while leaving the path
+from the floor to the box clear. The test removes the blocker after both a reset and an
+established history. It also checks the probe and environment with the box above the screen.
+
+For measurements we sampled a 3 × 3 patch following the mirrored centre of the red box's
+front face at 160 × 120, HDR, one sample, TAA off. With the blocker gone, a polished floor
+showed RGB 8/8/229 for one frame on `4b0bfec1`. Q3 showed the probe's 8/207/8 instead.
+Both returned to 228/8/8 on the next frame. Without a local probe or panorama, Q3 fell
+back to the ambient 59/59/59. A non-parallax probe retained its own reflection throughout.
+
+In the movement trial the box rose from 0.50 to 2.18 m and returned over 61 frames.
+Step is the largest change in any channel between consecutive patch means. The last row
+is a control above the default maximum roughness of 0.8.
+
+| Roughness | Blue at reveal before | Blue at reveal Q3 | Step before | Step Q3 |
+|---|---:|---:|---:|---:|
+| 0 | 229 | 8 | 142.3 | 126.7 |
+| 0.20 | 229 | 8 | 93.1 | 88.7 |
+| 0.40 | 228.3 | 8 | 96.6 | 89.2 |
+| 0.65 | 202.1 | 8 | 83.6 | 60.0 |
+| 0.85 | 8 | 8 | 0 | 0 |
+
+Moving the camera sideways by 1.8 m and back over 31 frames kept the polished reflection
+red throughout. The worst step across all five roughnesses in that move was 18.6 both
+times. Large colour differences between the fallback and reflected object still produce
+visible transitions. Depth alone cannot detect a change of colour at the same distance.
+
+### GPU cost
+
+In four interleaved runs per version, the 1280 × 720 floor and box at roughness 0.32
+took a median of 0.331 ms before and 0.347 ms after. The middle halves of the samples
+were 0.305–0.354 and 0.327–0.357 ms respectively. The pyramid pass chain rose from
+0.034 to 0.037 ms. Vulkan timestamps covered the pre-pass, trace, colour and six pyramid
+levels for frames 40–179, excluding presentation and CPU submission. The new check reads
+the existing pre-pass depth and uses the same buffer size and pass count.
+
+### Bistro mirror and wet ground
+
+The café uses Q2 lighting at 3408 × 2130. The table gives RGB MAE against Cycles seed 0.
+Paint is a 96 × 100 crop starting at (2080, 1290) inside the scooter crop. The wet ground
+uses the original cobble region. All crops include some neighbouring surfaces.
+
+| Profile | Whole | Mirror | Scooter | Paint | Wet ground |
+|---|---:|---:|---:|---:|---:|
+| Kin, SSR off | 8.44 | 13.36 | 13.65 | 26.54 | 7.15 |
+| Kin, previous SSR | 8.41 | 13.37 | 13.59 | 25.98 | 7.27 |
+| Kin, Q3 SSR | 8.38 | 13.37 | 13.59 | 26.15 | 7.21 |
+| Wide probe only | 8.70 | 11.98 | 13.77 | 26.72 | 7.48 |
+| Tight probe only | 8.43 | 11.98 | 13.60 | 26.52 | 7.15 |
+| Tight probe and Q3 SSR | 8.36 | 11.99 | 13.54 | 26.13 | 7.23 |
+| Unreal default | 11.45 | 9.36 | 14.34 | 15.54 | 30.34 |
+| Godot Normal | 18.29 | 20.50 | 23.39 | 33.34 | 18.64 |
+
+Both SSR captures and the off control used frame 600. Each trial then used a single
+128²-per-face probe with diffuse disabled at frame 728 and both effects at 856.
+Returning to the original settings at 984 gave whole-image MAE 8.42. Treat small
+differences between frames cautiously. SSR alone barely changed the mirror. Q3 reduced
+wet-ground error slightly relative to the old SSR, while paint error increased.
+
+The probe captured at (−2.45, 1.42, −0.50) with the view's GI. The wide box had half
+extents (4, 2.8, 5) and 1 m blending. For the tight box we used the Cycles hit at pixel
+(2254, 1162) as its centre, (−2.83, 1.27, −0.83), half extents (0.32, 0.25, 0.30) and
+0.10 m blending. Both used parallax half extents (8, 6, 10). The tight box kept the
+mirror improvement while avoiding most of the wide box's effect on the street.
+These placements belong to the comparison. The engine does not place probes automatically.
+
+The local comparison viewer at `out/runs/renderer-q3/index.html` shows the four crops
+and measured colours as the blocker moves. It is generated alongside the captures.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -333,12 +420,8 @@ These results support testing triangle hits on a larger scene before considering
 2. **Indirect light.** Separate sky visibility from sun bounce in the doorway and under the awning.
    Repeat the [moving partition test](#q21-through-q25-at-the-same-ray-budget) when changing
    history weights. Check the time to darken again as well as the first response to new light.
-3. **Reflections.** Track the scooter mirror, the painted body and the wet ground separately.
-   Move a coloured object from inside the screen to just outside it, then behind an occluder. Log the
-   transition from [screen traces](rendering_3d.md#screen-space-reflections) to a local box probe and
-   environment at several roughnesses. A [screen-space effect](https://docs.godotengine.org/en/4.4/tutorials/3d/environment_and_post_processing.html)
-   cannot recover hidden geometry from the current depth image. Check brightness jumps and history trails.
-   Retain explicit planar views for flat mirrors.
+3. **Reflections.** Test lateral motion between objects at the same depth and rapid changes
+   in lighting. Keep local probes for off-screen detail and explicit planar views for flat mirrors.
 4. **Materials.** Check the import first. The Cycles exporter restores backlighting on the red awning using
    the original material. The Bistro port restores additive blend and emission but has no corresponding
    backlight assignment in `src/game/level_view.cpp`. Test that mapping with Kin's existing surface

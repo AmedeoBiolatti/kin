@@ -12,9 +12,8 @@ inline f32 output_flag(bool encode, bool compress) {
     return compress ? (encode ? 2.0f : 3.0f) : (encode ? 1.0f : 0.0f);
 }
 
-// Where the screen-space reflections' buffer keeps what: the trace's grid (half the view's size, three words a texel),
-// then the previous frame's picture as a pyramid from the grid's size down (each level half the one before, at most
-// six), two words a texel.
+// The screen reflection buffer holds a full-size trace (three words per pixel), then the previous
+// picture from half size down (up to six levels, two words per texel, including depth at level zero).
 struct SsrLayout {
     u32 w = 1, h = 1;   // the trace's grid: a texel a pixel of the part rendered
     u32 pw = 1, ph = 1; // the pyramid's level 0: half that

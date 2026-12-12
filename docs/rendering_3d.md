@@ -3631,10 +3631,10 @@ every probe, writes `probes/<authored id>.hdr` and sets their `baked` (save the 
 
 ## Screen-space reflections
 
-`scene.ssr.enabled` traces each pixel's mirror reflection through the depth pre-pass
-and reads what it meets from the previous frame's picture: a polished floor shows the columns standing on it, a wet
-road the cars, where they are on the screen. They take over from the reflection probes and the environment where the
-trace finds something; a mirror's or a portal's picture still wins where it shows.
+In perspective views, `scene.ssr.enabled` traces each pixel's mirror reflection through the depth pre-pass.
+A polished floor can show columns standing on it, a wet road the cars. A hit takes over from the reflection
+probes and environment where the previous camera saw a surface at the expected depth. A mirror's or portal's
+own picture still wins where it shows.
 
 ```cpp
 scene.ssr.enabled = true;       // authored: SceneEnvironment3D's "ssr_enabled" (and ssr_max_roughness, ...)
@@ -3649,8 +3649,9 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   depth; where the ray passes behind what it holds by less than the thickness, or crosses it between two steps (a ray
   along a surface), it has hit, five halvings find where, and the hit counts if that point is on the surface. It keeps
   how far the hit is, not its colour. After each frame's
-  temporal resolve the frame's picture is kept as a pyramid (half size, then each level half the one before; linear,
-  or decoded where the view's output is sRGB) in the same buffer. The main pass's stock lit shaders take the hit
+  temporal resolve the frame's picture is kept as a linear colour pyramid in the same buffer, starting at half
+  size and halving again at each level. The first level also holds the nearest contributing surface's depth.
+  The main pass's stock lit shaders take the hit
   distance its pixel traced, if it traced its own surface (by its depth: glass and the overlay, not in the pre-pass,
   get none), follow the fragment's own reflection (its normal map's) that far, and read the previous picture there at the pyramid level as wide as the reflection's lobe is at that distance: a rough surface reflects a
   blurred picture. Where a rough surface's lobe spans neighbours whose rays hit and miss (the edge of what it
@@ -3658,6 +3659,12 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   counted): a brushed brass frame shows a soft smear of a figure in front of it, as a path tracer does, not a
   sharp-edged cut-out where its own ray stops hitting. With temporal anti-aliasing each pixel starts its march at a different point (averaged over
   frames); without, all start alike (no noise, some banding).
+- **When something moves.** The shader projects the hit into the previous view and compares its depth
+  with the four nearby depths at the first pyramid level, weighted by their contributions to the pixel.
+  A blocker moving out of the way can leave its colour in the previous picture. Where the depths disagree,
+  the reflection fades back to a box probe or the environment until a matching picture is available.
+  The same check applies when a rough surface borrows a distance from neighbouring hits. Call
+  `view.reset_history()` after a camera cut. See the [movement test](rendering_quality.md#q3-reflections).
 - **Where they fade.** Toward the screen's edges, toward the end of the rays, for rays that come back toward the camera
   (what they meet is behind it), as the surface roughens to `max_roughness`, where the surface's own shape turns fast
   across the screen (a small curved thing: its neighbours' hits are not its own), where the normal map turns the
@@ -3665,8 +3672,10 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   a thing's own reflection probe (one without parallax, captured from its centre: a chrome ball) reflects it.
 - **Costs.** About 0.3 to 0.45 ms of the GPU at 1280 x 720 (RTX 4080 Laptop), the pre-pass it needs included (the
   half-size trace was 0.1 to 0.2 ms less); a buffer a view of 12 bytes a pixel plus about 3 for the picture's pyramid.
-- **Limits.** Only what is on screen, as last frame showed it (what just appeared reflects a frame late; what is off
-  screen is the probes'). A normal map's detail is followed with the face's hit distance: close for bumps, off for steep
+- **Limits.** Only what is on screen, as last frame showed it. Colour changes or motion between surfaces at
+  similar depths can still show a frame late. For important off-screen detail, place a
+  [reflection probe](#reflection-probes) near the receiver and limit its influence to that area.
+  A normal map's detail is followed with the face's hit distance: close for bumps, off for steep
   ones (which fade to the probes). The stock lit shaders, material graphs and surfaces (the light variants: a scene
   with them draws with those); custom material shaders and WebGL2 have none.
 

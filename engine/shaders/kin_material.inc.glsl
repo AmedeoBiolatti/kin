@@ -376,97 +376,82 @@ vec3 kin_ssr_picture(vec2 uv, float level) {
     }
     return mix(c[0], c[1], fract(level));
 }
-// The reflection at `p` (world) along `r` (this fragment's own: its normal map's) and its share (a). The grid texels
-// round the pixel (its own: the trace is a texel a pixel) that traced this fragment's surface (by their depth: an edge's other side, or what glass is in
-// front of, counts for nothing) each say how far the reflection meets something; the reflection followed that far is
-// looked up in the previous frame's picture, at the level as wide as the reflection's lobe is there (wider as the
-// surface is rougher and the hit further): blurred for a rough surface. Each texel's own look-up, weighed (not their
-// distances averaged: along a reflected edge one meets the thing and the next what is behind it, and a distance
-// between the two reads neither, in steps of the grid).
-vec4 kin_ssr_reflection(float depth, vec3 p, vec3 r, float roughness) {
-    const ivec2 grid = ivec2(frame.ssr.yz);
-    const vec2 at = gl_FragCoord.xy - 0.5; // (a texel a pixel: its own)
-    const ivec2 base = ivec2(floor(at));
-    const vec2 f = at - vec2(base);
-    const float alpha = roughness * roughness;
-    vec3 colour = vec3(0.0);
-    float shown = 0.0, weights = 0.0, hit_distance = 0.0;
+// Only use the previous picture where that camera saw the hit. Allow for the half-size
+// depth grid and for the normal map turning the reflection away from the traced direction.
+float kin_ssr_visibility(vec2 uv, float depth, ivec2 prior) {
+    // Test the same four texels that contribute to a sharp reflection. At a silhouette a
+    // single depth can belong to the background while most of the colour is foreground.
+    const vec2 centre_uv = uv * vec2(prior) - 0.5;
+    const ivec2 base = ivec2(floor(centre_uv));
+    const vec2 f = fract(centre_uv);
+    const float tolerance = 0.05 + 0.03 * depth;
+    float support = 0.0;
     for (int k = 0; k < 4; ++k) {
         const ivec2 o = ivec2(k & 1, k >> 1);
-        const ivec2 q = clamp(base + o, ivec2(0), grid - 1);
-        const uint i = uint(q.y * grid.x + q.x) * 3u;
-        const float traced = uintBitsToFloat(kin_ssr[i + 2u]);
-        const float near = abs(traced - depth) < 0.02 * depth + 0.05 ? 1.0 : 0.0;
-        const float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * near;
-        weights += w;
-        const float share = unpackHalf2x16(kin_ssr[i + 1u]).x;
-        if (w <= 0.0 || share <= 0.0)
-            continue;
-        const float distance = uintBitsToFloat(kin_ssr[i]);
-        const vec4 clip = frame.ssr_previous * vec4(p + r * distance, 1.0);
-        if (clip.w <= 1e-4)
-            continue;
-        const vec2 ndc = clip.xy / clip.w;
-        const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        const vec2 edge = min(uv, 1.0 - uv);
-        const float s = share * smoothstep(0.0, 0.08, min(edge.x, edge.y)) * w;
-        if (s <= 0.0)
-            continue;
-        // The lobe's width where it meets what it reflects (GGX's, about alpha a unit away), in the grid's pixels there.
-        const float width =
-            1.5 * alpha * distance * frame.ssr_pyramid.y / clip.w * 0.5 * float(kin_ssr_prior_grid().y);
-        const float level = clamp(log2(max(width, 1.0)), 0.0, frame.ssr_pyramid.x - 1.0);
-        colour += kin_ssr_picture(uv, level) * s;
-        shown += s;
-        hit_distance += distance * s;
+        const ivec2 q = clamp(base + o, ivec2(0), prior - 1);
+        const uint word = uint(frame.ssr_pyramid.z) + uint(q.y * prior.x + q.x) * 2u + 1u;
+        const float seen = unpackHalf2x16(kin_ssr[word]).y;
+        const float valid = seen > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(seen - depth)) : 0.0;
+        const vec2 weights = mix(1.0 - f, f, vec2(o));
+        support += weights.x * weights.y * valid;
     }
-    // A rough surface's lobe spreads over its neighbours' rays: where some hit and some miss (the edge of what it
-    // reflects), its reflection fades in over the lobe's width, as a path tracer's does, rather than at the one texel
-    // where its own ray stops hitting. Twelve more texels on two rings as wide as the lobe is on the screen here (the
-    // hits' own distance, else a metre's), their hits and misses counted (their colour: this texel's look-up, or the
-    // ring's hits' mean distance's).
-    const float lobe = 1.5 * alpha * (shown > 1e-4 ? hit_distance / shown : 1.0);
+    return smoothstep(0.0, 0.5, support);
+}
+
+// A trace texel covers one pixel. Use its own hit distance along the fragment's mapped reflection.
+// On rough surfaces nearby hits also soften the transition to the probe at a reflected silhouette.
+vec4 kin_ssr_reflection(float depth, vec3 p, vec3 r, float roughness) {
+    const ivec2 grid = ivec2(frame.ssr.yz);
+    const ivec2 at = clamp(ivec2(gl_FragCoord.xy), ivec2(0), grid - 1);
+    const uint centre = uint(at.y * grid.x + at.x) * 3u;
+    if (abs(uintBitsToFloat(kin_ssr[centre + 2u]) - depth) >= 0.02 * depth + 0.05)
+        return vec4(0.0); // a different receiver (e.g. behind glass)
+
+    float share = unpackHalf2x16(kin_ssr[centre + 1u]).x;
+    float distance = uintBitsToFloat(kin_ssr[centre]);
+    const float alpha = roughness * roughness;
+    const float lobe = 1.5 * alpha * (share > 0.0 ? distance : 1.0);
     const float radius = min(lobe * frame.ssr_pyramid.y / max(depth, 1e-3) * 0.5 * float(grid.y), 16.0);
     if (radius >= 1.5) {
-        const float own = weights > 1e-4 ? shown / weights : 0.0;
         float ring_shown = 0.0, ring_weights = 0.0, ring_distance = 0.0;
         for (int k = 0; k < 12; ++k) {
             const float turn = float(k) * 1.0471976 + (k >= 6 ? 0.5235988 : 0.0);
             const vec2 offset = vec2(cos(turn), sin(turn)) * (k >= 6 ? radius : 0.5 * radius);
-            const ivec2 q = clamp(ivec2(floor(at + offset + 0.5)), ivec2(0), grid - 1);
+            const ivec2 q = clamp(at + ivec2(floor(offset + 0.5)), ivec2(0), grid - 1);
             const uint i = uint(q.y * grid.x + q.x) * 3u;
             const float traced = uintBitsToFloat(kin_ssr[i + 2u]);
-            // (Its own surface: along a slope, as far off in depth as the ring is wide allows.)
+            // Allow the depth to change along a sloping receiver.
             if (abs(traced - depth) > (0.02 + 0.004 * radius) * depth + 0.05)
                 continue;
-            const float share = unpackHalf2x16(kin_ssr[i + 1u]).x;
+            const float weight = unpackHalf2x16(kin_ssr[i + 1u]).x;
             ring_weights += 1.0;
-            ring_shown += share;
-            ring_distance += share * uintBitsToFloat(kin_ssr[i]);
+            ring_shown += weight;
+            ring_distance += weight * uintBitsToFloat(kin_ssr[i]);
         }
-        if (shown <= 1e-4 && ring_shown > 1e-4) {
-            const vec4 clip = frame.ssr_previous * vec4(p + r * (ring_distance / ring_shown), 1.0);
-            if (clip.w > 1e-4) {
-                const vec2 ndc = clip.xy / clip.w;
-                const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                const float width = 1.5 * alpha * (ring_distance / ring_shown) * frame.ssr_pyramid.y / clip.w * 0.5 *
-                                    float(kin_ssr_prior_grid().y);
-                colour = kin_ssr_picture(uv, clamp(log2(max(width, 1.0)), 0.0, frame.ssr_pyramid.x - 1.0));
-                shown = 1.0;
-                const vec2 edge = min(uv, 1.0 - uv);
-                ring_shown *= smoothstep(0.0, 0.08, min(edge.x, edge.y));
-            }
-        }
-        if (shown > 1e-4) {
-            // (The four's share as four taps, and the ring's.)
-            const float share = (own * 4.0 + ring_shown) / (4.0 + ring_weights);
-            return vec4(colour / shown, share);
-        }
-        return vec4(0.0);
+        if (share <= 0.0 && ring_shown > 1e-4)
+            distance = ring_distance / ring_shown;
+        share = (share * 4.0 + ring_shown) / (4.0 + ring_weights);
     }
-    if (weights <= 1e-4 || shown <= 1e-4)
+    if (share <= 1e-4)
         return vec4(0.0);
-    return vec4(colour / shown, shown / weights);
+
+    // Check the previous camera's view of the hit, including a hit borrowed from the rings.
+    // The projected w is that camera's linear depth (SSR only runs for perspective views).
+    const vec4 clip = frame.ssr_previous * vec4(p + r * distance, 1.0);
+    if (clip.w <= 1e-4)
+        return vec4(0.0);
+    const vec2 uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
+    const vec2 edge = min(uv, 1.0 - uv);
+    share *= smoothstep(0.0, 0.13, min(edge.x, edge.y));
+    if (share <= 1e-4)
+        return vec4(0.0);
+    const ivec2 prior = kin_ssr_prior_grid();
+    share *= kin_ssr_visibility(uv, clip.w, prior);
+    if (share <= 1e-4)
+        return vec4(0.0);
+    const float width = 1.5 * alpha * distance * frame.ssr_pyramid.y / clip.w * 0.5 * float(prior.y);
+    const float level = clamp(log2(max(width, 1.0)), 0.0, frame.ssr_pyramid.x - 1.0);
+    return vec4(kin_ssr_picture(uv, level), share);
 }
 #endif
 
