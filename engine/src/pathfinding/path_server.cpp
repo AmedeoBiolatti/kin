@@ -57,7 +57,15 @@ Vec2i NavGridSnapshot::nearest_open_tile(Vec2i tile) const {
     return best;
 }
 
-bool NavGridSnapshot::segment_clear(Vec2f a, Vec2f b, Vec2i ignore_a, Vec2i ignore_b) const {
+bool NavGridSnapshot::segment_clear(Vec2f a, Vec2f b, Vec2i ignore_a, Vec2i ignore_b, GridPathOptions options) const {
+    Vec2i previous = world_to_tile(a);
+    const Vec2i goal = world_to_tile(b);
+    if (!options.allow_diagonal && previous.x != goal.x && previous.y != goal.y) {
+        return false;
+    }
+    const auto obstructed = [&](Vec2i tile) {
+        return tile != ignore_a && tile != ignore_b && is_blocked(tile);
+    };
     const f32 segment_len = world_distance(a, b);
     const i32 steps = std::max(1, static_cast<i32>(std::ceil(segment_len / (tile_size * 0.25f))));
     for (i32 i = 0; i <= steps; ++i) {
@@ -67,16 +75,16 @@ bool NavGridSnapshot::segment_clear(Vec2f a, Vec2f b, Vec2i ignore_a, Vec2i igno
             a.y + (b.y - a.y) * t,
         };
         const Vec2i sample = world_to_tile(p);
+        // A sample can step across both grid lines at once and miss either
+        // side of a blocked corner. Let A* route around it in that case.
+        if (options.prevent_corner_clipping && sample.x != previous.x && sample.y != previous.y &&
+            (obstructed({previous.x, sample.y}) || obstructed({sample.x, previous.y}))) {
+            return false;
+        }
+        previous = sample;
         for (i32 row = sample.y - clearance_tiles; row <= sample.y + clearance_tiles; ++row) {
             for (i32 col = sample.x - clearance_tiles; col <= sample.x + clearance_tiles; ++col) {
-                const Vec2i current{col, row};
-                if (!in_bounds(current)) {
-                    continue;
-                }
-                if (current == ignore_a || current == ignore_b) {
-                    continue;
-                }
-                if (blocked[static_cast<std::size_t>(tile_index(current))] != 0) {
+                if (obstructed({col, row})) {
                     return false;
                 }
             }
@@ -122,41 +130,28 @@ void PathServer::start_tasks_locked() {
 
 void PathServer::run_task() {
     std::unique_lock lock{_mutex};
-    for (;;) {
-        if (_stopping || _admitted.empty()) {
-            --_tasks;
-            break;
-        }
-        Job job = std::move(_admitted.front());
-        _admitted.pop_front();
-        ++_active_workers;
-        lock.unlock();
-        job.path = solve(job);
-        job.computed = true;
-        lock.lock();
-        _completed.push_back(std::move(job));
-        --_active_workers;
-        if (_admitted.empty() && _active_workers == 0) {
-            _done_cv.notify_all();
-        }
+    while (!_stopping && !_admitted.empty()) {
+        solve_one_admitted(lock);
     }
+    --_tasks;
 }
 
-bool PathServer::solve_one_admitted() {
-    std::unique_lock lock{_mutex};
-    if (_admitted.empty()) {
-        return false;
-    }
+void PathServer::solve_one_admitted(std::unique_lock<std::mutex>& lock) {
     Job job = std::move(_admitted.front());
     _admitted.pop_front();
     ++_active_workers;
     lock.unlock();
-    job.path = solve(job);
-    job.computed = true;
+    try {
+        job.path = solve(job);
+    } catch (...) {
+        job.error = std::current_exception();
+    }
     lock.lock();
     _completed.push_back(std::move(job));
     --_active_workers;
-    return true;
+    if (_admitted.empty() && _active_workers == 0) {
+        _done_cv.notify_all();
+    }
 }
 
 void PathServer::set_snapshot(std::shared_ptr<const NavGridSnapshot> snapshot) {
@@ -245,7 +240,7 @@ std::optional<std::vector<Vec2f>> PathServer::try_join(const PathQuery& query) c
     if (join_distance > _config.max_join_connector_world) {
         return std::nullopt;
     }
-    if (!_snapshot->segment_clear(query.start_world, path[join_index])) {
+    if (!_snapshot->segment_clear(query.start_world, path[join_index], {-1, -1}, {-1, -1}, _config.grid_options)) {
         return std::nullopt;
     }
     std::vector<Vec2f> joined(path.begin() + static_cast<std::ptrdiff_t>(join_index), path.end());
@@ -301,7 +296,7 @@ void PathServer::wait_admitted_complete(std::unique_lock<std::mutex>& lock) {
     _done_cv.wait(lock, [this]() { return _admitted.empty() && _active_workers == 0; });
 }
 
-std::vector<PathServerResult> PathServer::collect_completed_locked() {
+std::vector<PathServerResult> PathServer::collect_completed_locked(std::exception_ptr& error) {
     // Called with _mutex held: sorts staged jobs into ascending request-id
     // order, performs cache inserts and bookkeeping, and returns the results
     // for delivery. The sink runs after the lock is released.
@@ -318,6 +313,12 @@ std::vector<PathServerResult> PathServer::collect_completed_locked() {
             _tracked.erase(tracked);
         }
         if (cancelled) {
+            continue;
+        }
+        if (job.error) {
+            if (!error) {
+                error = job.error;
+            }
             continue;
         }
         if (_config.cache_bucket_world > 0.0f && job.query.use_cache && job.snapshot != nullptr) {
@@ -372,17 +373,22 @@ void PathServer::drain(DrainMode mode, const ResultSink& sink) {
     // Solve admitted requests here too instead of only waiting: the job
     // system's workers may all be busy with other jobs, and results are applied
     // in request-id order whoever solved them.
-    while (solve_one_admitted()) {
-    }
+    std::exception_ptr error;
     {
         std::unique_lock lock{_mutex};
+        while (!_admitted.empty()) {
+            solve_one_admitted(lock);
+        }
         wait_admitted_complete(lock);
         _stats.last_barrier_wait_ms =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start).count() / 1'000'000.0;
-        results = collect_completed_locked();
+        results = collect_completed_locked(error);
     }
     for (PathServerResult& result : results) {
         sink(std::move(result));
+    }
+    if (error) {
+        std::rethrow_exception(error);
     }
 }
 
@@ -480,7 +486,7 @@ std::vector<Vec2f> PathServer::solve(const Job& job) const {
     }
     const Vec2f final_goal = (goal == raw_goal) ? goal_world : nav.tile_center(goal);
     const bool weighted = _config.tile_cost && job.query.cost_context != 0;
-    if (!weighted && nav.segment_clear(start_world, final_goal, start, goal)) {
+    if (!weighted && nav.segment_clear(start_world, final_goal, start, goal, _config.grid_options)) {
         return world_distance(start_world, final_goal) > 2.0f ? std::vector<Vec2f>{final_goal} : std::vector<Vec2f>{};
     }
     GridNav grid{};

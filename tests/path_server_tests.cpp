@@ -9,6 +9,7 @@
 #include <future>
 #include <latch>
 #include <memory>
+#include <stdexcept>
 #include <vector>
 
 #define REQUIRE(cond)                                                                  \
@@ -503,6 +504,67 @@ void test_tile_cost_hook_prefers_wide_route() {
     REQUIRE(narrow_max_y < tile_world(0, 5).y);
 }
 
+void test_shortcuts_obey_corner_rules() {
+    auto nav = std::make_shared<kin::NavGridSnapshot>();
+    nav->cols = nav->rows = 2;
+    nav->tile_size = TileSize;
+    nav->blocked = {0, 1, 1, 0};
+    const kin::PathQuery query{.start_world = tile_world(0, 0), .goal_world = tile_world(1, 1)};
+    const auto solve = [&](kin::GridPathOptions options) {
+        kin::PathServer server{{.grid_options = options}};
+        server.set_snapshot(nav);
+        server.submit(query);
+        std::vector<kin::PathServerResult> results;
+        server.drain(kin::PathServer::DrainMode::DrainToQuiescent, [&](auto&& r) { results.push_back(std::move(r)); });
+        REQUIRE(results.size() == 1);
+        return results.front().path;
+    };
+    REQUIRE(solve({}).empty());
+    REQUIRE(solve({.prevent_corner_clipping = false}).size() == 1);
+    nav->blocked[1] = 0;
+    REQUIRE(solve({}).size() == 2); // route around the remaining blocked corner
+    nav->blocked[2] = 0;
+    REQUIRE(solve({.allow_diagonal = false}).size() == 2);
+    REQUIRE(solve({}).size() == 1);
+}
+
+void test_throwing_hook_retires_request() {
+    for (bool on_worker : {false, true}) {
+        kin::JobSystem jobs{{.workers = 1, .single_threaded = !on_worker}};
+        kin::PathServer server{{.jobs = &jobs, .cache_bucket_world = TileSize,
+                                .tile_cost = [](const auto&, auto, const auto&) -> int {
+                                    throw std::runtime_error("cost failed");
+                                }}};
+        server.set_snapshot(make_snapshot(1));
+        kin::PathQuery query{.start_world = tile_world(2, 2), .goal_world = tile_world(18, 2)};
+        const auto good = server.submit(query);
+        query.cost_context = 1;
+        const auto bad = server.submit(query);
+        REQUIRE(server.admit(0, 2) == 2);
+        if (on_worker) {
+            jobs.drain(); // have the worker finish before the caller can help
+        }
+        std::vector<kin::u64> delivered;
+        const auto sink = [&](kin::PathServerResult&& r) { delivered.push_back(r.request_id); };
+        bool caught = false;
+        try {
+            server.drain(kin::PathServer::DrainMode::BarrierOnAdmitted, sink);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        REQUIRE(caught && delivered == std::vector<kin::u64>{good});
+        REQUIRE(server.stats().admitted_in_flight == 0 && server.status(bad) == kin::PathStatus::Unknown);
+        REQUIRE(!server.cached(query));
+        const auto cancelled = server.submit(query);
+        query.cost_context = 0;
+        const auto next = server.submit(query);
+        REQUIRE(server.admit(0, 2) == 2);
+        server.cancel(cancelled);
+        server.drain(kin::PathServer::DrainMode::BarrierOnAdmitted, sink);
+        REQUIRE(delivered.size() == 2 && delivered.back() == next);
+    }
+}
+
 void test_run_vs_run_keystone() {
     const kin::u64 serial = run_scripted_sequence(1);
     const kin::u64 parallel = run_scripted_sequence(4);
@@ -591,6 +653,8 @@ int main() {
     test_provisional_path_helper();
     test_cancel_semantics();
     test_tile_cost_hook_prefers_wide_route();
+    test_shortcuts_obey_corner_rules();
+    test_throwing_hook_retires_request();
     test_run_vs_run_keystone();
     test_drain_solves_when_the_pool_is_busy();
     test_destroying_a_server_with_pending_work();

@@ -9,6 +9,7 @@ namespace {
 // Set while a thread runs parallel_for items, so a parallel_for inside one runs
 // serially instead of waiting on the run that contains it.
 thread_local bool t_in_parallel_for = false;
+thread_local JobSystem* t_worker_pool = nullptr;
 
 std::atomic<JobSystem*> g_default_override{nullptr};
 
@@ -98,37 +99,60 @@ void JobSystem::enqueue(StatePtr state, bool has_then) {
     _work_cv.notify_one();
 }
 
-bool JobSystem::run_one() {
-    StatePtr job;
-    {
-        std::lock_guard lock{_mutex};
-        if (_queue.empty()) {
-            return false;
+void detail::JobStateBase::wait() const {
+    if (progress) {
+        while (!is_finished()) {
+            progress();
         }
-        job = std::move(_queue.front());
-        _queue.pop_front();
+        return;
     }
-    if (job->start()) {
-        {
-            std::lock_guard lock{_mutex};
-            _running.push_back(job);
-        }
-        try {
-            job->task(job->stop.get_token());
-        } catch (...) {
-            job->error = std::current_exception();
-        }
-        job->task = nullptr;
-        job->finish(detail::JobStatus::Done);
-        {
-            std::lock_guard lock{_mutex};
-            std::erase(_running, job);
-        }
+    // The parent may hold the last background slot. Only take the job it
+    // needs: an unrelated queued job could itself be waiting for the parent.
+    if (t_worker_pool && status.load(std::memory_order_acquire) == JobStatus::Queued) {
+        t_worker_pool->run_one(this);
     }
+    std::unique_lock lock{mutex};
+    finished.wait(lock, [this] { return is_finished(); });
+}
+
+bool JobSystem::run_one(const detail::JobStateBase* wanted) {
+    StatePtr job; // release captures after unlocking, including cancelled work
+    std::unique_lock lock{_mutex};
+    const auto it = wanted ? std::ranges::find_if(_queue, [wanted](const StatePtr& item) { return item.get() == wanted; })
+                           : _queue.begin();
+    if (it == _queue.end()) {
+        return false;
+    }
+    job = std::move(*it);
+    _queue.erase(it);
+    run_job(lock, job);
     return true;
 }
 
+void JobSystem::run_job(std::unique_lock<std::mutex>& lock, const StatePtr& job) {
+    if (!job->start()) {
+        if (_queue.empty()) {
+            _idle_cv.notify_all();
+        }
+        return;
+    }
+    _running.push_back(job);
+    lock.unlock();
+    try {
+        job->task(job->stop.get_token());
+    } catch (...) {
+        job->error = std::current_exception();
+    }
+    job->task = nullptr;
+    job->finish(detail::JobStatus::Done);
+    lock.lock();
+    std::erase(_running, job);
+    _work_cv.notify_one();
+    _idle_cv.notify_all();
+}
+
 void JobSystem::worker_loop() {
+    t_worker_pool = this;
     u64 seen_parallel = 0;
     std::unique_lock lock{_mutex};
     for (;;) {
@@ -150,27 +174,7 @@ void JobSystem::worker_loop() {
         }
         StatePtr job = std::move(_queue.front());
         _queue.pop_front();
-        if (!job->start()) {
-            // Cancelled while queued. drain() may be waiting for the queue to empty.
-            if (_queue.empty()) {
-                _idle_cv.notify_all();
-            }
-            continue;
-        }
-        _running.push_back(job);
-        lock.unlock();
-        try {
-            job->task(job->stop.get_token());
-        } catch (...) {
-            job->error = std::current_exception();
-        }
-        job->task = nullptr; // release what the work captured
-        job->finish(detail::JobStatus::Done);
-        lock.lock();
-        std::erase(_running, job);
-        // A background slot is free again, and drain() may be waiting.
-        _work_cv.notify_one();
-        _idle_cv.notify_all();
+        run_job(lock, job);
     }
 }
 
