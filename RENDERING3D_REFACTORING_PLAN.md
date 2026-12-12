@@ -1,7 +1,8 @@
 # Kin 3D renderer refactoring plan
 
-**Status — proposed.** Start with a measured extraction of bloom, exposure and final output.
-Keep `Renderer3D::render(view, scene)` as the default path throughout the migration.
+**Status — R0–R6 foundation implemented on `refactor/renderer3d-foundation`.**
+`Renderer3D::render(view, scene)` remains the default path. The sections below distinguish
+the delivered foundation from the remaining migration and release checks.
 
 The goal is for a game to replace one effect, compose a different pipeline or use the stock
 renderer without paying for unused flexibility in the draw loop. An engine contributor should
@@ -10,12 +11,61 @@ be able to edit that effect and rebuild it without recompiling geometry, shadows
 This plan describes the implementation work behind E3, E5 and E6 of the
 [rendering pipeline and quality plan](docs/rendering_pipeline_plan.md). It uses the current
 [3D API](docs/rendering_3d.md) and [resource graph contracts](docs/render_graph.md).
-The stages below are proposals. The [progress log](docs/rendering_progress.md) records work
-already delivered.
+The [progress log](docs/rendering_progress.md) covers the earlier rendering work.
 
 [Target design](#target-design) · [Migration](#migration) · [Verification and release criteria](#verification-and-release-criteria)
 
-## What makes a change expensive today
+## Foundation results
+
+| Stage | Delivered |
+|---|---|
+| R0 | [Fidelity sequence](tests/render3d_fidelity_tests.cpp) with two alternating HDR views, exposure, stock bloom, a camera cut and odd-size resize. The compiled and declaration-order views are compared every frame. |
+| R1–R2 | [Native postprocessing](engine/src/renderer/gpu/gpu_post3d.cpp) builds separately. Its [private state](engine/src/renderer/gpu/gpu_post3d.hpp) separates device, view and frame inputs. The 2D backend header no longer includes the native 3D renderer. |
+| R3 | [Stage identities and per-view plan](engine/src/render3d/frame_recipe3d.hpp) connect declarations, recording and markers. The server and debug stats expose the actual [compiled graph and CPU timings](docs/render_graph.md#showing-a-graph). |
+| R4 | Bloom, metering and output share the selected camera input. Stock bloom binds its second texture from a compiled scratch slot. A replacement has no scratch slot. Adaptation remains per view. |
+| R5 | The [recipe](engine/src/render3d/frame_graph3d.cpp) identifies prepass depth, normals and motion or motion from the main pass. Screen consumers share the prepass. Tokens describe shadow caches, borrowed probes, fog, cloud, reflection and temporal histories. Native recorders still decide cache validity and own those resources. |
+| R6 | [Stock view effects](docs/render_graph.md#customizing-a-stock-view) accept a game-owned bloom replacement and a camera filter on either side of temporal resolve. Try `kin_surface3d --stock` and `kin_outline3d --stock`. Both examples also retain their standalone graphs. |
+
+### Local edit-loop evidence
+
+GCC 15.2, Ninja, `dev-3d` Release, effective `-O2`, project PCH enabled,
+`KIN_RENDERER3D_O3=OFF`, `CCACHE_DISABLE=1`. Each series starts with a no-op build of
+`kin_render3d_fidelity_tests`, then touches only the implementation before each of three builds.
+Each timed edit compiled one object, archived `kin_engine` and linked the test, with zero shader
+compiles. Peak RSS is from the median-time run. Times exclude test execution.
+
+| Implementation touched | No-op | Three edits (s) | Median | Peak RSS (KiB) |
+|---|---:|---|---:|---:|
+| R0 `gpu_renderer3d.cpp` | 1.10 s | 59.31, 58.31, 55.31 | 58.31 s | 1,287,964 |
+| R2 `gpu_post3d.cpp` | 0.95 s | 10.35, 10.29, 17.06 | 10.35 s | 366,240 |
+| R6 with view effects and scratch binding | 1.63 s | 15.11, 12.71, 14.14 | 14.14 s | 382,780 |
+
+The measured change applies to a local output edit and this one test link. Clean builds,
+header and shader edits, game relinks, physical GPU timings, memory budgets and cross-platform
+verification remain open. No timing target for R7 follows from a software Vulkan run.
+
+### Local correctness checks
+
+On Mesa lavapipe (LLVM 21.1.8), both the core and synchronization validation runs passed
+all 21 cases with no skips or validation errors. The logs contain
+`WARNING-VkImageSubresourceRange-layerCount-compatibility` for 3D images in both modes.
+The ten-frame HDR sequence produced digest `3810575184677954435` on R0 and in both final
+runs. This comparison is specific to the same device, driver and scene. The test itself
+checks each pair of frames on the device running it.
+
+The CPU renderer, resource graph, server, scene session and surface detail tests passed.
+The 2D backend and scene server passed syntax checks without 3D defines or PCH. Full 2D-only
+and WebGL2 builds remain CI checks. Local logs and timing samples live in
+`out/runs/foundation/` and are excluded from the branch.
+
+### Remaining migration
+
+Keep the fused main recorder and shared AO/contact blur until measurements justify a split.
+Replace each token with a physical resource declaration once the recorder's attachment,
+cache and history rules can be verified. General transient aliasing across native
+features and the R7 optimizations remain separate work.
+
+## Starting point at ac61806d
 
 | Observation | Consequence |
 |---|---|
@@ -28,7 +78,7 @@ already delivered.
 For scale, at `ac61806d` the native implementation and private header were 20,479 and
 2,397 lines. One local GCC `dev-3d` Ninja log from a build based on that revision recorded
 67.9 seconds for the implementation object. That observation includes concurrent build load.
-Establish paired measurements on the implementation branch before claiming an improvement.
+The paired local measurements above use the same test target throughout.
 
 ## Target design
 

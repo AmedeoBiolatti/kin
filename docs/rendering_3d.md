@@ -39,6 +39,8 @@ if (session.render())
 
 `SceneFrame3D` integrates the same stages with a game-owned ECS world. The direct `Scene3D::draw` and
 `Renderer3D::render` APIs support embedded views, renderer tools and the benchmark examples below.
+To keep the stock pipeline and supply your own bloom or depth-aware HDR filter, see
+[customizing a stock view](render_graph.md#customizing-a-stock-view).
 `Renderer3D::render_geometry` also records standalone opaque/cutout depth and world normals for custom pipelines;
 see the [geometry graph contract and outline example](render_graph.md#geometry-operations-and-data-attachments).
 For explicit native shadow → material shading → custom postprocessing, use

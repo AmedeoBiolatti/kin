@@ -7,6 +7,14 @@ releases may change APIs.
 
 ## [Unreleased]
 
+### Added
+
+- Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
+  with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
+  before or after temporal resolve and reuse the view's depth and normals.
+- `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
+  graph with per-operation CPU timings. The stock template remains available before rendering.
+
 ### Fixed
 
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
