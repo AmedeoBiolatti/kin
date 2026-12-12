@@ -1293,6 +1293,21 @@ void gpu_terrain(Renderer2D& renderer) {
         for (const auto& e : loaded.diagnostics)
             std::cerr << "terrain scene: " << e << '\n';
     check(session.active(), "the terrain scene failed");
+    {
+        // Exhaust the body pool for the first update, then retry with the
+        // same terrain and physics world after freeing the slot.
+        World3D limited{World3DConfig{.max_bodies = 1}};
+        const auto blocker = limited.create_body({.shape = Shape3D::box({1, 1, 1})});
+        check(blocker.valid(), "could not fill the physics world");
+        Terrains3D terrains{r3d, scratch.path, *surface};
+        Scene3D scene;
+        const auto failed = terrains.update(*session.world(), scene, &limited);
+        check(!failed && !failed.diagnostics.empty(), "missing terrain collision went unreported");
+        check(limited.destroy_body(blocker), "could not free the physics slot");
+        scene.clear();
+        check(terrains.update(*session.world(), scene, &limited), "terrain collision retry failed");
+        check(limited.raycast({132, 30, 32}, {132, -10, 32}), "terrain collision was not retried");
+    }
     renderer.clear();
     if (!session.render())
         for (const auto& e : session.diagnostics())

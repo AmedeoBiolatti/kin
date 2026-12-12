@@ -3761,7 +3761,8 @@ terrain.draw(scene);                              // each frame: the nodes for s
   draws and keeps them (`Terrains3D`, `kin/scene/terrains3d.hpp`; `SceneSession3DOptions::terrain_surface`, else
   compiled by glslc in development builds), with a static height field each in the scene's physics
   (`SceneSession3DOptions::physics`); a pick on one names its entity; `session.terrains()->terrain(entity)` to sculpt
-  it from game code, then `heights_changed(entity, changed)` for its collision.
+  it from game code, then `heights_changed(entity, changed)` for its collision. If the physics world cannot create
+  or replace the height field, `Terrains3D::update` reports the failure and retries on the next update.
 - **Navigation.** `terrain.mesh(stride)` / `terrain_mesh3d(desc, heights, stride)` (no renderer: a server's) is its
   surface as triangles for `build_navmesh3d` (with a level's own meshes: append them); slopes past
   `max_slope_degrees` drop out as for any mesh.
