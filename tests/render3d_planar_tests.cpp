@@ -10,6 +10,7 @@
 #include <iostream>
 #include <kin/ecs/render3d.hpp>
 #include <kin/platform/app.hpp>
+#include <kin/render3d/local_lights3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
@@ -619,6 +620,96 @@ void test_portal(Gpu& g, const SurfaceShader3D& window) {
 
 #if KIN_ENABLE_PHYSICS3D
 // ECS planar-view orchestration is built with the 3D physics components.
+// Compare the actual entity surface with the mapped camera. Red behind the exit must be clipped,
+// red in front of the entry must occlude the picture, and the blue wall fills the rest of the opening.
+void test_portal_crossing_picture(Gpu& g, const PlanarSurfaces3D& surfaces) {
+    kin::EcsWorld world;
+    const PortalPose3D entry{{}, {}, {2, 2}}, exit{{20, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}};
+    auto target = world.raw().entity();
+    target.set<WorldTransform3D>({Mat4f::trs(exit.position, exit.rotation, {1, 1, 1})});
+    auto door = world.raw().entity();
+    door.set<WorldTransform3D>({Mat4f::identity()});
+    door.set<Portal3D>({.size = entry.size, .exit = {target.id()}, .stand_in = Color::rgb(220, 0, 220)});
+    PlanarViews3D planar{g.r3d, surfaces};
+    auto saved = std::move(g.main);
+    const ViewOptions3D options{.samples = 1, .background = colors::black, .hdr = true, .exposure = .6f};
+    g.main = g.r3d.create_view(extent, options).value_or({});
+    const auto compose = [&](Camera3D eye) {
+        Scene3D scene;
+        scene.camera = eye;
+        assert(scene.draw(g.box, at({24, 0, 0}), unlit(Color::rgb(10, 230, 30))));
+        assert(scene.draw(g.box, Mat4f::trs({26, 0, 0}, {}, {.25f, 22, 32}), unlit(Color::rgb(20, 40, 230))));
+        assert(scene.draw(g.box, at({18, 0, 0}), unlit(Color::rgb(235, 0, 0))));
+        return scene;
+    };
+    for (const Vec3f p : {Vec3f{0, 0, 5}, Vec3f{2.8f, 0, 3}}) {
+        const Camera3D eye = Camera3D::look_at(p, {});
+        g.frame(compose(portal_view(eye, entry, exit, aspect).camera));
+        const auto direct = g.pixels;
+        auto scene = compose(eye);
+        assert(planar.render(world, scene, extent, options));
+        g.frame(scene);
+        g.capture(p.x == 0 ? "portal-front" : "portal-oblique");
+        int spill = 0, mismatches = 0;
+        for (int y = 0; y < extent.y; ++y)
+            for (int x = 0; x < extent.x; ++x) {
+                const Vec2f pixel{x + .5f, y + .5f};
+                const auto i = std::size_t(y * extent.x + x) * 4;
+                if (!ray_through_portal(eye.ray(pixel, rect), entry, exit)) {
+                    spill += std::max({g.pixels[i], g.pixels[i + 1], g.pixels[i + 2]}) > 8;
+                } else {
+                    for (int c = 0; c < 3; ++c)
+                        mismatches += std::abs(int(g.pixels[i + c]) - direct[i + c]) > 5;
+                }
+            }
+        assert(spill < 8 && mismatches < 32); // allow a few samples on raster edges
+    }
+    auto blocked = compose(Camera3D{.position = {0, 0, 4}});
+    assert(blocked.draw(g.box, at({0, 0, 1}), unlit(Color::rgb(250, 40, 20))));
+    assert(planar.render(world, blocked, extent, options));
+    g.frame(blocked);
+    const Rgb front = g.at({80, 60});
+    assert(front.r > 170 && front.b < 25);
+
+    // The eye leads the body. Keep its picture through the plane, then move to the exit with
+    // the traveller. On return the retained portal view must start a fresh temporal history.
+    const auto step = portal_step(world, {0, 0, .05f}, {0, 0, -.05f});
+    assert(step);
+    const Camera3D moved{.position = step->position, .rotation = step->turn};
+    g.frame(compose(moved));
+    const Rgb reference = g.at({80, 60});
+    assert(reference.g > 170 && reference.r < 20);
+    g.main.reset_history();
+    const auto check = [&](Camera3D eye, bool linked, bool reset = false) {
+        auto scene = compose(eye);
+        scene.taa.enabled = g.r3d.capabilities().temporal_aa;
+        assert(planar.render(world, scene, extent, options));
+        assert(planar.views_rendered() == (linked ? 1u : 0u));
+        if (linked && scene.taa.enabled)
+            assert(g.r3d.debug_stats().taa_reset == reset);
+        g.frame(scene);
+        const Rgb center = g.at({80, 60});
+        assert(std::abs(center.g - reference.g) <= 5 && center.r < 20 && center.b < 25);
+    };
+    check(Camera3D{.position = {0, 0, .2f}}, true, true);
+    check(Camera3D{.position = {0, 0, .025f}}, true);
+    check(Camera3D{.position = {0, 0, .0001f}}, true);
+    check(Camera3D{.position = {}}, true);
+    g.capture("portal-plane");
+    check(Camera3D{.position = {0, 0, -.05f}}, true);
+    check(moved, false);
+    g.capture("portal-crossed");
+    check(Camera3D{.position = {0, 0, -.05f}}, true, true);
+    check(Camera3D{.position = {0, 0, -.22f}}, true);
+    for (const auto& away : {Camera3D{.position = {0, 0, -.32f}}, Camera3D{.position = {1.18f, 0, -.05f}},
+                             Camera3D{.position = {0, 1.18f, -.05f}}, Camera3D::look_at({0, 0, -.05f}, {})}) {
+        auto scene = compose(away);
+        assert(planar.render(world, scene, extent, options));
+        assert(planar.views_rendered() == 0);
+    }
+    g.main = std::move(saved);
+}
+
 // The mirror is outside the main camera's view, but visible through the portal. Its picture must be made for the
 // portal's camera: the green box's reflected image is below the floor, apart from the box seen directly above it.
 void test_mirror_through_portal(Gpu& g, const PlanarSurfaces3D& surfaces) {
@@ -691,6 +782,74 @@ void test_mirror_through_portal(Gpu& g, const PlanarSurfaces3D& surfaces) {
     std::cout << "planar: mirror and water through portal\n";
 }
 #endif
+
+// One-link lamp reference. Unfold the source room through the opening, including its blocker,
+// so ordinary local shadows can show the expected footprint without portal light transport.
+void test_portal_lamp_reference(Gpu& g) {
+    if (!g.r3d.capabilities().local_shadows)
+        return;
+    const PortalPose3D entry{{}, {}, {2, 2}}, exit{{20, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}};
+    const SpotLightSource3D lamp{.position = {22, 0, 0},
+                                 .direction = {-1, 0, 0},
+                                 .color = {10, 10, 10},
+                                 .radius = 8,
+                                 .inner_angle = 8,
+                                 .outer_angle = 32,
+                                 .shadow_enabled = true};
+    SpotLightSource3D image = lamp;
+    image.position = portal_point(exit, entry, lamp.position);
+    image.direction = portal_rotation(exit, entry).rotate(lamp.direction);
+    for (bool spot : {false, true}) {
+        for (int blocker : {0, 1, 2}) {
+            Scene3D scene;
+            scene.camera = Camera3D::look_at({0, 0, 1.5f}, {0, 0, 2});
+            scene.camera.projection = Projection3D::Orthographic;
+            scene.camera.height = 6;
+            scene.camera.clip_plane = {0, 0, 1, -1.3f}; // only the white wall, with the frame casting behind us
+            scene.lights.sun.color = scene.lights.ambient = {0, 0, 0};
+            scene.lights.local_shadow_resolution = 256;
+            if (spot)
+                scene.add_spot_light(image);
+            else
+                scene.add_point_light(
+                    {.position = image.position, .color = image.color, .radius = image.radius, .shadow_enabled = true});
+            assert(scene.draw(g.box, Mat4f::trs({0, 0, 2.125f}, {}, {9, 7, .25f}), {.color = colors::white}));
+            const auto cast = [&](Vec3f position, Vec3f size) {
+                assert(scene.draw(g.box, Mat4f::trs(position, {}, size), {.color = colors::black}));
+            };
+            for (float sign : {-1.f, 1.f}) {
+                cast({sign * 3, 0, 0}, {4, 10, .02f});
+                cast({0, sign * 3, 0}, {2, 4, .02f});
+            }
+            if (blocker == 1)
+                cast(portal_point(exit, entry, {21, 0, 0}), {.4f, .4f, .1f});
+            if (blocker == 2)
+                cast({0, 0, 1}, {.4f, .4f, .1f});
+            g.frame(scene);
+            g.capture(std::string(spot ? "portal-spot-" : "portal-point-") + std::to_string(blocker));
+            for (float x : {0.f, 1.5f, 2.5f}) {
+                const Vec3f sample{x, 0, 2};
+                const auto path = ray_through_portal({sample, normalize(image.position - sample)}, entry, exit);
+                assert(bool(path) == (x < 2)); // the opening halfway along the path projects to twice its width
+                const int got = g.at(scene.camera, sample).r;
+                if (!path || (blocker && x == 0)) {
+                    assert(got <= 5);
+                    continue;
+                }
+                const float remaining = length(lamp.position - path->ray.origin);
+                assert(length(path->ray.at(remaining) - lamp.position) < 1e-4f);
+                const Vec3f mapped = portal_point(entry, exit, sample);
+                const float distance = path->distance + remaining;
+                assert(near(distance, std::sqrt(16 + x * x)));
+                const float falloff = spot ? spot_attenuation(lamp, mapped)
+                                           : point_attenuation(lamp.position, lamp.radius, lamp.size, mapped);
+                // White wall response as in test_gpu_spot_cone_matches_cpu, times the incidence cosine.
+                const float lit = .966f * lamp.color.r * falloff * 4 / distance;
+                assert(std::abs(got - int(std::lround(255 * linear_to_srgb(lit)))) <= 5);
+            }
+        }
+    }
+}
 
 // No GI or ambient light: a roof blocks ordinary sunlight on the floor. The rotated portal supplies a different
 // solar direction from a source opening outside the camera. Its shadow must stop at each opening's plane.
@@ -890,9 +1049,11 @@ int main() {
     test_mirror(g, reflection);
     test_portal(g, portal);
 #if KIN_ENABLE_PHYSICS3D
+    test_portal_crossing_picture(g, {reflection, portal});
     test_mirror_through_portal(g, {reflection, portal});
 #endif
     test_portal_sun(g);
+    test_portal_lamp_reference(g);
 #if KIN_ENABLE_PHYSICS3D
     test_portal_gi(g);
 #endif

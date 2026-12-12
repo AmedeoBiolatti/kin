@@ -6,6 +6,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q2](#q2-indirect-light) checks where probe rays hit, how their light is averaged and how it changes over time.
 [Q3](#q3-reflections) measures how reflections change when the camera loses or regains sight of an object.
 [Q4](#q4-materials) follows backlighting through the material import and checks sharpening during a pan.
+[Q5](#q5-linked-portals) compares a linked portal with a direct view of the same room as the eye crosses.
 
 ## What was measured
 
@@ -512,6 +513,74 @@ Keep specular AA independent of that choice.
 The [small moving sphere](#independent-gpu-checks) exposes glints the café pan misses.
 The local viewer at `out/runs/renderer-q4/index.html` compares the crops, pan and lineup.
 
+## Q5 linked portals
+
+The exit picture used to flash to the fallback colour when the camera reached the plane.
+At a slant, the sides of the box carrying the picture were visible outside the opening.
+[PlanarViews3D](rendering_3d.md#mirrors-and-portals-on-entities) now draws a flat aperture
+for ordinary views. For the short interval when a perspective eye leads its traveller through
+the opening, it draws the full exit picture on the inside of a box extending 25 cm behind
+the plane. Only the first portal level gets this exception.
+
+Bistro has no portals. These comparisons use Kin before Q5 (`4e540a2f`) and the updated
+renderer on the same GPU. The [planar tests](../tests/render3d_planar_tests.cpp) place a
+2 × 2 m entry at the origin facing +Z and the exit 20 m away facing +X. The reference
+renders the exit camera directly with the same clip plane, one sample, HDR and exposure 0.6.
+For each 160 × 120 capture, a ray through each pixel centre determines the aperture mask.
+The rim spans two pixels on each side. Errors are mean absolute RGB differences in 8-bit levels.
+
+| Camera and region | Before | Q5 |
+|---|---:|---:|
+| Straight on, 5 m away, interior and rim | 0 | 0 |
+| Oblique (x = 2.8 m, z = 3 m), lit pixels outside | 236 | 0 |
+| Same view, rim error | 12.60 | 0 |
+| Same view, interior error | 0 | 0 |
+| Off-centre (x = −0.62 m, z = 2 m), interior error | 0.26 | 0.26 |
+| At the plane, full image error | 77.51 | 0 |
+| 5 cm behind, full image error | 77.51 | 0 |
+| 22 cm behind, full image error | 78.32 | 0 |
+
+The off-centre view still differs along the target silhouette. The red object behind the exit
+stays clipped and a red object in front of the entry occludes the picture. With TAA on, the
+centre stays at RGB 1/203/9 through the plane and on the first frame after `portal_step`.
+After four frames out of view, the retained picture now resets its history once on return.
+The mirror and refracting water still show the green target from both camera positions.
+
+### One-link lamp reference
+
+The direct sun and indirect light checks below already test blockers on both segments.
+For a local light, place a lamp 2 m in front of the exit and a white wall 2 m in front
+of the entry. Map the lamp and its blocker into the wall's room. Ordinary local shadows
+through a physical 2 × 2 m frame give a reference with a 4 m path at the centre and a
+4 m wide footprint. The independent prediction uses the two ray segments, range falloff,
+the spot cone when applicable and the wall's incidence cosine.
+
+| Light | Centre measured / predicted | 1.5 m off axis | 2.5 m off axis | Centre with either blocker |
+|---|---:|---:|---:|---:|
+| Point | 193 / 193 | 175 / 173 | 0 / 0 | 0 |
+| Spot, 8° inner and 32° outer | 193 / 193 | 115 / 112 | 0 / 0 | 0 |
+
+With the real lamp in the other room, the centre remains black for both light types.
+This fixture establishes the target for direct transport. Point lights, spots and volumetric
+fog still lack a direct link.
+
+### Portal GPU cost
+
+At 960 × 720, sum the Vulkan pass timestamps for the portal and main views, without
+readbacks or presentation. Each pose used the old surface, the new one twice and the
+old one again. After eight warm-up groups, 48 groups gave 96 renders per version.
+The last column is the median of the differences between the two means in each group.
+
+| Camera | Before median | Q5 median | Paired change |
+|---|---:|---:|---:|
+| Fixed oblique | 0.217 ms | 0.200 ms | −0.016 ms |
+| Moving in front | 0.238 ms | 0.215 ms | −0.023 ms |
+| 5 cm behind | 0.202 ms | 0.379 ms | +0.176 ms |
+
+The extra work at the threshold restores the missing full exit view. These timings apply
+to the small fixture. Set `KIN_PLANAR_CAPTURE_DIR` when running `kin-render3d-planar` to
+save the test pictures. The local comparison is at `out/runs/renderer-q5/index.html`.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -524,12 +593,10 @@ The local viewer at `out/runs/renderer-q4/index.html` compares the crops, pan an
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Bistro has none. Keep a direct-view reference for each mapped exit camera, a mirror
-   visible through the opening, and blockers on each side. Move the eye across the threshold and test
-   the aperture boundary separately from the interior. Inspect clipped silhouettes, depth, exposure
-   and history on the first frame after crossing. [Current light transport](rendering_3d.md#mirrors-and-portals-on-entities)
-   allows one link for direct sun and up to four crossings for GI rays. Point and spot lights and volumetric
-   fog have no equivalent direct transport. Establish an analytic one-link lamp test before extending this.
+5. **Linked portals.** Compare a real point or spot light across one link with the
+   [unfolded reference](#one-link-lamp-reference). Check the aperture, both blockers and
+   the full path length before increasing the number of links. [Current light transport](rendering_3d.md#mirrors-and-portals-on-entities)
+   allows one link for direct sun and up to four crossings for GI rays.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
 check the cost with paired runs without readbacks. Keep sample settings and shader changes in separate

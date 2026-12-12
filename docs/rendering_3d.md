@@ -3405,9 +3405,11 @@ r3d.render(view, scene);       // then the view that sees the mirror
   the wall round the opening.
 - **Close up.** Kin's views clamp depth at the near plane rather than clip there, so a flat portal stays whole however
   close the camera comes. A camera that passes the plane before the game moves it through (an eye ahead of the body
-  whose crossing moves it) has the flat surface behind it; draw the surface as the box `portal_surface_transform(entry,
-  depth)` places (`meshes::box({1, 1, 1})`, its material `double_sided`): inside it the camera sees its faces, which
-  read their own pixels of the picture (a portal's projector is the camera's own projection).
+  whose crossing moves it) has the flat surface behind it. While the eye is inside the opening and looking through
+  it, keep rendering the whole first picture even when `planar_on_screen` rejects the plane. Draw it on the inside
+  of a double-sided unit box placed with `portal_surface_transform(entry, depth)`. Let the front extend just past
+  the eye so the projector never divides by zero at the plane. Each face reads the corresponding pixels of the
+  picture. Use a flat surface outside the box so its sides cannot show past the opening at a slant.
 - **Which views to render.** `planar_on_screen(camera, aspect, centre, rotation, size)` gives where a mirror or a
   portal shows on screen (0..1), or nothing when it is out of view or seen from behind: its view need not be rendered
   then. **Only where it shows:** `Camera3D::window` makes a view of part of a camera's frame (an off-centre
@@ -3474,8 +3476,9 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   its opening (as `portal_straddle` finds them) within half a metre of it: the four latest, on both surfaces of the
   pair, in the window surface's parameters (`planar_window.surface.glsl`, `kin_planar_window`). The effect fades out as
   the camera that sees the surface comes within a metre and a half of its plane (gone by a quarter of a metre): a
-  follow camera at the opening sees the room beyond as it is, not a whole screen of effect. The gallery's `atrium`: P cycles
-  them (`--effect N` starts with one).
+  follow camera at the opening sees the room beyond as it is. The gallery's `atrium` cycles the effects with P
+  (`--effect N` starts with one). `PlanarViews3D` keeps the exit in view while a perspective eye looking through
+  the opening is on the plane or less than 25 cm behind it. The game still moves the traveller with `portal_step`.
 - **What renders.** A mirror's picture when it is on screen, of where it shows (two pixels round it, in steps of 64;
   where the renderer can render part of a view, each picture at its own size into a view that only grows, to the
   largest picture it has shown, so that a moving eye does not resize views, all their targets made again, every few
@@ -3490,8 +3493,8 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   (`Scene3D::show_overlay`: a first-person scene's hands are not in its mirrors). A scene with global illumination
   lights them by the view's (`PlanarViews3D::render`'s `lit_by`; `SceneSession3D` passes its view): what is seen
   through a portal or in a mirror is lit as it is seen directly, and no picture builds a GI of its own. Views are kept
-  from frame to frame and
-  dropped with their entities. `PlanarViews3D::views_rendered()` and `views_skipped()` count them. Whatever is
+  from frame to frame and dropped with their entities. A picture skipped for a frame starts with fresh temporal
+  history when it returns. `PlanarViews3D::views_rendered()` and `views_skipped()` count them. Whatever is
   half-way through a portal is drawn at its exit too (`portal_straddle`, `Scene3D::draw_again`): every copy of the
   scene's draws whose bounds straddle an opening, plain, skinned (a character walking through: its pose as it is) or an
   instance batch's, with its id, whole, and an opaque one again where it is, whole, in the pictures only (`DrawClip3D`).
