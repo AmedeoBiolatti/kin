@@ -479,8 +479,8 @@ void GpuRenderer3D::overwrite_local(LocalCache::Array array, u32 layer, u32 x, u
         const auto at = static_cast<std::size_t>(&cache - _local_cache.data());
         const auto by = drawn ? static_cast<std::size_t>(drawn - _local_cache.data()) : _local_cache.size();
         const std::size_t first = gi_sun_cache + 1;
-        if (at == by || (array == LocalCache::Array::Sun && by < _local_cache.size() && at >= first && by >= first &&
-                         (at - first) / 2 == (by - first) / 2))
+        if (at == by ||
+            (by < _local_cache.size() && at >= first && by >= first && (at - first) / 2 == (by - first) / 2))
             continue;
         cache.valid = false;
     }
@@ -1363,7 +1363,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                           : view.moon     ? generation_moon
                           : view.gi_sun   ? generation_gi
                                           : generation_local);
-            if (view.portal_sun) {
+            if (ctx.portal_shadow_pass) {
                 payload.value(ctx.portal_sun.count);
                 payload.append(ctx.portal_sun.lights.data(), ctx.portal_sun.count * sizeof(PortalSunLight));
             }
@@ -1447,7 +1447,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                     view.cached = true;
                     // Portal phases share one image. Keep both selections ready;
                     // the pair may only be reused when neither phase changed.
-                    if (!view.portal_sun) {
+                    if (!ctx.portal_shadow_pass) {
                         ++stats.local_shadow_cached;
                         continue;
                     }

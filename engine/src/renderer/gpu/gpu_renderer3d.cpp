@@ -428,7 +428,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
             return true;
         }
         case FrameStage3D::LocalShadows: {
-            return local_shadow_pass(ctx) && portal_sun_pass(ctx);
+            return local_shadow_pass(ctx) && portal_shadow_pass(ctx);
         }
         case FrameStage3D::GiScene: {
             record_gi_scene(ctx);

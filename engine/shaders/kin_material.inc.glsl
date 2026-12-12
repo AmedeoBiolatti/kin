@@ -1240,6 +1240,28 @@ float kin_local_thickness(int layer, vec3 l) {
 }
 #endif
 
+// The first opening on the finite receiver-to-lamp segment owns that ray. A real lamp (link 0)
+// needs a clear segment. A virtual lamp needs its own entry, approached from the front.
+bool kin_lamp_path(vec3 to, int link) {
+    float nearest = 1.0;
+    int hit = 0;
+    for (int i = 0; i < int(frame.portal_sun.x); ++i) {
+        const vec4 plane = frame.portal[i].plane;
+        const float side = dot(plane, vec4(vWorld, 1.0));
+        const float along = dot(plane.xyz, to);
+        if (abs(along) < 1e-6 || side * along >= 0.0) continue;
+        const float t = -side / along;
+        if (t >= nearest) continue;
+        const vec4 at = vec4(vWorld + t * to, 1.0);
+        if (abs(dot(frame.portal[i].x, at)) < frame.portal[i].direction.w &&
+            abs(dot(frame.portal[i].y, at)) < frame.portal[i].aperture.x) {
+            hit = side > 1e-4 ? i + 1 : -1;
+            nearest = t;
+        }
+    }
+    return hit == link;
+}
+
 #ifdef KIN_LIGHTS
 // A light of `radius_squared` (its size, squared: colour.w) `d2` away is a sphere, not a point: its highlight is never
 // sharper than the angle it spans (as the sun's disc; a near-mirror's point-light peak is thinner than a pixel, so it
@@ -1260,7 +1282,7 @@ vec3 kin_point_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour
     const float r2 = d2 / (at.w * at.w);
     const float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
     const float k = window * window / max(d2, colour.w);
-    if (k <= 0.0) {
+    if (k <= 0.0 || !kin_lamp_path(to, 0)) {
         return vec3(0.0);
     }
     const vec3 toward = to * inversesqrt(max(d2, 1e-8));
@@ -1300,7 +1322,8 @@ vec3 kin_point_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour
 
 // A spot light's: a point light's falloff inside a cone (glTF's punctual spot: the square of the linear step of the
 // cosine between the inner and the outer angle; axis.w the outer's, more.x 1 / (cos inner - cos outer)), its shadow
-// from its layer of the local array (more.y, -1: none).
+// from its layer of the local array (more.y, -1: none). A portal lamp stores the link in more.z.
+// Both kinds use one perspective map. A transported point has a constant cone and more.w = 1.
 vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour, vec4 axis, vec4 more) {
     const vec3 to = at.xyz - vWorld;
     const float d2 = dot(to, to);
@@ -1309,7 +1332,7 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
     const vec3 toward = to * inversesqrt(max(d2, 1e-8));
     const float step_in_cone = clamp((dot(-toward, axis.xyz) - axis.w) * more.x, 0.0, 1.0);
     const float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
-    if (k <= 0.0) {
+    if (k <= 0.0 || !kin_lamp_path(to, int(more.z))) {
         return vec3(0.0);
     }
     float seen = 1.0;
@@ -1324,7 +1347,8 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
     }
     const Surface sphere = kin_sphere_light(s, colour.w, d2);
 #ifdef KIN_DIRECT_LIGHT
-    return kin_direct_light(sphere, toward, colour.rgb * k, seen, KIN_LIGHT_SPOT, at.xyz, sqrt(d2));
+    return kin_direct_light(sphere, toward, colour.rgb * k, seen, more.w > 0.5 ? KIN_LIGHT_POINT : KIN_LIGHT_SPOT,
+                            at.xyz, sqrt(d2));
 #else
     vec3 through = vec3(0.0);
 #ifdef KIN_SUBSURFACE
@@ -1599,7 +1623,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         const float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
         const float k = window * window / max(d2, frame.lights[2 * i + 1].w);
         // Zero attenuation contributes nothing, including to the specular BRDF.
-        if (k <= 0.0) {
+        if (k <= 0.0 || !kin_lamp_path(to, 0)) {
             continue;
         }
         light += shade(s, to * inversesqrt(max(d2, 1e-8)), frame.lights[2 * i + 1].rgb * k);
@@ -1607,7 +1631,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     }
 #ifdef KIN_LIGHTS
     // Spot lights (the fixed block's): kin_spot_light.
-    const int spot_count = int(locals.counts.x);
+    const int spot_count = int(locals.counts.x + locals.local.y);
     for (int i = 0; i < spot_count; ++i) {
         light += kin_spot_light(s, n, offset_normal, locals.spots[4 * i], locals.spots[4 * i + 1],
                                 locals.spots[4 * i + 2], locals.spots[4 * i + 3]);

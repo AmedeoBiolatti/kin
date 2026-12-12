@@ -7,6 +7,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q3](#q3-reflections) measures how reflections change when the camera loses or regains sight of an object.
 [Q4](#q4-materials) follows backlighting through the material import and checks sharpening during a pan.
 [Q5](#q5-linked-portals) compares a linked portal with a direct view of the same room as the eye crosses.
+[Q5.1](#q51-point-and-spot-lights-through-one-link) checks local lamps against the same path unfolded into one room.
 
 ## What was measured
 
@@ -560,9 +561,8 @@ the spot cone when applicable and the wall's incidence cosine.
 | Point | 193 / 193 | 175 / 173 | 0 / 0 | 0 |
 | Spot, 8° inner and 32° outer | 193 / 193 | 115 / 112 | 0 / 0 | 0 |
 
-With the real lamp in the other room, the centre remains black for both light types.
-This fixture establishes the target for direct transport. Point lights, spots and volumetric
-fog still lack a direct link.
+Before Q5.1, the centre stayed black for both real lamps in the other room. The unfolded
+room provides a reference for the linked pictures below.
 
 ### Portal GPU cost
 
@@ -581,6 +581,51 @@ The extra work at the threshold restores the missing full exit view. These timin
 to the small fixture. Set `KIN_PLANAR_CAPTURE_DIR` when running `kin-render3d-planar` to
 save the test pictures. The local comparison is at `out/runs/renderer-q5/index.html`.
 
+## Q5.1 point and spot lights through one link
+
+The [planar suite](../tests/render3d_planar_tests.cpp) now runs the same test with the
+lamp in the other room, a 90° turn and no physical frame. With the sun, GI and ambient
+light off, both lamps give **193** at the centre, **0** with either segment blocked
+and **0** outside the opening. At 1.5 m off axis the point gives 175 and the spot 115.
+All six reference images match the original Q5 captures byte for byte.
+
+| Lamp | Clear path | Source blocker | Receiver blocker |
+|---|---:|---:|---:|
+| Point | 0.683 | 0.809 | 0.754 |
+| Spot | 0.197 | 0.385 | 0.239 |
+
+These are mean absolute RGB differences from the corresponding unfolded image over
+160 × 120 pixels, in 8-bit levels. The analytic opening has a sharper boundary than the
+filtered shadow of the reference frame. Excluding two pixels at the rim, every clear
+interior pixel agrees. Blocker edges also differ because the two maps have different
+projections. No lit pixels fell outside the projected rectangle.
+
+The tests also narrow only the exit, shorten the range below 4 m, put a second opening
+on each segment and move the lamp 80 cm sideways and back while sharing the shadow
+atlas with two ordinary spots. Moving the opening beyond an ordinary lamp restores
+its straight path. The grid and fixed loops both show the transported light.
+
+### Cost per linked lamp
+
+| Setting | Point | Spot |
+|---|---:|---:|
+| Shadows off | +43 µs | +41 µs |
+| Cached shadows | +59 µs | +57 µs |
+| Moving lamp, both passes rebuilt | +72 µs | +68 µs |
+
+The paired control disables the link and leaves the lamp, wall and two blockers in
+place. The lamp itself is outside the camera view. The camera sees the wall and no
+portal picture. This isolates the cost of adding a visible light path in this fixture.
+After a GPU warm-up run, each comparison used eight warm-up groups and 48 measured
+groups of four renders (off, on, on, off), without readback. The numbers are the
+median paired differences in summed Vulkan pass times at 960 × 720 on the RTX 4080
+Laptop GPU. A shadowed path uses one 256 × 256 map. In the moving case the lamp
+travels up to 60 cm to either side and caching is disabled.
+
+The local viewer at `out/runs/renderer-q51/index.html` compares the linked pictures,
+unfolded references and differences. See the [rendering guide](rendering_3d.md#mirrors-and-portals-on-entities)
+for the light and shadow budgets.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -593,10 +638,10 @@ save the test pictures. The local comparison is at `out/runs/renderer-q5/index.h
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Compare a real point or spot light across one link with the
-   [unfolded reference](#one-link-lamp-reference). Check the aperture, both blockers and
-   the full path length before increasing the number of links. [Current light transport](rendering_3d.md#mirrors-and-portals-on-entities)
-   allows one link for direct sun and up to four crossings for GI rays.
+5. **Linked portals.** Check many visible lamps competing for the last shadow slot and compare
+   soft aperture edges with the [unfolded reference](#one-link-lamp-reference). Direct sunlight
+   and local lamps cross one link. GI rays can cross up to four. Local lamp transport into
+   volumetric fog and GI voxel lighting remains open.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
 check the cost with paired runs without readbacks. Keep sample settings and shader changes in separate

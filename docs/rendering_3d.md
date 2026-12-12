@@ -3522,7 +3522,24 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   sampler. The combined map is reused only when both caster passes and all openings are unchanged.
   Rebuild cooked material graphs and custom surface shaders to include the new direct-light term.
   Transported sunlight also enters the GI voxel lighting, so it can bounce from the receiving surfaces.
-  Point and spot lights, particle shading and volumetric fog still use their ordinary direct-light paths.
+  Point and spot lights can also light a mesh through one link, even when the sun and GI are off.
+  A lamp in front of the exit appears behind the entry. The direction of a spot rotates with the link.
+  Range, falloff and the apparent size of the light use the entire path. The first opening between a
+  surface and an ordinary lamp stops its straight ray. The linked path must enter the matching opening
+  from the front. A portal beyond the lamp has no effect.
+
+  On the stock renderer's extended lighting path, ordinary lights have priority. Each transported lamp
+  uses one free entry in the 16-spot block, even with the light grid enabled. The renderer
+  ranks lamp images by shadow importance. A shadowed image of either kind takes one spare
+  `max_shadowed_spots` slot. A perspective map fitted to the opening covers both segments, including
+  the source side outside the camera view. Both clipped passes share its depth, and a second opening
+  can block the beam in this map. The cache reuses the map only when both passes are unchanged. Without
+  a map, the aperture and range still apply but geometry and further openings on the source side cannot
+  cast shadows. A lamp without a free light entry contributes no linked light.
+
+  Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
+  the original point or spot kind and the mapped position. This addition covers direct surface lighting.
+  GI voxel lighting, particles and volumetric fog still evaluate local lamps in their original positions.
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.

@@ -783,9 +783,9 @@ void test_mirror_through_portal(Gpu& g, const PlanarSurfaces3D& surfaces) {
 }
 #endif
 
-// One-link lamp reference. Unfold the source room through the opening, including its blocker,
-// so ordinary local shadows can show the expected footprint without portal light transport.
-void test_portal_lamp_reference(Gpu& g) {
+// Compare the real link (no physical frame) to the source room unfolded through the opening.
+// In the reference, ordinary local shadows cast by four slabs give the expected footprint.
+void test_portal_lamps(Gpu& g) {
     if (!g.r3d.capabilities().local_shadows)
         return;
     const PortalPose3D entry{{}, {}, {2, 2}}, exit{{20, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}};
@@ -799,56 +799,150 @@ void test_portal_lamp_reference(Gpu& g) {
     SpotLightSource3D image = lamp;
     image.position = portal_point(exit, entry, lamp.position);
     image.direction = portal_rotation(exit, entry).rotate(lamp.direction);
+    const auto room = [&](bool spot, const SpotLightSource3D& light) {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 0, 1.5f}, {0, 0, 2});
+        scene.camera.projection = Projection3D::Orthographic;
+        scene.camera.height = 6;
+        scene.camera.clip_plane = {0, 0, 1, -1.3f}; // only the white wall, with the frame casting behind us
+        scene.lights.sun.color = scene.lights.ambient = {0, 0, 0};
+        scene.lights.local_shadow_resolution = 256;
+        scene.lights.cache_shadows = true;
+        if (spot)
+            scene.add_spot_light(light);
+        else
+            scene.add_point_light({.position = light.position,
+                                   .color = light.color,
+                                   .radius = light.radius,
+                                   .shadow_enabled = light.shadow_enabled});
+        assert(scene.draw(g.box, Mat4f::trs({0, 0, 2.125f}, {}, {9, 7, .25f}), {.color = colors::white}));
+        return scene;
+    };
     for (bool spot : {false, true}) {
-        for (int blocker : {0, 1, 2}) {
-            Scene3D scene;
-            scene.camera = Camera3D::look_at({0, 0, 1.5f}, {0, 0, 2});
-            scene.camera.projection = Projection3D::Orthographic;
-            scene.camera.height = 6;
-            scene.camera.clip_plane = {0, 0, 1, -1.3f}; // only the white wall, with the frame casting behind us
-            scene.lights.sun.color = scene.lights.ambient = {0, 0, 0};
-            scene.lights.local_shadow_resolution = 256;
-            if (spot)
-                scene.add_spot_light(image);
-            else
-                scene.add_point_light(
-                    {.position = image.position, .color = image.color, .radius = image.radius, .shadow_enabled = true});
-            assert(scene.draw(g.box, Mat4f::trs({0, 0, 2.125f}, {}, {9, 7, .25f}), {.color = colors::white}));
-            const auto cast = [&](Vec3f position, Vec3f size) {
-                assert(scene.draw(g.box, Mat4f::trs(position, {}, size), {.color = colors::black}));
-            };
-            for (float sign : {-1.f, 1.f}) {
-                cast({sign * 3, 0, 0}, {4, 10, .02f});
-                cast({0, sign * 3, 0}, {2, 4, .02f});
-            }
-            if (blocker == 1)
-                cast(portal_point(exit, entry, {21, 0, 0}), {.4f, .4f, .1f});
-            if (blocker == 2)
-                cast({0, 0, 1}, {.4f, .4f, .1f});
-            g.frame(scene);
-            g.capture(std::string(spot ? "portal-spot-" : "portal-point-") + std::to_string(blocker));
-            for (float x : {0.f, 1.5f, 2.5f}) {
-                const Vec3f sample{x, 0, 2};
-                const auto path = ray_through_portal({sample, normalize(image.position - sample)}, entry, exit);
-                assert(bool(path) == (x < 2)); // the opening halfway along the path projects to twice its width
-                const int got = g.at(scene.camera, sample).r;
-                if (!path || (blocker && x == 0)) {
-                    assert(got <= 5);
-                    continue;
+        for (bool linked : {false, true}) {
+            for (int blocker : {0, 1, 2}) {
+                auto scene = room(spot, linked ? lamp : image);
+                const auto cast = [&](Vec3f position, Vec3f size) {
+                    assert(scene.draw(g.box, Mat4f::trs(position, {}, size), {.color = colors::black}));
+                };
+                if (linked) {
+                    scene.portals.push_back({entry, exit});
+                    // Behind each opening. Neither of these should block the transported path.
+                    cast({19, 0, 0}, {.1f, 4, 4});
+                    cast({0, 0, -1}, {4, 4, .1f});
+                } else {
+                    for (float sign : {-1.f, 1.f}) {
+                        cast({sign * 3, 0, 0}, {4, 10, .02f});
+                        cast({0, sign * 3, 0}, {2, 4, .02f});
+                    }
                 }
-                const float remaining = length(lamp.position - path->ray.origin);
-                assert(length(path->ray.at(remaining) - lamp.position) < 1e-4f);
-                const Vec3f mapped = portal_point(entry, exit, sample);
-                const float distance = path->distance + remaining;
-                assert(near(distance, std::sqrt(16 + x * x)));
-                const float falloff = spot ? spot_attenuation(lamp, mapped)
-                                           : point_attenuation(lamp.position, lamp.radius, lamp.size, mapped);
-                // White wall response as in test_gpu_spot_cone_matches_cpu, times the incidence cosine.
-                const float lit = .966f * lamp.color.r * falloff * 4 / distance;
-                assert(std::abs(got - int(std::lround(255 * linear_to_srgb(lit)))) <= 5);
+                if (blocker == 1) {
+                    if (linked)
+                        cast({21, 0, 0}, {.1f, .4f, .4f});
+                    else
+                        cast(portal_point(exit, entry, {21, 0, 0}), {.4f, .4f, .1f});
+                }
+                if (blocker == 2)
+                    cast({0, 0, 1}, {.4f, .4f, .1f});
+                g.frame(scene);
+                if (linked) {
+                    const int first = g.at({80, 60}).r;
+                    g.frame(scene);
+                    assert(g.r3d.debug_stats().local_shadow_cached >= 2);
+                    assert(std::abs(first - g.at({80, 60}).r) <= 2);
+                }
+                g.capture(std::string(spot ? "portal-spot-" : "portal-point-") + (linked ? "linked-" : "") +
+                          std::to_string(blocker));
+                for (float x : {0.f, 1.5f, 2.5f}) {
+                    const Vec3f sample{x, 0, 2};
+                    const auto path = ray_through_portal({sample, normalize(image.position - sample)}, entry, exit);
+                    assert(bool(path) == (x < 2)); // the opening halfway along the path projects to twice its width
+                    const int got = g.at(scene.camera, sample).r;
+                    if (!path || (blocker && x == 0)) {
+                        assert(got <= 5);
+                        continue;
+                    }
+                    const float remaining = length(lamp.position - path->ray.origin);
+                    assert(length(path->ray.at(remaining) - lamp.position) < 1e-4f);
+                    const Vec3f mapped = portal_point(entry, exit, sample);
+                    const float distance = path->distance + remaining;
+                    assert(near(distance, std::sqrt(16 + x * x)));
+                    const float falloff = spot ? spot_attenuation(lamp, mapped)
+                                               : point_attenuation(lamp.position, lamp.radius, lamp.size, mapped);
+                    // White wall response as in test_gpu_spot_cone_matches_cpu, times the incidence cosine.
+                    const float lit = .966f * lamp.color.r * falloff * 4 / distance;
+                    assert(std::abs(got - int(std::lround(255 * linear_to_srgb(lit)))) <= 5);
+                }
             }
         }
+        auto scene = room(spot, lamp);
+        scene.debug.light_grid = false;
+        g.frame(scene);
+        assert(g.at({80, 60}).r < 5);
+        scene.portals.push_back({entry, exit});
+        g.frame(scene);
+        assert(g.at({80, 60}).r > 185);
+        // A second opening interrupts either segment, even though its exit has no lamp.
+        for (const PortalPose3D stop :
+             {PortalPose3D{{21, 0, 0}, exit.rotation, {2, 2}}, PortalPose3D{{0, 0, 1}, {}, {2, 2}}}) {
+            scene.portals.push_back({stop, {{50, 0, 0}, {}, {2, 2}}});
+            g.frame(scene);
+            assert(g.at({80, 60}).r < 5);
+            scene.portals.pop_back();
+        }
+        auto bare = lamp;
+        bare.shadow_enabled = false;
+        scene = room(spot, bare);
+        scene.portals.push_back({entry, exit});
+        scene.portals[0].exit.size.x = .5f;
+        g.frame(scene);
+        assert(g.at({80, 60}).r > 185 && g.at(scene.camera, {1, 0, 2}).r < 5);
+        assert(g.r3d.debug_stats().local_shadow_maps == 0);
+        bare.radius = 3.9f;
+        scene = room(spot, bare);
+        scene.portals.push_back({entry, exit});
+        g.frame(scene);
+        assert(g.at({80, 60}).r < 5); // distance includes both segments
+
+        // Move the lamp sideways. A fixed source blocker lies on the centre ray only at the
+        // middle position. Pack the projected map alongside the smaller of two ordinary spots.
+        for (f32 z : {0.f, .8f, 0.f}) {
+            auto moving = lamp;
+            moving.position.z = z;
+            scene = room(spot, moving);
+            scene.portals.push_back({entry, exit});
+            scene.lights.local_shadow_resolution = 128;
+            scene.add_spot_light({.position = {-2, 0, 1},
+                                  .direction = {0, 0, 1},
+                                  .radius = 1.5f,
+                                  .shadow_enabled = true,
+                                  .shadow_resolution = 256});
+            scene.add_spot_light({.position = {2, 0, 1},
+                                  .direction = {0, 0, 1},
+                                  .radius = 1.5f,
+                                  .shadow_enabled = true,
+                                  .shadow_resolution = 128});
+            assert(scene.draw(g.box, Mat4f::trs({21, 0, .6f}, {}, {.1f, .4f, .24f}), {.color = colors::black}));
+            g.frame(scene);
+            const int centre = g.at({80, 60}).r;
+            assert(z == 0 ? centre > 185 : centre < 5);
+            if (z > 0) {
+                assert(g.at(scene.camera, {1, 0, 2}).r > 30);
+                g.capture(spot ? "portal-spot-offset" : "portal-point-offset");
+            }
+        }
+
+        // A straight ray through the opening is replaced only if the opening is between
+        // receiver and lamp. The same opening beyond the lamp must leave the pixel alone.
+        auto direct = room(spot, image);
+        direct.portals.push_back({entry, exit});
+        g.frame(direct);
+        assert(g.at({80, 60}).r < 5);
+        direct.portals[0].entry.position.z = -3;
+        g.frame(direct);
+        assert(g.at({80, 60}).r > 185);
     }
+    std::cout << "planar: point and spot lamps through portals\n";
 }
 
 // No GI or ambient light: a roof blocks ordinary sunlight on the floor. The rotated portal supplies a different
@@ -1053,7 +1147,7 @@ int main() {
     test_mirror_through_portal(g, {reflection, portal});
 #endif
     test_portal_sun(g);
-    test_portal_lamp_reference(g);
+    test_portal_lamps(g);
 #if KIN_ENABLE_PHYSICS3D
     test_portal_gi(g);
 #endif

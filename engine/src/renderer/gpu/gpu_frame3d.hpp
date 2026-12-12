@@ -107,7 +107,7 @@ static_assert(sizeof(CloudApplyUniforms) == 160);
 // mat4s, std140 with no padding to get wrong.
 struct LocalLightUniforms {
     f32 counts[4]; // spot lights, the moon's cascades, the moon's strength, the sun's
-    f32 local[4];  // 1 / the local array's side
+    f32 local[4];  // 1 / the local array's side, number of portal lamps following the ordinary spots
     f32 moon[4];   // a texel of the moon's map (uv)
     f32 moon_matrix[max_shadow_cascades * 16];
     f32 moon_bias[max_shadow_cascades * 4]; // per cascade: depth bias, normal offset
@@ -237,6 +237,7 @@ struct GpuRenderer3D::FrameCtx {
     bool geometry_only = false, surface_only = false, public_shadow = false, public_local = false;
     bool portal_shadow_pass = false;
     PortalSunPlan portal_sun;
+    std::vector<LocalView> portal_lamp_views; // clipped receiver/source pairs sharing a perspective map
     SurfaceStage3D surface_stage = SurfaceStage3D::All;
     const GpuTexture* particle_depth = nullptr;
     const GpuTexture* sun_depth = nullptr;

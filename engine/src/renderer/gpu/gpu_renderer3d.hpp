@@ -214,6 +214,7 @@ constexpr u32 gi_run_triangles = 64;
 // The GI's sun map: its side, and its slot in the local shadow cache (after the local lights' and the moon's).
 constexpr u32 gi_sun_map_side = 4096;
 constexpr u32 gi_sun_cache = max_local_shadow_layers + max_shadow_cascades;
+constexpr u32 portal_lamp_cache = gi_sun_cache + 1 + 2 * max_portal_sun_maps;
 
 // A cluster as the GPU cut reads it (cluster_cull.comp's Cluster, std430): 80 bytes.
 struct GpuCluster {
@@ -966,7 +967,7 @@ private:
     void choose_temporal(FrameCtx& ctx);
     void setup_temporal(FrameCtx& ctx, bool needs_prepass);
     void fit_sun_shadow(FrameCtx& ctx); // the shadow map and its cascades or box
-    bool portal_sun_pass(FrameCtx& ctx);
+    bool portal_shadow_pass(FrameCtx& ctx);
     void cull_and_upload(FrameCtx& ctx); // what is seen, and the instance buffers
     void order_draws(FrameCtx& ctx);
     void choose_point_lights(FrameCtx& ctx);
@@ -1693,7 +1694,7 @@ private:
     // Forgets every map kept in a square of an array's layer, which is being drawn over (but `drawn`, what draws it).
     void overwrite_local(LocalCache::Array array, u32 layer, u32 x, u32 y, u32 size, const LocalCache* drawn);
     // Separate fingerprints for both clipped phases of each portal sun map, after the GI's sun map.
-    std::array<LocalCache, max_local_shadow_layers + max_shadow_cascades + 1 + 2 * max_portal_sun_maps> _local_cache;
+    std::array<LocalCache, portal_lamp_cache + 2 * max_spot_shadow_maps> _local_cache;
     struct LocalStaticCache {
         std::vector<u8> payload;
         u32 layer = 0, x = 0, y = 0, size = 0;
