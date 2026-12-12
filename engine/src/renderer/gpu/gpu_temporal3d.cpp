@@ -297,22 +297,30 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
     const auto key_of_ref = [&](u32 r) {
         const auto& ref = _refs[r];
         u64 key = mix64(ref.mesh->serial * 2 + ref.scene);
-        if (pass_of(ref.draw->material) != Pass::Opaque)
+        // Direct tables hold only opaque and masked draws. Avoid fetching a material for each of those.
+        if (!ref.direct && pass_of(ref.draw->material) != Pass::Opaque)
             (void)taa_material_hash(key, ref.draw->material, ref.draw->material.texture.backend().get());
         return key;
     };
     // Groups in order of first appearance. Found by sorting the keys, not by a map made anew each frame.
-    std::vector<u32>& group_of = _taa_group_of; // first the first draw of the same group, then its group
+    std::vector<u32>& group_of = _taa_group_of; // first a draw to follow, then the group index
+    _taa_copy_refs.resize(ref_count);
     {
-        _taa_keyed.resize(ref_count);
+        _taa_keyed.clear();
+        group_of.resize(ref_count);
+        // Sort only the start of each run. Its followers inherit the preceding draw's group in the forward
+        // scan below, including when a later run rejoins an earlier one.
         for (u32 r = 0; r < ref_count; ++r) {
-            _taa_keyed[r] = {key_of_ref(r), r};
+            const u64 key = key_of_ref(r);
+            if (r && _taa_keyed.back().first == key)
+                group_of[r] = r - 1;
+            else
+                _taa_keyed.emplace_back(key, r);
         }
         std::sort(_taa_keyed.begin(), _taa_keyed.end());
-        group_of.resize(ref_count);
-        for (u32 i = 0; i < ref_count;) {
-            u32 j = i;
-            for (; j < ref_count && _taa_keyed[j].first == _taa_keyed[i].first; ++j) {
+        for (std::size_t i = 0; i < _taa_keyed.size();) {
+            std::size_t j = i;
+            for (; j < _taa_keyed.size() && _taa_keyed[j].first == _taa_keyed[i].first; ++j) {
                 group_of[_taa_keyed[j].second] = _taa_keyed[i].second;
             }
             i = j;
@@ -326,7 +334,9 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
             } else {
                 group_of[r] = group_of[group_of[r]];
             }
-            groups[group_of[r]].count += _refs[r].draw->count;
+            auto& group = groups[group_of[r]];
+            _taa_copy_refs[r].slot = group.count; // relative to the group until its first slot is known
+            group.count += _refs[r].copies;
         }
     }
     u32 total = 0, effect_count = 0;
@@ -363,18 +373,13 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
         _taa_prev_joint.resize(total);
     }
     // Each draw's first slot among its group's, and where the same place was last frame.
-    _taa_copy_refs.resize(ref_count);
-    {
-        std::vector<u32> used(groups.size(), 0);
-        for (u32 r = 0; r < ref_count; ++r) {
-            const Group& g = groups[group_of[r]];
-            const bool same_count = g.past_count == g.count;
-            const auto offset = used[group_of[r]];
-            _taa_copy_refs[r] = {g.first + offset, same_count ? g.past_first + offset : ~0u,
-                                 g.transparent ? g.effect_first + offset : ~0u,
-                                 same_count && g.past_effect_first != ~0u ? g.past_effect_first + offset : ~0u};
-            used[group_of[r]] += _refs[r].draw->count;
-        }
+    for (u32 r = 0; r < ref_count; ++r) {
+        const Group& g = groups[group_of[r]];
+        const bool same_count = g.past_count == g.count;
+        const auto offset = _taa_copy_refs[r].slot;
+        _taa_copy_refs[r] = {g.first + offset, same_count ? g.past_first + offset : ~0u,
+                             g.transparent ? g.effect_first + offset : ~0u,
+                             same_count && g.past_effect_first != ~0u ? g.past_effect_first + offset : ~0u};
     }
     const auto settle = [&](const Piece& piece) {
         const DrawRef& ref = _refs[piece.ref];
@@ -417,13 +422,16 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
             settle(piece);
         }
     }
+    // The common still, unskinned case needs neither the per-draw fallback nor joint offsets.
+    if (!skinned && std::ranges::find(_taa_slow, 1) == _taa_slow.end())
+        return;
     u32 flat = 0;
     for (u32 r = 0; r < ref_count; ++r) {
         const DrawRef& ref = _refs[r];
         Group& g = groups[group_of[r]];
         const bool known = g.past_first != ~0u;
         const bool same_count = known && g.past_count == g.count;
-        for (u32 i = 0; i < ref.draw->count; ++i, ++flat) {
+        for (u32 i = 0; i < ref.copies; ++i, ++flat) {
             if (!_taa_slow[flat]) {
                 continue;
             }

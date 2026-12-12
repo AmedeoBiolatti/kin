@@ -3432,3 +3432,49 @@ a copy (`Scene3D::baked_probes_per_copy`, the boxes' radius 0.52 under a 2-unit 
 `e5fb3c00`: GPU 0.44 to 0.27 ms, CPU 0.18 to 0.21 ms (the streamed floor's spheres and one small dispatch a render;
 the boxes' table is made once). What is left over the bake-less 0.17 ms is mostly the floor, larger than a spacing:
 its pixels take the probes themselves.
+
+## Matching temporal history across consecutive draws (2026-12-12)
+
+The 8,000-box field renders in two draws. A CPU profile of R15 showed time spent sorting history keys and
+copying previous transforms for each source draw. Kin now sorts only the start of each run of equal keys,
+keeps the original order within a group and copies adjacent transforms together when both ranges are contiguous.
+The shaders and the amount of data sent to the GPU are unchanged.
+
+Baseline `5a17d527` contains the benchmark and test changes with the R15 renderer (`3e2501e2`).
+Both builds used GCC 15.2, Release (`-O2` renderer), an i9-13900HX and an RTX 4080 Laptop GPU on Vulkan
+under Xvfb. Six pairs per size alternated which build ran first. Run the following on each revision
+with the display and Vulkan device selected.
+
+```sh
+cmake --preset dev-3d -DKIN_BUILD_BENCHMARKS=ON
+cmake --build --preset dev-3d --target kin_render3d_bench
+KIN_BENCH_FRAMES=480 taskset -c 4,6 out/build/dev-3d/bin/kin_render3d_bench frames TAA 720
+KIN_BENCH_FRAMES=480 taskset -c 4,6 out/build/dev-3d/bin/kin_render3d_bench frames TAA 1440
+```
+
+Times in ms, before → after, taking the median across runs. Each run warms for 240 frames and measures 240.
+CPU and GPU are medians of renderer recording time and single-frame fence samples. Wall is the mean elapsed
+time per frame including presentation and a final one-pixel readback to drain the GPU. Frame percentiles
+measure individual iterations through present, excluding that readback. The hidden window stays at 1280 × 720.
+
+| TAA workload | CPU | GPU fence | Wall | Frame p50 / p95 / p99 before | Frame p50 / p95 / p99 after |
+|---|---:|---:|---:|---:|---:|
+| 8,000 boxes, HDR, 4× MSAA view, 720p | 1.329 → 0.741 | 0.486 → 0.485 | 1.392 → 0.798 | 1.358 / 1.471 / 1.722 | 0.771 / 0.786 / 0.978 |
+| 20,000 instances, 200 moving, 720p | 0.904 → 0.832 | 0.655 → 0.657 | 0.984 → 0.957 | 0.962 / 0.994 / 1.152 | 0.890 / 1.013 / 1.336 |
+| 8,000 boxes, HDR, 4× MSAA view, 1440p | 1.578 → 0.960 | 2.574 → 3.076 | 2.559 → 3.026 | 2.593 / 2.916 / 3.019 | 3.099 / 3.185 / 3.274 |
+| 20,000 instances, 200 moving, 1440p | 1.211 → 1.216 | 4.380 → 4.585 | 4.385 → 4.598 | 4.395 / 4.498 / 4.545 | 4.592 / 4.700 / 4.775 |
+
+The box field took less CPU time in all twelve pairs. At 720p wall time fell 43% and p99 fell in all six
+pairs. The moving batch already groups its instances in one draw. Its 720p wall time fell only 3% and its
+p99 rose in three pairs. At 1440p wall time increased in both workloads. NVIDIA reported active thermal
+throttling at 88°C. A second 1440p check of the box field with cooling breaks (four alternating pairs,
+120 warm-up and 120 measured frames) gave 1.436 → 0.767 ms CPU and 1.532 → 1.584 ms wall. Wall time
+improved in two pairs. Seven of the eight runs still reported throttling. A sustained 1440p speedup
+remains unproven.
+
+Both builds issued two draws and reported zero device waits. The box field uploaded 512,064 bytes of previous
+matrices per frame and streamed zero instance bytes. The moving batch uploaded 1,280,000 and streamed 128.
+Reported device payload stayed at 62.7 / 217.5 MB for the boxes and 65.4 / 220.2 MB for the batch (720p / 1440p).
+The direct-cache test compares retained and streamed pixels through camera motion, including a moving batch
+and transparent glass that split the history runs. The fidelity suite's HDR sequence digest was
+`2987272077368724195` on both builds.

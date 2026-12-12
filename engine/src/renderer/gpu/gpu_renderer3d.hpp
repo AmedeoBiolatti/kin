@@ -1501,7 +1501,7 @@ private:
     };
     std::vector<u32> _taa_matched;               // previous history slot per current grouped copy (~0 when new)
     std::vector<CopyRef> _taa_copy_refs;         // match_copies' scratch, kept between frames:
-    std::vector<std::pair<u64, u32>> _taa_keyed; // draws by group key,
+    std::vector<std::pair<u64, u32>> _taa_keyed; // first draw of each run by group key,
     std::vector<u32> _taa_group_of;              // their groups,
     std::vector<u8> _taa_slow;                   // and a byte a copy: not settled by the fast path
     // Ambient occlusion needs these formats and two compute pipelines; where
@@ -1860,6 +1860,7 @@ private:
         const MeshInstance3D* instances = nullptr; // the draw's first
         const GpuMesh3D* mesh = nullptr;
         u32 scene = 0;                       // 0 the scene, 1 its overlay
+        u32 copies = 0;                      // draw->count, validated with the layout, hot in temporal matching
         const GpuFrustum* frustum = nullptr; // null: not culled
         bool caster = false;                 // drawn into the shadow map
         Vec3f center{};                      // the mesh's bounding sphere
@@ -2023,8 +2024,12 @@ private:
     bool _ref_update_valid = false, _ref_update_shadows = false;
     std::array<u32, 2> _direct_bound_slots{~0u, ~0u};
     std::array<const Vec4f*, 2> _direct_bound_spheres{};
-    std::array<bool, 2> _direct_bound_taa{};        // (the refs a table binds depend on TAA: taa_retainable)
-    std::vector<std::array<u32, 3>> _previous_work; // (table, ref, the ref's first copy among the frame's)
+    std::array<bool, 2> _direct_bound_taa{}; // (the refs a table binds depend on TAA: taa_retainable)
+
+    struct PreviousRange {
+        u32 table, row, flat, count; // table destination and corresponding range in _taa_prev
+    };
+    std::vector<PreviousRange> _previous_work;
     // Baked probes once a copy (Scene3D::baked_probes_per_copy): the frame's streamed copies' spheres and light (by
     // their place in _instances), the retained tables' spheres to make theirs from, the dispatches this render owes
     // (probe_copies_pass), and a buffer with no copy in it (each pixel takes the probes).
