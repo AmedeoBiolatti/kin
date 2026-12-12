@@ -329,9 +329,11 @@ packing work. Transparent sorting, skin/history offsets, prepared-upload mapping
 the same. Local shadows can remain enabled, with no additional transform/skin-bound pass.
 
 For a compiler-only experiment, configure `-DKIN_RENDERER3D_O3=ON`. In GCC/Clang Release builds this appends `-O3`
-only to `gpu_renderer3d.cpp`, after the engine target's `-O2`; other engine sources, floating-point flags and GPU
-shaders stay unchanged. The default is OFF: the Grove O2/O3 comparison showed small, mixed performance changes and
-larger renderer code. Set it OFF and rebuild to restore O2; this is a CMake option, not a runtime environment variable.
+after the engine target's `-O2` for the coordinator and the sources extracted from it. The list
+`_kin_renderer3d_sources` in [engine/CMakeLists.txt](../engine/CMakeLists.txt) controls both compilation and
+the override. Other engine sources, floating-point flags and GPU shaders stay unchanged. The default is OFF.
+The Grove O2/O3 comparison showed small, mixed performance changes and larger renderer code.
+Set the CMake option OFF and rebuild to restore O2.
 
 The GPU renderer retains up to **32 MiB of live instance tables / 128 batches**. Built-in opaque/masked, non-skinned copies
 with one selected mesh level use stable 128-byte records and per-view 32-bit index lists for main/prepass/pick and shadows.

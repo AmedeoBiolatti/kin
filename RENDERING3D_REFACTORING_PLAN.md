@@ -103,6 +103,21 @@ frame-rate improvement.
 The built-in shader manifest still selects 28 sources for 2D and 225 with 3D enabled.
 No measured shader rebuild or package-size issue called for a separate shipping profile.
 
+### Native source map
+
+These are private implementations of the same renderer in
+[`engine/src/renderer/gpu/`](engine/src/renderer/gpu/). The coordinator still owns frame
+ordering, device admission, failure handling and publication. Recorders share the current
+frame by reference through `gpu_frame3d.hpp`. Mesh storage, GI and postprocessing build
+without that header. Changes to shared frame state still rebuild its direct consumers.
+
+| Stage | Implementation | Responsibility |
+|---|---|---|
+| R8 | `gpu_mesh3d.cpp` | Mesh storage, morphs, asset readback and retirement |
+| R8 | `gpu_visibility3d.cpp` | Prepared scenes, retention, visibility, joint and instance uploads |
+| R8 | `gpu_clusters3d.cpp` | Cluster selection, occlusion and indirect commands |
+| R8 | `gpu_draw3d.cpp` | Ordering, batching, geometry, fused surface draws, velocity and picking |
+
 ### Remaining migration
 
 Keep the fused main recorder and shared AO/contact blur until measurements justify a split.

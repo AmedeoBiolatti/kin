@@ -72,7 +72,7 @@ def identity(binary, scenes, cache):
     commands = build / "compile_commands.json"
     if commands.is_file():
         build_info["renderer_compile_commands"] = [entry for entry in json.loads(commands.read_text())
-            if entry["file"].endswith(("gpu_renderer3d.cpp", "gpu_gi3d.cpp", "model.cpp"))]
+            if Path(entry["file"]).match("gpu_*3d.cpp") or Path(entry["file"]).name == "model.cpp"]
     cache_file = build / "CMakeCache.txt"
     if cache_file.is_file():
         wanted = ("CMAKE_BUILD_TYPE:", "CMAKE_CXX_COMPILER:", "CMAKE_CXX_FLAGS:", "CMAKE_CXX_FLAGS_RELEASE:",
