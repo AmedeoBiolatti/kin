@@ -187,6 +187,32 @@ void test_scenes_kept_and_slots() {
     fs::remove_all(content);
 }
 
+void test_slot_overwrite_and_scene_change() {
+    const fs::path content = make_content(fs::temp_directory_path() / "kin_saving_overwrite_test");
+    SceneSaves saves{{.game_id = "saving_overwrite", .root_override = content / "store"}, content};
+    kin::EcsWorld world;
+    read_field(world, content);
+    assert(!saves.write(world, "auto", "No scene").ok);
+    assert(!saves.store().slot_exists("auto"));
+    saves.enter(world, scene_path);
+    set_save_time_override(100);
+    assert(saves.write(world, "auto", "First").ok);
+    set_save_time_override(300);
+    saves.set_value("score", JsonValue{42.0});
+    assert(saves.write(world, "auto", "Second").ok);
+    clear_save_time_override();
+    const auto slots = saves.store().list_slots();
+    assert(slots.size() == 1 && slots.front().created_at_unix == 100 && slots.front().updated_at_unix == 300);
+    std::string error;
+    assert(saves.read("auto", error) == scene_path);
+    // An autosave before the new world enters must leave the old slot intact.
+    saves.set_value("score", JsonValue{0.0});
+    assert(!saves.write(world, "auto", "In transit").ok);
+    assert(saves.read("auto", error) == scene_path);
+    assert(saves.value("score") && saves.value("score")->as_int() == 42);
+    fs::remove_all(content);
+}
+
 void test_script_hooks() {
     const fs::path content = make_content(fs::temp_directory_path() / "kin_saving_hooks_test");
     SceneSaves saves{{.game_id = "saving_hooks", .game_version = "1", .root_override = content / "store"}, content};
@@ -241,6 +267,7 @@ void test_bodies_teleported() {
 int main() {
     test_saved_components();
     test_scenes_kept_and_slots();
+    test_slot_overwrite_and_scene_change();
     test_script_hooks();
 #if KIN_ENABLE_PHYSICS
     test_bodies_teleported();
