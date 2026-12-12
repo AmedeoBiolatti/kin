@@ -524,7 +524,8 @@ if(KIN_EXPERIMENTAL_3D)
         src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp src/render3d/hdr_decode.c
         src/render3d/baked_lighting3d.cpp src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
     if(KIN_HAS_GPU_RENDERER)
-        target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_renderer3d.cpp src/renderer/gpu/gpu_gi3d.cpp src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
+        target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_renderer3d.cpp src/renderer/gpu/gpu_post3d.cpp
+                                          src/renderer/gpu/gpu_gi3d.cpp src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
                                           src/renderer/gpu/gpu_area_lights3d.cpp src/renderer/gpu/gpu_area_lights_ltc.cpp
                                           src/renderer/gpu/gpu_portal_sun3d.cpp
                                           src/renderer/gpu/gpu_mesh_pool.cpp)
@@ -558,8 +559,8 @@ if(KIN_EXPERIMENTAL_3D)
     endif()
     option(KIN_RENDERER3D_O3 "Use -O3 for the GPU 3D renderer in Release (GCC/Clang only)" OFF)
     # Source options follow the target's -O2. Keep this experiment to one
-    # translation unit; other engine sources and floating-point flags stay put.
-    set_property(SOURCE src/renderer/gpu/gpu_renderer3d.cpp APPEND PROPERTY COMPILE_OPTIONS
+    # renderer and its extracted output code; other engine sources and floating-point flags stay put.
+    set_property(SOURCE src/renderer/gpu/gpu_renderer3d.cpp src/renderer/gpu/gpu_post3d.cpp APPEND PROPERTY COMPILE_OPTIONS
         "$<$<AND:$<BOOL:${KIN_RENDERER3D_O3}>,$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang>>:-O3>")
     set_source_files_properties(src/render3d/hdr_decode.c src/render3d/import_decode.c PROPERTIES COMPILE_OPTIONS
         "$<$<C_COMPILER_ID:GNU,Clang>:-w>;$<$<C_COMPILER_ID:MSVC>:/w>")
