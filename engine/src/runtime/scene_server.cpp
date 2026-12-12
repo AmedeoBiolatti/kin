@@ -1422,7 +1422,8 @@ void ServerContext::step() {
     }
 
     SceneContext scene_ctx = make_context();
-    runtime_detail::pump_scene_assets(_asset_server, _render);
+    // Rendering a driven tick must not make asset readiness depend on worker timing.
+    runtime_detail::pump_scene_assets(_asset_server, _render && _automation_mode != AutomationMode::Driven);
     using clock = std::chrono::steady_clock;
     const auto update_start = clock::now();
     _scenes.update(scene_ctx);

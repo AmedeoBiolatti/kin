@@ -1,4 +1,5 @@
 #include <kin/assets/asset_manager.hpp>
+#include <kin/assets/asset_server.hpp>
 #include <kin/assets/file_watcher.hpp>
 #if KIN_ENABLE_AUDIO
 #include <kin/audio/audio_catalog.hpp>
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -565,6 +567,40 @@ void test_localized_assets(const fs::path& dir) {
     assert(assets.resolve("voice/intro.txt") == root / "l10n/fr/voice/intro.txt");
     l10n.set_locale("en");
     assert(*assets.load<std::string>("voice/intro.txt") == "Hello"); // another language, another file
+
+    // Both requests finish before either is committed. A language change
+    // must not redirect a completion or leave a reservation stuck loading.
+    assets.clear();
+    kin::JobSystem jobs{{.single_threaded = true}};
+    kin::AssetServer server{assets, {.jobs = &jobs}};
+    const auto english = server.load_async<std::string>("voice/intro.txt");
+    l10n.set_locale("fr-CA");
+    const auto french = server.load_async<std::string>("voice/intro.txt");
+    jobs.drain();
+    l10n.set_locale("en");
+    server.drain();
+    assert(english && *english == "Hello" && french && *french == "Bonjour");
+    assert(server.stats().loading == 0 && server.stats().pending == 0);
+    l10n.set_locale("fr");
+    assert(server.load_async<std::string>("voice/intro.txt").shared() == french.shared());
+    assets.unload("voice/intro.txt");
+    assert(!french && !assets.loaded<std::string>("voice/intro.txt") && english);
+    const auto retry = server.load_async<std::string>("voice/intro.txt");
+    server.drain();
+    assert(retry && *retry == "Bonjour");
+    l10n.set_locale("en");
+    assert(assets.load<std::string>("voice/intro.txt") == english.shared());
+
+    // A failed load also belongs to the language that requested it.
+    server.register_async_loader<int>([](const auto&, kin::LoadContext&) -> int {
+        throw std::runtime_error("load failed");
+    });
+    server.load_async<int>("voice/intro.txt");
+    l10n.set_locale("fr");
+    server.drain();
+    assert(server.load_state<int>("voice/intro.txt") == kin::LoadState::NotLoaded);
+    l10n.set_locale("en");
+    assert(server.load_state<int>("voice/intro.txt") == kin::LoadState::Failed);
 
 #if KIN_ENABLE_AUDIO
     kin::AudioCatalog audio;

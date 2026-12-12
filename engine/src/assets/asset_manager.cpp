@@ -163,7 +163,7 @@ void AssetManager::clear() {
 }
 
 void AssetManager::unload(std::string_view relative_path) {
-    const std::string suffix = ":" + std::string(relative_path);
+    const std::string suffix = ":" + localized_path(relative_path);
     std::vector<std::string> keys;
     for (const auto& [key, asset] : _assets) {
         if (key.ends_with(suffix)) {
@@ -255,7 +255,8 @@ void AssetManager::discover() {
     std::size_t discovered_count = 0;
     for (const std::filesystem::path& file : list_content_files(_root, true)) {
         const std::filesystem::path relative = file.lexically_relative(_root);
-        AssetMetadata discovered = make_metadata(normalized_relative_path(relative));
+        const std::string path = normalized_relative_path(relative);
+        AssetMetadata discovered = make_metadata(path, resolve(path));
         if (auto found = _metadata.find(discovered.path); found != _metadata.end() && found->second.status == AssetStatus::Loaded) {
             discovered.status = AssetStatus::Loaded;
             discovered.dimensions = found->second.dimensions;
@@ -321,8 +322,7 @@ const AssetMetadata* AssetManager::metadata(std::string_view relative_path) cons
     return found == _metadata.end() ? nullptr : &found->second;
 }
 
-AssetMetadata AssetManager::make_metadata(std::string relative_path) const {
-    const std::filesystem::path resolved = resolve(relative_path);
+AssetMetadata AssetManager::make_metadata(std::string relative_path, const std::filesystem::path& resolved) const {
     AssetMetadata metadata{
         .name = std::filesystem::path{relative_path}.filename().string(),
         .path = normalized_relative_path(relative_path),
