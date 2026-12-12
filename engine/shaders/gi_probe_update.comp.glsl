@@ -148,7 +148,9 @@ void main() {
         vec3 sum = vec3(0.0);
         float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
-            const float w = max(0.0, dot(dir, ways[r]));
+            // A local one-sided back gives distance and inside information only. Counting its weight
+            // here would darken the usable hemisphere even when the probe remains active.
+            const float w = found[r].w < 0.0 ? 0.0 : max(0.0, dot(dir, ways[r]));
             sum += w * found[r].rgb;
             total += w;
         }

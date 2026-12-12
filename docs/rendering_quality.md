@@ -3,6 +3,7 @@
 **Sun shadow width was the first target.** The fixed filter left the shadow across the cobbles darker and
 sharper than in Cycles. Doubling each map's side helped the chairs but hurt the cobbles.
 [Q1](#q1-sun-shadows) compares three approaches to softening distant shadows while keeping contacts crisp.
+[Q2](#q2-indirect-light) checks where probe rays hit, how their light is averaged and how it changes over time.
 
 ## What was measured
 
@@ -192,15 +193,146 @@ a median of 3.40 ms. The table uses the repeat after an idle interval. The same 
 passes were within 0.003 ms across the three settings at each resolution in this repeat.
 These observations support keeping the feature opt-in.
 
+## Q2 indirect light
+
+Two changes to [probe GI](rendering_3d.md#global-illumination) work together. Q2.1 excludes local
+one-sided back hits from the cosine-weighted irradiance average. These hits still count toward
+visibility and probe classification. Q2.2 checks the existing eight subcells before accepting a
+front or double-sided hit too. A probe can see past an empty corner of an occupied voxel. Both
+changes use the existing textures, pass order and ray budget. The other trials below remain experiments.
+
+### Q2.0 lighting controls
+
+The café pilot used the Q1 adapter at 800 × 500, frame 216, ISO 450. For each light separately,
+Cycles rendered two seeds at 96 samples each. We averaged linear passes before the display transform.
+For the sky we multiplied diffuse colour by the sum of direct and indirect diffuse. For the sun we
+used indirect diffuse alone. The first-bounce approximation limited Cycles to one diffuse bounce
+and disabled probe feedback into Kin's lit voxels. Glossy paths can still differ.
+
+Kin's diagnostic fragment shaders returned the indirect diffuse term with material and ambient
+occlusion. A fixed mask of 299,722 pixels used the sun reference to exclude very dark, bright and
+strongly non-diffuse surfaces, then eroded the boundary by one pixel. Bias is Kin minus Cycles.
+All values here are displayed RGB levels. Disabling AO affects only the Kin control.
+
+| Contribution | Cycles mean | Q1 bias | Q1 bias without AO | Q2 bias | Q1 MAE | Q2 MAE |
+|---|---:|---:|---:|---:|---:|---:|
+| Sky | 22.34 | +1.91 | +4.21 | +4.08 | 6.06 | 6.07 |
+| Bounced sun | 10.88 | −2.24 | −0.99 | −2.20 | 4.42 | 4.35 |
+| First sun bounce | 8.97 | −1.32 | — | −1.26 | 3.80 | 3.75 |
+
+The sky was already too bright on average and Q2 increased that bias. Bounced sunlight remained
+too dim. Raising all probe intensities would aggravate the sky error. Keeping AO reduced the sky
+MAE from 7.34 to 6.06 on Q1. Individual Cycles seeds differed by 2.95 to 3.64 levels of MAE on
+these passes, so the small changes in the last two columns need the full-image check below.
+
+### Q2.1 through Q2.5 at the same ray budget
+
+Each row changes one thing from Q1 (`f99e63d7`) unless explicitly combined. The full-colour
+pilot reference is the linear sum of the sky and sun combined passes. Repeating Q1 reproduced
+its pixels. The Bistro captures reported 76,800 probes, 2,048 updates at 128 rays each and
+363,885,696 bytes of feature textures with AO. The screen-space trial sampled three existing
+volumes and used a larger uniform block.
+
+The movement test used two 4 m rooms, a ceiling panel lighting the left room through probes
+and a double-sided partition. The 160 × 120 orthographic view used two 64³ windows, 0.15 m
+cells, probe spacing of eight cells, 256 updates of 192 rays and 0.88 hysteresis. We removed
+the wall at frame 110, restored it at 180, dimmed the emitter tenfold at 265 and moved the
+camera across window boundaries from 380 through 519. The table uses 7 × 7 green-channel
+averages on the floor. Leak is the dark side 0.65 m from the wall over frames 80–109. Close
+is the frames until the dark room centre fell below 20 after closing. Step is the largest
+frame-to-frame change at the lit room centre during the camera move.
+
+| Trial | Café MAE ↓ | Leak ↓ | Close ↓ | Step ↓ | Room GPU µs |
+|---|---:|---:|---:|---:|---:|
+| Q1 | 9.578 | 1.41 | 74 | 2.71 | 132.8 |
+| Q2.1 valid ray weights | 9.456 | 1.41 | 74 | 2.49 | 138.6 |
+| Q2.2 subcell coverage | 9.180 | 1.50 | 74 | 2.55 | 133.7 |
+| **Q2.1 + Q2.2** | **9.029** | 1.50 | 74 | 2.61 | 140.0 |
+| Q2.3 shorter normal offset and fourth-power visibility | 9.607 | 1.81 | 68 | 2.61 | 132.6 |
+| Q2.3 relocation step of 0.15 spacing | 9.657 | 1.22 | 74 | 2.20 | 134.5 |
+| Q2.4 changed probes first, adaptive history | 9.545 | 1.41 | >84 | 2.10 | 133.0 |
+| Q2.5 local screen-space gather | 9.577 | 1.41 | 74 | 2.71 | 143.6 |
+
+The combined change kept the dark centre black before opening. The lit centre fell from
+154.82 to 149.51 with a temporal standard deviation of 0.32 versus 0.29. The fixture measures
+separation and recovery. It has no reference for absolute brightness. The production
+[ray and probe tests](../tests/render3d_gi_tests.cpp) also cover black front hits, all-back
+history, distance moments, partial coverage, a thin blocker and wrapped and coarser windows.
+
+Q2.4 reserved up to a third of the batch for changed probes after new ones and reduced history
+on changes in geometry or radiance. Opening crossed 20 in two frames versus seven. Dimming
+crossed 100 in 67 frames versus 78, but after closing the dark centre still read 21.16 at
+frame 264 versus 17.57. Priority alone took 81 frames to drop below 20. Q2.5 blended up to
+35% nearby visible voxel radiance into the half-resolution resolve, testing 12 depth and
+normal samples. Its small change in café error did not justify the added cost.
+
+### GPU cost and matched images
+
+The table times the prototypes. Each figure is the median sum of Vulkan timestamps for voxel
+lighting, trace, probe update, resolve and surface reconstruction. Two runs in opposite orders
+used frames 24–109 without readback. This excludes initial placement, edits, CPU scheduling
+and presentation. All room variants reported 25,337,472 bytes in `feature_bytes`. These are
+feature targets, a subset of GPU memory. Laptop clock changes limit timing precision.
+
+The four full-size captures used the combined change with a loop that skipped back hits.
+The final shader assigns zero weight instead. In a separate comparison the probe update pass
+fell from 35.0 to 30.2 µs and the 800 × 500 café image was byte-identical.
+Four interleaved runs per version using the final shader binaries measured 111.4 µs for Q1
+and 107.0 µs for Q2 across the same five passes. The middle halves of the samples overlapped
+(100–123 and 94–114 µs). This supports comparable cost in the room. Bistro frame time
+was outside this measurement.
+
+Frame 600 at 3408 × 2130 uses the same Q1 sun, exposure and archived references throughout.
+Lower FLIP is better. The last two columns reuse the original comparison.
+
+| View | Kin Q1 | Kin Q2 | Unreal default | Godot Normal |
+|---|---:|---:|---:|---:|
+| Café | 0.1661 | 0.1509 | 0.1938 | 0.2948 |
+| Street | 0.1779 | 0.1699 | 0.1782 | 0.2595 |
+| Terrace | 0.1280 | 0.1194 | 0.1246 | 0.3684 |
+| Noon | 0.1476 | 0.1420 | 0.1503 | 0.2446 |
+| Mean | 0.1549 | 0.1455 | 0.1617 | 0.2918 |
+
+Across these four views, SSIM rose from 0.8322 to 0.8383, MAE fell from 8.83 to 8.37 and
+bias changed from −2.20 to −0.74. At the café, arch MAE fell from 11.85 to 10.90 and chair
+MAE from 9.64 to 8.85. The doorway rose from 3.74 to 3.85 and the ivy from 17.98 to 18.29.
+Local captures, logs, scripts and the split viewer (`index.html`) are in
+`out/runs/renderer-q2/`. The viewer also reads the Q1 and original comparison directories.
+
+### Q2.6 hardware ray queries
+
+The separate Vulkan experiment on `fix/gi-native-lighting` (`0728ee6d`) compares its own
+voxel gather with triangle ray queries. Both retain voxel placement and the probe field.
+This tests the benefit of triangle hits in a bounded room. It cannot establish the gain over
+the current Kin shaders or the cost on a Bistro-sized scene.
+
+The existing `kin_vulkan_access_probe --gi-room` ran both isolation cameras with thin and
+thick walls at 320 × 240, 360 frames, 1,728 updates of 64 rays, spacing four, phase one,
+emission only, no sun map and fixed scheduling. The camera and scene exports matched the
+inputs to two 256-sample CPU Cycles renders per lit room. The floor mask excludes a
+three-pixel boundary. Lit error is RGB MAE against the mean of the two displayed references.
+Dark is the mean displayed luma in the closed companion room. GPU times are medians for
+the lit camera from source frame 96 onward.
+
+| Walls and gather | Lit MAE ↓ | Dark ↓ | Gather ms | View ms |
+|---|---:|---:|---:|---:|
+| Thin, voxels | 15.90 | 0.009 | 0.087 | 0.276 |
+| Thin, triangles | 7.57 | 0.039 | 0.096 | 0.244 |
+| Thick, voxels | 13.93 | 0 | 0.087 | 0.268 |
+| Thick, triangles | 7.91 | 0 | 0.066 | 0.213 |
+
+Both rooms showed lower lit-side error with triangles. The two Cycles seeds differed by
+5.59 and 5.72 levels respectively. The native path allocated an extra 32 MiB for ray queries.
+It also skips voxel lighting, so a shorter view time can coincide with a slower gather.
+These results support testing triangle hits on a larger scene before considering integration.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
    for missed shadows and flicker in motion when probes cross the distance bands.
-2. **Indirect light.** Keep the terrace awning, shaded doorway and sunlit street in the comparison.
-   Test the sky, first bounce and AO separately with fixed exposure before changing probe weights.
-   For a controlled test, use a thin partition, move the blocker and cross a GI window boundary.
-   Record shadow-side leakage, lit-side bias and frames to recover. A missing bounce and excessive
-   occlusion can look alike in a final image. Compare diffuse-only output with the same Cycles material.
+2. **Indirect light.** Separate sky visibility from sun bounce in the doorway and under the awning.
+   Repeat the [moving partition test](#q21-through-q25-at-the-same-ray-budget) when changing
+   history weights. Check the time to darken again as well as the first response to new light.
 3. **Reflections.** Track the scooter mirror, the painted body and the wet ground separately.
    Move a coloured object from inside the screen to just outside it, then behind an occluder. Log the
    transition from [screen traces](rendering_3d.md#screen-space-reflections) to a local box probe and

@@ -29,6 +29,9 @@ releases may change APIs.
 
 ### Fixed
 
+- 3D GI probes now trace through empty parts of partially covered voxels on both sides of surfaces.
+  Local one-sided back hits no longer dim the irradiance of an active probe. See the
+  [quality and cost measurements](rendering_quality.md#q2-indirect-light).
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
   targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
   was added or removed. The same held in reflection captures of a scene drawn with TAA.

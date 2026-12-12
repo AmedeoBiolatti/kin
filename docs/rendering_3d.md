@@ -1226,12 +1226,11 @@ the plan's G5b results.
   lamp's panel a millimetre under a ceiling keeps its light). A jump flood (Rong and Tan) gives the distances:
   exactly zero in surface voxels and at least one in empty voxels. The ray marcher uses this same distance read
   for occupancy and step length. Each surface voxel also keeps a byte of conservative triangle coverage in
-  2 x 2 x 2 subcells, the union of every touching triangle that passes the voxelizer's cutout test. When a probe
-  ray would hit a one-sided back, it checks the subcells it crosses first: a ray through an empty part of the
-  voxel continues, rather than taking the owner's back as a black surface. A covered subcell retains the coarse
-  hit distance for probe visibility; unknown coverage retains the hit too. Front and two-sided hits keep their
-  coarse estimator. This reduces false dark occlusion without claiming an exact triangle intersection; it does
-  not change the occupancy used for probe placement, lighting or voxel debug views. Made again only where
+  2 x 2 x 2 subcells, the union of every touching triangle that passes the voxelizer's cutout test. A probe
+  ray checks the subcells it crosses before accepting either side of the voxel's owner. A ray through empty
+  subcells continues. Covered and unknown cells keep the coarse entry distance for probe visibility. The owner
+  still supplies one normal and material for the whole voxel. Probe placement, direct lighting and voxel debug
+  views still use whole voxels. Made again only where
   something changed, by blocks of 8 x 8 x 8 voxels: those a
   copy that came, went, moved or changed (a pose, a mesh, a material's colour, textures, or whether it emits, a tint)
   covers or covered, a voxel more each way,
@@ -1317,8 +1316,11 @@ the plan's G5b results.
   counts them). With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
-  Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). One whose rays meet more
-  than a quarter backs of one-sided surfaces is inside something and gives nothing.
+  Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). Local hits on one-sided
+  backs contribute to the distance moments and the inside test only. If more than a quarter of the rays hit
+  such backs, the probe gives no light. Each irradiance texel averages the remaining rays by cosine weight, including
+  genuine black surfaces. With no usable weight it keeps its previous light and update count.
+  See the [indirect light measurements](rendering_quality.md#q2-indirect-light).
 - **What a surface reads:** the probes of the finest level whose window holds it: the eight round the position moved
   out three tenths of a spacing along the normal, each weighted by distance, by whether it is in front of the surface,
   and by whether it can see it (Chebyshev's inequality on its distances that way); times `intensity`. Visibility tests
