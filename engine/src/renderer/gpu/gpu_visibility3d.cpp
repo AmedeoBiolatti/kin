@@ -1774,6 +1774,43 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
             }
             ++r;
         }
+    } else if (!any_levels && _pieces.size() == _refs.size()) {
+        // Every nonempty draw owns at least one piece. With exactly one each, its counts are already final.
+        // Count each cascade's list first so one forward pass can assign all offsets in source order.
+        std::array<u32, max_shadow_cascades> next{};
+        if (ctx.cascades > 1) {
+            for (const Piece& piece : _pieces) {
+                const PieceResult result = piece_result(piece);
+                for (u32 k = 0; k < ctx.cascades; ++k)
+                    next[k] += result.cascade(k)[0];
+            }
+            for (u32 k = 0; k < ctx.cascades; ++k) {
+                const u32 count = next[k];
+                next[k] = listed;
+                listed += count;
+            }
+        }
+        for (const Piece& piece : _pieces) {
+            account_piece(piece);
+            DrawRef& ref = _refs[piece.ref];
+            const PieceResult result = piece_result(piece);
+            u32& cursor = ref.retained != ~0u ? retained_written : written;
+            const u32 seen = result.seen()[0], extra = result.extra()[0];
+            ref.out_first() = result.out()[0] = cursor;
+            ref.out_count() = seen;
+            ref.out_extra() = extra;
+            result.out_extra()[0] = cursor + seen;
+            cursor += seen + extra;
+            visible_total += seen;
+            stats.lod_copies_by_level[0] += seen;
+            stats.skinned_copies += ref.skinned ? seen : 0u;
+            for (u32 k = 0; k < ctx.cascades; ++k) {
+                const u32 count = result.cascade(k)[0];
+                ref.cascade_first[k] = ref.cascade_level_first[k][0] = result.cascade_out(k)[0] = next[k];
+                ref.cascade_count[k] = ref.cascade_level_count[k][0] = count;
+                next[k] += count;
+            }
+        }
     } else {
         for (DrawRef& ref : _refs) {
             ref.out_count() = ref.out_extra() = 0;
@@ -2272,6 +2309,18 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                 const PieceResult result = piece_result(piece);
                 const DrawRef& ref = _refs[piece.ref];
                 if (!ref.caster) {
+                    return;
+                }
+                // A single copy needs no per-level scatter cursors. Seen and shadow-only copies each
+                // start at the piece's first output when there is just one copy at level zero.
+                if (ref.levels == 1 && piece.end == piece.begin + 1) {
+                    const u8 v = _visible[piece.flat];
+                    const u32 index = ref.retained != ~0u ? ref.retained_first + piece.begin
+                                      : (v & camera_bit)  ? result.out()[0]
+                                                          : result.out_extra()[0];
+                    for (u32 k = 0; k < ctx.cascades; ++k)
+                        if (in_cascade(v, k))
+                            _caster_list[result.cascade_out(k)[0]] = index;
                     return;
                 }
                 std::array<u32, max_mesh_levels> at{}, at_extra{};

@@ -323,7 +323,10 @@ index compaction writes the next reserved slot and advances only on acceptance,
 preserving the original active index stream. Current visibility and all counts
 still refresh each render; there is no camera-result cache. Result views rebind
 after shape/backing changes under the existing layout-budget rules.
-Other views keep the general LOD/cascade prefix and scatter. Upload scheduling contains only selected streamed
+For shadows with one level and one piece per draw, the piece already holds the draw's final counts. The renderer
+counts the total size of each cascade list, then assigns all offsets in source order. A one-copy piece can scatter
+its shadow indices directly. Draws spanning several pieces or levels keep the general reduction.
+Upload scheduling contains only selected streamed
 pieces and transparent refs, skipping whole resident runs. It reuses its workspace and parallelizes actual opaque
 packing work. Transparent sorting, skin/history offsets, prepared-upload mappings and GPU buffer lifetimes stay
 the same. Local shadows can remain enabled, with no additional transform/skin-bound pass.
