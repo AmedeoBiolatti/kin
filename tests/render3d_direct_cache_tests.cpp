@@ -1161,24 +1161,34 @@ void taa_retained(Renderer2D& renderer) {
     place(0);
     auto batch = InstanceBatch3D::create(small, moving).value_or({});
     assert(batch);
-    const auto stills = [&](Scene3D& scene) {
+    const auto populate = [&](Scene3D& scene, bool use_batch) {
         scene.camera.z_far = 60;
         scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
         scene.lights.ambient = {.2f, .2f, .2f};
         scene.taa.enabled = true;
         assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(120, 120, 130)}));
-        for (u32 i = 0; i < 300; ++i)
+        for (u32 i = 0; i < 300; ++i) {
+            // Split the box history into runs. The batch interrupts the flat matrix list while the boxes
+            // stay adjacent in the direct table. The streamed glass leaves a hole in both.
+            if (i == 100) {
+                const Material3D orange{.color = Color::rgb(230, 160, 60)};
+                if (use_batch)
+                    assert(scene.draw_instanced(batch, orange));
+                else
+                    assert(scene.draw_instanced(small, moving, orange));
+            }
+            if (i == 200)
+                assert(scene.draw(box, Mat4f::translation({2, 1.5f, 1}),
+                                  {.color = Color::rgba(60, 120, 230, 120), .blend = Blend3D::Alpha}));
             assert(scene.draw(box, Mat4f::translation({f32(i % 20) * .9f - 9.f, 0, f32(i / 20) * .9f - 10.f}),
                               {.color = Color::rgb(u8(90 + i % 120), u8(140 + i % 70), 160)}, colors::white,
                               i % 7 == 0 ? 3u : i + 1));
+        }
         assert(scene.draw(box, Mat4f::translation({-2, 1.5f, 1}),
                           {.color = colors::white, .blend = Blend3D::Mask, .texture = mask}));
-        assert(scene.draw(box, Mat4f::translation({2, 1.5f, 1}),
-                          {.color = Color::rgba(60, 120, 230, 120), .blend = Blend3D::Alpha}));
     };
     Scene3D kept; // never edited: its copies stay in its table
-    stills(kept);
-    assert(kept.draw_instanced(batch, {.color = Color::rgb(230, 160, 60)}));
+    populate(kept, true);
     auto retained = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
     auto streamed = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
     assert(retained && streamed);
@@ -1203,8 +1213,7 @@ void taa_retained(Renderer2D& renderer) {
             const Camera3D camera = Camera3D::look_at({-1 + .25f * f32(frame), 7, 9}, {0, 0, -3});
             kept.camera = camera;
             Scene3D loose; // the same draws, every copy streamed
-            stills(loose);
-            assert(loose.draw_instanced(small, moving, {.color = Color::rgb(230, 160, 60)}));
+            populate(loose, false);
             loose.debug.retain_scene_instances = false;
             loose.camera = camera;
             loose.ambient_occlusion = kept.ambient_occlusion;
