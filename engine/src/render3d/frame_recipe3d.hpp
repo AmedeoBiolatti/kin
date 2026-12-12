@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <kin/render3d/frame_graph3d.hpp>
 #include <kin/renderer/resource_graph.hpp>
 #include <memory>
@@ -49,14 +50,24 @@ struct FrameConfig3D {
     bool operator==(const FrameConfig3D&) const = default;
 };
 
-struct FramePlan3D {
+struct FrameVariant3D {
     FrameConfig3D config;
-
     std::shared_ptr<const CompiledResourceGraph> graph;
     std::vector<FrameOperation3D> operations;
     u32 bloom_scratch_slot = graph_no_slot;
+};
+
+// Keep the last two structural choices at the current resolution. No per-frame bindings live here.
+class FramePlan3D {
+public:
+    const FrameVariant3D& current() const { return _variants[_active]; }
+    bool prepare(const FrameConfig3D& requested, bool reference = false);
+    bool reused = false;
     f64 compile_ms = 0;
-    bool prepare(FrameConfig3D requested);
+
+private:
+    std::array<FrameVariant3D, 2> _variants;
+    u32 _active = 0;
 };
 
 } // namespace kin::detail

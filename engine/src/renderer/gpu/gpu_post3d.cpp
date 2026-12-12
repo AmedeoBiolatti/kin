@@ -160,8 +160,10 @@ const GpuTexture* GpuPost3D::record_glow(SDL_GPUCommandBuffer* commands, GpuPost
             view.state._glow_flare = _device->create_target(second.width(), second.height(), hdr_format, stored);
         if (!sized(view.state._glow_streak, second.width(), second.height()))
             view.state._glow_streak = _device->create_target(second.width(), second.height(), hdr_format, stored);
-        if (!sized(view.state._glow_final, (w + 1) / 2, (h + 1) / 2))
+        if (view.reference && !sized(view.state._glow_final, (w + 1) / 2, (h + 1) / 2))
             view.state._glow_final = _device->create_target((w + 1) / 2, (h + 1) / 2, hdr_format, stored);
+        if (!view.reference && view.state._glow_final)
+            view.state._glow_final = {};
     } catch (const std::exception& e) {
         KIN_LOG_WARN_F("render", "3D: glow targets not made", (LogFields{{.name = "reason", .value = e.what()}}));
         view.state._glow_down.clear();
@@ -238,11 +240,14 @@ const GpuTexture* GpuPost3D::record_glow(SDL_GPUCommandBuffer* commands, GpuPost
         SDL_GPUTextureSamplerBinding{view.state._glow_streak.handle(), linear},
         SDL_GPUTextureSamplerBinding{dirt_light.handle(), linear},
         SDL_GPUTextureSamplerBinding{dirt ? dirt->handle() : _owner->_white.handle(), linear}};
-    if (!compute_pass(commands, _glow_compose_pipeline, view.state._glow_final, inputs, params, sizeof(params)))
+    // Down[0] was last sampled by down[1] or up[0]. With at least two levels even the narrow
+    // chain's dirt light reads a later level. The final image has its exact format, usage and extent.
+    const auto& result = view.reference ? view.state._glow_final : view.state._glow_down.front();
+    if (!compute_pass(commands, _glow_compose_pipeline, result, inputs, params, sizeof(params)))
         return nullptr;
     ++dispatches;
     stats.glow_dispatches += dispatches;
-    return &view.state._glow_final;
+    return &result;
 }
 
 bool GpuPost3D::record_bloom(SDL_GPUCommandBuffer* commands, const GpuTexture& source, const GpuTexture& result,

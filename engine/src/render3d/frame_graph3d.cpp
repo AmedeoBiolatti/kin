@@ -199,9 +199,20 @@ const ResourceGraphDesc& stock_frame_graph3d() {
     return recipe;
 }
 
-bool detail::FramePlan3D::prepare(FrameConfig3D requested) {
-    if (graph && config == requested)
+bool detail::FramePlan3D::prepare(const FrameConfig3D& requested, bool reference) {
+    compile_ms = 0;
+    const auto& active = current();
+    auto& other = _variants[1 - _active];
+    if (reference && other.graph)
+        other = {};
+    reused = active.graph && active.config == requested;
+    if (reused)
         return true;
+    if (other.graph && other.config == requested) {
+        _active = 1 - _active;
+        reused = true;
+        return true;
+    }
     auto recipe = build_frame(requested);
     ResourceGraphCompiler compiler;
     const auto& plan = compiler.compile(recipe.graph, graph_feature::rendering3d | graph_feature::attachments |
@@ -209,11 +220,17 @@ bool detail::FramePlan3D::prepare(FrameConfig3D requested) {
     // Reference recording uses declaration order. Every declared operation must be reachable.
     if (!plan || plan.order.size() != recipe.operations.size() || plan.order.size() > max_frame_graph_passes3d)
         return false;
-    graph = std::make_shared<const CompiledResourceGraph>(plan);
-    bloom_scratch_slot =
-        recipe.bloom_scratch == graph_no_slot ? graph_no_slot : plan.lifetimes[recipe.bloom_scratch].slot;
-    config = requested;
-    operations = std::move(recipe.operations);
+    FrameVariant3D next{.config = requested,
+                        .graph = std::make_shared<const CompiledResourceGraph>(plan),
+                        .operations = std::move(recipe.operations)};
+    if (recipe.bloom_scratch != graph_no_slot)
+        next.bloom_scratch_slot = plan.lifetimes[recipe.bloom_scratch].slot;
+    if (!reference && active.graph && active.config.size == requested.size &&
+        active.config.shading == requested.shading)
+        _active = 1 - _active;
+    else if (other.graph)
+        other = {};
+    _variants[_active] = std::move(next);
     compile_ms = compiler.stats().last_compile_ms;
     return true;
 }

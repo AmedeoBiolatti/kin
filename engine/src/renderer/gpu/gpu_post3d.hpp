@@ -55,7 +55,7 @@ struct GpuPostView3D {
     // the one before) and up, the ghosts and halo and the streaks (the second level's size), and the glow the output
     // reads (half the view's size); all RGBA16F. Whether this render used them (for age_targets).
     std::vector<GpuTexture> _glow_down, _glow_up;
-    GpuTexture _glow_flare, _glow_streak, _glow_final;
+    GpuTexture _glow_flare, _glow_streak, _glow_final; // dedicated final target only in reference mode
     bool _glow_used = false;
 };
 
@@ -64,6 +64,7 @@ struct GpuPostFrame3D {
     GpuPostView3D& state;
     const ViewOptions3D& options;
     const GpuTexture& target;
+    bool reference = false;
 };
 
 class GpuPost3D {

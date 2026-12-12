@@ -903,7 +903,7 @@ private:
                            RenderDebugStats3D& stats, bool blur_too = true);
     // The blur of both, in one dispatch a direction (the two results at one size).
     void blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Mat4f& projection,
-                                RenderDebugStats3D& stats);
+                                RenderDebugStats3D& stats, bool reference);
     // Records the compute passes that march the view's pre-pass toward the sun
     // (`sun`: toward it in world space) and blur the result.
     void compute_contact_shadows(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Camera3D& camera,
@@ -938,7 +938,7 @@ private:
     // render()'s stages, in the order they run, over a FrameCtx (defined in the .cpp)
     // that holds what they share. Each records into the frame's command buffer; any
     // pass in the middle of the frame is followed by resume_2d().
-    bool prepare_frame_plan(GpuView3D&, const detail::FrameConfig3D&);
+    bool prepare_frame_plan(GpuView3D&, const detail::FrameConfig3D&, bool reference);
     detail::FrameConfig3D frame_config(const GpuView3D&, const Scene3D&, detail::FrameConfig3D) const;
     struct FrameCtx;
     struct DrawRef;

@@ -21,11 +21,12 @@ enum class SurfaceChannel3D : u8 { Lit, BaseColor, Normal, OcclusionRoughnessMet
 // Defaults preserve normal rendering and never request a blocking readback.
 // Attach to Scene3D::debug; these are not authored/serialized scene settings.
 struct RenderDebugOptions3D {
-    i32 force_level = -1;                  // -1: normal LOD; >=0: force a level/cluster depth
-    bool gpu_culling = true;               // false: compare with the CPU cluster cut
-    bool stats_readback = false;           // waits for GPU cluster counters: profiling only
-    bool gpu_pass_markers = false;         // labels for external GPU profilers, no readback
-    bool graph_reference = false;          // execute stock phases in fixed reference order for graph parity checks
+    i32 force_level = -1;          // -1: normal LOD; >=0: force a level/cluster depth
+    bool gpu_culling = true;       // false: compare with the CPU cluster cut
+    bool stats_readback = false;   // waits for GPU cluster counters: profiling only
+    bool gpu_pass_markers = false; // labels for external GPU profilers, no readback
+    // Declaration order, one cached plan, dedicated glow output and separate AO/contact blur dispatches.
+    bool graph_reference = false;
     bool retain_scene_instances = true;    // false: stream direct scene draws for CPU/cache parity measurements
     bool cache_local_shadow_gather = true; // false: rebuild local caster selection and depth batching
     u32 local_shadow_gather_budget = 4 * 1024 * 1024; // diagnostic CPU payload cap, clamped to 4 MiB

@@ -4852,7 +4852,7 @@ void GpuRenderer3D::compute_contact_shadows(SDL_GPUCommandBuffer* commands, GpuV
 }
 
 void GpuRenderer3D::blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Mat4f& projection,
-                                           RenderDebugStats3D& stats) {
+                                           RenderDebugStats3D& stats, bool reference) {
     // ao_blur_both.comp: the occlusion's and the contact shadows' two blur dispatches as one each (the same size, so
     // the same depth weights). Each feature is counted for the dispatches it is in.
     const Unprojection unproject = unproject_coefficients(projection);
@@ -4868,6 +4868,18 @@ void GpuRenderer3D::blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuVi
                                          _point_sampler},
             SDL_GPUTextureSamplerBinding{ao_from.handle(), _point_sampler},
             SDL_GPUTextureSamplerBinding{contact_from.handle(), _point_sampler}};
+        if (reference) {
+            // Split the same two axes. The standalone contact path normally blurs only horizontally.
+            const std::array ao{inputs[0], inputs[1]};
+            const std::array contact{inputs[0], inputs[2]};
+            if (compute_pass(commands, _chain_ready ? _ao_blur_chain_pipeline : _ao_blur_pipeline, ao_into, ao, &blur,
+                             sizeof(blur)))
+                ++stats.ao_dispatches;
+            if (compute_pass(commands, _chain_ready ? _contact_blur_chain_pipeline : _contact_blur_pipeline,
+                             contact_into, contact, &blur, sizeof(blur)))
+                ++stats.contact_dispatches;
+            return;
+        }
         if (compute_pass_two(commands, _chain_ready ? _ao_blur_both_chain_pipeline : _ao_blur_both_pipeline, ao_into,
                              contact_into, inputs, &blur, sizeof(blur))) {
             ++stats.ao_dispatches;
@@ -16601,7 +16613,7 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     }
     if (merge) {
         const PassMarker blur_marker{commands, _gpu_markers, "kin3d.ao_contact_blur"};
-        blur_screen_space_both(commands, *view, ctx.main_projection, stats);
+        blur_screen_space_both(commands, *view, ctx.main_projection, stats, scene.debug.graph_reference);
     }
     ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
     ctx.contacted = want_contact && stats.contact_dispatches > 0;
@@ -19285,15 +19297,15 @@ detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, const S
     return config;
 }
 
-bool GpuRenderer3D::prepare_frame_plan(GpuView3D& view, const detail::FrameConfig3D& config) {
-    auto& frame = view._frame_plan;
-    if (!frame.prepare(config)) {
+bool GpuRenderer3D::prepare_frame_plan(GpuView3D& view, const detail::FrameConfig3D& config, bool reference) {
+    if (!view._frame_plan.prepare(config, reference)) {
         _refusal = "could not compile the 3D frame graph";
         return false;
     }
     if (view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format &&
         !_capabilities.auto_exposure)
         warn_once(_post._auto_exposure_warned, "3D: auto exposure asked for, but this device cannot do it: off");
+    const auto& frame = view._frame_plan.current();
     auto& scratch = view._post._bloom_b;
     if (frame.bloom_scratch_slot == graph_no_slot) {
         if (scratch)
@@ -19421,7 +19433,6 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     build_local_shadows(ctx);
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
-    auto& frame = view->_frame_plan;
     // Only stock mesh shaders define the main pass's velocity output. Colour-only particle/custom shaders must
     // stay off that attachment: masking an undefined shader output does not preserve it on every backend.
     ctx.main_velocity =
@@ -19442,12 +19453,13 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                             _gi_available && !_gi_off,
                       .ssr = ctx.ssr_wanted,
                       .fog_volume = ctx.fog_volume_wanted});
-    stats.graph_reused = frame.graph && frame.config == config;
-    if (!prepare_frame_plan(*view, config))
+    if (!prepare_frame_plan(*view, config, scene.debug.graph_reference))
         return false;
+    const auto& frame = view->_frame_plan.current();
+    stats.graph_reused = view->_frame_plan.reused;
     stats.graph_plan = frame.graph;
     const auto& plan = *frame.graph;
-    stats.graph_compile_ms = stats.graph_reused ? 0 : frame.compile_ms;
+    stats.graph_compile_ms = view->_frame_plan.compile_ms;
     stats.graph_passes = static_cast<u32>(plan.order.size());
     stats.graph_culled_passes = plan.culled_passes;
     begin_commands(ctx);
@@ -19456,7 +19468,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         GpuRenderer3D& renderer;
         ~Resume2D() { renderer.resume_2d(); }
     } resume{*this};
-    GpuPostFrame3D post{view->_post, view->_options, view->_resolved->texture()};
+    GpuPostFrame3D post{view->_post, view->_options, view->_resolved->texture(), scene.debug.graph_reference};
     const GpuTexture* bloom = nullptr;
     bool metered = false;
     const auto picture = [&]() -> const GpuTexture& { return ctx.shown ? *ctx.shown : view->_scene; };
@@ -19713,7 +19725,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                       .gi = gi_wanted,
                       .ssr = ssr_wanted,
                       .fog_volume = fog_volume_wanted});
-    if (!prepare_frame_plan(*view, config))
+    if (!prepare_frame_plan(*view, config, scene.debug.graph_reference))
         return false;
     if (config.linear)
         _post.warm_up({view->_post, view->_options, view->_resolved->texture()}, view->_hdr, scene.camera_effects,

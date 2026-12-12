@@ -219,6 +219,133 @@ void output_sequence(Renderer2D& renderer) {
     }
     std::cout << "HDR bloom and exposure sequence digest " << digest << '\n';
 }
+// Each pair uses a fixed recipe, so cache hits cannot mask a dispatch or scratch change.
+// Compare full-size pixels outside the measured frames. Software Vulkan supplies counts only.
+void frame_cost(Renderer2D& renderer, bool benchmark) {
+    Renderer3D r3d{renderer};
+    const auto caps = r3d.capabilities();
+    const auto mesh = r3d.create_mesh(meshes::box({1, 1, 1})).value_or({});
+    const std::array<u8, 4> red{255, 0, 0, 255};
+    const auto dirt = renderer.create_texture_from_rgba(red.data(), {1, 1});
+    assert(mesh && dirt && caps.glow && caps.ambient_occlusion && caps.contact_shadows);
+    const bool timed = benchmark && !caps.software;
+    if (timed)
+        renderer.set_gpu_timing_enabled(true);
+    const auto compare = [&](Vec2i size, bool glow, bool wide) {
+        auto view = r3d.create_view(size, {.samples = 1, .hdr = true, .bloom = glow ? .5f : 0.f}).value_or({});
+        auto target = renderer.create_render_target(size);
+        assert(view && target);
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({3, 2, 5}, {});
+        scene.ambient_occlusion.enabled = !glow;
+        scene.ambient_occlusion.half_resolution = false;
+        scene.contact_shadows.enabled = !glow;
+        if (glow)
+            scene.camera_effects.glow = {.wide = wide, .dirt = dirt, .dirt_intensity = 1, .ghosts = .5f, .streaks = 2};
+        assert(scene.draw(mesh, Mat4f::translation({0, -1, 0}) * Mat4f::scaling({6, 1, 6})));
+        assert(scene.draw(mesh, {}, {.emissive = glow ? 6.f : 0.f}));
+        const Rectf rect{0, 0, f32(size.x), f32(size.y)};
+        std::vector<u8> expected;
+        u64 reference_bytes = 0, reference_uploads = 0;
+        u32 reference_dispatches = 0;
+        for (const bool reference : {true, false}) {
+            scene.debug.graph_reference = reference;
+            const auto render = [&] {
+                renderer.clear(colors::black);
+                assert(r3d.render(view, scene));
+                renderer.draw_texture(view.texture(), {0, 0, 160, 120});
+                renderer.present();
+            };
+            for (int i = 0; i < (timed ? 12 : 1); ++i)
+                render();
+            const auto start = renderer.backend_stats();
+            const auto retained = r3d.stats().feature_bytes;
+            std::vector<f64> wall, cpu, gpu;
+            auto sampled = start.gpu_frames_sampled;
+            for (int i = 0; i < (timed ? 120 : 2); ++i) {
+                const auto t = std::chrono::steady_clock::now();
+                render();
+                const auto& stats = r3d.debug_stats();
+                assert(stats.graph_reused && !stats.device_waits && stats.feature_bytes == retained);
+                if (timed) {
+                    wall.push_back(
+                        std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - t).count());
+                    cpu.push_back(stats.graph_record_ms);
+                    const auto now = renderer.backend_stats();
+                    if (now.gpu_frames_sampled > sampled && now.last_gpu_frame_span == 1)
+                        gpu.push_back(now.last_gpu_frame_ms);
+                    sampled = now.gpu_frames_sampled;
+                }
+            }
+            const auto end = renderer.backend_stats();
+            const auto& stats = r3d.debug_stats();
+            assert(end.texture_copies == start.texture_copies);
+            // The device counts scene buffer uploads alongside texture uploads.
+            const u64 uploads = end.texture_uploads - start.texture_uploads;
+            const auto count =
+                stats.glow_dispatches + stats.ao_dispatches + stats.contact_dispatches - stats.blur_merged;
+            if (glow)
+                assert(stats.glow_dispatches && !stats.ao_dispatches && !stats.contact_dispatches);
+            else
+                assert(!stats.glow_dispatches && stats.ao_dispatches == 3 && stats.contact_dispatches == 3 &&
+                       stats.blur_merged == (reference ? 0u : 2u));
+            if (reference) {
+                reference_bytes = retained;
+                reference_uploads = uploads;
+                reference_dispatches = count;
+            } else {
+                const u64 half_bytes = u64((size.x + 1) / 2) * ((size.y + 1) / 2) * 8;
+                assert(retained + (glow ? half_bytes : 0) == reference_bytes);
+                assert(uploads == reference_uploads);
+                assert(count + (glow ? 0 : 2) == reference_dispatches);
+            }
+            if (benchmark) {
+                std::cout << size.y << "p " << (glow ? "glow" : "ao+contact") << " reference=" << reference
+                          << " feature_bytes=" << retained << " effect_dispatches=" << count << " draws=" << stats.draws
+                          << " waits=" << stats.device_waits << " copies=" << end.texture_copies - start.texture_copies
+                          << " staged_uploads=" << uploads
+                          << " allocations=" << end.gpu_memory.allocations - start.gpu_memory.allocations;
+                const auto report = [](const char* name, auto& samples) {
+                    if (samples.empty())
+                        return;
+                    std::ranges::sort(samples);
+                    std::cout << ' ' << name << "_ms[" << samples.size() << "]=";
+                    for (int percentile : {50, 95, 99})
+                        std::cout << (percentile == 50 ? "" : "/") << samples[(samples.size() * percentile - 1) / 100];
+                };
+                report("frame", wall);
+                report("record", cpu);
+                report("gpu", gpu);
+                std::cout << '\n';
+            }
+            std::vector<u8> pixels;
+            Vec2i actual;
+            {
+                auto scope = renderer.scoped_render_target(target);
+                renderer.clear(colors::black);
+                renderer.draw_texture(view.texture(), rect);
+                assert(renderer.read_rgba(rect, pixels, actual) && actual == size);
+            }
+            renderer.present();
+            if (reference)
+                expected = std::move(pixels);
+            else
+                assert(pixels == expected);
+        }
+    };
+    if (benchmark) {
+        for (Vec2i size : {Vec2i{1280, 720}, Vec2i{2560, 1440}}) {
+            compare(size, true, true);
+            compare(size, false, false);
+        }
+    } else {
+        compare({160, 120}, false, false);
+        compare({129, 97}, true, true);
+        compare({31, 31}, true, false); // only two levels, with dirt reading the last one
+    }
+    if (timed)
+        renderer.set_gpu_timing_enabled(false);
+}
 void stock_graph_parity(Renderer2D& renderer) {
     Renderer3D r3d{renderer};
     auto compiled = r3d.create_view({160, 120}, {.samples = 1, .hdr = true, .pick = true}).value_or({});
@@ -236,15 +363,18 @@ void stock_graph_parity(Renderer2D& renderer) {
     assert(scene.draw(mesh, {}, {.color = Color::rgb(170, 90, 40)}, colors::white, 42));
     std::vector<u8> a, b;
     for (int frame = 0; frame < 16; ++frame) {
+        // After the steady sequence alternate two recipes without changing the light or geometry.
+        scene.lights.cache_shadows = frame < 12 || frame % 2 == 1;
         scene.debug.graph_reference = false;
         a = shoot(renderer, r3d, compiled, scene);
         assert(r3d.debug_stats().graph_plan &&
                r3d.debug_stats().graph_passes == r3d.debug_stats().graph_plan->order.size() &&
-               (frame == 0 || r3d.debug_stats().graph_reused));
+               r3d.debug_stats().graph_reused == (frame != 0 && frame != 12));
         scene.debug.graph_reference = true;
         b = shoot(renderer, r3d, reference, scene);
+        assert(r3d.debug_stats().graph_reused == (frame > 0 && frame < 12));
+        assert(a == b);
     }
-    assert(a == b);
     // The portable template is available without a view. Timings refer to the view's own plan.
     ResourceGraphCompiler shown;
     const auto& plan = shown.compile(stock_frame_graph3d(), ~u64{0});
@@ -612,8 +742,9 @@ void check_gpu(Renderer2D& renderer) {
 } // namespace
 int main(int argc, char** argv) {
     const std::string_view selected = argc == 2 ? argv[1] : "";
-    if (argc > 2 || (!selected.empty() && selected != "--particle-capacity" && selected != "--cluster-reservations")) {
-        std::cerr << "usage: kin_render3d_fidelity_tests [--particle-capacity|--cluster-reservations]\n";
+    if (argc > 2 || (!selected.empty() && selected != "--particle-capacity" && selected != "--cluster-reservations" &&
+                     selected != "--frame-cost")) {
+        std::cerr << "usage: kin_render3d_fidelity_tests [--particle-capacity|--cluster-reservations|--frame-cost]\n";
         return 2;
     }
     cpu();
@@ -627,6 +758,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("SDL_GPU unavailable");
         Renderer2D renderer{std::move(backend)};
         ready = true;
+        if (selected.empty() || selected == "--frame-cost")
+            frame_cost(renderer, selected == "--frame-cost");
         if (selected.empty() || selected == "--particle-capacity")
             particle_capacity_composition(renderer);
         if (selected.empty() || selected == "--cluster-reservations")
