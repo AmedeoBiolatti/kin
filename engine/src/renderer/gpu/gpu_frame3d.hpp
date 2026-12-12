@@ -1,5 +1,6 @@
 #pragma once
 
+#include "gpu_pass3d.hpp"
 #include "gpu_renderer3d.hpp"
 
 #include <algorithm>
@@ -24,33 +25,7 @@ struct PassMarker {
     PassMarker& operator=(const PassMarker&) = delete;
 };
 
-inline SDL_GPUSampleCount sample_count(u32 samples) {
-    return samples >= 8   ? SDL_GPU_SAMPLECOUNT_8
-           : samples >= 4 ? SDL_GPU_SAMPLECOUNT_4
-           : samples >= 2 ? SDL_GPU_SAMPLECOUNT_2
-                          : SDL_GPU_SAMPLECOUNT_1;
-}
-
-inline constexpr SDL_GPUTextureFormat pick_format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT; // position, id
-// Ambient occlusion: the pre-pass's world normals (octahedral, two floats), and the result.
-inline constexpr SDL_GPUTextureFormat ao_normal_format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
-inline constexpr SDL_GPUTextureFormat ao_format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM; // full/detail AO
-inline constexpr SDL_GPUTextureFormat contact_format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
-inline constexpr u64 ao_chain_min_pixels =
-    1'500'000; // the linear depth chain pays from about 1080p up (1280 x 720 is 0.92 M, 1920 x 1080 2.07 M)
-inline constexpr u32 ao_chain_levels = 5; // the occlusion's linear depth chain
-inline constexpr SDL_GPUTextureFormat hiz_format =
-    SDL_GPU_TEXTUREFORMAT_R32_FLOAT; // the depth pyramid (Lod3D::occlusion)
 inline constexpr u32 max_lights = 16;
-// The light grid (the light variants'): at most this many point and as many spot lights a frame, each fragment looping
-// over those of its cell only, a tile of grid_tile pixels by one of grid_slices slices of view depth (a slice farther
-// than the last by a constant ratio, from grid_near). The fixed blocks (frame.lights, locals.spots: the plain and
-// custom shaders, the overlay, particles) keep the 16 strongest of each.
-inline constexpr u32 max_grid_lights = 256;
-inline constexpr u32 grid_tile = 64;
-inline constexpr u32 grid_slices = 32;
-inline constexpr f32 grid_near = 0.1f;
-static_assert(2 * max_grid_lights == LightGridLists::max_lights);
 
 // The sky's and the fog's (kin_sky.inc.glsl's KinSky and kin_fog.inc.glsl's KinFog, vec4s all, so no padding to get
 // wrong).

@@ -1970,6 +1970,7 @@ private:
     // A main-pass draw's baked lighting variant (BakedVariant): Off without the scene's bake, for the overlay, and for
     // what reads no light or reads it its own way (unlit, wireframe, custom and surface shaders).
     BakedVariant baked_variant(const FrameCtx& ctx, const DrawRef& ref) const;
+    BakedVariant baked_variant(const DrawRef& ref, bool velocity) const;
     // The scene's baked lighting where it can be drawn (ctx.baked; none: nullptr), set before the lights are chosen.
     const GpuBakedLighting3D* baked_lighting(const Scene3D& scene) const;
     // Whether nothing in a scene with a bake would read the GI (its every lit material has baked variants).

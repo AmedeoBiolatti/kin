@@ -59,6 +59,18 @@ struct CustomFogUniforms {
 };
 static_assert(sizeof(CustomFogUniforms) == 3280 && sizeof(CustomFogUniforms) <= 4096);
 
+// A scattering material's fields of its block (kin_material_uniforms.inc.glsl's subsurface, subsurface_radius): its
+// share, its profile's number in `table`, its fallback thickness, whether light goes through it; its radius.
+void subsurface_uniforms(std::array<LinearRgb, 16>& table, u32& count, const Material3D& m, f32* sss, f32* radius) {
+    sss[0] = std::clamp(m.subsurface, 0.0f, 1.0f);
+    // (Its light's mask is this plus one; negative, the same of a material that receives no decals.)
+    const f32 profile = static_cast<f32>(subsurface_profile(table, count, m.subsurface_radius));
+    sss[1] = m.receives_decals ? profile : -profile - 2.0f;
+    sss[2] = std::max(m.subsurface_thickness, 0.0f);
+    sss[3] = m.subsurface_transmission ? 1.0f : 0.0f;
+    put_color(radius, m.subsurface_radius, 0.0f);
+}
+
 } // namespace
 
 u64 GpuRenderer3D::draw_plan_bytes() const {

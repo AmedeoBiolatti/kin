@@ -152,4 +152,14 @@ struct LightGridLists {
     }
 };
 
+// The light grid (the light variants'): at most this many point and as many spot lights a frame, each fragment looping
+// over those of its cell only, a tile of grid_tile pixels by one of grid_slices slices of view depth (a slice farther
+// than the last by a constant ratio, from grid_near). The fixed blocks (frame.lights, locals.spots: the plain and
+// custom shaders, the overlay, particles) keep the 16 strongest of each.
+inline constexpr u32 max_grid_lights = 256;
+inline constexpr u32 grid_tile = 64;
+inline constexpr u32 grid_slices = 32;
+inline constexpr f32 grid_near = 0.1f;
+static_assert(2 * max_grid_lights == LightGridLists::max_lights);
+
 } // namespace kin::gpu

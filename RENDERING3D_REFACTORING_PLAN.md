@@ -1,6 +1,6 @@
 # Kin 3D renderer refactoring plan
 
-**Status — R0–R7 foundation and R8–R13 [native feature extraction](#native-source-map).**
+**Status — R0–R7 foundation and R8–R14 [native feature extraction](#native-source-map).**
 `Renderer3D::render(view, scene)` remains the default path. The sections below cover
 the delivered work and the remaining migration and release checks.
 
@@ -122,6 +122,12 @@ without that header. Changes to shared frame state still rebuild its direct cons
 | R11 | `gpu_atmosphere3d.cpp` | Sky lighting, fog integration, cloud tracing, weather and cloud shadows |
 | R12 | `gpu_temporal3d.cpp` | Velocity selection, jitter, matching copies across frames, temporal history and resolve, motion blur and depth of field |
 | R13 | `gpu_particle_draw3d.cpp` | Particle and weather selection, ordering, upload, transparency, motion history and shadow draws |
+| R14 | `gpu_setup3d.cpp`, `gpu_pipelines3d.cpp`, `gpu_warmup3d.cpp` | Device resources, shaders, material inputs, pipeline selection and scene warm-up |
+
+Shader setup, material pipeline selection and warm-up compile without the frame header.
+When the scene has a bake and lighting is active, warm-up passes the draw and velocity
+choice to the same baked shader selector as the draw loop. It can prepare those variants
+without constructing a temporary frame or statistics block.
 
 Two ordering constraints matter when editing these files. Reflection captures can borrow
 lighting, so the GI stages must check the source view before building a scene or updating

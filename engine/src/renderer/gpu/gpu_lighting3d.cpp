@@ -1007,7 +1007,14 @@ void GpuRenderer3D::push_local_lights(const FrameCtx& ctx, u32 s, u32 slot) {
 }
 
 GpuRenderer3D::BakedVariant GpuRenderer3D::baked_variant(const FrameCtx& ctx, const DrawRef& ref) const {
-    if (!ctx.baked || !ctx.lights_variant || ref.scene != 0)
+    if (!ctx.baked || !ctx.lights_variant)
+        return BakedVariant::Off;
+    return baked_variant(ref, ctx.main_velocity);
+}
+
+// Warm-up already knows whether the draw uses lighting and the scene has a bake.
+GpuRenderer3D::BakedVariant GpuRenderer3D::baked_variant(const DrawRef& ref, bool velocity) const {
+    if (ref.scene != 0)
         return BakedVariant::Off;
     const Material3D& m = ref.draw->material;
     if (m.unlit || m.wireframe)
@@ -1021,11 +1028,11 @@ GpuRenderer3D::BakedVariant GpuRenderer3D::baked_variant(const FrameCtx& ctx, co
         const GpuShader& vertex = ref.retained != ~0u ? _lightmap_indexed_vertex : _lightmap_vertex;
         return ref.mesh->lightmap_uv && !ref.skinned && vertex ? BakedVariant::Lightmap : BakedVariant::Probes;
     }
-    if (!_baked_fragments[2 * u32(ctx.main_velocity)])
+    if (!_baked_fragments[2 * u32(velocity)])
         return BakedVariant::Off;
     // A surface shader reads the bake with its own baked variants (a surface made without them: not at all).
     const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get());
-    if (m.surface.backend() && (!surface || !surface->bakes(ctx.main_velocity))) {
+    if (m.surface.backend() && (!surface || !surface->bakes(velocity))) {
         if (surface && !surface->warned_bake) {
             surface->warned_bake = true;
             KIN_LOG_WARN("render", "3D: a material graph drawn with baked lighting has no baked lighting variants: lit "
@@ -1037,7 +1044,7 @@ GpuRenderer3D::BakedVariant GpuRenderer3D::baked_variant(const FrameCtx& ctx, co
     if (surface && surface->offsets())
         return BakedVariant::Probes;
     if (ref.mesh->lightmap_uv && !ref.skinned) {
-        const GpuShader& vertex = ctx.main_velocity     ? _velocity_lightmap_vertex
+        const GpuShader& vertex = velocity              ? _velocity_lightmap_vertex
                                   : ref.retained != ~0u ? _lightmap_indexed_vertex
                                                         : _lightmap_vertex;
         if (vertex)
