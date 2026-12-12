@@ -199,8 +199,10 @@ void output_sequence(Renderer2D& renderer) {
         const auto& passes = plan.source.passes;
         const auto bloom = std::ranges::find(passes, "bloom", &GraphPassDesc::name);
         const auto meter = std::ranges::find(passes, "exposure", &GraphPassDesc::name);
-        assert(bloom != passes.end() && meter != passes.end() && bloom->writes.size() == 2);
-        assert(bloom->reads.front() == meter->reads.front());
+        assert(bloom != passes.end() && bloom->writes.size() == 2);
+        assert((meter != passes.end()) == r3d.capabilities().auto_exposure);
+        if (meter != passes.end())
+            assert(bloom->reads.front() == meter->reads.front());
         const auto result = bloom->writes[0], scratch = bloom->writes[1];
         assert(plan.lifetimes[result].slot != plan.lifetimes[scratch].slot);
         assert(plan.source.resources[result].size == (i < 6 ? Vec2i{80, 60} : Vec2i{64, 48}));

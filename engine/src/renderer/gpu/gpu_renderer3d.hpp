@@ -938,6 +938,7 @@ private:
     // render()'s stages, in the order they run, over a FrameCtx (defined in the .cpp)
     // that holds what they share. Each records into the frame's command buffer; any
     // pass in the middle of the frame is followed by resume_2d().
+    bool prepare_frame_plan(GpuView3D&, const detail::FrameConfig3D&);
     detail::FrameConfig3D frame_config(const GpuView3D&, bool taa, bool geometry) const;
     struct FrameCtx;
     struct DrawRef;

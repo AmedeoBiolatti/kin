@@ -1,12 +1,14 @@
 #include "frame_recipe3d.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace kin {
 namespace {
 using detail::FrameStage3D;
 struct Recipe {
     ResourceGraphDesc graph;
+    GraphResource bloom_scratch = graph_no_slot;
     std::vector<detail::FrameOperation3D> operations;
 
     GraphResource resource(GraphResourceDesc value) {
@@ -121,11 +123,13 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
                             .reads = {picture},
                             .writes = {result},
                             .required_features = graph_feature::attachments};
-        if (!config.custom_bloom)
-            bloom.writes.push_back(f.resource({.name = "bloom_scratch",
-                                               .kind = GraphResourceKind::RenderAttachment,
-                                               .format = TextureFormat::Rgba16Float,
-                                               .size = half}));
+        if (!config.custom_bloom) {
+            f.bloom_scratch = f.resource({.name = "bloom_scratch",
+                                          .kind = GraphResourceKind::RenderAttachment,
+                                          .format = TextureFormat::Rgba16Float,
+                                          .size = half});
+            bloom.writes.push_back(f.bloom_scratch);
+        }
         f.add(FrameStage3D::Bloom, std::move(bloom));
         finish.reads.push_back(result);
     }
@@ -160,6 +164,8 @@ bool detail::FramePlan3D::prepare(FrameConfig3D requested) {
     if (!plan || plan.order.size() != recipe.operations.size() || plan.order.size() > max_frame_graph_passes3d)
         return false;
     graph = std::make_shared<const CompiledResourceGraph>(plan);
+    bloom_scratch_slot =
+        recipe.bloom_scratch == graph_no_slot ? graph_no_slot : plan.lifetimes[recipe.bloom_scratch].slot;
     config = requested;
     operations = std::move(recipe.operations);
     compile_ms = compiler.stats().last_compile_ms;

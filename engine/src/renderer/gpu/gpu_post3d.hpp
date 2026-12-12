@@ -73,7 +73,7 @@ public:
         : _owner(&owner), _device(&device), _fullscreen_shader(fullscreen_shader), _capabilities(capabilities) {}
     SDL_GPUGraphicsPipeline* fullscreen(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const;
     const char* configure(GpuPostView3D&, const ViewEffects3D&, Vec2i extent);
-    GpuTexture filter_target(Vec2i size);
+    GpuTexture linear_target(Vec2i size);
     bool filter(SDL_GPUCommandBuffer*, GpuPostView3D&, const GpuTexture& colour, const GpuTexture& depth,
                 const GpuTexture& normals);
     void warm_up(GpuPostFrame3D view, bool hdr, const CameraEffects3D& effects, bool dither);

@@ -52,6 +52,7 @@ struct FramePlan3D {
 
     std::shared_ptr<const CompiledResourceGraph> graph;
     std::vector<FrameOperation3D> operations;
+    u32 bloom_scratch_slot = graph_no_slot;
     f64 compile_ms = 0;
     bool prepare(FrameConfig3D requested);
 };

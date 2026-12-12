@@ -84,8 +84,13 @@ int main(int argc, char** argv) {
             effects.bloom_params[2] = .25f;
             check(bool(r3d.set_view_effects(view, effects)) && shoot() != custom && debug.graph_plan == plan,
                   "bloom uniforms should change pixels without recompiling");
-            check(bool(r3d.set_view_effects(view, {})) && shoot() == original && debug.bloom_draws == 5,
-                  "stock bloom was not restored");
+            check(bool(r3d.resize(view, {359, 203})) && bool(r3d.warm_up(view, stock)), "custom bloom resize");
+            shoot();
+            check(debug.graph_reused && debug.bloom_draws == 1, "custom bloom warm-up changed the plan");
+            check(bool(r3d.set_view_effects(view, {})) && bool(r3d.warm_up(view, stock)), "stock bloom warm-up");
+            shoot();
+            check(debug.graph_reused && debug.bloom_draws == 5, "stock bloom scratch was not restored");
+            check(bool(r3d.resize(view, size)) && shoot() == original, "stock bloom was not restored");
         }
         const auto ground = r3d.create_mesh(meshes::box({12, .1f, 12})).value_or({});
         const auto ascii = renderer.builtin_shader(BuiltinShader::Ascii);

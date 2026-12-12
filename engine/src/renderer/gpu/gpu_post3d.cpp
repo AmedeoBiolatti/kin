@@ -52,7 +52,7 @@ std::shared_ptr<PostProgram3D> GpuPost3D::program(std::span<const u8> code, u32 
     return entry;
 }
 
-GpuTexture GpuPost3D::filter_target(Vec2i size) {
+GpuTexture GpuPost3D::linear_target(Vec2i size) {
     return _device->create_target(static_cast<u32>(size.x), static_cast<u32>(size.y), hdr_format,
                                   SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
 }
@@ -78,7 +78,7 @@ const char* GpuPost3D::configure(GpuPostView3D& state, const ViewEffects3D& effe
             return "camera filter requires colour, depth, normals and one vec4";
         if (filter && (!state.filtered || state.filtered.width() != static_cast<u32>(extent.x) ||
                        state.filtered.height() != static_cast<u32>(extent.y)))
-            state.filtered = filter_target(extent);
+            state.filtered = linear_target(extent);
         if (!filter)
             state.filtered = {};
         state.custom_bloom = std::move(bloom);
@@ -430,7 +430,7 @@ bool GpuPost3D::record_output_effects(SDL_GPUCommandBuffer* commands, GpuPostFra
 }
 
 void GpuPost3D::warm_up(GpuPostFrame3D view, bool hdr, const CameraEffects3D& effects, bool dither) {
-    if (hdr && view.options.bloom > 0)
+    if (view.state._bloom_b)
         fullscreen(_bloom_shader.handle(), hdr_format);
     const auto output = view.target.format();
     const bool automatic =
@@ -495,10 +495,6 @@ bool GpuPost3D::finish_view(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view,
 
 bool GpuPost3D::meter_exposure(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view, const GpuTexture& source, f32 time,
                                RenderDebugStats3D& stats) {
-    if (!_capabilities.auto_exposure) {
-        warn_once(_auto_exposure_warned, "3D: auto exposure asked for, but this device cannot do it: off");
-        return false;
-    }
     const AutoExposure3D& options = view.options.auto_exposure;
     // The histogram's range: 28 stops of luminance from 2^-14 (a moonless night) in 127 bins (bin 0 is black).
     constexpr f32 lowest_log = -14.0f, bins_per_stop = 127.0f / 28.0f;

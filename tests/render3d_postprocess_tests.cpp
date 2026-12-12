@@ -361,6 +361,9 @@ void history_and_reuse(Fixture& f) {
 void foreign(Fixture& f, App& app) {
     auto& window = app.create_window({.title = "foreign postprocess", .width = 64, .height = 64, .hidden = true});
     Renderer2D other{make_render_backend(window, false, true)};
+    Renderer3D other3d{other};
+    auto foreign_view = other3d.create_view(extent, {.hdr = true}).value_or({});
+    assert(foreign_view && !f.r3d.set_view_effects(foreign_view, {}));
     const auto tex = other.create_render_attachment(extent, TextureFormat::Rgba16Float);
     const auto small = other.create_render_attachment(half, TextureFormat::Rgba16Float);
     const auto target = other.create_render_target(extent);

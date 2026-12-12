@@ -4393,14 +4393,10 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         }
         GpuTexture filtered;
         if (view._post.filter)
-            filtered = _post.filter_target(view._post.before_temporal ? view._size : view.size());
-        GpuTexture bloom_a, bloom_b;
-        if (hdr && view._options.bloom > 0.0f) {
-            bloom_a = _device->create_target(std::max(1u, static_cast<u32>(view.size().x) / 2),
-                                             std::max(1u, static_cast<u32>(view.size().y) / 2), hdr_format, drawn);
-            bloom_b = _device->create_target(std::max(1u, static_cast<u32>(view.size().x) / 2),
-                                             std::max(1u, static_cast<u32>(view.size().y) / 2), hdr_format, drawn);
-        }
+            filtered = _post.linear_target(view._post.before_temporal ? view._size : view.size());
+        GpuTexture bloom_a;
+        if (hdr && view._options.bloom > 0.0f)
+            bloom_a = _post.linear_target({std::max(1, view.size().x / 2), std::max(1, view.size().y / 2)});
         // Render targets' convention: premultiplied, sampled smoothly. SDL
         // frees the old targets once the GPU is done with them.
         view._resolved =
@@ -4410,7 +4406,7 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         view._depth = {};
         view._post.filtered = std::move(filtered);
         view._post._bloom_a = std::move(bloom_a);
-        view._post._bloom_b = std::move(bloom_b);
+        view._post._bloom_b = {}; // bound by the frame plan when stock bloom needs scratch
         view._pick = std::move(pick);
         view._pick_depth = std::move(pick_depth);
         view._pick_valid = false; // nothing has drawn into the new one yet
@@ -4438,7 +4434,8 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         pipeline(pick_format, 1, false, Pass::Pick);
     }
     if (hdr) {
-        fullscreen(_post._bloom_shader.handle(), hdr_format);
+        if (view._post._bloom_a && !view._post.custom_bloom)
+            fullscreen(_post._bloom_shader.handle(), hdr_format);
         fullscreen(_post._output_shader.handle(), output);
         if (view._options.auto_exposure.enabled && _post._output_auto_shader)
             fullscreen(_post._output_auto_shader.handle(), output);
@@ -19278,8 +19275,9 @@ bool GpuRenderer3D::render_geometry_scene(const GeometryTargets3D& targets, cons
 detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool taa, bool geometry) const {
     return {.size = view.size(),
             .linear = view._hdr || taa,
-            .bloom = view._hdr && view._options.bloom > 0 && view._post._bloom_a && view._post._bloom_b,
-            .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format,
+            .bloom = bool(view._post._bloom_a),
+            .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format &&
+                        _capabilities.auto_exposure,
             .custom_bloom = bool(view._post.custom_bloom),
             .filter = bool(view._post.filter),
             .before_temporal = view._post.before_temporal,
@@ -19288,6 +19286,33 @@ detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool ta
             .velocity = taa,
             .depth = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
                                                                          : TextureFormat::Depth24Unorm};
+}
+
+bool GpuRenderer3D::prepare_frame_plan(GpuView3D& view, const detail::FrameConfig3D& config) {
+    auto& frame = view._frame_plan;
+    if (!frame.prepare(config)) {
+        _refusal = "could not compile the 3D frame graph";
+        return false;
+    }
+    if (view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format &&
+        !_capabilities.auto_exposure)
+        warn_once(_post._auto_exposure_warned, "3D: auto exposure asked for, but this device cannot do it: off");
+    auto& scratch = view._post._bloom_b;
+    if (frame.bloom_scratch_slot == graph_no_slot) {
+        if (scratch)
+            scratch = {};
+        return true;
+    }
+    const auto size = frame.graph->slots[frame.bloom_scratch_slot].size;
+    if (!scratch || scratch.width() != static_cast<u32>(size.x) || scratch.height() != static_cast<u32>(size.y)) {
+        try {
+            scratch = _post.linear_target(size);
+        } catch (const std::exception&) {
+            _refusal = "could not allocate the stock bloom scratch target";
+            return false;
+        }
+    }
+    return true;
 }
 
 bool GpuRenderer3D::render(IViewBackend3D& base, const Scene3D& scene, RenderDebugStats3D& stats) {
@@ -19406,7 +19431,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                           ctx.cloud_shadow_wanted;
     const auto config = frame_config(*view, ctx.taa, geometry);
     stats.graph_reused = frame.graph && frame.config == config;
-    if (!frame.prepare(config))
+    if (!prepare_frame_plan(*view, config))
         return false;
     stats.graph_plan = frame.graph;
     const auto& plan = *frame.graph;
@@ -19669,7 +19694,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ao, contact, /*velocity=*/false);
     }
     const auto config = frame_config(*view, taa, needs_prepass || dof_prepass);
-    if (!view->_frame_plan.prepare(config))
+    if (!prepare_frame_plan(*view, config))
         return false;
     if (config.linear)
         _post.warm_up({view->_post, view->_options, view->_resolved->texture()}, view->_hdr, scene.camera_effects,
