@@ -1,6 +1,6 @@
 # Kin 3D renderer refactoring plan
 
-**Status — R0–R7 foundation and R8–R12 [native feature extraction](#native-source-map).**
+**Status — R0–R7 foundation and R8–R13 [native feature extraction](#native-source-map).**
 `Renderer3D::render(view, scene)` remains the default path. The sections below cover
 the delivered work and the remaining migration and release checks.
 
@@ -121,6 +121,7 @@ without that header. Changes to shared frame state still rebuild its direct cons
 | R10 | `gpu_lighting3d.cpp`, `gpu_reflections3d.cpp` | Light selection and grids, GI stage recording, AO and contact shadows, subsurface scattering, environments, captures and screen-space reflections |
 | R11 | `gpu_atmosphere3d.cpp` | Sky lighting, fog integration, cloud tracing, weather and cloud shadows |
 | R12 | `gpu_temporal3d.cpp` | Velocity selection, jitter, matching copies across frames, temporal history and resolve, motion blur and depth of field |
+| R13 | `gpu_particle_draw3d.cpp` | Particle and weather selection, ordering, upload, transparency, motion history and shadow draws |
 
 Two ordering constraints matter when editing these files. Reflection captures can borrow
 lighting, so the GI stages must check the source view before building a scene or updating
@@ -128,7 +129,7 @@ probes. Temporal setup selects the velocity path before the coordinator determin
 requirements. It allocates targets and jitters the drawing projections afterwards, leaving
 the original projections available for culling and picking.
 
-On the local `dev-3d` build, the coordinator went from 20,062 to 5,232 lines. Ninja
+Through R12 on the local `dev-3d` build, the coordinator went from 20,062 to 5,232 lines. Ninja
 reported one object depending on `gpu_temporal3d.cpp` and ten depending on the shared
 frame header. The coordinator and all eleven extracted sources used the same effective
 `-O2`. These checks establish the rebuild boundaries. Edit times and physical GPU

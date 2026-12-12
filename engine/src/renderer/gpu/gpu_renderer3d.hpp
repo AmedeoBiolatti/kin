@@ -1197,6 +1197,7 @@ private:
         bool weather;
         u64 history;
     };
+    static bool scene_has_soft_particles(const Scene3D& scene);
     void prepare_weather(FrameCtx& ctx);
     std::vector<ParticleSource> particle_sources(const Scene3D& scene) const;
     void prepare_particle_casts(FrameCtx& ctx, std::span<const ParticleSource> sources);
