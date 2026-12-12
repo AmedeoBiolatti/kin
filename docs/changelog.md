@@ -17,6 +17,9 @@ releases may change APIs.
 
 ### Changed
 
+- Native 3D views batch compatible meshes submitted individually each frame and do less work
+  for cascaded shadows and temporal anti-aliasing. See the [performance measurements](rendering_measurements.md#cascades-temporal-resolve-and-dynamic-submissions-2026-12-12)
+  for the tested scenes and the cost of the new index uploads.
 - Native 3D views reuse the last two frame plans at the same resolution. Glow reuses one
   half-size RGBA16F texture. [Reference mode](rendering_validation.md#comparing-stock-frame-plans)
   keeps a single plan, separate glow output and unfused screen-space blurs for comparisons.
