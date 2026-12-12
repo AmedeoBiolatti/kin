@@ -1238,7 +1238,8 @@ bool GpuRenderer3D::supported(SDL_GPUDevice* device) {
     return device && best_depth_format(device);
 }
 
-GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _owner(&owner), _device(&device) {
+GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
+    : _owner(&owner), _device(&device), _post(owner, device, _fullscreen_shader, _capabilities) {
     _capabilities.shared_preparation = true;
     for (std::size_t i = 0; i < _srgb_to_linear.size(); ++i) {
         _srgb_to_linear[i] = srgb_to_linear(static_cast<f32>(i) / 255.0f);
@@ -1308,10 +1309,10 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
         _fullscreen_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "fullscreen.vert.spv");
         _portal_shadow_shader =
             GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "portal_shadow.frag.spv", 1, 0);
-        _bloom_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "bloom.frag.spv",
-                                                 /*uniform_buffers=*/1, /*samplers=*/1);
-        _output_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "view_output.frag.spv",
-                                                  /*uniform_buffers=*/1, /*samplers=*/2);
+        _post._bloom_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "bloom.frag.spv",
+                                                       /*uniform_buffers=*/1, /*samplers=*/1);
+        _post._output_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "view_output.frag.spv",
+                                                        /*uniform_buffers=*/1, /*samplers=*/2);
         _pick_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "pick.frag.spv");
         _pick_mask_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "pick_mask.frag.spv",
                                                      /*uniform_buffers=*/1, /*samplers=*/1);
@@ -1658,14 +1659,14 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
     }
     // The glow's chain and the lens' flares (Glow3D).
     if (_taa_available) {
-        _glow_down_pipeline = make_compute(handle, "glow_down.comp.spv", {.samplers = 1});
-        _glow_up_pipeline = make_compute(handle, "glow_up.comp.spv", {.samplers = 2});
-        _glow_flare_pipeline = make_compute(handle, "glow_flare.comp.spv", {.samplers = 1});
-        _glow_streak_pipeline = make_compute(handle, "glow_streak.comp.spv", {.samplers = 1});
-        _glow_compose_pipeline = make_compute(handle, "glow_compose.comp.spv", {.samplers = 5});
+        _post._glow_down_pipeline = make_compute(handle, "glow_down.comp.spv", {.samplers = 1});
+        _post._glow_up_pipeline = make_compute(handle, "glow_up.comp.spv", {.samplers = 2});
+        _post._glow_flare_pipeline = make_compute(handle, "glow_flare.comp.spv", {.samplers = 1});
+        _post._glow_streak_pipeline = make_compute(handle, "glow_streak.comp.spv", {.samplers = 1});
+        _post._glow_compose_pipeline = make_compute(handle, "glow_compose.comp.spv", {.samplers = 5});
     }
-    _capabilities.glow = _glow_down_pipeline && _glow_up_pipeline && _glow_flare_pipeline && _glow_streak_pipeline &&
-                         _glow_compose_pipeline;
+    _capabilities.glow = _post._glow_down_pipeline && _post._glow_up_pipeline && _post._glow_flare_pipeline &&
+                         _post._glow_streak_pipeline && _post._glow_compose_pipeline;
     // Subsurface scattering: the spread in compute over four-half targets, the add-back a full-screen draw; it reads
     // the pre-pass's depth (so needs the ambient occlusion's targets).
     if (_taa_available && _ao_available) {
@@ -1814,7 +1815,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
     try {
         // The camera's lens, film and grade (CameraEffects3D): the output's variant with them (two LUTs and the
         // adapted exposure's buffer, always bound).
-        _output_effects_shader =
+        _post._output_effects_shader =
             GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "view_output_effects.frag.spv",
                                      /*uniform_buffers=*/1, /*samplers=*/4, /*storage_buffers=*/1);
     } catch (const std::exception& e) {
@@ -1822,9 +1823,9 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
                        (LogFields{{.name = "reason", .value = e.what()}}));
     }
     try {
-        _output_dither_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                                                         "view_output_dither.frag.spv", /*uniform_buffers=*/1,
-                                                         /*samplers=*/2);
+        _post._output_dither_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                               "view_output_dither.frag.spv", /*uniform_buffers=*/1,
+                                                               /*samplers=*/2);
         _sky_env_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "sky_env.frag.spv",
                                                    /*uniform_buffers=*/1, /*samplers=*/0);
     } catch (const std::exception& e) {
@@ -2170,29 +2171,30 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device) : _
     _capabilities.surface_particles = _capabilities.surface_pass && _particles_available;
     _capabilities.surface_soft_particles = _capabilities.surface_particles && _soft_particles_available;
     _capabilities.bloom_pass =
-        _bloom_shader && SDL_GPUTextureSupportsFormat(_device->handle(), hdr_format, SDL_GPU_TEXTURETYPE_2D,
-                                                      SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        _post._bloom_shader &&
+        SDL_GPUTextureSupportsFormat(_device->handle(), hdr_format, SDL_GPU_TEXTURETYPE_2D,
+                                     SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
     _capabilities.output_pass =
-        _output_shader && SDL_GPUTextureSupportsFormat(_device->handle(), hdr_format, SDL_GPU_TEXTURETYPE_2D,
-                                                       SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        _post._output_shader && SDL_GPUTextureSupportsFormat(_device->handle(), hdr_format, SDL_GPU_TEXTURETYPE_2D,
+                                                             SDL_GPU_TEXTUREUSAGE_SAMPLER);
     // ViewOptions3D::auto_exposure: the metering's two compute pipelines and the output's variants that read it.
     if (_capabilities.output_pass) {
         try {
-            _output_auto_shader =
+            _post._output_auto_shader =
                 GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "view_output_auto.frag.spv",
                                          /*uniform_buffers=*/1, /*samplers=*/2, /*storage_buffers=*/1);
-            if (_output_dither_shader)
-                _output_dither_auto_shader =
+            if (_post._output_dither_shader)
+                _post._output_dither_auto_shader =
                     GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "view_output_dither_auto.frag.spv",
                                              /*uniform_buffers=*/1, /*samplers=*/2, /*storage_buffers=*/1);
-            _exposure_histogram_pipeline = make_compute(
+            _post._exposure_histogram_pipeline = make_compute(
                 handle, "exposure_histogram.comp.spv",
                 {.samplers = 1, .readwrite_buffers = 1, .readwrite_textures = 0, .threads_x = 16, .threads_y = 16});
-            _exposure_adapt_pipeline =
+            _post._exposure_adapt_pipeline =
                 make_compute(handle, "exposure_adapt.comp.spv",
                              {.readwrite_buffers = 1, .readwrite_textures = 0, .threads_x = 128, .threads_y = 1});
             _capabilities.auto_exposure =
-                _output_auto_shader && _exposure_histogram_pipeline && _exposure_adapt_pipeline;
+                _post._output_auto_shader && _post._exposure_histogram_pipeline && _post._exposure_adapt_pipeline;
         } catch (const std::exception& e) {
             KIN_LOG_INFO_F("render", "3D: auto exposure not available",
                            (LogFields{{.name = "reason", .value = e.what()}}));
@@ -2247,11 +2249,11 @@ GpuRenderer3D::~GpuRenderer3D() {
                                             _dof_spread_pipeline,
                                             _dof_gather_pipeline,
                                             _dof_combine_pipeline,
-                                            _glow_down_pipeline,
-                                            _glow_up_pipeline,
-                                            _glow_flare_pipeline,
-                                            _glow_streak_pipeline,
-                                            _glow_compose_pipeline,
+                                            _post._glow_down_pipeline,
+                                            _post._glow_up_pipeline,
+                                            _post._glow_flare_pipeline,
+                                            _post._glow_streak_pipeline,
+                                            _post._glow_compose_pipeline,
                                             _sss_scatter_pipeline,
                                             _gc_cull,
                                             _gc_scan,
@@ -2260,8 +2262,8 @@ GpuRenderer3D::~GpuRenderer3D() {
                                             _gc_cull_occ,
                                             _hiz_depth_pipeline,
                                             _hiz_reduce_pipeline,
-                                            _exposure_histogram_pipeline,
-                                            _exposure_adapt_pipeline,
+                                            _post._exposure_histogram_pipeline,
+                                            _post._exposure_adapt_pipeline,
                                             _morph_pipeline}) {
         if (compute) {
             SDL_ReleaseGPUComputePipeline(_device->handle(), compute);
@@ -2809,11 +2811,7 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::velocity_pipeline(SDL_GPUTextureFormat d
 }
 
 SDL_GPUGraphicsPipeline* GpuRenderer3D::fullscreen(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const {
-    return _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
-                                                 .fragment = fragment,
-                                                 .blend = GpuBlendMode::Replace,
-                                                 .format = format,
-                                                 .layout = GpuVertexLayout::None});
+    return _post.fullscreen(fragment, format);
 }
 
 SDL_GPUGraphicsPipeline* GpuRenderer3D::fullscreen_additive(SDL_GPUShader* fragment,
@@ -3014,26 +3012,26 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::copy_mesh(const IMeshBackend3D& b
 
 std::optional<f32> GpuRenderer3D::read_exposure(IViewBackend3D& base) {
     auto* view = dynamic_cast<GpuView3D*>(&base);
-    if (!view || !view->_exposure_read)
+    if (!view || !view->_post._exposure_read)
         return std::nullopt;
-    view->_exposure_read->poll();
-    return view->_exposure_read->value;
+    view->_post._exposure_read->poll();
+    return view->_post._exposure_read->value;
 }
 
 void GpuRenderer3D::on_frame_submitted() {
     // Auto exposure's copies recorded in the frame just submitted: one fence after it says when they can be read.
-    if (!_exposure_unfenced.empty()) {
-        std::erase_if(_exposure_unfenced, [](const auto& weak) { return weak.expired(); });
-        if (!_exposure_unfenced.empty()) {
+    if (!_post._exposure_unfenced.empty()) {
+        std::erase_if(_post._exposure_unfenced, [](const auto& weak) { return weak.expired(); });
+        if (!_post._exposure_unfenced.empty()) {
             if (auto* commands = SDL_AcquireGPUCommandBuffer(_device->handle())) {
                 if (SDL_GPUFence* raw = SDL_SubmitGPUCommandBufferAndAcquireFence(commands)) {
                     const auto fence = std::make_shared<GpuSharedFence>(_device->shared(), raw);
-                    for (const auto& weak : _exposure_unfenced)
+                    for (const auto& weak : _post._exposure_unfenced)
                         if (auto read = weak.lock()) {
                             read->fence = fence;
                             read->recorded = false;
                         }
-                    _exposure_unfenced.clear();
+                    _post._exposure_unfenced.clear();
                 }
             }
         }
@@ -4405,8 +4403,8 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         view._scene = std::move(scene);
         view._colour = {}; // (ensure_drawn_targets makes them for the first render that draws into them)
         view._depth = {};
-        view._bloom_a = std::move(bloom_a);
-        view._bloom_b = std::move(bloom_b);
+        view._post._bloom_a = std::move(bloom_a);
+        view._post._bloom_b = std::move(bloom_b);
         view._pick = std::move(pick);
         view._pick_depth = std::move(pick_depth);
         view._pick_valid = false; // nothing has drawn into the new one yet
@@ -4434,22 +4432,22 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         pipeline(pick_format, 1, false, Pass::Pick);
     }
     if (hdr) {
-        fullscreen(_bloom_shader.handle(), hdr_format);
-        fullscreen(_output_shader.handle(), output);
-        if (view._options.auto_exposure.enabled && _output_auto_shader)
-            fullscreen(_output_auto_shader.handle(), output);
+        fullscreen(_post._bloom_shader.handle(), hdr_format);
+        fullscreen(_post._output_shader.handle(), output);
+        if (view._options.auto_exposure.enabled && _post._output_auto_shader)
+            fullscreen(_post._output_auto_shader.handle(), output);
     }
     // Auto exposure's buffer now, not in the middle of a render (a new buffer's debug fill is an upload, which must
     // not land after the first metering).
-    if (view._options.auto_exposure.enabled && _capabilities.auto_exposure && !view._exposure) {
+    if (view._options.auto_exposure.enabled && _capabilities.auto_exposure && !view._post._exposure) {
         try {
-            view._exposure = std::make_shared<GpuBuffer>(
+            view._post._exposure = std::make_shared<GpuBuffer>(
                 _device->create_buffer(exposure_buffer_usage, nullptr, exposure_state_bytes));
         } catch (const std::exception& e) {
             KIN_LOG_WARN_F("render", "3D: auto exposure buffer not made",
                            (LogFields{{.name = "reason", .value = e.what()}}));
         }
-        view._exposure_valid = false;
+        view._post._exposure_valid = false;
     }
     return true;
 }
@@ -4932,6 +4930,78 @@ bool blur_without_taa(const Scene3D& scene, f32 render_scale) {
 }
 } // namespace
 
+const GpuTextureBackend* GpuRenderer3D::post_texture(const Texture& texture, bool attachment) const {
+    const auto* gpu = dynamic_cast<const GpuTextureBackend*>(texture.backend().get());
+    const auto usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (attachment ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
+    return gpu && gpu->texture() && gpu->texture().belongs_to(_device->handle()) && !texture.array_layers() &&
+                   gpu->texture().format() == hdr_format && (gpu->texture().usage() & usage) == usage
+               ? gpu
+               : nullptr;
+}
+
+bool GpuRenderer3D::render_bloom(const BloomTargets3D& targets, const Texture& source, const BloomOptions3D& options,
+                                 RenderDebugStats3D& stats) {
+    const auto* input = post_texture(source, false);
+    const auto* result = post_texture(targets.result, true);
+    const auto* scratch = post_texture(targets.scratch, true);
+    if (!_capabilities.bloom_pass || !input || !result || !scratch || result->size() != scratch->size() ||
+        source == targets.result || source == targets.scratch || targets.result == targets.scratch ||
+        !std::isfinite(options.threshold) || options.threshold < 0)
+        return false;
+    const auto waits = _device->idle_waits();
+    const auto pipelines = _owner->_pipelines.size();
+    _owner->ensure_frame();
+    _owner->flush_to_frame();
+    for (const auto& t : {source, targets.result, targets.scratch})
+        _owner->retain(t);
+    input->mark_material_read(_owner->_frame_serial);
+    // Both intermediates are read as well as written within the operation.
+    result->mark_material_read(_owner->_frame_serial);
+    scratch->mark_material_read(_owner->_frame_serial);
+    const bool ok = _post.record_bloom(_owner->_frame->command_buffer(), input->texture(), result->texture(),
+                                       scratch->texture(), options.threshold, stats);
+    result->bump_version();
+    scratch->bump_version(); // conservative after a recording failure/partial write too
+    resume_2d();
+    stats.pipelines_made = static_cast<u32>(_owner->_pipelines.size() - pipelines);
+    stats.device_waits = static_cast<u32>(_device->idle_waits() - waits);
+    return ok;
+}
+
+bool GpuRenderer3D::render_output(const RenderTarget& target, const Texture& source, const OutputOptions3D& options,
+                                  RenderDebugStats3D& stats) {
+    const auto* input = post_texture(source, false);
+    const auto* bloom = options.bloom ? post_texture(options.bloom, false) : nullptr;
+    const auto* output = dynamic_cast<const GpuTextureBackend*>(target.texture().backend().get());
+    if (!_capabilities.output_pass || !input || !output || !output->texture() ||
+        !output->texture().belongs_to(_device->handle()) || output->texture().format() != _owner->_target_format ||
+        !(output->texture().usage() & SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) || source == target.texture() ||
+        (options.bloom && (!bloom || options.bloom == target.texture())) || !std::isfinite(options.exposure) ||
+        options.exposure < 0 || !std::isfinite(options.bloom_strength) || options.bloom_strength < 0 ||
+        (options.bloom_strength > 0 && !bloom))
+        return false;
+    const auto waits = _device->idle_waits();
+    const auto pipelines = _owner->_pipelines.size();
+    _owner->ensure_frame();
+    _owner->flush_to_frame();
+    _owner->retain(source);
+    _owner->retain(target.texture());
+    // A later CPU upload must not overtake this queued write, either.
+    output->mark_material_read(_owner->_frame_serial);
+    input->mark_material_read(_owner->_frame_serial);
+    if (options.bloom_strength > 0) {
+        _owner->retain(options.bloom);
+        bloom->mark_material_read(_owner->_frame_serial);
+    }
+    const bool ok = _post.record_output(_owner->_frame->command_buffer(), input->texture(), output->texture(),
+                                        options.bloom_strength > 0 ? &bloom->texture() : nullptr, options, stats);
+    output->bump_version();
+    resume_2d();
+    stats.pipelines_made = static_cast<u32>(_owner->_pipelines.size() - pipelines);
+    stats.device_waits = static_cast<u32>(_device->idle_waits() - waits);
+    return ok;
+}
+
 void GpuRenderer3D::suspend_taa(GpuView3D& view) {
     if (view._taa_valid || view._taa_frame != 0 || !view._taa_last.groups.empty() || !view._taa_now.groups.empty() ||
         !view._taa_last.ids.empty() || !view._taa_now.ids.empty()) {
@@ -4986,9 +5056,9 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
                                 &view._dof_tiles[1],
                                 &view._dof_focus[0],
                                 &view._dof_focus[1],
-                                &view._glow_flare,
-                                &view._glow_streak,
-                                &view._glow_final,
+                                &view._post._glow_flare,
+                                &view._post._glow_streak,
+                                &view._post._glow_final,
                                 &view._sss_light,
                                 &view._sss_scattered,
                                 &view._occ_depth}) {
@@ -4997,7 +5067,7 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     for (const GpuTexture& t : view._hiz) {
         bytes += texture_bytes(t);
     }
-    for (const std::vector<GpuTexture>* chain : {&view._glow_down, &view._glow_up})
+    for (const std::vector<GpuTexture>* chain : {&view._post._glow_down, &view._post._glow_up})
         for (const GpuTexture& t : *chain)
             bytes += texture_bytes(t);
     for (const GpuTexture* t :
@@ -5144,7 +5214,7 @@ bool GpuRenderer3D::ensure_taa_targets(GpuView3D& view, bool sharpen) {
             pipeline(hdr_format, 1, true, pass);
             pipeline(hdr_format, 1, false, pass);
         }
-        fullscreen(_output_shader.handle(), view._output_format);
+        fullscreen(_post._output_shader.handle(), view._output_format);
     }
     return true;
 }
@@ -6417,14 +6487,14 @@ void GpuRenderer3D::age_targets(FrameCtx& ctx) {
         v._sss_light = {};
         v._sss_scattered = {};
     });
-    age(v._idle_glow, v._glow_used, !v._glow_down.empty() || static_cast<bool>(v._glow_final), [&] {
-        v._glow_down.clear();
-        v._glow_up.clear();
-        v._glow_flare = {};
-        v._glow_streak = {};
-        v._glow_final = {};
+    age(v._idle_glow, v._post._glow_used, !v._post._glow_down.empty() || static_cast<bool>(v._post._glow_final), [&] {
+        v._post._glow_down.clear();
+        v._post._glow_up.clear();
+        v._post._glow_flare = {};
+        v._post._glow_streak = {};
+        v._post._glow_final = {};
     });
-    v._glow_used = false;
+    v._post._glow_used = false;
     age(v._idle_dof, ctx.focused, v._dof_half || v._dof_result || v._dof_focus[0], [&] {
         v._dof_half = {};
         v._dof_half_blur = {};
@@ -19417,11 +19487,13 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
          },
          [&] {
              if (ctx.taa)
-                 return finish_view(ctx.commands, *view, *ctx.shown, /*plain=*/!view->_hdr, ctx.sky_pass, scene.time,
-                                    stats, &scene.camera_effects);
+                 return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
+                                          *ctx.shown, /*plain=*/!view->_hdr, ctx.sky_pass, scene.time, stats,
+                                          &scene.camera_effects);
              else if (view->_hdr)
-                 return finish_view(ctx.commands, *view, ctx.shown ? *ctx.shown : view->_scene, /*plain=*/false,
-                                    ctx.sky_pass, scene.time, stats, &scene.camera_effects);
+                 return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
+                                          ctx.shown ? *ctx.shown : view->_scene, /*plain=*/false, ctx.sky_pass,
+                                          scene.time, stats, &scene.camera_effects);
              return true;
          }}};
     static constexpr std::array<const char*, frame_graph_passes3d> markers{
@@ -19644,8 +19716,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const bool fog_on =
         fog.enabled && (fog.density > 0.0f || fog.height_density > 0.0f) && fog.max_opacity > 0.0f && _fog_available;
     if (scene.sky.enabled && _sky_available) {
-        if ((view->_hdr || taa) && _output_dither_shader) {
-            fullscreen(_output_dither_shader.handle(), view->_output_format);
+        if ((view->_hdr || taa) && _post._output_dither_shader) {
+            fullscreen(_post._output_dither_shader.handle(), view->_output_format);
         }
         sky_pipeline(format, samples, main_velocity);
         if (culled_particle_velocity)

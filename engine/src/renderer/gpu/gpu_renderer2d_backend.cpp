@@ -1,6 +1,9 @@
 #include <kin/renderer/backend.hpp>
 #include <kin/core/jobs.hpp>
 #include "gpu_renderer2d_backend.hpp"
+#if defined(KIN_EXPERIMENTAL_3D)
+#include "gpu_renderer3d.hpp"
+#endif
 #include "../rounded_rect_loop.hpp"
 #include "embedded_gpu_shader.hpp"
 
