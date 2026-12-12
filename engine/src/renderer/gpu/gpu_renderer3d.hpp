@@ -737,6 +737,7 @@ public:
                                                   RenderDebugStats3D&) override;
     bool render_surface(const SurfaceTargets3D&, IPreparedSceneBackend3D&, const SurfaceOptions3D&,
                         RenderDebugStats3D&) override;
+    const char* set_view_effects(IViewBackend3D&, const ViewEffects3D&) override;
     bool render_bloom(const BloomTargets3D&, const Texture&, const BloomOptions3D&, RenderDebugStats3D&) override;
     bool render_output(const RenderTarget&, const Texture&, const OutputOptions3D&, RenderDebugStats3D&) override;
     Result3D<PickResult3D> pick(IViewBackend3D& view, Vec2i pixel) override;

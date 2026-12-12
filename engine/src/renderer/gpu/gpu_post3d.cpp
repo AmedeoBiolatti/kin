@@ -8,8 +8,95 @@
 #include <cmath>
 #include <cstring>
 #include <kin/renderer/color_grading.hpp>
+#include <kin/renderer/shader_reflect.hpp>
+#include <limits>
 
 namespace kin::gpu {
+
+// Only the two documented layouts fit this recorder. Reject mismatches before creating a pipeline.
+std::shared_ptr<PostProgram3D> GpuPost3D::program(std::span<const u8> code, u32 samplers) {
+    if (code.empty() || code.size() > std::numeric_limits<u32>::max() || code.size() % 4)
+        return {};
+    for (const auto& entry : _programs)
+        if (entry->shader.samplers() == samplers && std::ranges::equal(entry->code, code))
+            return entry;
+    const auto layout = reflect_spirv({code.data(), static_cast<u32>(code.size())});
+    if (!layout || layout->execution_model != 4 || layout->resources.size() != samplers + 1 ||
+        layout->uniform_buffers != 1 || layout->uniform_bytes != 16)
+        return {};
+    u32 mask = 0;
+    for (const auto& resource : layout->resources) {
+        if (resource.elements != 1)
+            return {};
+        if (resource.kind == ShaderResourceKind::UniformBuffer && resource.set == 3 && resource.binding == 0)
+            continue;
+        if (resource.kind != ShaderResourceKind::SampledTexture || resource.set != 2 || resource.binding >= samplers ||
+            resource.dimensions != 2 || resource.arrayed || resource.comparison || resource.multisampled ||
+            resource.sample_type != ShaderSampleType::Float)
+            return {};
+        mask |= 1u << resource.binding;
+    }
+    if (mask != (1u << samplers) - 1)
+        return {};
+    auto entry = std::make_shared<PostProgram3D>();
+    entry->code.assign(code.begin(), code.end());
+    entry->shader =
+        GpuShader::from_bytes(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, SDL_GPU_SHADERFORMAT_SPIRV, code, 1, samplers);
+    if (!entry->shader)
+        return {};
+    _programs.push_back(entry);
+    if (!fullscreen(entry->shader.handle(), hdr_format)) {
+        _programs.pop_back();
+        return {};
+    }
+    return entry;
+}
+
+GpuTexture GpuPost3D::filter_target(Vec2i size) {
+    return _device->create_target(static_cast<u32>(size.x), static_cast<u32>(size.y), hdr_format,
+                                  SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+}
+
+const char* GpuPost3D::configure(GpuPostView3D& state, const ViewEffects3D& effects, Vec2i extent) {
+    for (const auto& params : {effects.bloom_params, effects.filter_params})
+        for (f32 value : params)
+            if (!std::isfinite(value))
+                return "non-finite view effect parameter";
+    // The pipeline cache uses native shader pointers. Forget a retired program before freeing it.
+    std::erase_if(_programs, [&](const auto& entry) {
+        if (entry.use_count() != 1)
+            return false;
+        _owner->_pipelines.forget(entry->shader.handle());
+        return true;
+    });
+    try {
+        auto bloom = program(effects.bloom, 1);
+        if (!effects.bloom.empty() && !bloom)
+            return "bloom replacement requires one sampled colour and one vec4";
+        auto filter = program(effects.filter, 3);
+        if (!effects.filter.empty() && !filter)
+            return "camera filter requires colour, depth, normals and one vec4";
+        if (filter && (!state.filtered || state.filtered.width() != static_cast<u32>(extent.x) ||
+                       state.filtered.height() != static_cast<u32>(extent.y)))
+            state.filtered = filter_target(extent);
+        if (!filter)
+            state.filtered = {};
+        state.custom_bloom = std::move(bloom);
+        state.filter = std::move(filter);
+        state.bloom_params = effects.bloom_params;
+        state.filter_params = effects.filter_params;
+        state.before_temporal = state.filter && effects.before_temporal;
+        return nullptr;
+    } catch (const std::exception&) {
+        return "failed to create view effect shader or target";
+    }
+}
+
+bool GpuPost3D::filter(SDL_GPUCommandBuffer* commands, GpuPostView3D& state, const GpuTexture& colour,
+                       const GpuTexture& depth, const GpuTexture& normals) {
+    const std::array<const SDL_GPUTexture*, 3> sources{colour.handle(), depth.handle(), normals.handle()};
+    return post_pass(commands, state.filtered, state.filter->shader.handle(), sources, state.filter_params);
+}
 
 bool GpuPost3D::post_pass(SDL_GPUCommandBuffer* commands, const GpuTexture& target, SDL_GPUShader* shader,
                           std::span<const SDL_GPUTexture* const> sources, const std::array<f32, 4>& params,
@@ -27,9 +114,10 @@ bool GpuPost3D::post_pass(SDL_GPUCommandBuffer* commands, const GpuTexture& targ
         return false;
     set_viewport(pass, target.width(), target.height());
     SDL_BindGPUGraphicsPipeline(pass, pipeline);
-    std::array<SDL_GPUTextureSamplerBinding, 2> bindings{};
+    std::array<SDL_GPUTextureSamplerBinding, 3> bindings{};
     for (std::size_t i = 0; i < sources.size(); ++i)
-        bindings[i] = {.texture = const_cast<SDL_GPUTexture*>(sources[i]), .sampler = _owner->_sampler_linear};
+        bindings[i] = {.texture = const_cast<SDL_GPUTexture*>(sources[i]),
+                       .sampler = sources.size() == 3 && i > 0 ? _owner->_sampler_nearest : _owner->_sampler_linear};
     SDL_BindGPUFragmentSamplers(pass, 0, bindings.data(), static_cast<u32>(sources.size()));
     if (storage)
         SDL_BindGPUFragmentStorageBuffers(pass, 0, &storage, 1);
@@ -359,6 +447,14 @@ void GpuPost3D::warm_up(GpuPostFrame3D view, bool hdr, const CameraEffects3D& ef
 
 const GpuTexture* GpuPost3D::bloom(SDL_GPUCommandBuffer* commands, GpuPostFrame3D view, const GpuTexture& source,
                                    RenderDebugStats3D& stats, const CameraEffects3D& effects) {
+    if (view.state.custom_bloom) {
+        const SDL_GPUTexture* image = source.handle();
+        if (!post_pass(commands, view.state._bloom_a, view.state.custom_bloom->shader.handle(), std::span{&image, 1},
+                       view.state.bloom_params))
+            return nullptr;
+        ++stats.bloom_draws;
+        return &view.state._bloom_a;
+    }
     // Glow3D shapes the glow (and needs it); else kin's own bloom, as ever.
     const Glow3D* glow = effects.glow.shapes_glow() ? &effects.glow : nullptr;
     if (glow && !_capabilities.glow) {

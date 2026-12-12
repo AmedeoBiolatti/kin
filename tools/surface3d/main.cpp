@@ -38,6 +38,55 @@ int main(int argc, char** argv) {
             return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
         }
         const auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
+        // --stock keeps Kin's scene, exposure and output and replaces just the bloom image.
+        if (test || (argc > 1 && std::string_view(argv[1]) == "--stock")) {
+            auto view =
+                r3d.create_view(size, {.samples = 1, .hdr = true, .auto_exposure = {.enabled = true}, .bloom = .8f})
+                    .value_or({});
+            Scene3D stock;
+            stock.camera = Camera3D::look_at({3, 2, 5}, {});
+            check(bool(stock.draw(cube, {}, {.color = colors::white, .emissive = 4, .unlit = true})), "stock mesh");
+            ViewEffects3D effects{.bloom = surface3d_shader("streak.frag.spv"), .bloom_params = {12, 1, 1, 0}};
+            const auto render = [&] {
+                renderer.clear(colors::black);
+                check(bool(r3d.render(view, stock)), "stock view render");
+                renderer.draw_texture(view.texture(), rect);
+            };
+            const auto shoot = [&] {
+                view.reset_history();
+                render();
+                std::vector<u8> pixels;
+                Vec2i actual;
+                check(renderer.read_rgba(rect, pixels, actual), "stock readback");
+                renderer.present();
+                return pixels;
+            };
+            const auto original = test ? shoot() : std::vector<u8>{};
+            check(bool(r3d.set_view_effects(view, effects)), "custom bloom refused");
+            if (!test) {
+                app.run([](f32) {},
+                        [&](f32) {
+                            render();
+                            renderer.present();
+                        });
+                return 0;
+            }
+            const auto custom = shoot();
+            const auto& debug = r3d.debug_stats();
+            check(original != custom && debug.bloom_draws == 1 && debug.output_draws == 1 &&
+                      debug.exposure_dispatches && debug.graph_plan,
+                  "custom bloom did not replace the stock chain");
+            const auto plan = debug.graph_plan;
+            check(std::ranges::none_of(plan->source.resources, [](const auto& r) { return r.name == "bloom_scratch"; }),
+                  "custom bloom retained a graph scratch requirement");
+            check(!r3d.set_view_effects(view, {.bloom = surface3d_shader("field.comp.spv")}), "compute accepted");
+            check(shoot() == custom, "rejected change disturbed the previous shader");
+            effects.bloom_params[2] = .25f;
+            check(bool(r3d.set_view_effects(view, effects)) && shoot() != custom && debug.graph_plan == plan,
+                  "bloom uniforms should change pixels without recompiling");
+            check(bool(r3d.set_view_effects(view, {})) && shoot() == original && debug.bloom_draws == 5,
+                  "stock bloom was not restored");
+        }
         const auto ground = r3d.create_mesh(meshes::box({12, .1f, 12})).value_or({});
         const auto ascii = renderer.builtin_shader(BuiltinShader::Ascii);
         const auto bytes = surface3d_shader("toon.frag.spv");

@@ -89,27 +89,44 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
                                          overlay_velocity, portal_sun_shadow, scattered, clouds, cloud_light},
                                .writes = {colour}});
     f.add(FrameStage3D::FogSun, {.name = "fog_sun", .reads = {colour, sun_shadow}, .writes = {fog_colour}});
+    const auto filter = [&](GraphResource input, Vec2i extent) {
+        const auto filtered = f.resource({.name = "filtered_colour",
+                                          .kind = GraphResourceKind::RenderAttachment,
+                                          .format = TextureFormat::Rgba16Float,
+                                          .size = extent});
+        f.add(FrameStage3D::CameraFilter, {.name = "camera_filter",
+                                           .reads = {input, depth, normals},
+                                           .writes = {filtered},
+                                           .required_features = graph_feature::attachments});
+        return filtered;
+    };
+    const auto temporal_input =
+        config.filter && config.before_temporal ? filter(fog_colour, config.shading) : fog_colour;
     f.add(FrameStage3D::TemporalResolve,
-          {.name = "temporal_resolve", .reads = {fog_colour, overlay_velocity}, .writes = {resolved}});
+          {.name = "temporal_resolve", .reads = {temporal_input, overlay_velocity}, .writes = {resolved}});
     f.add(FrameStage3D::DepthOfField, {.name = "depth_of_field", .reads = {resolved}, .writes = {focused}});
     f.add(FrameStage3D::MotionBlur, {.name = "motion_blur", .reads = {focused}, .writes = {camera_effects}});
     f.add(FrameStage3D::Picking,
           {.name = "picking", .reads = {geometry, clusters}, .writes = {pick}, .after = {"motion_blur"}});
-    GraphPassDesc finish{.name = "output", .reads = {camera_effects, pick}, .writes = {output}};
+    const auto picture =
+        config.filter && !config.before_temporal ? filter(camera_effects, config.size) : camera_effects;
+    GraphPassDesc finish{.name = "output", .reads = {picture, pick}, .writes = {output}};
     if (config.bloom) {
         const Vec2i half{std::max(1, config.size.x / 2), std::max(1, config.size.y / 2)};
         const auto result = f.resource({.name = "bloom",
                                         .kind = GraphResourceKind::RenderAttachment,
                                         .format = TextureFormat::Rgba16Float,
                                         .size = half});
-        const auto scratch = f.resource({.name = "bloom_scratch",
-                                         .kind = GraphResourceKind::RenderAttachment,
-                                         .format = TextureFormat::Rgba16Float,
-                                         .size = half});
-        f.add(FrameStage3D::Bloom, {.name = "bloom",
-                                    .reads = {camera_effects},
-                                    .writes = {result, scratch},
-                                    .required_features = graph_feature::attachments});
+        GraphPassDesc bloom{.name = config.custom_bloom ? "custom_bloom" : "bloom",
+                            .reads = {picture},
+                            .writes = {result},
+                            .required_features = graph_feature::attachments};
+        if (!config.custom_bloom)
+            bloom.writes.push_back(f.resource({.name = "bloom_scratch",
+                                               .kind = GraphResourceKind::RenderAttachment,
+                                               .format = TextureFormat::Rgba16Float,
+                                               .size = half}));
+        f.add(FrameStage3D::Bloom, std::move(bloom));
         finish.reads.push_back(result);
     }
     if (config.exposure) {
@@ -117,7 +134,7 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
         const auto history = f.resource({.name = "previous_exposure", .imported = true});
         const auto adapted = f.resource({.name = "adapted_exposure", .persistent = true});
         f.add(FrameStage3D::Exposure, {.name = "exposure",
-                                       .reads = {camera_effects, history},
+                                       .reads = {picture, history},
                                        .writes = {adapted},
                                        .required_features = graph_feature::compute});
         finish.reads.push_back(adapted);

@@ -30,8 +30,17 @@ struct GpuExposureReadback {
     bool poll();
 };
 
+struct PostProgram3D {
+    std::vector<u8> code;
+    GpuShader shader;
+};
+
 // Targets and temporal state belong to one view. No draw lists or mesh state enter the recorder.
 struct GpuPostView3D {
+    std::shared_ptr<PostProgram3D> custom_bloom, filter;
+    std::array<f32, 4> bloom_params{}, filter_params{};
+    bool before_temporal = false;
+    GpuTexture filtered;
     GpuTexture _bloom_a, _bloom_b; // HDR with bloom: half size
     // ViewOptions3D::auto_exposure: the histogram and the adapted exposure (exposure_histogram/adapt.comp), whether it
     // holds a metered exposure yet, and the clocks the time between renders is measured with.
@@ -63,6 +72,10 @@ public:
               const RendererCapabilities3D& capabilities)
         : _owner(&owner), _device(&device), _fullscreen_shader(fullscreen_shader), _capabilities(capabilities) {}
     SDL_GPUGraphicsPipeline* fullscreen(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const;
+    const char* configure(GpuPostView3D&, const ViewEffects3D&, Vec2i extent);
+    GpuTexture filter_target(Vec2i size);
+    bool filter(SDL_GPUCommandBuffer*, GpuPostView3D&, const GpuTexture& colour, const GpuTexture& depth,
+                const GpuTexture& normals);
     void warm_up(GpuPostFrame3D view, bool hdr, const CameraEffects3D& effects, bool dither);
     const GpuTexture* bloom(SDL_GPUCommandBuffer*, GpuPostFrame3D, const GpuTexture&, RenderDebugStats3D&,
                             const CameraEffects3D&);
@@ -91,6 +104,8 @@ public:
                        SDL_GPUBuffer* exposure = nullptr);
 
 private:
+    std::shared_ptr<PostProgram3D> program(std::span<const u8> code, u32 samplers);
+    std::vector<std::shared_ptr<PostProgram3D>> _programs;
     // The native renderer initializes the embedded shaders and retires the compute pipelines.
     friend class GpuRenderer3D;
     GpuRenderer2DBackend* _owner;

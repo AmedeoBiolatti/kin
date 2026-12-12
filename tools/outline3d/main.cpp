@@ -1,6 +1,7 @@
 // Public graph: opaque/cutout geometry -> depth/normal outline shader -> output.
 #include "outline3d_shader.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
@@ -56,6 +57,60 @@ int main(int argc, char** argv) {
         GraphResources resources;
         Scene3D scene;
         scene.camera = Camera3D::look_at({4, 3, 6}, {});
+        // --stock reuses the view's prepass. The standalone graph below owns its attachments.
+        if (test || (argc > 1 && std::string_view(argv[1]) == "--stock")) {
+            auto view = r3d.create_view({640, 448}, {.samples = 1, .hdr = true}).value_or({});
+            ViewEffects3D effects{.filter = outline3d_shader("ink.frag.spv"), .filter_params = {2, .04f, .8f, 1}};
+            scene.ambient_occlusion.enabled = false;
+            scene.contact_shadows.enabled = false;
+            scene.taa.enabled = false;
+            check(bool(scene.draw(cube, {})), "stock mesh");
+            const auto render = [&] {
+                renderer.clear(colors::black);
+                check(bool(r3d.render(view, scene)), "stock outline render");
+                renderer.draw_texture(view.texture(), {0, 0, 640, 448});
+            };
+            const auto shoot = [&] {
+                render();
+                std::vector<u8> pixels;
+                Vec2i size;
+                check(renderer.read_rgba({0, 0, 640, 448}, pixels, size), "stock readback");
+                renderer.present();
+                return pixels;
+            };
+            const auto original = test ? shoot() : std::vector<u8>{};
+            check(bool(r3d.set_view_effects(view, effects)), "camera filter refused");
+            if (!test) {
+                app.run([](f32) {},
+                        [&](f32) {
+                            render();
+                            renderer.present();
+                        });
+                return 0;
+            }
+            auto& debug = r3d.debug_stats();
+            check(shoot() != original && debug.graph_plan, "filter did not draw edges");
+            check(!r3d.set_view_effects(view, {.filter = bytes}), "wrong sampler layout accepted");
+            scene.taa.enabled = true;
+            for (const bool before : {true, false}) {
+                effects.before_temporal = before;
+                check(bool(r3d.set_view_effects(view, effects)) && bool(r3d.warm_up(view, scene)), "filter warm-up");
+                shoot();
+                const auto& passes = debug.graph_plan->source.passes;
+                const auto ink = std::ranges::find(passes, "camera_filter", &GraphPassDesc::name);
+                const auto resolve = std::ranges::find(passes, "temporal_resolve", &GraphPassDesc::name);
+                check(ink != passes.end() && resolve != passes.end() && (ink < resolve) == before &&
+                          debug.taa_dispatches && !debug.taa_main_velocity,
+                      "temporal filter order");
+                shoot();
+                check(debug.graph_reused && !debug.pipelines_made && !debug.device_waits, "filter frame churn");
+            }
+            check(bool(r3d.resize(view, {359, 203})), "filter resize");
+            shoot();
+            check(bool(r3d.set_view_effects(view, {})), "clear camera filter");
+            scene.taa.enabled = false;
+            check(bool(r3d.resize(view, {640, 448})) && shoot() == original, "stock output changed after removal");
+        }
         ShaderParams params;
         params.uniforms[0] = 2;
         params.uniforms[1] = 0.04f;

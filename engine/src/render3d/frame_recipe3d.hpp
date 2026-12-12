@@ -20,6 +20,7 @@ enum class FrameStage3D : u8 {
     CloudsTrace,
     Main,
     FogSun,
+    CameraFilter,
     TemporalResolve,
     DepthOfField,
     MotionBlur,
@@ -38,6 +39,7 @@ struct FrameOperation3D {
 struct FrameConfig3D {
     Vec2i size{};
     bool linear = false, bloom = false, exposure = false;
+    bool custom_bloom = false, filter = false, before_temporal = false;
     bool geometry = false;
     Vec2i shading{};
     bool velocity = false;

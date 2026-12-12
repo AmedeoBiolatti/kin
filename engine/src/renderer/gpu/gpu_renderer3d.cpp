@@ -2177,6 +2177,8 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     _capabilities.output_pass =
         _post._output_shader && SDL_GPUTextureSupportsFormat(_device->handle(), hdr_format, SDL_GPU_TEXTURETYPE_2D,
                                                              SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    _capabilities.custom_bloom = _capabilities.bloom_pass && _capabilities.output_pass;
+    _capabilities.camera_filter = _ao_available && _capabilities.output_pass && _capabilities.bloom_pass;
     // ViewOptions3D::auto_exposure: the metering's two compute pipelines and the output's variants that read it.
     if (_capabilities.output_pass) {
         try {
@@ -4389,6 +4391,9 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
             pick_depth = _device->create_target(static_cast<u32>(view.size().x), static_cast<u32>(view.size().y),
                                                 _depth_format, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET);
         }
+        GpuTexture filtered;
+        if (view._post.filter)
+            filtered = _post.filter_target(view._post.before_temporal ? view._size : view.size());
         GpuTexture bloom_a, bloom_b;
         if (hdr && view._options.bloom > 0.0f) {
             bloom_a = _device->create_target(std::max(1u, static_cast<u32>(view.size().x) / 2),
@@ -4403,6 +4408,7 @@ bool GpuRenderer3D::make_targets(GpuView3D& view) {
         view._scene = std::move(scene);
         view._colour = {}; // (ensure_drawn_targets makes them for the first render that draws into them)
         view._depth = {};
+        view._post.filtered = std::move(filtered);
         view._post._bloom_a = std::move(bloom_a);
         view._post._bloom_b = std::move(bloom_b);
         view._pick = std::move(pick);
@@ -4929,6 +4935,26 @@ bool blur_without_taa(const Scene3D& scene, f32 render_scale) {
     return scene.camera_effects.motion_blur.enabled && !scene.taa.enabled && render_scale >= 1.0f;
 }
 } // namespace
+
+const char* GpuRenderer3D::set_view_effects(IViewBackend3D& base, const ViewEffects3D& effects) {
+    auto* view = dynamic_cast<GpuView3D*>(&base);
+    if (!view || !view->_resolved || !view->_resolved->texture().belongs_to(_device->handle()))
+        return "view belongs to another device";
+    if (!effects.bloom.empty() && (!_capabilities.custom_bloom || !view->_post._bloom_a))
+        return "a bloom replacement needs a view with bloom enabled";
+    if (!effects.filter.empty() && (!_capabilities.camera_filter || !view->_hdr))
+        return "a camera filter requires an HDR view and sampled depth and normals";
+    auto& state = view->_post;
+    const auto* old_filter = state.filter.get();
+    const auto old_params = state.filter_params;
+    const bool old_before = state.before_temporal;
+    if (const char* error = _post.configure(state, effects, effects.before_temporal ? view->_size : view->size()))
+        return error;
+    if ((old_before || state.before_temporal) &&
+        (old_before != state.before_temporal || old_filter != state.filter.get() || old_params != state.filter_params))
+        view->_taa_reset_asked = true;
+    return nullptr;
+}
 
 const GpuTextureBackend* GpuRenderer3D::post_texture(const Texture& texture, bool attachment) const {
     const auto* gpu = dynamic_cast<const GpuTextureBackend*>(texture.backend().get());
@@ -8057,9 +8083,9 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     }
     ctx.sss_wanted = ctx.sss_profile_count > 0;
     stats.subsurface_profiles = ctx.sss_profile_count;
-    const bool needs_prepass = scene.ambient_occlusion.enabled || ctx.contact_wanted || scene.lod.occlusion.enabled ||
-                               ctx.soft_particles || gi_wanted || ctx.fog_sun_wanted || ctx.fog_volume_wanted ||
-                               ctx.ssr_wanted || ctx.sss_wanted;
+    const bool needs_prepass = view->_post.filter || scene.ambient_occlusion.enabled || ctx.contact_wanted ||
+                               scene.lod.occlusion.enabled || ctx.soft_particles || gi_wanted || ctx.fog_sun_wanted ||
+                               ctx.fog_volume_wanted || ctx.ssr_wanted || ctx.sss_wanted;
     if (ctx.taa &&
         !(ensure_taa_targets(*view, taa_settings.sharpness > 0.0f) &&
           (needs_prepass ? ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution,
@@ -16490,18 +16516,18 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     // Only stock mesh shaders define the main pass's velocity output. Colour-only particle/custom shaders must
     // stay off that attachment: masking an undefined shader output does not preserve it on every backend.
     ctx.main_velocity =
-        ctx.taa && !ao.enabled && !want_contact && !ctx.occlusion && !ctx.soft_particles && !ctx.gi_lit &&
-        !ctx.sss_wanted && !ctx.fog_sun_wanted && !ctx.fog_volume_wanted && !ctx.decals && !ctx.ssr_wanted &&
-        !ctx.cloud_shadow_wanted && _particle_batches.empty() &&
+        ctx.taa && !view->_post.filter && !ao.enabled && !want_contact && !ctx.occlusion && !ctx.soft_particles &&
+        !ctx.gi_lit && !ctx.sss_wanted && !ctx.fog_sun_wanted && !ctx.fog_volume_wanted && !ctx.decals &&
+        !ctx.ssr_wanted && !ctx.cloud_shadow_wanted && _particle_batches.empty() &&
         std::none_of(_refs.begin(), _refs.end(), [](const DrawRef& ref) { return ref.mesh->previous != nullptr; }) &&
         ctx.previous_storage && view->_ao_normals.format() == hdr_format &&
         std::none_of(_refs.begin(), _refs.end(),
                      [](const DrawRef& ref) { return ref.draw->material.shader.backend() != nullptr; });
     if (!ctx.main_velocity &&
-        (ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit || ctx.fog_sun_wanted ||
-         ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.dof_prepass || ctx.sss_wanted ||
-         ctx.cloud_shadow_wanted) &&
-        _ao_available && (storage || ctx.taa || stats.retained_instances) &&
+        (view->_post.filter || ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit ||
+         ctx.fog_sun_wanted || ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.dof_prepass ||
+         ctx.sss_wanted || ctx.cloud_shadow_wanted) &&
+        _ao_available && (view->_post.filter || storage || ctx.taa || stats.retained_instances) &&
         ensure_ao_targets(*view, ao.half_resolution, ao.enabled, want_contact, ctx.taa)) {
         SDL_GPUColorTargetInfo target{};
         target.texture = view->_ao_normals.handle();
@@ -18880,7 +18906,6 @@ void GpuRenderer3D::resolve_history(FrameCtx& ctx) {
     RenderDebugStats3D& stats = ctx.stats;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     const TemporalAA3D& taa_settings = ctx.taa_settings;
-    ctx.shown = nullptr;
     // The resolve: this frame into the history, before bloom and the tonemap,
     // which see the finished picture. The next frame finds the cameras and the
     // copies as they are now.
@@ -18896,8 +18921,11 @@ void GpuRenderer3D::resolve_history(FrameCtx& ctx) {
         const bool depth = _taa_depth_sampled && view->_taa_depth;
         ctx.blur_before = view->_taa_prior[0];
         ctx.blur_velocity = ctx.velocity_drawn && !ctx.taa_reset && view->_taa_valid;
-        ctx.shown = resolve_taa(commands, *view, view->_hdr ? view->_scene : view->_taa_in, taa_settings,
-                                ctx.taa_reset || !ctx.velocity_drawn, ctx.jitter, ctx.taa_reactive,
+        ctx.shown = resolve_taa(commands, *view,
+                                ctx.shown    ? *ctx.shown
+                                : view->_hdr ? view->_scene
+                                             : view->_taa_in,
+                                taa_settings, ctx.taa_reset || !ctx.velocity_drawn, ctx.jitter, ctx.taa_reactive,
                                 ctx.coverage_key != view->_taa_coverage_key, ctx.scene.debug.freeze_jitter,
                                 depth ? &view->_taa_depth : nullptr, ctx.overlaid, stats);
         view->_taa_valid = ctx.velocity_drawn;
@@ -19252,7 +19280,10 @@ detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool ta
             .linear = view._hdr || taa,
             .bloom = view._hdr && view._options.bloom > 0 && view._post._bloom_a && view._post._bloom_b,
             .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format,
-            .geometry = _ao_available && geometry,
+            .custom_bloom = bool(view._post.custom_bloom),
+            .filter = bool(view._post.filter),
+            .before_temporal = view._post.before_temporal,
+            .geometry = _ao_available && (geometry || view._post.filter),
             .shading = view._size,
             .velocity = taa,
             .depth = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
@@ -19470,6 +19501,16 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                 fog_volume_apply(ctx);
             return true;
         }
+        case FrameStage3D::CameraFilter: {
+            if (!ctx.geometry_ready)
+                return false;
+            // resolve_history moves this frame's velocity and normals into the previous-frame slot.
+            const auto& normal = ctx.taa && !config.before_temporal ? view->_taa_motion : view->_ao_normals;
+            if (!_post.filter(ctx.commands, view->_post, picture(), view->_ao_depth, normal))
+                return false;
+            ctx.shown = &view->_post.filtered;
+            return true;
+        }
         case FrameStage3D::TemporalResolve: {
             resolve_history(ctx);
             if (ctx.ssr_wanted)
@@ -19478,9 +19519,8 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         }
         case FrameStage3D::DepthOfField: {
             // The float picture (the resolve's, or an HDR view's own), through the camera's effects.
-            const GpuTexture* picture = ctx.taa ? ctx.shown : view->_hdr ? &view->_scene : nullptr;
-            if (picture)
-                ctx.shown = depth_of_field(ctx, *picture);
+            if (config.linear)
+                ctx.shown = depth_of_field(ctx, picture());
             else if (scene.camera_effects.depth_of_field.enabled || scene.camera_effects.lens_film_or_grade())
                 warn_once(_effects_float_warned, "3D: depth of field, lens, film and grade need an HDR view or "
                                                  "temporal anti-aliasing (a float picture): off");
@@ -19516,8 +19556,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         const bool recorded = record(operation.stage);
         stats.graph_pass_ms[pass] =
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - pass_start).count();
-        if (!recorded)
+        if (!recorded) {
+            view->reset_history();
             return false;
+        }
     }
     stats.graph_record_ms =
         std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - record_start).count();
@@ -19609,8 +19651,9 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const bool sss =
         _capabilities.subsurface && (taa || view->_hdr) && _ao_depth_format == _depth_format &&
         std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); });
-    const bool needs_prepass = ao || contact || scene.lod.occlusion.enabled || soft || gi_wanted || fog_sun_wanted ||
-                               fog_volume_wanted || ssr_wanted || sss || decals || cloud_shadow;
+    const bool needs_prepass = view->_post.filter || ao || contact || scene.lod.occlusion.enabled || soft ||
+                               gi_wanted || fog_sun_wanted || fog_volume_wanted || ssr_wanted || sss || decals ||
+                               cloud_shadow;
     if (taa) {
         taa = ensure_taa_targets(*view, scene.taa.sharpness > 0.0f) &&
               (needs_prepass || custom_shader || particles
@@ -19621,8 +19664,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         if (taa && scene.camera_effects.motion_blur.enabled && _capabilities.motion_blur)
             (void)ensure_blur_targets(*view,
                                       blur_shape(scene.camera_effects.motion_blur, f32(view->size().y), 0.0f).tile);
-    } else if (ao || contact || soft || gi_wanted || fog_sun_wanted || fog_volume_wanted || dof_prepass || sss ||
-               decals || cloud_shadow || ssr_wanted) {
+    } else if (view->_post.filter || ao || contact || soft || gi_wanted || fog_sun_wanted || fog_volume_wanted ||
+               dof_prepass || sss || decals || cloud_shadow || ssr_wanted) {
         ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ao, contact, /*velocity=*/false);
     }
     const auto config = frame_config(*view, taa, needs_prepass || dof_prepass);
@@ -19889,7 +19932,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                 if (index == 0 && view->_pick)
                     pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, false, false, false,
                              Unlit::Off, true);
-                if (index == 0 && _ao_available && (ao || contact || soft))
+                if (index == 0 && _ao_available && (view->_post.filter || ao || contact || soft))
                     pipeline(ao_normal_format, 1, !m.double_sided, Pass::Prepass, cutout, nullptr, false, false, false,
                              false, Unlit::Off, true);
             }
@@ -19911,7 +19954,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             if (index == 0 && view->_pick && (opaque || m.blend == Blend3D::Alpha)) {
                 pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, draw.skinned);
             }
-            if (draw.skinned && opaque && !custom && (ao || contact || taa || soft) && _ao_available) {
+            if (draw.skinned && opaque && !custom && (view->_post.filter || ao || contact || taa || soft) &&
+                _ao_available) {
                 // The pre-pass's skinned variants: with the velocity when temporal anti-aliasing has a pre-pass, plain
                 // else.
                 if (taa) {
