@@ -5,11 +5,10 @@
 namespace kin {
 
 struct ResourceGraphDesc;
+struct CompiledResourceGraph;
 
-// The stock 3D frame's coarse graph (Renderer3D::render with a native renderer): its passes, from clustering the
-// lights to the output, and the tokens that order them (docs/render_graph.md). What the renderer compiles and runs
-// each frame, for tools that show it: compile it (ResourceGraphCompiler, every feature available) for the order the
-// renderer runs it in. RenderDebugStats3D::graph_pass_ms times its passes, by their index here.
+// Portable template, also available before a view is rendered. The last native frame's
+// concrete recipe and its CPU timings are in RenderDebugStats3D.
 inline constexpr u32 frame_graph_passes3d = 18;
 const ResourceGraphDesc& stock_frame_graph3d();
 

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <chrono>
@@ -224,24 +225,27 @@ void stock_graph_parity(Renderer2D& renderer) {
     for (int frame = 0; frame < 16; ++frame) {
         scene.debug.graph_reference = false;
         a = shoot(renderer, r3d, compiled, scene);
-        assert(r3d.debug_stats().graph_passes == frame_graph_passes3d &&
+        assert(r3d.debug_stats().graph_plan &&
+               r3d.debug_stats().graph_passes == r3d.debug_stats().graph_plan->order.size() &&
                (frame == 0 || r3d.debug_stats().graph_reused));
         scene.debug.graph_reference = true;
         b = shoot(renderer, r3d, reference, scene);
     }
     assert(a == b);
-    // What tools are shown is what ran: the public recipe compiles to its passes, none culled, and the render timed
-    // each (the main pass records draws: never free).
+    // The portable template is available without a view. Timings refer to the view's own plan.
     ResourceGraphCompiler shown;
     const auto& plan = shown.compile(stock_frame_graph3d(), ~u64{0});
     assert(plan && plan.order.size() == frame_graph_passes3d && plan.culled_passes == 0);
+    const auto& actual = *r3d.debug_stats().graph_plan;
     const auto& timed = r3d.debug_stats().graph_pass_ms;
+    const auto main = std::ranges::find(actual.source.passes, "main", &GraphPassDesc::name);
+    assert(main != actual.source.passes.end());
     f64 passes_ms = 0;
     for (const f64 ms : timed) {
         assert(ms >= 0);
         passes_ms += ms;
     }
-    assert(timed[8] > 0 && passes_ms <= r3d.debug_stats().graph_record_ms + 1e-6);
+    assert(timed[main - actual.source.passes.begin()] > 0 && passes_ms <= r3d.debug_stats().graph_record_ms + 1e-6);
     const auto hit_a = r3d.pick(compiled, {80, 60}), hit_b = r3d.pick(reference, {80, 60});
     assert(hit_a && hit_b && hit_a->hit && hit_b->hit && hit_a->id == hit_b->id);
     std::cout << "stock graph: exact fixed-order parity with HDR, TAA, AO, contact/sun shadows and picking\n";

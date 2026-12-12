@@ -19372,141 +19372,142 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     build_local_shadows(ctx);
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
+    auto& frame = view->_frame_plan;
+    stats.graph_reused = static_cast<bool>(frame.graph);
+    if (!frame.prepare())
+        return false;
+    stats.graph_plan = frame.graph;
+    const auto& plan = *frame.graph;
+    stats.graph_compile_ms = stats.graph_reused ? 0 : frame.compile_ms;
+    stats.graph_passes = static_cast<u32>(plan.order.size());
+    stats.graph_culled_passes = plan.culled_passes;
     begin_commands(ctx);
     probe_copies_pass(ctx);
     struct Resume2D { // on every way out: the 2D draws that follow go on in this frame
         GpuRenderer3D& renderer;
         ~Resume2D() { renderer.resume_2d(); }
     } resume{*this};
-    const ResourceGraphDesc& recipe = stock_frame_graph3d(); // also what tools show
-    auto& compiler = view->_graph_compiler;
-    const auto before = compiler.stats().compilations;
-    const auto& plan = compiler.compile(recipe, ~u64{0});
-    if (!plan)
+    using detail::FrameStage3D;
+    const auto record = [&](FrameStage3D stage) -> bool {
+        switch (stage) {
+        case FrameStage3D::Clusters: {
+            cluster_pass_gpu(ctx, ctx.occlusion ? 1 : 0);
+            return true;
+        }
+        case FrameStage3D::LocalShadows: {
+            return local_shadow_pass(ctx) && portal_sun_pass(ctx);
+        }
+        case FrameStage3D::GiScene: {
+            // (A capture borrowing a view's GI builds none of its own: that view's probes light it.)
+            ctx.gi = !_gi_borrowed && gi_scene(ctx.commands, *view, scene, stats);
+            return true;
+        }
+        case FrameStage3D::GiProbes: {
+            if (_gi_borrowed) {
+                ctx.gi_lit = _lights_available && _gi_borrowed->_gi.lit && _gi_borrowed->_gi.irradiance;
+                ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
+            } else if (ctx.gi) {
+                const Mat4f to_environment =
+                    Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -scene.lights.environment_rotation);
+                ctx.gi_lit = _lights_available && gi_probes(ctx.commands, *view, scene, ctx.environment, to_environment,
+                                                            stats, {ctx.portal_sun.lights.data(), ctx.portal_sun.count},
+                                                            ctx.sun_depth ? ctx.sun_depth->handle() : nullptr,
+                                                            ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
+                ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
+            }
+            return true;
+        }
+        case FrameStage3D::SunShadow: {
+            const bool ok = shadow_pass(ctx);
+            stats.lights_variant = ctx.lights_variant;
+            return ok;
+        }
+        case FrameStage3D::Clouds: {
+            ctx.clouds_ready = clouds(ctx);
+            return true;
+        }
+        case FrameStage3D::Prepass: {
+            prepass(ctx);
+            stats.taa_main_velocity = ctx.main_velocity;
+            return true;
+        }
+        case FrameStage3D::Occluders: {
+            if (ctx.occlusion && !ctx.occlusion_second)
+                occluder_pass(ctx);
+            return true;
+        }
+        case FrameStage3D::OverlayVelocity: {
+            overlay_velocity(ctx);
+            return true;
+        }
+        case FrameStage3D::Subsurface: {
+            // Subsurface scattering: its materials' scattered light, spread, before the main pass adds it back.
+            ctx.sss_scattered = ctx.sss_wanted && subsurface_pass(ctx);
+            return true;
+        }
+        case FrameStage3D::CloudsTrace: {
+            ctx.clouds = clouds_trace(ctx);
+            return true;
+        }
+        case FrameStage3D::Main: {
+            ctx.subsurface_mode = ctx.sss_scattered ? 1u : 0u;
+            const bool drawn = main_pass(ctx);
+            ctx.subsurface_mode = 0;
+            return drawn;
+        }
+        case FrameStage3D::FogSun: {
+            if (ctx.fog_sun && !ctx.fog_sun_applied)
+                fog_sun_apply(ctx);
+            if (ctx.fog_volume && !ctx.fog_volume_applied)
+                fog_volume_apply(ctx);
+            return true;
+        }
+        case FrameStage3D::TemporalResolve: {
+            resolve_history(ctx);
+            if (ctx.ssr_wanted)
+                ssr_keep_picture(ctx); // (the next frame's reflections read it)
+            return true;
+        }
+        case FrameStage3D::DepthOfField: {
+            // The float picture (the resolve's, or an HDR view's own), through the camera's effects.
+            const GpuTexture* picture = ctx.taa ? ctx.shown : view->_hdr ? &view->_scene : nullptr;
+            if (picture)
+                ctx.shown = depth_of_field(ctx, *picture);
+            else if (scene.camera_effects.depth_of_field.enabled || scene.camera_effects.lens_film_or_grade())
+                warn_once(_effects_float_warned, "3D: depth of field, lens, film and grade need an HDR view or "
+                                                 "temporal anti-aliasing (a float picture): off");
+            return true;
+        }
+        case FrameStage3D::MotionBlur: {
+            if (ctx.taa && ctx.shown)
+                ctx.shown = motion_blur(ctx, *ctx.shown);
+            return true;
+        }
+        case FrameStage3D::Picking: {
+            pick_pass(ctx);
+            return true;
+        }
+        case FrameStage3D::Output: {
+            if (ctx.taa)
+                return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
+                                         *ctx.shown, /*plain=*/!view->_hdr, ctx.sky_pass, scene.time, stats,
+                                         &scene.camera_effects);
+            else if (view->_hdr)
+                return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
+                                         ctx.shown ? *ctx.shown : view->_scene, /*plain=*/false, ctx.sky_pass,
+                                         scene.time, stats, &scene.camera_effects);
+            return true;
+        }
+        }
         return false;
-    stats.graph_reused = compiler.stats().compilations == before;
-    stats.graph_compile_ms = stats.graph_reused ? 0 : compiler.stats().last_compile_ms;
-    stats.graph_passes = static_cast<u32>(plan.order.size());
-    stats.graph_culled_passes = plan.culled_passes;
-    const std::array<std::function<bool()>, frame_graph_passes3d> operations{
-        {[&] {
-             cluster_pass_gpu(ctx, ctx.occlusion ? 1 : 0);
-             return true;
-         },
-         [&] { return local_shadow_pass(ctx) && portal_sun_pass(ctx); },
-         [&] {
-             // (A capture borrowing a view's GI builds none of its own: that view's probes light it.)
-             ctx.gi = !_gi_borrowed && gi_scene(ctx.commands, *view, scene, stats);
-             return true;
-         },
-         [&] {
-             if (_gi_borrowed) {
-                 ctx.gi_lit = _lights_available && _gi_borrowed->_gi.lit && _gi_borrowed->_gi.irradiance;
-                 ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
-             } else if (ctx.gi) {
-                 const Mat4f to_environment =
-                     Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -scene.lights.environment_rotation);
-                 ctx.gi_lit =
-                     _lights_available && gi_probes(ctx.commands, *view, scene, ctx.environment, to_environment, stats,
-                                                    {ctx.portal_sun.lights.data(), ctx.portal_sun.count},
-                                                    ctx.sun_depth ? ctx.sun_depth->handle() : nullptr,
-                                                    ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
-                 ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
-             }
-             return true;
-         },
-         [&] {
-             const bool ok = shadow_pass(ctx);
-             stats.lights_variant = ctx.lights_variant;
-             return ok;
-         },
-         [&] {
-             ctx.clouds_ready = clouds(ctx);
-             return true;
-         },
-         [&] {
-             prepass(ctx);
-             stats.taa_main_velocity = ctx.main_velocity;
-             return true;
-         },
-         [&] {
-             if (ctx.occlusion && !ctx.occlusion_second)
-                 occluder_pass(ctx);
-             return true;
-         },
-         [&] {
-             overlay_velocity(ctx);
-             return true;
-         },
-         [&] {
-             // Subsurface scattering: its materials' scattered light, spread, before the main pass adds it back.
-             ctx.sss_scattered = ctx.sss_wanted && subsurface_pass(ctx);
-             return true;
-         },
-         [&] {
-             ctx.clouds = clouds_trace(ctx);
-             return true;
-         },
-         [&] {
-             ctx.subsurface_mode = ctx.sss_scattered ? 1u : 0u;
-             const bool drawn = main_pass(ctx);
-             ctx.subsurface_mode = 0;
-             return drawn;
-         },
-         [&] {
-             if (ctx.fog_sun && !ctx.fog_sun_applied)
-                 fog_sun_apply(ctx);
-             if (ctx.fog_volume && !ctx.fog_volume_applied)
-                 fog_volume_apply(ctx);
-             return true;
-         },
-         [&] {
-             resolve_history(ctx);
-             if (ctx.ssr_wanted)
-                 ssr_keep_picture(ctx); // (the next frame's reflections read it)
-             return true;
-         },
-         [&] {
-             // The float picture (the resolve's, or an HDR view's own), through the camera's effects.
-             const GpuTexture* picture = ctx.taa ? ctx.shown : view->_hdr ? &view->_scene : nullptr;
-             if (picture)
-                 ctx.shown = depth_of_field(ctx, *picture);
-             else if (scene.camera_effects.depth_of_field.enabled || scene.camera_effects.lens_film_or_grade())
-                 warn_once(_effects_float_warned, "3D: depth of field, lens, film and grade need an HDR view or "
-                                                  "temporal anti-aliasing (a float picture): off");
-             return true;
-         },
-         [&] {
-             if (ctx.taa && ctx.shown)
-                 ctx.shown = motion_blur(ctx, *ctx.shown);
-             return true;
-         },
-         [&] {
-             pick_pass(ctx);
-             return true;
-         },
-         [&] {
-             if (ctx.taa)
-                 return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
-                                          *ctx.shown, /*plain=*/!view->_hdr, ctx.sky_pass, scene.time, stats,
-                                          &scene.camera_effects);
-             else if (view->_hdr)
-                 return _post.finish_view(ctx.commands, {view->_post, view->_options, view->_resolved->texture()},
-                                          ctx.shown ? *ctx.shown : view->_scene, /*plain=*/false, ctx.sky_pass,
-                                          scene.time, stats, &scene.camera_effects);
-             return true;
-         }}};
-    static constexpr std::array<const char*, frame_graph_passes3d> markers{
-        {"kin3d.clusters", "kin3d.local_shadows", "kin3d.gi_scene", "kin3d.gi_probes", "kin3d.sun_shadow",
-         "kin3d.clouds", "kin3d.prepass", "kin3d.occluders", "kin3d.overlay_velocity", "kin3d.subsurface",
-         "kin3d.clouds_trace", "kin3d.main", "kin3d.fog_sun", "kin3d.temporal_resolve", "kin3d.depth_of_field",
-         "kin3d.motion_blur", "kin3d.picking", "kin3d.output"}};
+    };
     const auto record_start = std::chrono::steady_clock::now();
     for (u32 i = 0; i < plan.order.size(); ++i) {
         const u32 pass = scene.debug.graph_reference ? i : plan.order[i];
-        const PassMarker marker{ctx.commands, _gpu_markers, markers[pass]};
+        const auto& operation = frame.operations[pass];
+        const PassMarker marker{ctx.commands, _gpu_markers, operation.marker.c_str()};
         const auto pass_start = std::chrono::steady_clock::now();
-        const bool recorded = operations[pass]();
+        const bool recorded = record(operation.stage);
         stats.graph_pass_ms[pass] =
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - pass_start).count();
         if (!recorded)

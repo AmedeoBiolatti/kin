@@ -3,6 +3,7 @@
 // Renderer3D asks for it. It shares the 2D backend's device, pipeline cache
 // and frame: a view is rendered in the frame's command buffer between the 2D
 // draws around it. Experimental: see docs/3d_plan.md.
+#include "../../render3d/frame_recipe3d.hpp"
 #include "gi_emitters3d.hpp"
 #include "gpu_area_lights3d.hpp"
 #include "gpu_buffer.hpp"
@@ -406,7 +407,7 @@ private:
     // Scene3D::time of its frame and of the frame before (a moving surface's previous position, for the velocity).
     f32 _offset_clock[2] = {0.0f, 0.0f};
     bool _offset_clock_seen = false;
-    ResourceGraphCompiler _graph_compiler;
+    detail::FramePlan3D _frame_plan;
     ResourceGraphCompiler _geometry_compiler;
     ResourceGraphDesc _geometry_recipe;
     Vec2i _size{};
