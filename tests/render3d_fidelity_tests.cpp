@@ -164,6 +164,48 @@ void cluster_shadow_reservations(Renderer2D& renderer) {
     std::cout << "cluster budget: camera-only noncasters fit exact shared capacity with one/four sun maps\n";
 }
 
+// Compare all frames, including a cut and a resize. The two views must adapt independently even
+// though they share a renderer, recorder and device. Drive exposure with scene time, not wall time.
+void output_sequence(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const ViewOptions3D options{.samples = 1, .hdr = true, .auto_exposure = {.enabled = true}, .bloom = .45f};
+    auto a = r3d.create_view({160, 120}, options).value_or({});
+    auto b = r3d.create_view({160, 120}, options).value_or({});
+    const auto box = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
+    assert(a && b && box);
+    Scene3D scene;
+    scene.camera = Camera3D::look_at({0, 0, 4}, {});
+    assert(scene.draw(box, {}, {.color = Color::rgb(192, 90, 8), .emissive = 4, .unlit = true}));
+    u64 digest = 1469598103934665603ull;
+    std::vector<u8> first;
+    for (int i = 0; i < 10; ++i) {
+        scene.time = .125f * i;
+        if (i == 3) {
+            scene.camera = Camera3D::look_at({3, 2, 6}, {});
+            a.reset_history();
+            b.reset_history();
+        }
+        if (i == 6) {
+            assert(r3d.resize(a, {129, 97}));
+            assert(r3d.resize(b, {129, 97}));
+        }
+        scene.debug.graph_reference = false;
+        const auto pixels = shoot(renderer, r3d, a, scene);
+        const auto& stats = r3d.debug_stats();
+        assert(stats.bloom_draws == 5 && stats.output_draws == 1 && stats.device_waits == 0);
+        if (r3d.capabilities().auto_exposure)
+            assert(stats.exposure_dispatches > 0);
+        scene.debug.graph_reference = true;
+        assert(pixels == shoot(renderer, r3d, b, scene));
+        if (!i)
+            first = pixels;
+        if (i == 3)
+            assert(first != pixels);
+        for (u8 value : pixels)
+            digest = (digest ^ value) * 1099511628211ull;
+    }
+    std::cout << "HDR bloom and exposure sequence digest " << digest << '\n';
+}
 void stock_graph_parity(Renderer2D& renderer) {
     Renderer3D r3d{renderer};
     auto compiled = r3d.create_view({160, 120}, {.samples = 1, .hdr = true, .pick = true}).value_or({});
@@ -552,6 +594,7 @@ int main(int argc, char** argv) {
         if (selected.empty()) {
             check_gpu(renderer);
             stock_graph_parity(renderer);
+            output_sequence(renderer);
         }
         return 0;
     } catch (const std::exception& e) {

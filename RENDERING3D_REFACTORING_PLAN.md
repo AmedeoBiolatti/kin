@@ -1,0 +1,293 @@
+# Kin 3D renderer refactoring plan
+
+**Status — proposed.** Start with a measured extraction of bloom, exposure and final output.
+Keep `Renderer3D::render(view, scene)` as the default path throughout the migration.
+
+The goal is for a game to replace one effect, compose a different pipeline or use the stock
+renderer without paying for unused flexibility in the draw loop. An engine contributor should
+be able to edit that effect and rebuild it without recompiling geometry, shadows and GI.
+
+This plan describes the implementation work behind E3, E5 and E6 of the
+[rendering pipeline and quality plan](docs/rendering_pipeline_plan.md). It uses the current
+[3D API](docs/rendering_3d.md) and [resource graph contracts](docs/render_graph.md).
+The stages below are proposals. The [progress log](docs/rendering_progress.md) records work
+already delivered.
+
+[Target design](#target-design) · [Migration](#migration) · [Verification and release criteria](#verification-and-release-criteria)
+
+## What makes a change expensive today
+
+| Observation | Consequence |
+|---|---|
+| [gpu_renderer3d.cpp](engine/src/renderer/gpu/gpu_renderer3d.cpp) contains mesh upload, culling, lighting, draw submission, camera effects and output. | A local change to bloom recompiles the hottest geometry code. |
+| [gpu_renderer3d.hpp](engine/src/renderer/gpu/gpu_renderer3d.hpp) also reaches 2D code through [gpu_renderer2d_backend.hpp](engine/src/renderer/gpu/gpu_renderer2d_backend.hpp) in 3D builds. | A private 3D layout change can rebuild unrelated callers. Splitting source files alone can widen this dependency. |
+| The [stock graph](engine/src/render3d/frame_graph3d.cpp) describes 18 stages with tokens. Recording callbacks and profiling labels follow the same order in separate arrays. | Adding a stage requires synchronized edits. The compiler cannot see most texture lifetimes or remove work conditional on a feature. |
+| `setup_frame()`, `warm_up()` and individual passes select overlapping sets of features and targets. | A new variant can work at draw time yet still hitch on its first frame. |
+| The [scene server](engine/src/runtime/scene_server.cpp) recompiles the static recipe for inspection. | Once the recipe varies per view, tools will need the plan that actually ran. |
+
+For scale, at `ac61806d` the native implementation and private header were 20,479 and
+2,397 lines. One local GCC `dev-3d` Ninja log from a build based on that revision recorded
+67.9 seconds for the implementation object. That observation includes concurrent build load.
+Establish paired measurements on the implementation branch before claiming an improvement.
+
+## Target design
+
+### Three ways to render
+
+1. **Stock.** A game submits a scene or uses `SceneSession3D`. Kin chooses supported paths,
+   prepares the view and records the frame. Existing games need no migration.
+2. **Customize the stock pipeline.** Replace bloom or insert an effect before output. The game
+   declares the inputs it needs and returns a new logical resource. Kin retains the rest of the
+   recipe, including exposure, temporal history and 2D composition.
+3. **Compose a pipeline.** Use prepared geometry, shadows, surface shading and output independently.
+   [Surface](tools/surface3d/main.cpp), [outline](tools/outline3d/main.cpp) and
+   [ASCII](tools/ascii3d/main.cpp) are the first consumers to check. Keep game-specific shaders,
+   algorithms and simulation in their callers.
+
+All three paths should share recording functions. Public operations validate handles and retain
+resources for their callers. A stock frame can call the same internal recorder with validated
+bindings while keeping its command buffer open.
+
+### Code boundaries
+
+| Responsibility | Home and direction |
+|---|---|
+| Graph compilation and resource binding | Keep [ResourceGraphCompiler](engine/src/renderer/resource_graph.cpp) and [GraphResources](engine/src/renderer/graph_resources.cpp) available in 2D-only builds. Keep 3D policy out of both. |
+| Scene inputs and stock recipe | Keep [Renderer3D](engine/include/kin/render3d/renderer3d.hpp), preparation contracts and the stock recipe in `render3d`. Describe required outputs without SDL types. |
+| Native frame | Keep device admission, 2D suspension and resumption, command recording order, failure handling and publication in a small coordinator. |
+| Native features | Start beside `gpu_gi3d.cpp` in `engine/src/renderer/gpu/`. Separate postprocessing, geometry preparation, shadows, lighting, atmosphere and surface submission as their dependencies become clear. Group related files in subdirectories when useful. |
+| Device services | Reuse the device, pipeline cache, buffers, texture allocator, memory ledger and submission fences. Keep backend-specific handles here and in the native recorders. |
+
+Prefer private functions and concrete data structures. Pass only the inputs a feature consumes.
+Keep tight loops and the data they traverse together. Avoid a base class per pass, a global
+feature registry or a library target per effect. Introduce a shared interface when two real
+implementations need it.
+
+### Ownership and lifetime
+
+| Lifetime | Owns | Boundary |
+|---|---|---|
+| Device | Shaders, samplers, pipeline cache, mesh pools | Retire resources after the last submission that uses them. |
+| Scene or asset | Geometry revisions, retained instance data, reusable material data | Track content changes independently of camera motion. |
+| View | Output, TAA, exposure, occlusion and other histories | Invalidate affected histories on resize, camera cut or incompatible inputs. Make borrowing between views explicit. |
+| Compiled plan | Execution order, resource lifetimes, compatible slots, required variants | Cache structural decisions. Never retain frame pointers or callbacks capturing a stack frame. |
+| Frame | Prepared draws, per-camera visibility, light selection, current bindings | Respect the existing frame-scoped `PreparedScene3D` validity rules. Reuse preparation across compatible consumers. |
+| Pass | Parameters, attachment bindings and scratch use | Declare reads and writes. Release transient slots after the last consumer. |
+
+Keep previous and next history values distinct. Publish a new history only after its producer
+and required consumers succeed. On recording failure, stop dependent work, preserve or invalidate
+history according to its contract, retain in-flight resources and resume 2D safely. Already
+recorded commands cannot be rolled back.
+
+### What gets compiled and when
+
+| Change | Work to perform |
+|---|---|
+| Camera motion, time, light intensity, positive bloom strength adjustment | Update frame data, visibility or uniforms. Reuse the plan while requirements stay unchanged. |
+| Object or material content changes | Update affected retained data and histories. Reconsider draw variants if coverage, deformation or bindings change. |
+| Resize, render scale, sample count or colour format change | Reevaluate resource descriptors, compatible slots, affected pipelines and histories. |
+| Feature selection, capabilities, required outputs or graph structure change | Select or compile the matching plan. Validate dependencies and budgets before recording. |
+| Shader code or interface change | Rebuild affected shader variants and GPU pipelines. Revalidate bindings and recompile the graph only if its contract changed. |
+
+Keep C++ compilation, shader cooking, graph compilation and driver pipeline creation separately
+measurable. The current compiler caches one structural variant. Start with one compiler per
+retained view or recipe. Add bounded variant retention only if measured switching causes churn.
+Use the same feature decisions for warm-up and rendering. Keep per-frame cache hits, visibility
+and similar dynamic decisions out of the structural key whenever the bindings remain compatible.
+
+## Migration
+
+Each stage should leave a usable renderer. Land mechanical moves separately from changes to
+resource ownership, rendering algorithms or public APIs. Record the base commit and overlapping
+renderer work in each PR. Use the existing fixed-order reference and pre-change captures until
+the replacement is independently verified.
+
+Start with R0–R2 to establish the build and ownership boundaries. R3 makes the stock recipe
+the source of execution decisions. R4 proves it on output. Once R4 passes, the bloom example
+in R6 can proceed alongside R5. The outline example depends on R5's depth and normal outputs.
+Evaluate R7 optimizations independently after their target features have a measured baseline.
+
+### R0 — Establish the baseline
+
+- Inspect the existing build and follow [the edit-loop procedure](docs/build_times.md#measure-the-edit-loop).
+  Measure a no-op, an output implementation edit, a private renderer header edit, a shader
+  include edit and a representative game relink. Record rebuilt objects and shader variants.
+- Capture a simple view, an HDR view with bloom and exposure, and a moving scene with TAA,
+  shadows, transparent meshes and particles. Include a second view, a resize and a camera cut.
+  Use the existing reference scenes for heavier geometry and GI measurements.
+- Record the compiler, flags, cache state, worker count, GPU, driver, content, resolution,
+  feature settings and camera path. Keep results under `out/runs/<task>/`.
+
+**Exit when** repeated baseline runs establish the noise range and the same inputs can be
+replayed on the candidate. Choose workload-specific regression limits before comparing results.
+
+### R1 — Extract output without changing the frame
+
+In the first implementation PR, reuse the current `kin_engine` target and add a private
+`gpu_post3d.cpp` next to the native renderer.
+
+1. Move the relevant helpers and definitions for `post_pass`, `record_bloom`, `record_glow`,
+   `meter_exposure`, `record_output`, `record_output_effects`, `finish_view` and their public
+   operation wrappers. Keep unrelated helpers such as subsurface material selection in place.
+2. Preserve shader selection, texture ownership, validation, read tracking, counters and command
+   order. Keep the existing graph and stock output stage intact. Leave TAA, motion blur, depth
+   of field and the geometry loops for later changes.
+3. Register the source in [engine/CMakeLists.txt](engine/CMakeLists.txt). Check source-specific
+   optimization flags, including `KIN_RENDERER3D_O3`, PCH compatibility and formatting coverage.
+
+In a follow-up PR, forward-declare the 3D implementation in the 2D backend header where
+possible. Put operations requiring complete types in the implementation file. Inspect actual
+compiler dependencies before extending the split.
+
+**Exit when** editing only the extracted implementation rebuilds its object and triggers only
+the necessary archive and link steps. Verify a shorter median edit-to-run time and check clean
+build time and peak compiler memory too. Require the same images, shader selection, draw counts,
+GPU copies and waits as the baseline.
+
+### R2 — Narrow state and dependencies
+
+Start with output. Separate its device resources, per-view exposure history, current colour
+inputs and temporary targets. Pass explicit references to the recorder. Keep owning storage
+where it already has the correct lifetime. Avoid moving the entire `FrameCtx` definition into
+a header shared by every feature.
+
+Repeat for geometry preparation, shadow caches and atmosphere as they are extracted. Preserve
+shared instance uploads and keep camera, light and reflection visibility decisions independent.
+
+**Exit when** output implementation details can change without rebuilding unrelated feature
+code. Verify two views with different exposure, alternating renders, resize, failed allocation,
+teardown with work in flight and 2D drawing before and after the view.
+
+### R3 — Describe each stock operation once
+
+Give each stock operation a stable identity. Associate its graph declaration, requirements,
+recorder and profiling label through that identity. Keep the portable declaration independent
+of native implementation types. Validate that every active operation has a recorder. Derive
+warm-up requests and execution from the same resolved feature choices.
+
+Initially preserve the existing order and timing indices. Before allowing variable schedules,
+update graph inspection and diagnostics to report the actual compiled plan and its timings.
+Keep the stock template available for inspection before the first render. Resolve required
+capabilities before recording and explain any optional fallback.
+
+Keep the steady-state schedule compact. Resolve names to indices at compilation, bind the
+current frame's resources at execution and dispatch once per operation. Avoid new allocations,
+string lookups and per-draw virtual calls on an unchanged, warmed frame.
+
+**Exit when** a missing recorder or unsupported required operation fails before execution.
+The server, markers and timings agree with the recorded view. An unchanged warmed scene
+reuses its plan and creates no additional graphics pipelines.
+
+### R4 — Make postprocessing resources explicit
+
+Migrate the output stage first. Model the following dependencies for an HDR view with bloom
+and automatic exposure targeting SDR.
+
+```mermaid
+flowchart LR
+    C[Linear camera colour] --> B[Bloom or custom glow]
+    C --> E[Exposure meter]
+    H[Previous exposure] --> E
+    C --> O[View output]
+    B --> O
+    E --> O
+    E --> N[Next exposure]
+    O --> V[View texture for 2D]
+```
+
+- Preserve linear premultiplied RGBA16F input, additive colour at zero coverage and transparent
+  output. Meter the source before adding bloom. For an HDR 2D working target, leave final
+  exposure and tone mapping to the 2D finishing stage.
+- Start with imported view resources and existing recorders. Keep bloom's two distinct
+  intermediates live through its internal blur rounds. Model persistent adaptation separately
+  from transient scratch. Keep the plain direct-output path cheap when effects are disabled.
+- Move eligible scratch textures to graph-managed slots one family at a time. Compare against
+  reuse disabled. Retain tokens for operations whose actual resource access cannot yet be
+  described safely, including unsupported multisample layouts.
+
+**Exit when** disabling bloom removes its work and scratch requirement. Test stock and explicit
+paths across SDR and HDR, manual and automatic exposure, glow, resize and histories. Verify
+that a graph change adds no implicit copies, extra tone mapping or readback.
+
+### R5 — Migrate geometry and lighting incrementally
+
+Proceed by consumer dependency. Split each group into independently reviewable changes.
+
+1. Expose compatible depth, normal and motion outputs. Reuse the prepass and shared instance
+   data. Keep previous transforms and material coverage consistent across all draw variants.
+2. Describe sun and local shadow inputs, cache validity and consumers. Preserve off-camera
+   casters and complete geometry under capacity pressure.
+3. Migrate screen-space effects, opaque shading, transparency, decals and particles. Preserve
+   the global transparency order, shared AO/contact blur and compatible depth reuse.
+4. Migrate atmosphere, GI, reflections and temporal resolve with explicit history and capture
+   dependencies. Check borrowed lighting, probe updates, cuts and multiple cameras.
+
+A logical operation can share a physical GPU pass with its neighbours. Keep existing combined
+implementations where a split would add attachment stores, reloads or synchronization. Keep
+dispatch decisions outside per-object loops.
+
+**Exit each group when** parity holds against the reference, with no duplicate extraction,
+prepass, instance upload or loss of batching. Compare physical passes and bandwidth-sensitive
+work alongside graph node counts.
+
+### R6 — Expose customization through proven operations
+
+Start with one game-owned bloom replacement in the existing surface example. It consumes the
+linear camera image and returns a compatible bloom image. Stock exposure still reads the
+original image. Stock output consumes both. A strength adjustment updates parameters only.
+Removing the replacement restores stock bloom without changing scene submission.
+
+Use an outline reading depth and normals as the second case. Let the caller choose whether
+the outline participates in temporal filtering. Request those inputs only when needed.
+Expose small typed C++ helpers once the two examples establish their common requirements.
+Keep direct graph construction available for complete custom pipelines.
+
+**Exit when** both extensions work outside the backend without editing the stock pass list,
+duplicating scene preparation or including a private GPU header. Test incompatible formats,
+missing features, output feedback and explicit fallback on a reduced-capability backend.
+
+### R7 — Optimize where measurements justify it
+
+Compare transient reuse, combined recorders and cached variants independently. Preserve a
+reference configuration for diagnosing lifetime and ordering errors. Consider grouping the
+[shader manifest](cmake/kin_gpu_shaders.cmake) by feature if shader rebuilds or package size
+justify it. A reduced shipping profile must include transitive dependencies, diagnose missing
+required variants and preserve the default package. Keep 2D-only builds free of 3D shaders.
+
+**Exit when** each retained optimization demonstrates a repeatable gain on its target workload
+within the agreed correctness, frame-time and memory limits. Defer native backend replacement,
+general plugin infrastructure, new lighting algorithms and visual graph editing to separate
+proposals.
+
+## Verification and release criteria
+
+For the first extraction, reuse a compatible `dev-3d` build with tools, tests, GPU shaders and
+a working display. Configure with `cmake --preset dev-3d` only if needed. Build the targets
+before selecting tests. From the repository root on Linux, run
+
+```sh
+cmake --build --preset dev-3d --target kin_render3d_postprocess_tests \
+  kin_render3d_fidelity_tests kin_surface3d
+KIN_REQUIRE_GPU_TESTS=1 ctest --preset dev-3d --no-tests=error --output-on-failure \
+  -R '^kin-(render3d-postprocess|render3d-fidelity|surface3d-graph)$'
+```
+
+Confirm all three actually ran. For ownership changes include the foreign-device case on
+software Vulkan. For graph changes add `kin-resource-graph`, attachment, preparation-lifetime
+and surface-stage coverage. Follow [GPU validation](docs/rendering_validation.md) for the
+required inventory and synchronization checks. Exercise 2D-only, CPU-only and supported
+WebGL2 paths when changing shared contracts. Use physical GPUs for performance decisions.
+
+| Evidence to attach to each relevant PR | Acceptance |
+|---|---|
+| Builds | Report repeated median edit-to-run time, rebuilt objects, shader counts, link time and clean-build impact under matching flags and cache conditions. |
+| Images and motion | Require exact parity for deterministic mechanical moves. For temporal work compare frame sequences, cuts, toggles, history resets and picking against recorded baselines. |
+| CPU and GPU | Compare paired runs at 720p and 1440p for affected workloads. Report frame p50/p95/p99, CPU recording time, available GPU timings, draw calls, copies, uploads and waits. Keep CPU recording and GPU execution measurements distinct. |
+| Memory and lifetime | Compare retained, transient, peak and in-flight bytes. Repeated resize and toggle cycles must settle. Check for stale reads, validation errors and extra steady-state allocations. |
+| Compatibility | Keep ordinary stock callers working. Update guides, diagnostics and the changelog with user-visible changes. Record untested platforms and skipped cases explicitly. |
+
+If a stage regresses a workload beyond the baseline noise and agreed budget, isolate the
+change and keep the last verified path while investigating. Retire temporary comparisons once
+the replacement passes its checks. The core migration is complete when the two customization
+examples and stock renderer share the same verified operations, a local effect edit stays
+local, and measured frame cost and memory remain within budget.
