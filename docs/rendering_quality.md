@@ -5,6 +5,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q1](#q1-sun-shadows) compares three approaches to softening distant shadows while keeping contacts crisp.
 [Q2](#q2-indirect-light) checks where probe rays hit, how their light is averaged and how it changes over time.
 [Q3](#q3-reflections) measures how reflections change when the camera loses or regains sight of an object.
+[Q4](#q4-materials) follows backlighting through the material import and checks sharpening during a pan.
 
 ## What was measured
 
@@ -413,6 +414,104 @@ These placements belong to the comparison. The engine does not place probes auto
 The local comparison viewer at `out/runs/renderer-q3/index.html` shows the four crops
 and measured colours as the blocker moves. It is generated alongside the captures.
 
+## Q4 materials
+
+**Keep the author's backlight colour and the base texture.** With `kin_import_material godot --graphs`,
+lit Standard and ORM materials now keep their backlight tint and optional texture. VisualShader imports
+also read the Backlight output. Both use the [existing surface lighting](rendering_3d.md#surface-shaders).
+The plain material import still reports the unsupported property. Stock shaders and defaults are unchanged.
+
+### Isolating the material
+
+I ran the [material lineup](rendering_3d.md#comparing-with-the-source-engines-the-material-lineup) on
+Godot 4.7.2 Forward+ and Kin, with the same meshes, one sun and no GI. Godot initially imported
+`checker.png` without mipmaps. Generating them reduced TexTint's mean absolute RGB error from
+3.21 to 0.18 levels. The four unlit quads then agreed within one level per channel. The lit spheres
+averaged 3.04 levels apart for plain plastic, 3.21 for gold, 3.02 for the normal map and 1.87 for
+the emissive rim. This separates texture filtering from differences in the lighting models.
+
+For backlighting, I replaced the spheres with quads and moved the sun directly behind them.
+I used a grey 0.5 sRGB backlight on white, red, black and grey 0.5 surfaces. A second row used
+VisualShader port 18 with the equivalent linear value 0.21404. The two rows agreed within one
+level in Kin. At the four centres, Godot gave grey 127, red 127, black and grey 60. Kin gave
+grey 140, red 162, black and grey 67. Kin's forward scattering lobe varies with the view angle.
+Matching the material inputs still leaves a visible difference in transmitted light.
+
+With white albedo and a black tint, a backlight texture containing (0.5, 0.1, 0) produced
+(187, 88, 0) in Godot. Adding a grey 0.5 tint gave (219, 152, 127). This confirms that the
+map contributes linear RGB and the colour needs sRGB decoding. The importer adds them before
+multiplying by albedo. Eight standard materials, four with maps and four without, used two
+shared graphs in one output folder.
+
+### Backlighting and texture controls at the café
+
+Seven original materials enable backlighting, including the red awning and ivy. Bistro uses its
+own glTF bake and restores emission and additive blend in the external port. Its Cycles exporter
+also restores backlighting. The port bypasses Kin's Godot importer, so the following comparison
+used a temporary surface shader on those seven materials. The external game is unchanged.
+
+Each row changes one setting from the Q2 café at 3408 × 2130, with SSR off. Values are mean
+absolute RGB differences from Cycles seed 0 in display levels. The zero tint row runs the
+same surface shader with transmission disabled. The two archived real-time engines use their
+own lighting and materials.
+
+| Profile | Frame | Whole | Awning | Ivy | Scooter | Chalkboard |
+|---|---:|---:|---:|---:|---:|---:|
+| Kin original | 600 | 8.44 | 13.08 | 18.29 | 13.65 | 10.00 |
+| Zero tint | 728 | 8.44 | 13.05 | 18.37 | 13.64 | 9.99 |
+| Source tint × base | 856 | 8.43 | 12.86 | 18.34 | 13.56 | 9.97 |
+| Tint alone | 984 | 9.09 | 10.77 | 22.23 | 14.73 | 9.92 |
+| Normal maps off | 1112 | 9.19 | 15.96 | 18.64 | 14.22 | 10.04 |
+| Specular AA off | 1240 | 8.35 | 12.69 | 18.34 | 13.40 | 9.85 |
+| Sharpening off | 1368 | 7.99 | 12.74 | 18.24 | 13.25 | 9.41 |
+| Sharpening 0.5 | 1496 | 8.22 | 12.87 | 18.28 | 13.47 | 9.69 |
+| Unreal 5.8.4 | archive | 11.45 | 10.79 | 16.29 | 14.34 | 8.52 |
+| Godot 4.4.1 | archive | 18.29 | 16.46 | 32.05 | 23.39 | 19.09 |
+
+The source mapping helped the awning slightly. The change across the whole image is too small
+to separate from temporal variation. Dropping the base colour brightened foliage enough to
+outweigh the awning gain. Removing normal maps raised the cobble error from 7.15 to 10.90.
+The scooter body already uses its packed roughness and metallic map. In a separate run, fixing
+only its roughness at 0.73 raised paint error to 28.03 at frame 408. The original map gave
+26.48 and 26.55 at frames 280 and 536. Keep both maps.
+
+### GPU cost
+
+I timed the same seven materials with just `s.backlight = s.base_color * kin_surface_param(0).xyz`
+in a shared surface shader. At 3408 × 2130 the original used 787 draws and this version used 788.
+Two runs alternated four-frame groups in opposite orders (ABBA and BAAB) without capture readbacks.
+Vulkan timestamps covered frames 32–143 of each run, 112 frames per version. Both versions saw
+the same distribution of pass counts. Alternating every frame had tied each version to a different
+phase of GI updates within a run.
+
+The sum of colour pass times inside `Renderer3D::render` had a median of 8.95 ms originally and
+8.94 ms with backlighting. For each four-frame group I subtracted the original mean from the
+backlit mean. The median difference was +0.15 ms, with the middle half spanning −0.92 to +1.19 ms.
+The runs disagree on the sign. Timing noise prevents a reliable estimate of the extra GPU cost.
+
+### Sharpening in motion
+
+I panned 1.08° in 24 steps of 0.045° at each resolution. I mapped each frame back to the
+first camera by its rotation with cubic interpolation, then averaged absolute luma changes
+between successive frames. The edge measure averages absolute luma differences between
+neighbouring rows of the chalkboard. It helps distinguish softening from steadier detail.
+Interpolation, moving highlights and history all contribute to the motion numbers.
+
+| Resolution | Sharpness | Menu change | Paint change | Menu edge |
+|---|---:|---:|---:|---:|
+| 3408 × 2130 | 1 | 2.37 | 2.60 | 6.78 |
+| 3408 × 2130 | 0.5 | 2.11 | 2.40 | 6.49 |
+| 3408 × 2130 | 0 | 1.72 | 2.09 | 5.89 |
+| 800 × 500 | 1 | 3.97 | 5.48 | 12.29 |
+| 800 × 500 | 0.5 | 3.57 | 5.18 | 11.86 |
+| 800 × 500 | 0 | 3.00 | 4.81 | 10.98 |
+
+At this camera 0.5 is a useful compromise for the port. Turning sharpening off improved
+still scores and stability but reduced menu edge contrast by 13% at full resolution.
+Keep specular AA independent of that choice.
+The [small moving sphere](#independent-gpu-checks) exposes glints the café pan misses.
+The local viewer at `out/runs/renderer-q4/index.html` compares the crops, pan and lineup.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -422,12 +521,9 @@ and measured colours as the blocker moves. It is generated alongside the capture
    history weights. Check the time to darken again as well as the first response to new light.
 3. **Reflections.** Test lateral motion between objects at the same depth and rapid changes
    in lighting. Keep local probes for off-screen detail and explicit planar views for flat mirrors.
-4. **Materials.** Check the import first. The Cycles exporter restores backlighting on the red awning using
-   the original material. The Bistro port restores additive blend and emission but has no corresponding
-   backlight assignment in `src/game/level_view.cpp`. Test that mapping with Kin's existing surface
-   `backlight` input. Use the [material lineup](rendering_3d.md#comparing-with-the-source-engines-the-material-lineup)
-   to isolate roughness, normal maps and colour encoding from GI. Check any sharpening change on the
-   chalkboard text and a moving highlight, including a lower resolution.
+4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
+   The external port would need to restore the source backlight after loading its baked glTF.
+   Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
 5. **Linked portals.** Bistro has none. Keep a direct-view reference for each mapped exit camera, a mirror
    visible through the opening, and blockers on each side. Move the eye across the threshold and test
    the aperture boundary separately from the interior. Inspect clipped silhouettes, depth, exposure

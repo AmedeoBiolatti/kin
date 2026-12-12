@@ -5259,7 +5259,8 @@ as the studio. Every field kin has is written, so the file replaces a model's im
   (`Material3D::uv_scale`, `uv_offset`), and the texture filter and repeat as every map's sampler.
 
 Maps inside the content root are referenced where they are; others are copied into `<out>/textures`, beside the
-maps made. What kin does not show as Godot does is printed as a note for each material (backlight, proximity and distance fade, refraction, detail maps, front-face culling,
+maps made. What kin does not show as Godot does is printed as a note for each material (backlight without
+`--graphs`, proximity and distance fade, refraction, detail maps, front-face culling,
 subtract and multiply blending, ...), not dropped silently. Maps a material needs repacked but kin cannot decode (DDS,
 KTX) are left out with their factor kept, and said. Every file written is read back through
 `parse_materials3d_asset` first.
@@ -5358,6 +5359,17 @@ parameters fill more than the 64 floats gets their values (the material's) as co
   vertex, normal and view are in view space, kin's in the world's (noted: the same where only angles count, as in a
   fresnel); an Expression node of one assignment becomes a `glsl` node.
 
+With `--graphs`, Godot's `StandardMaterial3D` and `ORMMaterial3D` also keep backlighting on lit surfaces.
+Kin converts the backlight colour from sRGB, adds the backlight map's linear RGB, then multiplies by
+the surface's linear base colour. A VisualShader's Backlight output is already linear and multiplies
+its Albedo. Both feed `KinSurface::backlight`, which uses Kin's two-sided foliage lighting.
+The [Bistro measurements](rendering_quality.md#q4-materials) show where the lighting differs.
+
+Standard and ORM materials share a `kin_godot_backlight.kingraph` in each output folder, with the tint in
+each material's parameters. Those with a map share `kin_godot_backlight_map.kingraph`. The extra texture
+uses the graph map array's repeated, filtered sampling and leaves all five stock maps in place.
+Disabled backlighting, a black tint without a map and unlit materials need no extra graph.
+
 `tools/import_material/godot_probe.gd` (headless Godot) and `make_unity_fixture.py` make the Tier 2 test fixtures.
 
 #### Comparing with the source engines (the material lineup)
@@ -5368,8 +5380,9 @@ colour spaces: these should match to the pixel) over four lit spheres (one sun, 
 described in words and made as graphs in both engines.
 
 1. `python3 make_assets.py <folder>`: the textures (PNG) and meshes (`.glb`) all three engines load.
-2. Godot: in a project holding the assets and `godot_lineup.gd`, `godot --headless --path <project> --import`, then
-   `godot --path <project> --script res://godot_lineup.gd -- --out godot.png` (windowed: it renders). It saves the
+2. In a Godot project holding the assets and `godot_lineup.gd`, run `godot --headless --path <project> --import`.
+   Enable mipmap generation for `checker.png` and reimport it so both engines filter the tiled checker
+   at reduced size. Run `godot --path <project> --script res://godot_lineup.gd -- --out godot.png`. It saves the
    materials as VisualShaders.
 3. Unreal: `unreal_lineup.py` in the editor of a project with AA, GI, reflections, AO and grain off
    (`LINEUP_DIR=<folder> LINEUP_OUT=unreal.png`; see its header). It saves the materials under `/Game/Lineup`;
