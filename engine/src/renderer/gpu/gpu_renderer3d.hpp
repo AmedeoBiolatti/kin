@@ -408,8 +408,6 @@ private:
     f32 _offset_clock[2] = {0.0f, 0.0f};
     bool _offset_clock_seen = false;
     detail::FramePlan3D _frame_plan;
-    ResourceGraphCompiler _geometry_compiler;
-    ResourceGraphDesc _geometry_recipe;
     Vec2i _size{};
     u32 _samples = 1; // as made: what the device has for the format
     ViewOptions3D _options{};
@@ -939,7 +937,7 @@ private:
     // render()'s stages, in the order they run, over a FrameCtx (defined in the .cpp)
     // that holds what they share. Each records into the frame's command buffer; any
     // pass in the middle of the frame is followed by resume_2d().
-    static detail::FrameConfig3D frame_config(const GpuView3D&, bool taa);
+    detail::FrameConfig3D frame_config(const GpuView3D&, bool taa, bool geometry) const;
     struct FrameCtx;
     struct DrawRef;
     // CameraEffects3D::motion_blur over `source` (the resolved picture): the blurred picture, or `source` itself where
@@ -1017,7 +1015,8 @@ private:
     SDL_GPUGraphicsPipeline* geometry_pipeline(SDL_GPUTextureFormat depth, bool cull, bool mask, bool skinned,
                                                bool indexed, const GpuSurfaceShader3D* surface = nullptr) const;
     bool draw_geometry(FrameCtx&, SDL_GPURenderPass*, SDL_GPUTextureFormat depth, bool second);
-    void prepass(FrameCtx& ctx); // depth and normals (or velocity), then the occlusion and contact shadows
+    void prepass(FrameCtx& ctx);
+    void screen_space(FrameCtx& ctx);
     void draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* pass, u32 which, SDL_GPUTextureFormat depth_format);
     void overlay_velocity(FrameCtx& ctx);
     bool main_pass(FrameCtx& ctx);       // false: the pass could not begin (2D is resumed already)

@@ -5729,6 +5729,7 @@ struct GpuRenderer3D::FrameCtx {
     bool occluded = false;       // the world has ambient occlusion this render (set before it is drawn)
     bool contacted = false;      // and contact shadows
     bool velocity_drawn = false; // the pre-pass (or the main pass) began, so _ao_normals holds this frame's velocity
+    bool geometry_ready = false; // every geometry subpass completed
     bool prepass_ran = false;    // the depth and normal pre-pass began this render
     bool fog_sun_wanted = false; // Fog3D::sun_shadows asks for the fog's sunlit share (which needs the pre-pass)
     bool ssr_wanted = false;     // Scene3D::ssr asks for screen-space reflections (which need the pre-pass)
@@ -16464,7 +16465,6 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     GpuView3D* view = ctx.view;
     const Scene3D& scene = ctx.scene;
     RenderDebugStats3D& stats = ctx.stats;
-    const Lights3D& lights = scene.lights;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     SDL_GPUBuffer* storage = ctx.storage;
     // Ambient occlusion and contact shadows: the opaque meshes' depth and
@@ -16479,7 +16479,6 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     if (ao.enabled && !_ao_available) {
         warn_once(_ao_warned, "3D: ambient occlusion asked for, but this device cannot do it: off");
     }
-    const ContactShadows3D& contact = scene.contact_shadows;
     const bool want_contact = ctx.contact_wanted;
     if (want_contact && !_ao_available) {
         warn_once(_contact_warned, "3D: contact shadows asked for, but this device cannot do it: off");
@@ -16519,32 +16518,6 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
         const auto draw_all = [&](SDL_GPURenderPass* pass, bool second) {
             return draw_geometry(ctx, pass, _ao_depth_format, second);
         };
-        const auto depth_format = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
-                                                                                      : TextureFormat::Depth24Unorm;
-        const auto normal_format = ctx.taa ? TextureFormat::Rgba16Float : TextureFormat::Rg16Float;
-        auto& recipe = view->_geometry_recipe;
-        if (recipe.resources.empty() || recipe.resources[0].size != view->_size ||
-            recipe.resources[0].format != depth_format || recipe.resources[1].format != normal_format) {
-            // These are view-owned, pinned targets, not transient heap aliases.
-            // The stock velocity mode packs motion/flags alongside its normal.
-            recipe.resources = {{.name = "geometry_depth",
-                                 .kind = GraphResourceKind::RenderAttachment,
-                                 .format = depth_format,
-                                 .size = view->_size,
-                                 .exported = true,
-                                 .persistent = true},
-                                {.name = ctx.taa ? "geometry_normal_motion" : "geometry_normals",
-                                 .kind = GraphResourceKind::RenderAttachment,
-                                 .format = normal_format,
-                                 .size = view->_size,
-                                 .exported = true,
-                                 .persistent = true}};
-            recipe.passes = {{.name = "geometry", .writes = {0, 1}, .required_features = graph_feature::attachments}};
-        }
-        auto& compiler = view->_geometry_compiler;
-        const auto compilations = compiler.stats().compilations;
-        const auto& geometry_plan = compiler.compile(recipe, graph_feature::attachments);
-        stats.geometry_graph_reused = compilations == compiler.stats().compilations;
         const auto record = [&] {
             const PassMarker geometry_marker{commands, _gpu_markers, "kin3d.prepass_geometry"};
             auto* prepass = SDL_BeginGPURenderPass(commands, &target, 1, &prepass_depth);
@@ -16575,51 +16548,62 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             }
             return complete;
         };
-        const std::array<std::function<bool()>, 1> operations{[&] { return record(); }};
-        if (execute_resource_graph(geometry_plan, operations)) {
-            // Both of them, at one size (the occlusion not at half): one blur serves both.
-            const bool merge = ao.enabled && want_contact && _ao_blur_both_pipeline &&
-                               view->_ao_raw.width() == view->_contact_raw.width() &&
-                               view->_ao_raw.height() == view->_contact_raw.height();
-            _chain_ready = false;
-            if (ao.enabled) {
-                f32 detail_reach = ao.radius;
-                if (ctx.gi_lit) {
-                    const auto& gi = (_gi_borrowed ? _gi_borrowed : view)->_gi;
-                    // GI samples 0.3 spacings out from the receiver. Keep full-weight AO for geometry beneath that
-                    // offset (at least a finest voxel); select it per surface using resolved GI coverage.
-                    detail_reach = std::max(gi.cell, gi_normal_bias * gi.cell * static_cast<f32>(gi.spacing));
-                }
-                compute_occlusion(commands, *view, scene.camera, ctx.main_projection, ao, detail_reach, stats, !merge);
-            }
-            if (want_contact) {
-                const PassMarker contact_marker{commands, _gpu_markers, "kin3d.contact_shadows"};
-                compute_contact_shadows(commands, *view, scene.camera, ctx.main_projection, contact,
-                                        lights.sun.direction, stats, !merge);
-            }
-            if (merge) {
-                const PassMarker blur_marker{commands, _gpu_markers, "kin3d.ao_contact_blur"};
-                blur_screen_space_both(commands, *view, ctx.main_projection, stats);
-            }
-            ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
-            ctx.contacted = want_contact && stats.contact_dispatches > 0;
-            ctx.cloud_shadowed = ctx.cloud_map && cloud_shadow_screen(ctx);
-            ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
-                                                       ctx.temporal && !ctx.taa_reset, stats);
-            // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
-            view->_gi.area_resolved =
-                !_gi_borrowed && ctx.gi_resolved && gi_area(commands, *view, scene, ctx.main_projection, stats);
-            // (Added to a float picture after the main pass: an HDR view's or temporal anti-aliasing's.)
-            ctx.fog_sun =
-                ctx.fog_sun_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_sun(commands, *view, ctx, stats);
-            ctx.fog_volume =
-                ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
-            ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
-            stats.ssr_traces = ctx.ssr ? 1 : 0;
-            if (ctx.ssr)
-                ctx.lights_variant = true;
-        }
+        stats.geometry_graph_reused = stats.graph_reused;
+        ctx.geometry_ready = record();
     }
+}
+
+void GpuRenderer3D::screen_space(FrameCtx& ctx) {
+    if (!ctx.geometry_ready)
+        return;
+    auto* view = ctx.view;
+    auto& stats = ctx.stats;
+    auto* commands = ctx.commands;
+    const auto& scene = ctx.scene;
+    const auto& ao = scene.ambient_occlusion;
+    const auto& contact = scene.contact_shadows;
+    const auto& lights = scene.lights;
+    const bool want_contact = ctx.contact_wanted;
+    // Both of them, at one size (the occlusion not at half): one blur serves both.
+    const bool merge = ao.enabled && want_contact && _ao_blur_both_pipeline &&
+                       view->_ao_raw.width() == view->_contact_raw.width() &&
+                       view->_ao_raw.height() == view->_contact_raw.height();
+    _chain_ready = false;
+    if (ao.enabled) {
+        f32 detail_reach = ao.radius;
+        if (ctx.gi_lit) {
+            const auto& gi = (_gi_borrowed ? _gi_borrowed : view)->_gi;
+            // GI samples 0.3 spacings out from the receiver. Keep full-weight AO for geometry beneath that
+            // offset (at least a finest voxel); select it per surface using resolved GI coverage.
+            detail_reach = std::max(gi.cell, gi_normal_bias * gi.cell * static_cast<f32>(gi.spacing));
+        }
+        compute_occlusion(commands, *view, scene.camera, ctx.main_projection, ao, detail_reach, stats, !merge);
+    }
+    if (want_contact) {
+        const PassMarker contact_marker{commands, _gpu_markers, "kin3d.contact_shadows"};
+        compute_contact_shadows(commands, *view, scene.camera, ctx.main_projection, contact, lights.sun.direction,
+                                stats, !merge);
+    }
+    if (merge) {
+        const PassMarker blur_marker{commands, _gpu_markers, "kin3d.ao_contact_blur"};
+        blur_screen_space_both(commands, *view, ctx.main_projection, stats);
+    }
+    ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
+    ctx.contacted = want_contact && stats.contact_dispatches > 0;
+    ctx.cloud_shadowed = ctx.cloud_map && cloud_shadow_screen(ctx);
+    ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
+                                               ctx.temporal && !ctx.taa_reset, stats);
+    // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
+    view->_gi.area_resolved =
+        !_gi_borrowed && ctx.gi_resolved && gi_area(commands, *view, scene, ctx.main_projection, stats);
+    // (Added to a float picture after the main pass: an HDR view's or temporal anti-aliasing's.)
+    ctx.fog_sun = ctx.fog_sun_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_sun(commands, *view, ctx, stats);
+    ctx.fog_volume =
+        ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
+    ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
+    stats.ssr_traces = ctx.ssr ? 1 : 0;
+    if (ctx.ssr)
+        ctx.lights_variant = true;
 }
 
 void GpuRenderer3D::overlay_velocity(FrameCtx& ctx) {
@@ -19263,11 +19247,16 @@ bool GpuRenderer3D::render_geometry_scene(const GeometryTargets3D& targets, cons
     return complete;
 }
 
-detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool taa) {
+detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool taa, bool geometry) const {
     return {.size = view.size(),
             .linear = view._hdr || taa,
             .bloom = view._hdr && view._options.bloom > 0 && view._post._bloom_a && view._post._bloom_b,
-            .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format};
+            .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format,
+            .geometry = _ao_available && geometry,
+            .shading = view._size,
+            .velocity = taa,
+            .depth = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
+                                                                         : TextureFormat::Depth24Unorm};
 }
 
 bool GpuRenderer3D::render(IViewBackend3D& base, const Scene3D& scene, RenderDebugStats3D& stats) {
@@ -19380,7 +19369,11 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     auto& frame = view->_frame_plan;
-    const auto config = frame_config(*view, ctx.taa);
+    const bool geometry = scene.ambient_occlusion.enabled || ctx.contact_wanted || ctx.soft_particles ||
+                          scene.global_illumination.enabled || _gi_borrowed || ctx.fog_sun_wanted ||
+                          ctx.fog_volume_wanted || ctx.ssr_wanted || ctx.decals || ctx.dof_prepass || ctx.sss_wanted ||
+                          ctx.cloud_shadow_wanted;
+    const auto config = frame_config(*view, ctx.taa, geometry);
     stats.graph_reused = frame.graph && frame.config == config;
     if (!frame.prepare(config))
         return false;
@@ -19443,6 +19436,9 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
             stats.taa_main_velocity = ctx.main_velocity;
             return true;
         }
+        case FrameStage3D::ScreenSpace:
+            screen_space(ctx);
+            return true;
         case FrameStage3D::Occluders: {
             if (ctx.occlusion && !ctx.occlusion_second)
                 occluder_pass(ctx);
@@ -19629,7 +19625,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                decals || cloud_shadow || ssr_wanted) {
         ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ao, contact, /*velocity=*/false);
     }
-    const auto config = frame_config(*view, taa);
+    const auto config = frame_config(*view, taa, needs_prepass || dof_prepass);
     if (!view->_frame_plan.prepare(config))
         return false;
     if (config.linear)

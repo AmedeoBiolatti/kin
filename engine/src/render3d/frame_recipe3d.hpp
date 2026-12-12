@@ -13,6 +13,7 @@ enum class FrameStage3D : u8 {
     SunShadow,
     Clouds,
     Prepass,
+    ScreenSpace,
     Occluders,
     OverlayVelocity,
     Subsurface,
@@ -37,6 +38,10 @@ struct FrameOperation3D {
 struct FrameConfig3D {
     Vec2i size{};
     bool linear = false, bloom = false, exposure = false;
+    bool geometry = false;
+    Vec2i shading{};
+    bool velocity = false;
+    TextureFormat depth = TextureFormat::Depth32Float;
     bool operator==(const FrameConfig3D&) const = default;
 };
 

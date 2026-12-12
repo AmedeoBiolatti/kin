@@ -55,8 +55,27 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
           {.name = "gi_probes", .reads = {gi_attributes, portal_sun_shadow}, .writes = {gi_probes}});
     f.add(FrameStage3D::SunShadow, {.name = "sun_shadow", .reads = {geometry, clusters}, .writes = {sun_shadow}});
     f.add(FrameStage3D::Clouds, {.name = "clouds", .reads = {}, .writes = {clouds}});
-    f.add(FrameStage3D::Prepass,
-          {.name = "prepass", .reads = {clusters, gi_probes, sun_shadow, clouds}, .writes = {prepass}});
+    GraphResource depth = graph_no_slot, normals = graph_no_slot;
+    if (config.geometry) {
+        // Both belong to the view. Velocity occupies BA of the normal target when TAA needs it.
+        depth = f.resource({.name = "geometry_depth",
+                            .kind = GraphResourceKind::RenderAttachment,
+                            .format = config.depth,
+                            .size = config.shading,
+                            .persistent = true});
+        normals = f.resource({.name = config.velocity ? "geometry_normal_motion" : "geometry_normals",
+                              .kind = GraphResourceKind::RenderAttachment,
+                              .format = config.velocity ? TextureFormat::Rgba16Float : TextureFormat::Rg16Float,
+                              .size = config.shading,
+                              .persistent = true});
+        f.add(FrameStage3D::Prepass,
+              {.name = "prepass", .reads = {clusters, gi_probes, sun_shadow, clouds}, .writes = {depth, normals}});
+        f.add(FrameStage3D::ScreenSpace,
+              {.name = "screen_space", .reads = {depth, normals, gi_probes, sun_shadow, clouds}, .writes = {prepass}});
+    } else {
+        f.add(FrameStage3D::Prepass,
+              {.name = "prepass", .reads = {clusters, gi_probes, sun_shadow, clouds}, .writes = {prepass}});
+    }
     f.add(FrameStage3D::Occluders, {.name = "occluders", .reads = {prepass}, .writes = {occlusion}});
     f.add(FrameStage3D::OverlayVelocity,
           {.name = "overlay_velocity", .reads = {prepass, occlusion}, .writes = {overlay_velocity}});

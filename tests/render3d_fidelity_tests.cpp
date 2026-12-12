@@ -247,6 +247,13 @@ void stock_graph_parity(Renderer2D& renderer) {
     const auto& plan = shown.compile(stock_frame_graph3d(), ~u64{0});
     assert(plan && plan.order.size() == frame_graph_passes3d && plan.culled_passes == 0);
     const auto& actual = *r3d.debug_stats().graph_plan;
+    const auto screens = std::ranges::find(actual.source.passes, "screen_space", &GraphPassDesc::name);
+    assert(screens != actual.source.passes.end());
+    const auto& depth = actual.source.resources[screens->reads[0]];
+    const auto& normals = actual.source.resources[screens->reads[1]];
+    assert(depth.persistent &&
+           (depth.format == TextureFormat::Depth32Float || depth.format == TextureFormat::Depth24Unorm));
+    assert(normals.persistent && normals.format == TextureFormat::Rgba16Float && normals.size == depth.size);
     assert(std::ranges::find(actual.source.passes, "bloom", &GraphPassDesc::name) == actual.source.passes.end());
     const auto& timed = r3d.debug_stats().graph_pass_ms;
     const auto main = std::ranges::find(actual.source.passes, "main", &GraphPassDesc::name);
