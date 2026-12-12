@@ -36,8 +36,8 @@ struct FrameUniforms {
     f32 environment[4];                          // intensity, last specular level, specular_aa, 1: environment
     f32 environment_matrix[16];                  // the scene's space to the environment's
     f32 shadow_matrix[max_shadow_cascades * 16]; // a cascade each (one map: the first)
-    f32 shadow[4];                               // cascades, 0, a texel (uv)
-    f32 cascade_bias[max_shadow_cascades * 4];   // per cascade: depth bias, normal offset
+    f32 shadow[4];                               // cascades, receiver plane, texel (uv), sun slope
+    f32 cascade_bias[max_shadow_cascades * 4];   // depth bias, normal offset, penumbra scale (texels/depth)
     f32 cascade_end[max_shadow_cascades];        // the view depth where each cascade ends,
     f32 cascade_blend[max_shadow_cascades];      // and where it starts to fade into the next
     f32 cascade_forward[4];                      // the camera's forward
@@ -489,6 +489,8 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         stats.spots = static_cast<u32>(ctx.spots.size());
     }
 
+    const bool sun_filter = (lights.sun_shadow_strength > 0 && lights.sun_shadow_strength < 1) ||
+                            (lights.sun_shadow_angle > 0 && ctx.shadows);
     if (ctx.surface_only) {
         ctx.spot_layers.assign(ctx.spots.size(), -1.f);
         ctx.point_layers.assign(ctx.chosen.size(), -1.f);
@@ -506,8 +508,7 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
             lu.point_shadow[4 * i] = -1.f;
         lu.counts[0] = static_cast<f32>(std::min<std::size_t>(ctx.spots.size(), max_spot_lights));
         lu.counts[3] = std::clamp(lights.sun_shadow_strength, 0.f, 1.f);
-        ctx.lights_variant = _lights_available && (!ctx.spots.empty() || ctx.chosen.size() > max_lights ||
-                                                   (lights.sun_shadow_strength > 0 && lights.sun_shadow_strength < 1));
+        ctx.lights_variant = _lights_available && (!ctx.spots.empty() || ctx.chosen.size() > max_lights || sun_filter);
         return;
     }
     // Which of them, and of the point lights in view, have a shadow map: the most important, kept while they stay among
@@ -525,11 +526,9 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
                             !(ctx.baked && lights.fill.bake == LightBake3D::Baked) &&
                             lights.fill.color.r + lights.fill.color.g + lights.fill.color.b > 0.0f &&
                             length_squared(lights.fill.direction) > 0.0f;
-    const bool needs_variant = !ctx.spots.empty() || asked || moon_asked ||
-                               (lights.sun_shadow_strength < 1.0f && lights.sun_shadow_strength > 0.0f);
+    const bool needs_variant = !ctx.spots.empty() || asked || moon_asked || sun_filter;
     if (needs_variant && !_lights_available) {
-        warn_once(_lights_warned, "3D: spot lights, local shadows or the fill light's shadow asked for, but this "
-                                  "device's shaders for them were not made: off");
+        warn_once(_lights_warned, "3D: extended lighting shaders unavailable, using basic lights and sun shadows");
     }
     std::vector<i32> spot_slot_of(ctx.spots.size(), -1), point_slot_of(ctx.chosen.size(), -1);
     if (maps_possible && asked) {
@@ -836,10 +835,8 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     lu.counts[0] = static_cast<f32>(std::min<std::size_t>(ctx.spots.size(), max_spot_lights));
     lu.counts[3] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
     // (More point lights than the plain shaders loop over: the grid's, in the light variants, draws them all.)
-    ctx.lights_variant =
-        _lights_available &&
-        (!ctx.spots.empty() || any_spot_map || any_point_map || ctx.moon_cascades > 0 ||
-         (lights.sun_shadow_strength < 1.0f && lights.sun_shadow_strength > 0.0f) || ctx.chosen.size() > max_lights);
+    ctx.lights_variant = _lights_available && (!ctx.spots.empty() || any_spot_map || any_point_map ||
+                                               ctx.moon_cascades > 0 || sun_filter || ctx.chosen.size() > max_lights);
 
     // Idle arrays go back after a while, as the view's targets do.
     const bool local_used = any_spot_map || any_point_map;
@@ -1166,10 +1163,13 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     f.environment[2] = std::clamp(ctx.scene.specular_aa, 0.0f, 1.0f); // the overlay's too, as anisotropy
     // Receiver bias in each cascade's own texels; the shader optionally
     // corrects each PCF tap for the geometric receiver plane.
+    const f32 slope = lit_by_sun_shadow && lights.sun_shadow_angle > 0.0f
+                          ? std::tan(std::min(lights.sun_shadow_angle, 5.0f) * (3.14159265f / 360.0f))
+                          : 0.0f;
     put(f.shadow,
         {static_cast<f32>(std::max(ctx.cascades, 1u)), lights.shadow_receiver_plane_bias ? 1.0f : 0.0f,
          ctx.sun_size > 0 ? 1.0f / static_cast<f32>(ctx.sun_size) : 0.0f},
-        0.0f);
+        slope);
     put(f.cascade_forward, scene.camera.forward(), 0.0f);
     // The overlay is not occluded: it is not in the pre-pass (the world's
     // occlusion would darken a gun by what is behind it, not by its own creases).
@@ -1190,6 +1190,18 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         std::memcpy(f.shadow_matrix, ctx.light_vp.m, 16 * sizeof(f32));
         f.cascade_bias[0] = std::max(lights.shadow_bias, 0.0f) * ctx.texel_world / ctx.depth_range;
         f.cascade_bias[1] = std::max(lights.shadow_normal_offset, 0.0f) * ctx.texel_world;
+    }
+    if (slope > 0) {
+        // A unit of reverse depth spans depth_range world units along the light.
+        // The orthographic rows convert a world radius to NDC on each axis.
+        for (u32 k = 0; k < ctx.cascades; ++k) {
+            const f32 range = ctx.cascades > 1 ? ctx.plan.cascade[k].depth_range : ctx.depth_range;
+            const f32 scale = 0.5f * static_cast<f32>(ctx.sun_size) * range * slope;
+            for (u32 axis = 0; axis < 2; ++axis) {
+                const f32* row = f.shadow_matrix + 16 * k + axis;
+                f.cascade_bias[4 * k + 2 + axis] = scale * length(Vec3f{row[0], row[4], row[8]});
+            }
+        }
     }
     for (std::size_t i = 0; i < points; ++i) {
         put(f.lights + i * 8, to_space.apply(ctx.chosen[i].second->position), ctx.chosen[i].second->radius);

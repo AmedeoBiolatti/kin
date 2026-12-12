@@ -1,11 +1,64 @@
 // Shared shadow sampling. The caller supplies frame, locals, vWorld,
 // material.params.z and shadow_offset_normal(n).
-// The share of the sun one cascade lets through: 3x3 comparisons against its
+
+// Keep the larger filter out of the plain mesh pipelines. Even a uniform
+// branch around it increases their register pressure on some GPUs.
+#ifdef KIN_LIGHTS
+// A stationary disk keeps the pattern independent of camera motion and TAA.
+const vec2 sun_disk[16] = vec2[16](
+    vec2(0.1592, 0.0769), vec2(-0.2933, 0.0880),
+    vec2(0.2024, -0.3395), vec2(0.0948, 0.4580),
+    vec2(-0.4301, -0.3103), vec2(0.5823, -0.0682),
+    vec2(-0.4167, 0.4823), vec2(-0.0199, -0.6844),
+    vec2(0.5077, 0.5229), vec2(-0.7692, -0.0451),
+    vec2(0.6283, -0.5113), vec2(-0.1234, 0.8388),
+    vec2(-0.4958, -0.7317), vec2(0.8936, 0.2126),
+    vec2(-0.8317, 0.4631), vec2(0.3107, -0.9339));
+
+// A blocker at distance d casts a penumbra of radius d * tan(sun_angle / 2).
+// Estimate the distance in four bands with the existing comparison sampler.
+// Raising the reference rejects nearer blockers in reverse Z. Probing on
+// both sides finds blockers even on the lit side of a shadow edge.
+float soft_sun(int k, vec2 uv, float ref, vec2 gradient) {
+    vec2 scale = frame.cascade_bias[k].zw;
+    float unit = 1.0 / max(max(scale.x, scale.y), 1e-6);
+    float bands = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        float separation = (2.5 + 2.0 * float(i)) * unit;
+        vec2 step_uv = scale * separation * frame.shadow.z;
+        vec2 a = vec2(step_uv.x, 0.0), b = vec2(0.0, step_uv.y);
+        float z = ref + separation;
+        vec2 dz = gradient * step_uv;
+        float x = min(texture(uShadow, vec4(uv + a, float(k), z + dz.x)),
+                      texture(uShadow, vec4(uv - a, float(k), z - dz.x)));
+        float y = min(texture(uShadow, vec4(uv + b, float(k), z + dz.y)),
+                      texture(uShadow, vec4(uv - b, float(k), z - dz.y)));
+        bands += 1.0 - min(x, y);
+    }
+    if (bands <= 0.0) return -1.0; // keep the original contact filter
+    vec2 radius = max(vec2(1.0), scale * unit * (1.5 + 2.0 * bands)) * frame.shadow.z;
+    float lit = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        vec2 tap = sun_disk[i] * radius;
+        lit += texture(uShadow, vec4(uv + tap, float(k), ref + dot(gradient, tap)));
+    }
+    return lit / 16.0;
+}
+#endif
+
+bool sun_derivatives() {
+#ifdef KIN_LIGHTS
+    return frame.shadow.y > 0.5 || frame.shadow.w > 0.0;
+#else
+    return frame.shadow.y > 0.5;
+#endif
+}
+
+// The share of the sun one cascade lets through: comparisons against its
 // layer of the shadow map, from a point pushed a little off the surface (no
 // self-shadowing acne). Reverse Z: the map keeps the depth nearest the sun,
 // the greatest. -1 where the point is outside the cascade's map.
 float cascade_light(int k, vec3 n, vec3 world_dx, vec3 world_dy) {
-    const bool receiver_plane = frame.shadow.y > 0.5;
     const vec3 offset_normal = shadow_offset_normal(n);
     const vec4 clip = frame.shadow_matrix[k] * vec4(vWorld + offset_normal * frame.cascade_bias[k].y, 1.0);
     const vec3 ndc = clip.xyz / clip.w;
@@ -14,7 +67,7 @@ float cascade_light(int k, vec3 n, vec3 world_dx, vec3 world_dy) {
         return -1.0;
     }
     vec2 gradient = vec2(0.0);
-    if (receiver_plane) {
+    if (sun_derivatives()) {
         // Directional maps are orthographic. Transform world derivatives with
         // the selected matrix rather than differentiating across cascade IDs.
         const vec3 dx = (frame.shadow_matrix[k] * vec4(world_dx, 0.0)).xyz;
@@ -25,6 +78,15 @@ float cascade_light(int k, vec3 n, vec3 world_dx, vec3 world_dy) {
             gradient = vec2(dx.z * uy.y - dy.z * ux.y, ux.x * dy.z - uy.x * dx.z) / determinant;
         }
     }
+#ifdef KIN_LIGHTS
+    if (frame.shadow.w > 0.0) {
+        // Fractional disk offsets have independent bilinear phases.
+        float bias = frame.shadow.z * (abs(gradient.x) + abs(gradient.y));
+        float lit = soft_sun(k, uv, ndc.z + frame.cascade_bias[k].x + bias, gradient);
+        if (lit >= 0.0) return lit;
+        if (frame.shadow.y < 0.5) gradient = vec2(0.0);
+    }
+#endif
     // Bilinear comparisons span two texel centers on each axis. Their reach
     // depends on subtexel phase and can approach a full texel, not just half.
     // All integer-offset PCF taps share this phase. Bound the greatest plane
@@ -82,7 +144,7 @@ float sunlight(vec3 n, vec3 world_dx, vec3 world_dy) {
 // branches so receiver-plane derivatives are defined across the pixel quad.
 float sunlight(vec3 n) {
     vec3 world_dx = vec3(0.0), world_dy = vec3(0.0);
-    if (frame.shadow.y > 0.5) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
+    if (sun_derivatives()) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
     return sunlight(n, world_dx, world_dy);
 }
 

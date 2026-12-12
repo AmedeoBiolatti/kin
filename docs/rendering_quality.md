@@ -1,8 +1,8 @@
 # 3D rendering quality — Bistro, 12 December 2026
 
-**Start with the width of sun shadows.** The shadow across the foreground cobbles is much darker and sharper
-in Kin than in Cycles. The café chairs need crisp shadows at their feet. Doubling each shadow map's side
-improves the chair crop but makes the cobbles worse. Keep both regions in the same test.
+**Sun shadow width was the first target.** The fixed filter left the shadow across the cobbles darker and
+sharper than in Cycles. Doubling each map's side helped the chairs but hurt the cobbles.
+[Q1](#q1-sun-shadows) compares three approaches to softening distant shadows while keeping contacts crisp.
 
 ## What was measured
 
@@ -89,16 +89,113 @@ Crop rectangles in pixels use `(left, top, width, height)` from the top left. Th
 wet cobblestones at (1020,1980), yellow concrete at (1500,540) and the main door at (1725,1120).
 These are diagnostic regions selected after inspection. Each contains several surfaces.
 
+## Q1 sun shadows
+
+Set `scene.lights.sun_shadow_angle = 0.53f` for the same angular diameter as the Cycles sun.
+The [native shader](../engine/shaders/kin_shadows.inc.glsl) estimates blocker distance using the
+existing reverse-depth comparison sampler. A higher reference rejects blockers close to the receiver.
+Four probes per distance band cover both sides of an edge. On a hit, the filter uses a stationary
+16-point disk with radius proportional to distance times the tangent of half the angle. A miss keeps
+the 3 × 3 kernel. Both axes use the scale of the selected orthographic projection. Each cascade does
+its own search before blending. Zero degrees keeps the original filter and remains the default.
+
+### Choosing the filter
+
+The temporary Bistro adapter changed settings every 128 frames after frame 216. Here are the café
+errors against Cycles at 0.53°. All three prototypes used the same disk. The first comparison
+search used three distance bands. The other two sampled 12 raw depths and averaged the blocker
+separations. The compute version reconstructed the receiver from prepass depth and normals and
+wrote full-resolution R8 visibility. The raw-depth experiments borrowed the contact shadow binding
+with screen-space contact shadows and cloud shadows off.
+
+| Filter | Frame | Whole | Cobblestones | Chairs |
+|---|---:|---:|---:|---:|
+| Fixed control | 216 | 9.95 | 19.40 | 9.73 |
+| Comparison search | 344 | 9.27 | 7.45 | 9.89 |
+| Raw depth in fragment shader | 472 | 9.21 | 7.48 | 9.86 |
+| Raw depth in compute | 344 | 9.23 | 7.50 | 9.87 |
+| Four bands with fixed contacts | 344 | 9.15 | 7.43 | 9.65 |
+| Fixed control after four bands | 472 | 9.80 | 19.27 | 9.68 |
+
+The cobblestone improvement is large compared with the control drift. The small differences between
+the first three approaches do not establish a quality advantage for raw depth. The four-band revision
+keeps chair error near the control and needs no new texture, shadow pass or sampler. Widening the
+three-band version to 1° increased the road error to 11.08. The comparison search quantizes widths,
+can miss thin blockers and stops at 9.5 texels. See also [Unreal's discussion of contact hardening
+and single-layer shadow maps](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine).
+
+### Width and movement
+
+The [GPU test](../tests/render3d_tests.cpp) moves the caster up and across under a 45° sun,
+keeping its projected edge stationary. On the flat receiver at 160 × 120 with a 2048² map, the
+number of pixels between 10% and 90% of the displayed brightness transition was as follows.
+
+| Caster height (m) | 0.7 | 2 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Fixed | 3 | 3 | 3 | 3 | 3 |
+| 0.53° | 3 | 3 | 7 | 10 | 14 |
+
+Moving the orthographic camera in 15 steps through the third to fourth cascade blend kept the
+4 m shadow's width between 6 and 8 pixels. The largest change at a pixel along the scanline
+fell from 36 to 12 in summed 8-bit RGB. This checks one stationary edge, with TAA off.
+
+### Matched stills
+
+The final adapter set `scene.lights.sun_shadow_angle` to 0.53 immediately before rendering
+every frame and captured frame 600. All other settings and references match the first study.
+The table gives FLIP against Cycles seed 0. Most of the gain comes from the café, where
+cobblestone MAE fell from 19.30 to 7.42 and chair MAE changed from 9.68 to 9.64.
+The small change on the chairs is within the earlier control drift.
+
+| View | Kin fixed | Kin 0.53° | Unreal default | Godot Normal |
+|---|---:|---:|---:|---:|
+| Café | 0.1750 | 0.1661 | 0.1938 | 0.2948 |
+| Street | 0.1789 | 0.1779 | 0.1782 | 0.2595 |
+| Terrace | 0.1275 | 0.1280 | 0.1246 | 0.3684 |
+| Noon | 0.1473 | 0.1476 | 0.1503 | 0.2446 |
+| Mean | 0.1572 | 0.1549 | 0.1617 | 0.2918 |
+
+Across the four views, Kin's SSIM went from 0.8297 to 0.8322 and RGB MAE from 9.02
+to 8.83. Terrace and noon were slightly worse on both metrics. Local evidence is under
+`out/runs/renderer-q1/`. The comparison viewer in `index.html` reads the new images in
+`final/` and the original images in `../renderer-quality-179/images/`.
+
+### GPU cost
+
+Temporary Vulkan timestamps bracketed the render and compute passes in the 8,000-box
+`kin_render3d_bench` four-cascade scene. These are medians for this synthetic scene on the
+RTX 4080 Laptop GPU. They exclude presentation and CPU submission. The Bistro captures above
+measure image quality separately.
+
+At 1080p the initial comparison and raw-depth fragment filters took 0.34 and 0.36 ms in the
+colour pass, respectively. Their shared prototype took 0.32 ms with the filters off.
+The compute version took 0.48 ms including its prepass, dispatch and colour pass, versus
+0.29 ms with it off. A prepass already paid for by AO or TAA would reduce the difference.
+The four-band prototype increased even the disabled colour pass from the original 0.23 ms
+to 0.33 ms. The final implementation therefore compiles the search only in the extended
+lighting shaders. Scenes using those shaders already can still pay some cost at zero degrees.
+
+The final run alternated three settings in 20-frame blocks. A sun shadow strength of 0.9999
+selected the extended shader for the fixed-filter control. The other two cases used strength 1.
+Each resolution ran for 400 frames. We discarded the first 80 frames, the first six frames
+of each block and the last frame. The table shows median colour pass GPU time in milliseconds.
+
+| Resolution | Basic fixed | Extended fixed | Extended 0.53° | Added on extended | Added from basic |
+|---|---:|---:|---:|---:|---:|
+| 1280 × 720 | 0.148 | 0.261 | 0.297 | 0.036 | 0.149 |
+| 1920 × 1080 | 0.186 | 0.379 | 0.420 | 0.041 | 0.234 |
+| 2560 × 1440 | 0.380 | 0.790 | 0.872 | 0.082 | 0.493 |
+
+Most of the cost for a simple scene is switching shaders. Compare columns within a row.
+The laptop changed clocks between runs. In a hotter run the 1440p filtered pass reached
+a median of 3.40 ms. The table uses the repeat after an idle interval. The same four depth
+passes were within 0.003 ms across the three settings at each resolution in this repeat.
+These observations support keeping the feature opt-in.
+
 ## What to improve and how to check it
 
-1. **Sun shadows.** [The cascade shader](../engine/shaders/kin_shadows.inc.glsl) compares a fixed 3 × 3
-   footprint in texels. Its world-space width changes with map density. Prototype a bounded blocker search
-   and a filter whose width depends on the separation between caster and receiver and the angular size of
-   the sun. Keep the existing comparison path for a zero angle. Check the cost of obtaining blocker depth
-   before adding a binding. [Unreal's shadow documentation](https://dev.epicgames.com/documentation/en-us/unreal-engine/virtual-shadow-maps-in-unreal-engine)
-   illustrates contact hardening and the limitations of a single depth layer. Validate the road and chair
-   crops together, measure the 10–90% transition width on a flat receiver at several blocker heights, and
-   move the camera through a cascade blend. Watch for leaks, detached feet, self-shadowing and shimmer.
+1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
+   for missed shadows and flicker in motion when probes cross the distance bands.
 2. **Indirect light.** Keep the terrace awning, shaded doorway and sunlit street in the comparison.
    Test the sky, first bounce and AO separately with fixed exposure before changing probe weights.
    For a controlled test, use a thin partition, move the blocker and cross a GI window boundary.

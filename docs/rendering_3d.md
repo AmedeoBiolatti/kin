@@ -891,8 +891,27 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   selection/blending; the correction applies independently in each cascade.
   These are receiver uniforms: changing them updates shading while a valid
   cached depth map remains reusable. No additional texture or shadow pass is
-  allocated. Local-light and moon bias settings are unchanged. A single-sided
-  mesh casts with the faces it shows, toward the sun: for a closed mesh that
+  allocated. Local-light and moon bias settings are unchanged.
+
+  **Contact-hardening sun shadows.** Set `scene.lights.sun_shadow_angle = 0.53f`
+  for the sun size used in the [Bistro comparison](rendering_quality.md#q1-sun-shadows).
+  The value is the full angular diameter in degrees (0 to 5). Zero, the default,
+  keeps the original 3 × 3 PCF. The visible sky disc and specular highlights
+  remain controlled separately by `sky.sun_size`. The scene environment field
+  has the same name, `sun_shadow_angle`.
+
+  With a positive angle the native light shaders probe four blocker distances
+  per cascade using the existing comparison sampler. Contacts keep the original
+  kernel. Wider shadows use 16 disk taps with receiver-plane correction, even
+  when `shadow_receiver_plane_bias` is off. The radius is capped at 9.5 texels.
+  Thin or overlapping casters can escape the probes, and a very wide penumbra
+  can show steps. Enabling this can switch a simple scene to the extended light
+  shaders. It needs no extra image, prepass or shadow redraw. WebGL2 and the
+  basic shader fallback keep fixed PCF. The setting affects direct sun shadows,
+  leaving local lights, moon, baked illumination and transported portal light
+  unchanged. Screen-space contact shadows can still be enabled independently.
+
+  A single-sided mesh casts with the faces it shows toward the sun. For a closed mesh that
   is the same shadow as both sides for half the work, but a lone quad facing
   away from the sun (a ceiling seen from below) casts nothing. Make it
   `double_sided` to cast from both sides. `stats()` counts the shadow map's

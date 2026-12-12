@@ -18,8 +18,8 @@ layout(set = 3, binding = KIN_FRAME_BINDING) uniform Frame {
                         // w: 1 with an environment (else the hemisphere)
     mat4 environment_matrix; // world to the environment's space
     mat4 shadow_matrix[4]; // world to the shadow map's clip space, a cascade each
-    vec4 shadow;        // x: cascades, y: receiver-plane PCF correction, z: a texel (uv)
-    vec4 cascade_bias[4]; // per cascade: x: depth bias, y: normal offset (world units)
+    vec4 shadow;        // cascades, receiver-plane correction, texel (uv), tangent of the sun's angular radius
+    vec4 cascade_bias[4]; // depth bias, normal offset (world units), zw: filter radii per unit depth (texels)
     vec4 cascade_end;   // the view depth where each cascade ends
     vec4 cascade_blend; // and where it starts to fade into the next
     vec4 cascade_forward; // xyz: the camera's forward, to measure view depth along

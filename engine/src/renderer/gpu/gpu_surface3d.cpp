@@ -143,7 +143,9 @@ bool GpuRenderer3D::render_surface(const SurfaceTargets3D& targets, IPreparedSce
     setup_frame(ctx);
     choose_point_lights(ctx);
     choose_local_lights(ctx);
-    ctx.lights_variant = ctx.lights_variant || ctx.baked; // (the bake is read by the light variants only)
+    // Supplied sun maps are attached after culling. Select their filter before building draw keys.
+    ctx.lights_variant =
+        ctx.lights_variant || ctx.baked || (_lights_available && shadow_depth && scene.lights.sun_shadow_angle > 0);
     if (local_depth) {
         ctx.local_depth = &local_depth->texture();
         ctx.lu.local[0] = 1.f / static_cast<f32>(local->depth.size().x);

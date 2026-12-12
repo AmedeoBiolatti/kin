@@ -9,6 +9,9 @@ releases may change APIs.
 
 ### Added
 
+- Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
+  with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
+  The default of zero keeps the fixed filter.
 - Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
   with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
   before or after temporal resolve and reuse the view's depth and normals.

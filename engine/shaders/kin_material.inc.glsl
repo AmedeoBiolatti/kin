@@ -1508,7 +1508,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     // Compute derivatives before the varying sun-facing branch as well as
     // cascade selection/blending and map-edge exits.
     vec3 world_dx = vec3(0.0), world_dy = vec3(0.0);
-    if (frame.shadow.y > 0.5) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
+    if (sun_derivatives()) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
 #ifdef KIN_LIGHTS
     const vec3 offset_normal = shadow_offset_normal(n); // the moon's and the local lights' shadows, as the sun's
 #endif
