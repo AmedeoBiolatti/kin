@@ -961,7 +961,10 @@ private:
     void cover_scattered(FrameCtx& ctx); // dims _sss_scattered where decals cover it
     bool subsurface_combine(FrameCtx& ctx, SDL_GPURenderPass* pass, SDL_GPUTextureFormat depth_format,
                             SDL_GPUTextureFormat format, u32 samples);
-    void setup_frame(FrameCtx& ctx);    // cameras, temporal anti-aliasing and its jitter
+    void setup_frame(FrameCtx& ctx);
+    // Select the velocity path before planning the prepass. Allocate targets and apply jitter once its needs are known.
+    void choose_temporal(FrameCtx& ctx);
+    void setup_temporal(FrameCtx& ctx, bool needs_prepass);
     void fit_sun_shadow(FrameCtx& ctx); // the shadow map and its cascades or box
     bool portal_sun_pass(FrameCtx& ctx);
     void cull_and_upload(FrameCtx& ctx); // what is seen, and the instance buffers

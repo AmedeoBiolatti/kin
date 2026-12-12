@@ -1,8 +1,8 @@
 # Kin 3D renderer refactoring plan
 
-**Status — R0–R6 foundation and measured R7 changes on `refactor/renderer3d-foundation`.**
-`Renderer3D::render(view, scene)` remains the default path. The sections below distinguish
-the delivered foundation from the remaining migration and release checks.
+**Status — R0–R7 foundation and R8–R12 [native feature extraction](#native-source-map).**
+`Renderer3D::render(view, scene)` remains the default path. The sections below cover
+the delivered work and the remaining migration and release checks.
 
 The goal is for a game to replace one effect, compose a different pipeline or use the stock
 renderer without paying for unused flexibility in the draw loop. An engine contributor should
@@ -120,6 +120,26 @@ without that header. Changes to shared frame state still rebuild its direct cons
 | R9 | `gpu_shadows3d.cpp`, `gpu_shadow_pass3d.cpp` | Sun and local map allocation, caster gathering, cache keys, atlas placement and pass recording |
 | R10 | `gpu_lighting3d.cpp`, `gpu_reflections3d.cpp` | Light selection and grids, GI stage recording, AO and contact shadows, subsurface scattering, environments, captures and screen-space reflections |
 | R11 | `gpu_atmosphere3d.cpp` | Sky lighting, fog integration, cloud tracing, weather and cloud shadows |
+| R12 | `gpu_temporal3d.cpp` | Velocity selection, jitter, matching copies across frames, temporal history and resolve, motion blur and depth of field |
+
+Two ordering constraints matter when editing these files. Reflection captures can borrow
+lighting, so the GI stages must check the source view before building a scene or updating
+probes. Temporal setup selects the velocity path before the coordinator determines prepass
+requirements. It allocates targets and jitters the drawing projections afterwards, leaving
+the original projections available for culling and picking.
+
+On the local `dev-3d` build, the coordinator went from 20,062 to 5,232 lines. Ninja
+reported one object depending on `gpu_temporal3d.cpp` and ten depending on the shared
+frame header. The coordinator and all eleven extracted sources used the same effective
+`-O2`. These checks establish the rebuild boundaries. Edit times and physical GPU
+performance for R8–R12 still need measurement.
+
+The R12 build passed the paired 720p and 1440p glow and AO/contact comparisons on
+lavapipe. All eight rows of `--frame-cost` counters matched the R7 run, including draw
+counts, dispatches, copies, staged uploads, waits and allocation counts.
+Core and synchronization validation each passed all 21 cases with zero skips and errors.
+Both produced the foundation HDR digest and the same 61 layer-count compatibility
+warnings. Local reports are under `out/runs/renderer-stack/`.
 
 ### Remaining migration
 

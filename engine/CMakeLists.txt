@@ -534,7 +534,8 @@ if(KIN_EXPERIMENTAL_3D)
         src/renderer/gpu/gpu_shadow_pass3d.cpp
         src/renderer/gpu/gpu_lighting3d.cpp
         src/renderer/gpu/gpu_reflections3d.cpp
-        src/renderer/gpu/gpu_atmosphere3d.cpp)
+        src/renderer/gpu/gpu_atmosphere3d.cpp
+        src/renderer/gpu/gpu_temporal3d.cpp)
     if(KIN_HAS_GPU_RENDERER)
         target_sources(kin_engine PRIVATE ${_kin_renderer3d_sources}
                                           src/renderer/gpu/gpu_gi3d.cpp src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
