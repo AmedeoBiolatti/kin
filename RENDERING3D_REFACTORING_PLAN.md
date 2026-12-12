@@ -1,6 +1,6 @@
 # Kin 3D renderer refactoring plan
 
-**Status — R0–R6 foundation implemented on `refactor/renderer3d-foundation`.**
+**Status — R0–R6 foundation and measured R7 changes on `refactor/renderer3d-foundation`.**
 `Renderer3D::render(view, scene)` remains the default path. The sections below distinguish
 the delivered foundation from the remaining migration and release checks.
 
@@ -25,6 +25,7 @@ The [progress log](docs/rendering_progress.md) covers the earlier rendering work
 | R4 | Bloom, metering and output share the selected camera input. Stock bloom binds its second texture from a compiled scratch slot. A replacement has no scratch slot. Adaptation remains per view. |
 | R5 | The [recipe](engine/src/render3d/frame_graph3d.cpp) identifies prepass depth, normals and motion or motion from the main pass. Screen consumers share the prepass. Tokens describe shadow caches, borrowed probes, fog, cloud, reflection and temporal histories. Native recorders still decide cache validity and own those resources. |
 | R6 | [Stock view effects](docs/render_graph.md#customizing-a-stock-view) accept a game-owned bloom replacement and a camera filter on either side of temporal resolve. Try `kin_surface3d --stock` and `kin_outline3d --stock`. Both examples also retain their standalone graphs. |
+| R7 | Two cached plans per view, a reused glow texture and an independent path for checking the combined blur. See [measurements and remaining checks](#measured-r7-results). |
 
 ### Local edit-loop evidence
 
@@ -58,12 +59,56 @@ The 2D backend and scene server passed syntax checks without 3D defines or PCH. 
 and WebGL2 builds remain CI checks. Local logs and timing samples live in
 `out/runs/foundation/` and are excluded from the branch.
 
+### Measured R7 results
+
+The [comparison commands](docs/rendering_validation.md#comparing-stock-frame-plans) run in the
+existing CPU and fidelity suites. They isolate plan selection, glow texture reuse and
+combined screen-space blur. Local logs are under `out/runs/renderer-r7/`.
+
+**CPU plan selection.** Median of five Release runs, each averaging 3,000 warm selections.
+The base HDR recipe uses bloom, exposure, prepass motion and shadow caches. The second enables
+screen-space reflections and the third uses volumetric fog instead. Both cache sizes run in
+the same binary. Times include graph construction on a miss and exclude rendering.
+
+| Sequence | 720p one entry | 720p two entries | 1440p one entry | 1440p two entries | Compiles with one / two entries |
+|---|---:|---:|---:|---:|---:|
+| A | 30.2 ns | 29.6 ns | 11.5 ns | 11.3 ns | 0 / 0 |
+| A, B | 37.47 µs | 18.3 ns | 36.56 µs | 18.4 ns | 3,000 / 0 |
+| A, B, C | 39.27 µs | 37.64 µs | 37.18 µs | 37.51 µs | 3,000 / 3,000 |
+
+The alternating case justifies keeping the previous plan. No gain is claimed for a constant
+recipe or a three-way cycle. The cache holds immutable descriptions and operation tables.
+Changing resolution drops both old entries. It retains no extra textures, buffers or history.
+
+**Native work and storage.** Three paired runs on Mesa lavapipe produced identical full-size
+RGBA images and repeated the same counters. Each workload used a fixed recipe to isolate
+the effect from cache switching. Numbers below cover the tracked feature targets and the
+selected effect's dispatches, excluding depth-chain construction.
+
+| Workload | Reference bytes | Default bytes | Bytes saved | Reference / default dispatches |
+|---|---:|---:|---:|---:|
+| 720p wide glow, ghosts, streaks and dirt | 7,677,440 | 5,834,240 | 1,843,200 | 14 / 14 |
+| 1440p wide glow, ghosts, streaks and dirt | 30,717,440 | 23,344,640 | 7,372,800 | 16 / 16 |
+| 720p full-size AO and contact shadows | 12,902,400 | 12,902,400 | 0 | 6 / 4 |
+| 1440p full-size AO and contact shadows | 66,355,200 | 66,355,200 | 0 | 6 / 4 |
+
+Each two-frame sample recorded six staged uploads, zero explicit copies, zero new tracked GPU
+allocations and zero device waits. Main draws stayed at two for glow and one for the shadows.
+Keep the existing combined blur. The reference now runs its two directions separately for
+each input. Glow composition reuses the first downsample texture after its last read.
+These byte counts exclude driver storage. Physical frame-time percentiles, GPU timing and
+peak in-flight memory remain unverified. Run the same pairs on hardware before claiming a
+frame-rate improvement.
+
+The built-in shader manifest still selects 28 sources for 2D and 225 with 3D enabled.
+No measured shader rebuild or package-size issue called for a separate shipping profile.
+
 ### Remaining migration
 
 Keep the fused main recorder and shared AO/contact blur until measurements justify a split.
 Replace each token with a physical resource declaration once the recorder's attachment,
 cache and history rules can be verified. General transient aliasing across native
-features and the R7 optimizations remain separate work.
+features remains separate work.
 
 ## Starting point at ac61806d
 
@@ -140,8 +185,8 @@ recorded commands cannot be rolled back.
 | Shader code or interface change | Rebuild affected shader variants and GPU pipelines. Revalidate bindings and recompile the graph only if its contract changed. |
 
 Keep C++ compilation, shader cooking, graph compilation and driver pipeline creation separately
-measurable. The current compiler caches one structural variant. Start with one compiler per
-retained view or recipe. Add bounded variant retention only if measured switching causes churn.
+measurable. The public compiler caches one structural variant. The stock native view keeps
+two compiled variants to handle the measured cost of switching between two recipes.
 Use the same feature decisions for warm-up and rendering. Keep per-frame cache hits, visibility
 and similar dynamic decisions out of the structural key whenever the bindings remain compatible.
 

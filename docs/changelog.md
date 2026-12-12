@@ -15,6 +15,12 @@ releases may change APIs.
 - `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
   graph with per-operation CPU timings. The stock template remains available before rendering.
 
+### Changed
+
+- Native 3D views reuse the last two frame plans at the same resolution. Glow reuses one
+  half-size RGBA16F texture. [Reference mode](rendering_validation.md#comparing-stock-frame-plans)
+  keeps a single plan, separate glow output and unfused screen-space blurs for comparisons.
+
 ### Fixed
 
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph

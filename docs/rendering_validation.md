@@ -128,6 +128,37 @@ The patch also applies to the optional direct-API SDL build. Review
 correctness fix for render/compute texture transitions, including GI/AO and
 visibility reduction; validation errors are not filtered out to accommodate it.
 
+## Comparing stock frame plans
+
+The [stock graph](render_graph.md) has a reference mode for checking ordering, working
+textures and blur dispatches. Use a Release build and the same device for each pair.
+Run the CPU case without a window. The fidelity case needs a native SDL_GPU display.
+
+```sh
+cmake --build --preset dev-3d --target kin_render3d_cpu_tests kin_render3d_fidelity_tests
+out/build/dev-3d/bin/kin_render3d_cpu_tests --frame-plans
+KIN_REQUIRE_GPU_TESTS=1 out/build/dev-3d/bin/kin_render3d_fidelity_tests --frame-cost
+```
+
+The CPU case warms and repeats one, two or three configurations at 720p and 1440p.
+It reports compilation counts and mean nanoseconds per selection over 3,000 iterations
+with one or two cache entries. Run several times and compare medians. The three-way
+cycle deliberately exceeds the cache. The normal CPU suite checks eviction and resize.
+
+The fidelity case holds the recipe fixed and compares glow and full-resolution
+AO/contact shadows separately. It checks full-size RGBA output after measurement.
+`feature_bytes` covers tracked view feature textures. `effect_dispatches` counts glow
+or AO and contact work, counting each shared blur once and excluding the optional
+depth chain. Uploads include staged buffer data. Copies, uploads and allocations
+are totals across the measured frames. Draws and device waits are last-frame counters.
+
+On physical devices each path warms for 12 frames and samples 120. Timings report
+p50/p95/p99 in milliseconds for the frame including presentation to a small hidden
+window, graph CPU recording and available single-frame GPU fence samples. Brackets
+give the sample count. Fence timing adds overhead. Software Vulkan runs two measured
+frames after one warm-up and reports only counters and correctness. Keep the CPU
+selection benchmark separate from frame timing.
+
 ## Multiple cameras and asynchronous observations
 
 Prepare a scene once, set each camera before recording its graph and restore the

@@ -52,14 +52,27 @@ Build and run `kin_ascii3d` for the public-API 3D → ASCII → output example. 
 
 The legacy 2D `RenderGraph` caches its dependency order through this compiler. Missing dependencies and cycles now throw an actionable error before any callback, instead of silently ignoring a dependency or recursing indefinitely. Toggle behaviour and pass statistics remain available.
 
-Each native 3D view keeps its compiled plan. The recipe describes the prepass depth and normal
-targets, motion, camera filters, bloom and exposure. Stock bloom takes its scratch size from its
-compiled slot. A replacement drops this slot and disabling bloom drops the operation. Shadow caches,
+Each native 3D view keeps up to two compiled plans at its current display and shading sizes.
+Switching back to the previous configuration reuses its graph, operation order and scratch
+slot index. A third configuration evicts the least recently used plan. A change in either
+size discards both old entries. The cache holds CPU descriptions only. Recording always
+binds the current view's textures and history. `graph_reused` covers either hit and
+`graph_compile_ms` is zero on a hit.
+
+The recipe describes the prepass depth and normal targets, motion, camera filters, bloom and
+exposure. Stock bloom takes its scratch size from its compiled slot. A replacement drops
+this slot and disabling bloom drops the operation. The glow chain reuses its first downsample
+texture for the final composite after the last pass that samples it. Shadow caches,
 probe lighting, atmosphere, reflections and temporal history use dependency tokens for storage
 owned by their native recorders. A camera cut changes history validity without rebuilding the plan.
 Opaque shading, decals, particles and sorted transparency still share the main recorder. The
-AO and contact-shadow blur can still run together. `Scene3D::debug.graph_reference` runs the
-same selected operations in declaration order for parity checks.
+AO and contact-shadow blur can still run together.
+
+For [parity checks](rendering_validation.md#comparing-stock-frame-plans), set
+`scene.debug.graph_reference = true`. This runs the selected operations in declaration order,
+keeps only the active plan, gives glow a dedicated output and splits a combined AO/contact
+blur into separate dispatches on both axes. It leaves the standalone contact path unchanged.
+Use separate views when comparing temporal sequences so each path sees its own prior frames.
 
 ## Customizing a stock view
 
