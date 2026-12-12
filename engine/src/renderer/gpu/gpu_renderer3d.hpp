@@ -994,9 +994,11 @@ private:
     void upload_joints(FrameCtx& ctx);
     void begin_commands(FrameCtx& ctx); // flushes 2D; environment and empty-shadow set-up
     bool shadow_pass(FrameCtx& ctx);
-    // End of a render: counts the renders each feature's targets went unused and releases those unused for
-    // `_release_after`; fills RenderDebugStats3D::feature_bytes.
-    void age_targets(FrameCtx& ctx);
+    // Track the targets actually used by a completed frame, including shared depth and velocity attachments.
+    struct TargetUse {
+        bool taa, ao, contact, depth, normals, occlusion, gi, subsurface, depth_of_field, motion_blur;
+    };
+    void age_targets(GpuView3D& view, RenderDebugStats3D& stats, TargetUse use);
     // The surface whose cut-out variants a cut-out material's passes use (none: the stock cut-out shaders).
     static const GpuSurfaceShader3D* cutout_surface(const Material3D& material);
     // A material's surface that moves its vertices (an offset: its vertex variants), or null.
