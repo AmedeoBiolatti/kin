@@ -228,6 +228,7 @@ void stock_graph_parity(Renderer2D& renderer) {
     Scene3D scene;
     scene.camera = Camera3D::look_at({3, 2, 5}, {});
     scene.lights.shadow_area = {{-4, -4, -4}, {4, 4, 4}};
+    scene.lights.cache_shadows = true;
     scene.lights.shadow_resolution = 128;
     scene.ambient_occlusion.enabled = true;
     scene.contact_shadows.enabled = true;
@@ -257,6 +258,21 @@ void stock_graph_parity(Renderer2D& renderer) {
            (depth.format == TextureFormat::Depth32Float || depth.format == TextureFormat::Depth24Unorm));
     assert(normals.persistent && normals.format == TextureFormat::Rgba16Float && normals.size == depth.size);
     assert(std::ranges::find(actual.source.passes, "bloom", &GraphPassDesc::name) == actual.source.passes.end());
+    const auto check_history = [&](const char* pass, const char* previous, const char* next) {
+        const auto stage = std::ranges::find(actual.source.passes, pass, &GraphPassDesc::name);
+        assert(stage != actual.source.passes.end());
+        assert(std::ranges::any_of(stage->reads, [&](auto id) {
+            const auto& input = actual.source.resources[id];
+            return input.name == previous && input.imported;
+        }));
+        assert(std::ranges::any_of(stage->writes, [&](auto id) {
+            const auto& output = actual.source.resources[id];
+            return output.name == next && output.persistent;
+        }));
+    };
+    check_history("sun_shadow", "previous_sun_shadow_cache", "next_sun_shadow_cache");
+    check_history("local_shadows", "previous_local_shadow_cache", "next_local_shadow_cache");
+    check_history("temporal_resolve", "previous_temporal_colour", "next_temporal_colour");
     const auto& timed = r3d.debug_stats().graph_pass_ms;
     const auto main = std::ranges::find(actual.source.passes, "main", &GraphPassDesc::name);
     assert(main != actual.source.passes.end());

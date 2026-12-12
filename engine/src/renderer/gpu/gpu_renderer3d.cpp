@@ -16510,16 +16510,8 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     ctx.previous_joints = ctx.taa && _previous_joints ? _previous_joints->handle() : nullptr;
     ctx.previous_joint_offsets = ctx.taa && _previous_joint_offsets ? _previous_joint_offsets->handle() : nullptr;
     ctx.velocity_drawn = false; // the pre-pass began, so _ao_normals holds this frame's velocity
-    // Only stock mesh shaders define the main pass's velocity output. Colour-only particle/custom shaders must
-    // stay off that attachment: masking an undefined shader output does not preserve it on every backend.
-    ctx.main_velocity =
-        ctx.taa && !view->_post.filter && !ao.enabled && !want_contact && !ctx.occlusion && !ctx.soft_particles &&
-        !ctx.gi_lit && !ctx.sss_wanted && !ctx.fog_sun_wanted && !ctx.fog_volume_wanted && !ctx.decals &&
-        !ctx.ssr_wanted && !ctx.cloud_shadow_wanted && _particle_batches.empty() &&
-        std::none_of(_refs.begin(), _refs.end(), [](const DrawRef& ref) { return ref.mesh->previous != nullptr; }) &&
-        ctx.previous_storage && view->_ao_normals.format() == hdr_format &&
-        std::none_of(_refs.begin(), _refs.end(),
-                     [](const DrawRef& ref) { return ref.draw->material.shader.backend() != nullptr; });
+    // A successful GI update also needs a depth prepass. A failed one can still use main velocity.
+    ctx.main_velocity = ctx.main_velocity && !ctx.gi_lit;
     if (!ctx.main_velocity &&
         (view->_post.filter || ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit ||
          ctx.fog_sun_wanted || ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.dof_prepass ||
@@ -19272,20 +19264,25 @@ bool GpuRenderer3D::render_geometry_scene(const GeometryTargets3D& targets, cons
     return complete;
 }
 
-detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, bool taa, bool geometry) const {
-    return {.size = view.size(),
-            .linear = view._hdr || taa,
-            .bloom = bool(view._post._bloom_a),
-            .exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format &&
-                        _capabilities.auto_exposure,
-            .custom_bloom = bool(view._post.custom_bloom),
-            .filter = bool(view._post.filter),
-            .before_temporal = view._post.before_temporal,
-            .geometry = _ao_available && (geometry || view._post.filter),
-            .shading = view._size,
-            .velocity = taa,
-            .depth = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
-                                                                         : TextureFormat::Depth24Unorm};
+detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, const Scene3D& scene,
+                                                  detail::FrameConfig3D config) const {
+    config.size = view.size();
+    config.shading = view._size;
+    config.linear = view._hdr || config.velocity;
+    config.bloom = bool(view._post._bloom_a);
+    config.exposure = view._hdr && view._options.auto_exposure.enabled && view._output_format != hdr_format &&
+                      _capabilities.auto_exposure;
+    config.custom_bloom = bool(view._post.custom_bloom);
+    config.filter = bool(view._post.filter);
+    config.before_temporal = view._post.before_temporal;
+    config.borrowed_gi = _gi_borrowed != nullptr;
+    config.shadow_cache = scene.lights.cache_shadows;
+    config.clouds = _clouds_trace_pipeline && _clouds_apply_shader && clouds_possible(scene.clouds, scene.camera);
+    config.geometry = _ao_available && (config.geometry || config.filter || config.gi || config.borrowed_gi ||
+                                        config.ssr || config.fog_volume);
+    config.depth =
+        _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float : TextureFormat::Depth24Unorm;
+    return config;
 }
 
 bool GpuRenderer3D::prepare_frame_plan(GpuView3D& view, const detail::FrameConfig3D& config) {
@@ -19425,11 +19422,26 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     auto& frame = view->_frame_plan;
-    const bool geometry = scene.ambient_occlusion.enabled || ctx.contact_wanted || ctx.soft_particles ||
-                          scene.global_illumination.enabled || _gi_borrowed || ctx.fog_sun_wanted ||
-                          ctx.fog_volume_wanted || ctx.ssr_wanted || ctx.decals || ctx.dof_prepass || ctx.sss_wanted ||
-                          ctx.cloud_shadow_wanted;
-    const auto config = frame_config(*view, ctx.taa, geometry);
+    // Only stock mesh shaders define the main pass's velocity output. Colour-only particle/custom shaders must
+    // stay off that attachment: masking an undefined shader output does not preserve it on every backend.
+    ctx.main_velocity =
+        ctx.taa && !view->_post.filter && !scene.ambient_occlusion.enabled && !ctx.contact_wanted && !ctx.occlusion &&
+        !ctx.soft_particles && !ctx.sss_wanted && !ctx.fog_sun_wanted && !ctx.fog_volume_wanted && !ctx.decals &&
+        !ctx.ssr_wanted && !ctx.cloud_shadow_wanted && _particle_batches.empty() &&
+        std::none_of(_refs.begin(), _refs.end(), [](const DrawRef& ref) { return ref.mesh->previous != nullptr; }) &&
+        _previous && view->_ao_normals.format() == hdr_format &&
+        std::none_of(_refs.begin(), _refs.end(),
+                     [](const DrawRef& ref) { return ref.draw->material.shader.backend() != nullptr; });
+    const auto config =
+        frame_config(*view, scene,
+                     {.geometry = (ctx.taa && !ctx.main_velocity) || scene.ambient_occlusion.enabled ||
+                                  ctx.contact_wanted || ctx.soft_particles || ctx.fog_sun_wanted || ctx.decals ||
+                                  ctx.dof_prepass || ctx.sss_wanted || ctx.cloud_shadow_wanted,
+                      .velocity = ctx.taa,
+                      .gi = scene.global_illumination.enabled && scene.global_illumination.probes.enabled &&
+                            _gi_available && !_gi_off,
+                      .ssr = ctx.ssr_wanted,
+                      .fog_volume = ctx.fog_volume_wanted});
     stats.graph_reused = frame.graph && frame.config == config;
     if (!prepare_frame_plan(*view, config))
         return false;
@@ -19672,7 +19684,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                 scene.fog.sun_scatter > 0.0f && scene.camera.projection == Projection3D::Perspective;
     const bool fog_volume_wanted =
         float_picture && _fog_volume_pipeline && fog_volume_possible(scene.fog, scene.camera);
-    const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ao_available && _lights_available;
+    const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _ao_available && _lights_available &&
+                            scene.camera.projection == Projection3D::Perspective;
     const bool sss =
         _capabilities.subsurface && (taa || view->_hdr) && _ao_depth_format == _depth_format &&
         std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); });
@@ -19693,7 +19706,13 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                dof_prepass || sss || decals || cloud_shadow || ssr_wanted) {
         ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ao, contact, /*velocity=*/false);
     }
-    const auto config = frame_config(*view, taa, needs_prepass || dof_prepass);
+    const auto config =
+        frame_config(*view, scene,
+                     {.geometry = needs_prepass || dof_prepass || (taa && (custom_shader || particles || morphs)),
+                      .velocity = taa,
+                      .gi = gi_wanted,
+                      .ssr = ssr_wanted,
+                      .fog_volume = fog_volume_wanted});
     if (!prepare_frame_plan(*view, config))
         return false;
     if (config.linear)

@@ -15,9 +15,15 @@ struct Recipe {
         graph.resources.push_back(std::move(value));
         return static_cast<u32>(graph.resources.size() - 1);
     }
-    void add(FrameStage3D stage, GraphPassDesc pass) {
+    GraphPassDesc& add(FrameStage3D stage, GraphPassDesc pass) {
         operations.push_back({stage, "kin3d." + pass.name});
         graph.passes.push_back(std::move(pass));
+        return graph.passes.back();
+    }
+    // The recorder checks validity each frame. A cut or cache miss changes contents, never topology.
+    void history(GraphPassDesc& pass, const std::string& name) {
+        pass.reads.push_back(resource({.name = "previous_" + name, .imported = true}));
+        pass.writes.push_back(resource({.name = "next_" + name, .persistent = true}));
     }
 };
 
@@ -50,12 +56,22 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
     const auto clouds = f.resource({.name = "clouds"});
     const auto cloud_light = f.resource({.name = "cloud_light"});
     f.add(FrameStage3D::Clusters, {.name = "clusters", .reads = {geometry}, .writes = {clusters}});
-    f.add(FrameStage3D::LocalShadows,
-          {.name = "local_shadows", .reads = {geometry, clusters}, .writes = {local_shadows, portal_sun_shadow}});
+    auto& local =
+        f.add(FrameStage3D::LocalShadows,
+              {.name = "local_shadows", .reads = {geometry, clusters}, .writes = {local_shadows, portal_sun_shadow}});
+    if (config.shadow_cache)
+        f.history(local, "local_shadow_cache");
     f.add(FrameStage3D::GiScene, {.name = "gi_scene", .reads = {geometry, local_shadows}, .writes = {gi_attributes}});
-    f.add(FrameStage3D::GiProbes,
-          {.name = "gi_probes", .reads = {gi_attributes, portal_sun_shadow}, .writes = {gi_probes}});
-    f.add(FrameStage3D::SunShadow, {.name = "sun_shadow", .reads = {geometry, clusters}, .writes = {sun_shadow}});
+    auto& probes = f.add(FrameStage3D::GiProbes,
+                         {.name = "gi_probes", .reads = {gi_attributes, portal_sun_shadow}, .writes = {gi_probes}});
+    if (config.borrowed_gi)
+        probes.reads.push_back(f.resource({.name = "borrowed_gi_probes", .imported = true}));
+    else if (config.gi)
+        f.history(probes, "gi_probes");
+    auto& sun =
+        f.add(FrameStage3D::SunShadow, {.name = "sun_shadow", .reads = {geometry, clusters}, .writes = {sun_shadow}});
+    if (config.shadow_cache)
+        f.history(sun, "sun_shadow_cache");
     f.add(FrameStage3D::Clouds, {.name = "clouds", .reads = {}, .writes = {clouds}});
     GraphResource depth = graph_no_slot, normals = graph_no_slot;
     if (config.geometry) {
@@ -72,8 +88,14 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
                               .persistent = true});
         f.add(FrameStage3D::Prepass,
               {.name = "prepass", .reads = {clusters, gi_probes, sun_shadow, clouds}, .writes = {depth, normals}});
-        f.add(FrameStage3D::ScreenSpace,
-              {.name = "screen_space", .reads = {depth, normals, gi_probes, sun_shadow, clouds}, .writes = {prepass}});
+        auto& screen =
+            f.add(FrameStage3D::ScreenSpace, {.name = "screen_space",
+                                              .reads = {depth, normals, gi_probes, sun_shadow, local_shadows, clouds},
+                                              .writes = {prepass}});
+        if (config.ssr)
+            screen.reads.push_back(f.resource({.name = "previous_reflection_colour", .imported = true}));
+        if (config.fog_volume)
+            f.history(screen, "volumetric_fog");
     } else {
         f.add(FrameStage3D::Prepass,
               {.name = "prepass", .reads = {clusters, gi_probes, sun_shadow, clouds}, .writes = {prepass}});
@@ -85,11 +107,28 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
                                      .reads = {clusters, local_shadows, gi_probes, sun_shadow, prepass, occlusion,
                                                overlay_velocity, portal_sun_shadow},
                                      .writes = {scattered}});
-    f.add(FrameStage3D::CloudsTrace, {.name = "clouds_trace", .reads = {prepass, clouds}, .writes = {cloud_light}});
-    f.add(FrameStage3D::Main, {.name = "main",
-                               .reads = {clusters, local_shadows, gi_probes, sun_shadow, prepass, occlusion,
-                                         overlay_velocity, portal_sun_shadow, scattered, clouds, cloud_light},
-                               .writes = {colour}});
+    auto& trace =
+        f.add(FrameStage3D::CloudsTrace, {.name = "clouds_trace", .reads = {prepass, clouds}, .writes = {cloud_light}});
+    if (config.clouds)
+        f.history(trace, "clouds");
+    // Main stays fused. The same geometry drives opaque draws, decals, particles and sorted transparency.
+    auto& main =
+        f.add(FrameStage3D::Main, {.name = "main",
+                                   .reads = {clusters, local_shadows, gi_probes, sun_shadow, prepass, occlusion,
+                                             overlay_velocity, portal_sun_shadow, scattered, clouds, cloud_light},
+                                   .writes = {colour}});
+    main.reads.push_back(geometry);
+    if (config.geometry)
+        main.reads.insert(main.reads.end(), {depth, normals});
+    GraphResource motion = normals;
+    if (config.velocity && !config.geometry) {
+        motion = f.resource({.name = "main_motion",
+                             .kind = GraphResourceKind::RenderAttachment,
+                             .format = TextureFormat::Rgba16Float,
+                             .size = config.shading,
+                             .persistent = true});
+        main.writes.push_back(motion);
+    }
     f.add(FrameStage3D::FogSun, {.name = "fog_sun", .reads = {colour, sun_shadow}, .writes = {fog_colour}});
     const auto filter = [&](GraphResource input, Vec2i extent) {
         const auto filtered = f.resource({.name = "filtered_colour",
@@ -104,8 +143,15 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
     };
     const auto temporal_input =
         config.filter && config.before_temporal ? filter(fog_colour, config.shading) : fog_colour;
-    f.add(FrameStage3D::TemporalResolve,
-          {.name = "temporal_resolve", .reads = {temporal_input, overlay_velocity}, .writes = {resolved}});
+    auto& resolve =
+        f.add(FrameStage3D::TemporalResolve,
+              {.name = "temporal_resolve", .reads = {temporal_input, overlay_velocity}, .writes = {resolved}});
+    if (config.velocity) {
+        resolve.reads.push_back(motion);
+        f.history(resolve, "temporal_colour");
+    }
+    if (config.ssr)
+        resolve.writes.push_back(f.resource({.name = "next_reflection_colour", .persistent = true}));
     f.add(FrameStage3D::DepthOfField, {.name = "depth_of_field", .reads = {resolved}, .writes = {focused}});
     f.add(FrameStage3D::MotionBlur, {.name = "motion_blur", .reads = {focused}, .writes = {camera_effects}});
     f.add(FrameStage3D::Picking,

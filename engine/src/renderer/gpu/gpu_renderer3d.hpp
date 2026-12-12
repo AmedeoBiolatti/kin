@@ -939,7 +939,7 @@ private:
     // that holds what they share. Each records into the frame's command buffer; any
     // pass in the middle of the frame is followed by resume_2d().
     bool prepare_frame_plan(GpuView3D&, const detail::FrameConfig3D&);
-    detail::FrameConfig3D frame_config(const GpuView3D&, bool taa, bool geometry) const;
+    detail::FrameConfig3D frame_config(const GpuView3D&, const Scene3D&, detail::FrameConfig3D) const;
     struct FrameCtx;
     struct DrawRef;
     // CameraEffects3D::motion_blur over `source` (the resolved picture): the blurred picture, or `source` itself where

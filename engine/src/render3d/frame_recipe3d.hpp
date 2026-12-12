@@ -43,6 +43,8 @@ struct FrameConfig3D {
     bool geometry = false;
     Vec2i shading{};
     bool velocity = false;
+    bool gi = false, ssr = false, fog_volume = false;
+    bool shadow_cache = false, borrowed_gi = false, clouds = false;
     TextureFormat depth = TextureFormat::Depth32Float;
     bool operator==(const FrameConfig3D&) const = default;
 };
