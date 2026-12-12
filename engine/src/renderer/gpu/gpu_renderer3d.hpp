@@ -1035,6 +1035,9 @@ private:
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
     bool ssr_trace(FrameCtx& ctx);
     void ssr_keep_picture(FrameCtx& ctx);
+    // A capture can borrow another view's lighting instead of rebuilding its GI scene and probes.
+    void record_gi_scene(FrameCtx& ctx);
+    void record_gi_probes(FrameCtx& ctx);
     // G5, global illumination (gpu_gi3d.cpp). make_gi: the GI scene's pipelines, with the renderer (where the device
     // cannot, absent and RendererCapabilities3D::global_illumination false). gi_scene: the view's GI scene for `scene`,
     // built (compute passes into `commands`) when it has none or what it is made of changed; true when the view has one
