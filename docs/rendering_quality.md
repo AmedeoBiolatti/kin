@@ -23,6 +23,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.14](#q514-steady-shadows-as-a-doorway-opens) checks whether a fixed shadow changes as the opening grows taller.
 [Q5.15](#q515-sampling-long-slits) measures the cost of long slits and tracks both dimensions changing together.
 [Q5.16](#q516-rolling-slits-and-turning-lamps) checks rolling openings, moving strips and slow reversals in fog.
+[Q6](#q6-hardware-ray-query-gi) compares hardware and voxel tracing at two probe grid sizes on a static Bistro street.
 
 ## What was measured
 
@@ -1685,6 +1686,73 @@ overlapped (59.22–67.81 and 56.52–70.76 µs). The earlier 48-group trial
 also showed a small increase, from 62.54 to 64.51 µs. With no roll the
 tall slit measured 48.11 and 49.47 µs. The fixed 2 m opening measured
 69.95 and 70.90 µs. The transition can take 49 comparisons per pixel.
+
+## Q6 hardware ray-query GI
+
+**Check probe coverage first.** On this street, widening the grid from 24 to 48 m
+reduced mean absolute RGB error in Kin Q5.16 from 33.16 to 13.64 at 64 rays per
+probe. On the experimental branch, hardware queries improved on voxel tracing
+at both widths. The 48 m grid with 32 hardware rays came within 0.15 levels of
+64 hardware rays. Keep this path experimental until it has a moving test.
+
+### What changed in the experiment
+
+On 13 December 2026 the Vulkan experiment at `0728ee6d` ran both paths on the
+RTX 4080 Laptop GPU. Ray queries replaced the voxel light gather, including the
+separate GI sun map. Placement, history and resolve still used Kin's probe
+system. Both paths drew direct shadows with the same four cached 2048² raster
+cascades. Each hardware run checked that queries stayed active without fallback.
+Kin Q5.16 at `1ededc3f` provides a separate baseline. Other renderer changes
+between revisions also affect GI, so compare the two paths within `0728ee6d`
+to isolate the effect of switching the gather.
+
+The fixture uses one million nearby opaque Bistro triangles in four static
+meshes, one neutral material, a black environment and a single sun. The view
+is fixed at 640 × 400. Each frame updates 1,024 of 9,216 probes with 0.9 history
+weight. A single 96 × 64 × 96 grid uses 0.25 or 0.5 m cells. Widening the grid
+also doubles probe spacing from 1 to 2 m. The distant facade gets more light
+while fine occluders have less spatial resolution.
+
+### Error against Cycles and GPU cost
+
+The reference averages two 256-sample Cycles renders in linear light before
+tone mapping. The seeds differ by 5.55 RGB levels. Both give the same ordering
+of the two tracing paths at each setting. Scores use the last of 360 frames
+without image alignment. Lower RGB error and FLIP are better.
+
+| Grid width | Rays per probe | Gather | RGB error / 255 | FLIP | SSIM ↑ | Gather µs | View ms |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 24 m | 32 | Voxel | 31.10 | 0.375 | 0.527 | 107.5 | 1.597 |
+| 24 m | 32 | Hardware | 27.87 | 0.342 | 0.564 | 118.2 | 1.425 |
+| 24 m | 64 | Voxel | 31.69 | 0.383 | 0.522 | 110.8 | 1.486 |
+| 24 m | 64 | Hardware | 28.57 | 0.353 | 0.562 | 170.7 | 1.506 |
+| 48 m | 32 | Voxel | 17.01 | 0.245 | 0.662 | 108.5 | 1.570 |
+| 48 m | 32 | Hardware | 12.46 | 0.172 | 0.681 | 101.5 | 1.593 |
+| 48 m | 64 | Voxel | 16.21 | 0.232 | 0.662 | 104.3 | 1.444 |
+| 48 m | 64 | Hardware | 12.31 | 0.170 | 0.682 | 142.0 | 1.677 |
+
+With 32 rays and 48 m coverage, hardware queries reduced RGB error by 27%.
+The street crop improved from 15.28 to 4.84 levels and the right wall from
+11.73 to 9.14. The distant building still had 19.33 levels of error. In Q5.16
+the 48 m voxel grid scored 14.40 at 32 rays and 13.64 at 64 rays.
+
+Timings are medians of three interleaved runs per setting, each using the
+median of 256 GPU timestamps for frames 96–351. Readback happened after the
+loop. GPU clocks varied considerably. At 48 m and 32 rays the two view times
+differed by 0.023 ms, too little to establish a speed advantage here.
+
+Building four bottom-level acceleration structures and one top-level structure
+once took a median 19.2 ms at that setting. None rebuilt during timing. The
+default 32 MiB native arena ran 100,000 triangles but exhausted its budget at
+one million. At one million, 144 MiB still failed and 160 MiB was the smallest
+tested reservation that passed. The renderer reported 405.6 MiB of GPU payload
+against 309.7 MiB for voxels. These counts include the reservation and exclude
+driver overhead.
+
+The next comparison should move through a grid boundary with textured,
+alpha-tested geometry and track flicker, coverage and rebuild cost. The local
+comparison is in `out/runs/renderer-q6/index.html`. The adjacent
+`measurements.zip` contains the harness, settings, captures and raw timings.
 
 ## What to improve and how to check it
 
