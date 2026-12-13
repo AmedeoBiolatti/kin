@@ -149,12 +149,21 @@ float sunlight(vec3 n) {
 }
 
 #ifdef KIN_LIGHTS
+// The clipped pixel in portal shadow texels. A plain lamp keeps its regular PCF grid.
+struct KinShadowFootprint {
+    vec2 span;
+    vec2 offset;
+    vec2 radius;
+    vec2 ramp;
+};
+const KinShadowFootprint kin_plain_shadow = KinShadowFootprint(vec2(0), vec2(0), vec2(0), vec2(0));
+
 // The share of a local light's shadow map that lets this surface point's light through (a spot's map, or a face of a
 // point light's cube; `layer` is the map's index, locals.local_c its place in the array): nine comparisons in the layer's corner of the array, from a point pushed a little off the surface,
 // the reference moved toward the light by a bias of texels that grows with the surface's slope to it. Reverse Z, a
 // perspective depth: depth(d) = near (far / d - 1) / (far - near). -1 where the point is outside the map's view.
 // `offset_normal` is shadow_offset_normal's: the push and the slope are the mesh's own, not a normal map's.
-float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world) {
+float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShadowFootprint pixel) {
     const vec4 a = locals.local_a[kin_local_light(layer)];
     const vec4 b = locals.local_b[kin_local_light(layer)];
     const float texel_world = kin_local_clip(layer, world).w * a.y;
@@ -176,23 +185,44 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world) {
     const vec4 c = locals.local_c[layer];
     const vec2 base = c.xy + uv * a.x;
     const vec2 lo = c.xy + vec2(0.5 * texel), hi = c.xy + vec2(a.x - 0.5 * texel);
-    float lit = 0.0;
+    // A portal slit can project many map texels onto one pixel. Spread the
+    // same nine taps into nine distinct positions along each undersampled axis.
+    const vec2 spread = max(pixel.span / 3.0 - b.z, vec2(0.0));
+    if (all(equal(spread, vec2(0.0)))) {
+        float lit = 0.0;
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                const vec2 q = clamp(base + vec2(x, y) * (b.z * texel), lo, hi);
+                lit += texture(uLocalShadow, vec4(q, c.z, ref));
+            }
+        }
+        return lit / 9.0;
+    }
+    const vec2 inv_ramp = 1.0 / max(pixel.ramp, vec2(1e-6));
+    float lit = 0.0, total = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
-            const vec2 q = clamp(base + vec2(x, y) * (b.z * texel), lo, hi);
-            lit += texture(uLocalShadow, vec4(q, c.z, ref));
+            const vec2 tap = vec2(x, y) * b.z + (vec2(x, y) + vec2(y, -x) / 3.0) * spread;
+            const vec2 q = clamp(base + tap * texel, lo, hi);
+            // A diagonal pixel narrows at its corners. Both map axes run
+            // opposite the opening axes (the view looks along +Z, V down).
+            const vec2 d = pixel.radius - abs(pixel.offset - tap);
+            const vec2 density = mix(vec2(1.0), clamp(d * inv_ramp, 0.0, 1.0), greaterThan(spread, vec2(0.0)));
+            const float weight = density.x * density.y;
+            lit += weight * texture(uLocalShadow, vec4(q, c.z, ref));
+            total += weight;
         }
     }
-    return lit / 9.0;
+    return lit / max(total, 1e-6);
 }
 
 float local_light(int layer, vec3 offset_normal, vec3 l) {
-    return local_light_at(layer, offset_normal, l, vWorld);
+    return local_light_at(layer, offset_normal, l, vWorld, kin_plain_shadow);
 }
 
 // Its share of the light, with the shadow faded out toward `b.w` from the light (1: no shadow, or not in the map's view).
-float local_shadow_at(int layer, vec3 offset_normal, vec3 l, float distance, vec3 world) {
-    float lit = local_light_at(layer, offset_normal, l, world);
+float local_shadow_at(int layer, vec3 offset_normal, vec3 l, float distance, vec3 world, KinShadowFootprint pixel) {
+    float lit = local_light_at(layer, offset_normal, l, world, pixel);
     if (lit < 0.0) {
         return 1.0;
     }
@@ -201,7 +231,7 @@ float local_shadow_at(int layer, vec3 offset_normal, vec3 l, float distance, vec
 }
 
 float local_shadow(int layer, vec3 offset_normal, vec3 l, float distance) {
-    return local_shadow_at(layer, offset_normal, l, distance, vWorld);
+    return local_shadow_at(layer, offset_normal, l, distance, vWorld, kin_plain_shadow);
 }
 
 // A point light's: the face its direction from the light falls in (the axis it is longest along), its layer of the

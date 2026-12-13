@@ -1301,10 +1301,22 @@ vec3 kin_point_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour
 #endif
 }
 
+// Fraction of a square pixel on one side of an edge. Along the edge normal the
+// two pixel axes project to intervals of lengths a >= b. Their sum has a linear
+// density ramp of length b at either end and a flat middle. Integrate the nearer
+// tail so an almost axis-aligned edge does not subtract two large squares.
+vec2 kin_edge_area(vec2 distance, vec2 a, vec2 b) {
+    const vec2 d = max(0.5 * (a + b) - abs(distance), vec2(0.0));
+    const vec2 ramp = min(d, b);
+    const vec2 tail = (d - ramp + 0.5 * ramp * ramp / max(b, vec2(1e-9))) / max(a, vec2(1e-9));
+    return mix(tail, 1.0 - tail, greaterThanEqual(distance, vec2(0.0)));
+}
+
 // Project a pixel onto the opening along rays to the lamp. When the edge filter
 // is subpixel, integrate the covered interval instead of testing only the centre.
 // Move the shadow lookup onto that interval too, or the map can miss a blocker.
-float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 receiver) {
+float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 receiver,
+                        inout KinShadowFootprint shadow) {
     const vec4 plane = frame.portal[i].plane;
     const float along = dot(plane.xyz, to);
     if (along >= -1e-6) return 0.0;
@@ -1313,23 +1325,34 @@ float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 
     const vec3 x = frame.portal[i].x.xyz, y = frame.portal[i].y.xyz;
     const vec3 u = dx - to * (dot(plane.xyz, dx) / along);
     const vec3 v = dy - to * (dot(plane.xyz, dy) / along);
-    const vec2 pixel = (1.0 - t) * (abs(vec2(dot(x, u), dot(y, u))) + abs(vec2(dot(x, v), dot(y, v))));
+    const vec2 du = (1.0 - t) * abs(vec2(dot(x, u), dot(y, u)));
+    const vec2 dv = (1.0 - t) * abs(vec2(dot(x, v), dot(y, v)));
+    const vec2 pixel = du + dv;
     const vec2 half_size = vec2(frame.portal[i].direction.w, frame.portal[i].aperture.x);
     const vec4 at = vec4(receiver + t * to, 1.0);
     const vec2 centre = vec2(dot(frame.portal[i].x, at), dot(frame.portal[i].y, at));
     const vec2 margin = half_size - abs(centre);
-    if (all(greaterThanEqual(margin, 0.5 * pixel))) return 1.0;
     if (any(lessThanEqual(margin, -0.5 * pixel))) return 0.0;
-    const vec2 lo = max(centre - 0.5 * pixel, -half_size);
-    const vec2 hi = min(centre + 0.5 * pixel, half_size);
-    const vec2 scale = 1.0 / max(pixel, vec2(1e-9));
-    const vec2 width = layer < 0 ? vec2(0.0) : kin_lamp_filter_width(half_size, -along * (1.0 - t), layer);
-    const vec2 blend = 1.0 - smoothstep(vec2(0.25), vec2(0.5), width * scale);
+    vec2 blend = vec2(1.0);
+    vec2 scale = vec2(0.0);
+    if (layer >= 0) {
+        const vec2 texel = kin_lamp_texel(half_size, -along * (1.0 - t), layer);
+        const vec2 width = 3.0 * texel * locals.local_b[layer].z;
+        // The usual inward fade and shadow grid already resolve both axes.
+        if (all(greaterThanEqual(width, 0.5 * pixel))) return 1.0;
+        blend = 1.0 - smoothstep(vec2(0.25), vec2(0.5), width / max(pixel, vec2(1e-9)));
+        scale = 1.0 / max(texel, vec2(1e-9));
+    }
+    const vec2 a = max(du, dv), b = min(du, dv);
+    const vec2 lo = max(-0.5 * pixel, -half_size - centre);
+    const vec2 hi = min(0.5 * pixel, half_size - centre);
     const vec2 inside = step(vec2(0.0), margin);
-    const vec2 fraction = mix(clamp((hi - lo) * scale, 0.0, 1.0), inside, lessThan(pixel, vec2(1e-9)));
+    const vec2 shift = max(blend, 1.0 - inside) * (lo + hi) * 0.5;
+    shadow = KinShadowFootprint((hi - lo) * scale * blend, shift * scale, 0.5 * pixel * scale, b * scale);
+    if (all(greaterThanEqual(margin, 0.5 * pixel))) return 1.0;
+    const vec2 fraction = kin_edge_area(margin, a, b) - kin_edge_area(margin - 2.0 * half_size, a, b);
     const vec2 coverage = mix(inside, fraction, blend);
-    const vec2 shift = max(blend, 1.0 - inside) * ((lo + hi) * 0.5 - centre) / (1.0 - t);
-    receiver += x * shift.x + y * shift.y;
+    receiver += (x * shift.x + y * shift.y) / (1.0 - t);
     return coverage.x * coverage.y;
 }
 
@@ -1346,9 +1369,10 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
     const float step_in_cone = clamp((dot(-toward, axis.xyz) - axis.w) * more.x, 0.0, 1.0);
     float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
     vec3 receiver = vWorld;
+    KinShadowFootprint shadow = kin_plain_shadow;
     if (k > 0.0 && frame.portal_sun.x > 0.0) {
         if (more.z > 0.0)
-            k *= kin_slit_coverage(int(more.z) - 1, int(more.y), to, dx, dy, receiver);
+            k *= kin_slit_coverage(int(more.z) - 1, int(more.y), to, dx, dy, receiver, shadow);
         if (k > 0.0)
             k *= kin_lamp_aperture(receiver, at.xyz - receiver, more);
     }
@@ -1363,7 +1387,7 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
         && (!behind || kin_backlit(s))
 #endif
     ) {
-        seen = local_shadow_at(int(more.y), through_offset, toward, sqrt(d2), receiver);
+        seen = local_shadow_at(int(more.y), through_offset, toward, sqrt(d2), receiver, shadow);
     }
     const Surface sphere = kin_sphere_light(s, colour.w, d2);
 #ifdef KIN_DIRECT_LIGHT

@@ -12,6 +12,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.3](#q53-portal-edges-and-moving-doors) checks the aperture, shared shadow maps and a closing door.
 [Q5.4](#q54-narrow-openings-and-two-doors) checks slit lighting and independent doors across GI levels.
 [Q5.5](#q55-moving-portals-and-subpixel-lighting) follows moving lamps and openings and measures flicker and residual light.
+[Q5.6](#q56-diagonal-beams-and-colour-changes) checks thin blockers during a pan and overlapping lamps in fog.
 
 ## What was measured
 
@@ -863,6 +864,78 @@ Direct lighting cost about 2–3 µs more in these scenes. The middle halves of 
 measurements overlapped for fog and GI. Moving GI had the widest spread, 22–30 µs in Q5.4
 and 25–38 µs in Q5.5. Bistro has no matching scene for a cross-engine comparison.
 
+## Q5.6 diagonal beams and colour changes
+
+### A thin blocker at the rim
+
+In the [quarter-turn room](../tests/render3d_planar_tests.cpp), the centre of a 0.8-pixel
+beam at 45° covered 81% of a pixel. Q5.5 measured 56% because it treated the whole projected
+pixel as equally wide. Q5.6 integrates the two triangular corners and measures 81%.
+It also spreads the existing nine shadow samples over the visible part of a pixel when
+the shadow map resolves finer detail. Samples near the corners carry less weight.
+
+| Blocked width | Relative error, Q5.5 → Q5.6 | Largest pixel error | Largest step during the pan |
+|---|---:|---:|---:|
+| None | 9.48% → 0.30% | 0.248 → 0.012 | 0.073 → 0.093 |
+| Quarter | 17.43% → 1.91% | 0.469 → 0.081 | 1.000 → 0.215 |
+| Half | 24.30% → 2.47% | 0.489 → 0.084 | 1.000 → 0.215 |
+
+The camera moved across the beam in 16 steps of 1/16 pixel. We sampled an 8 × 8 crop at
+all 17 positions for point and spot lamps, angles of 15°, 30°, 45° and 75°, and widths
+of 0.4, 0.8, 1.6 and 4 pixels at 160 × 120. A 1 mm thick strip halfway from the lamp to
+the opening blocked one edge. The reference measures the unobstructed area of each pixel,
+ignoring strip thickness. We decoded red to linear light and divided by one fully lit pixel
+as in Q5.5. Relative error sums absolute differences and divides by total reference light.
+The last two columns use units of one fully lit pixel. The clear edge changes faster near
+the centre because a diagonal pixel is widest there.
+
+Including the 0° and 90° controls, all 816 fully blocked crops stayed black. Giving each
+tap equal area reduced the largest step with a half blocker to 0.116, but leaked up to
+3/255 red under full occlusion and took longer. The weighted grid still has visible steps
+when a thin strip passes between taps. Coverage near two intersecting edges remains approximate.
+
+### Swapping colours under another beam
+
+The Q5.5 fog filter compared total brightness. A swap between red and green could leave
+both colours in the air for many frames. The new filter compares the three channels
+separately. The following times measure the first frame to complete 90% of the change in
+mean green or red over the central 7 × 7 pixels. Both lamp types gave the same times.
+
+| Lighting change | Red falls, Q5.5 → Q5.6 | Green rises, Q5.5 → Q5.6 |
+|---|---:|---:|
+| Red to green, alone or with steady blue | 27 → 1 | 17 → 1 |
+| Quarter power with steady blue | 21 → 1 | 21 → 1 |
+| Swap red and green at a 2:1 ratio | 25 → 1 | 21 → 1 |
+
+Each run used 64 warm-up frames, 56 frames after the swap and 40 after reversing it.
+We used the last 24 warm-up frames for the reference levels. With 90% fog history and
+4-pixel tiles, the steady beam from the other lamp stayed at blue 145/255 throughout.
+Both beams passed through the same opening. Contributions to the same channel still
+share history. The eight diffuse bounce sequences matched Q5.5 at every sampled frame.
+
+The [Q5.5 motion checks](#moving-and-removing-light) retained their GI traces and fog
+darkening times. Fog recovered in one frame instead of four after moving the entry for
+either lamp or the exit for the point lamp. The other five cases still took four frames.
+All 1,320 earlier horizontal and vertical slit samples matched.
+
+### GPU cost during a pan and a colour swap
+
+The [paired GPU procedure](#cost-with-gi-or-fog-active) measured the median cost of enabling
+the link, including all passes, at 960 × 720 on the RTX 4080 Laptop GPU. These Kin scenes
+used cached 256² maps. Fog used 8-pixel tiles. The overlapping spot and point lights
+shared a link, with the spot changing colour each group.
+
+| Scene | Q5.5 | Q5.6 |
+|---|---:|---:|
+| Spot, fixed 2 m square opening | +62.7 µs | +66.8 µs |
+| Spot, pan across a 45° beam 0.8 pixels wide with a quarter blocked | +41.3 µs | +44.4 µs |
+| Fog, steady spot | +23.2 µs | +23.4 µs |
+| Fog, colour swap under a blue point light | +38.4 µs | +40.3 µs |
+
+The middle halves of the paired timings overlapped for both fog cases. All 79 previous planar captures matched
+byte for byte. Open `out/runs/renderer-q56/index.html` locally for the crops, geometric
+reference and colour histories. Bistro has no equivalent scene for a cross-engine comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -875,8 +948,8 @@ and 25–38 µs in Q5.5. Bistro has no matching scene for a cross-engine compari
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check diagonal slits during a camera pan and thin blockers near the rim.
-   Test overlapping beams and lamps that change hue while their summed brightness stays constant.
+5. **Linked portals.** Check tiny openings where two edges cross a single pixel, sloped receivers
+   and overlapping beams from separate links with a moving blocker in only one room.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

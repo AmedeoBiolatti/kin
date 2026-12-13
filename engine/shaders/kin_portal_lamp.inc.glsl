@@ -23,9 +23,8 @@ float kin_lamp_path(vec3 world, vec3 to, int link) {
 
 #ifdef KIN_LIGHTS_BINDING
 // The map fills both axes. local_a gives the larger texel size for depth bias.
-vec2 kin_lamp_filter_width(vec2 half_size, float depth, int layer) {
-    const float width = 3.0 * depth * locals.local_a[layer].y * locals.local_b[layer].z;
-    return half_size * (width / max(half_size.x, half_size.y));
+vec2 kin_lamp_texel(vec2 half_size, float depth, int layer) {
+    return half_size * (depth * locals.local_a[layer].y / max(half_size.x, half_size.y));
 }
 
 // Filter only the inside of a shadowed image. The three-tap width at the opening is
@@ -41,7 +40,7 @@ float kin_lamp_aperture(vec3 world, vec3 to, vec4 cone) {
     const vec4 at = vec4(world + t * to, 1.0);
     const vec2 half_size = vec2(KIN_LAMP_FRAME.portal[i].direction.w, KIN_LAMP_FRAME.portal[i].aperture.x);
     const vec2 margin = half_size - abs(vec2(dot(KIN_LAMP_FRAME.portal[i].x, at), dot(KIN_LAMP_FRAME.portal[i].y, at)));
-    const vec2 filter_width = kin_lamp_filter_width(half_size, depth, layer);
+    const vec2 filter_width = kin_lamp_texel(half_size, depth, layer) * (3.0 * locals.local_b[layer].z);
     if (any(lessThanEqual(filter_width, vec2(0.0)))) return 1.0;
     const vec2 coverage = smoothstep(vec2(0.0), filter_width, margin);
     return coverage.x * coverage.y;

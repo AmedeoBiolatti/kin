@@ -343,24 +343,24 @@ void main() {
                 const vec4 history = textureLod(uHistory, was, 0.0);
                 if (history.a >= 0.0) { // (not near a cell left unlit last frame)
                     result = mix(result, history, params.size.w);
-                    // A shutter can extinguish a beam between frames. Shorten light history only
-                    // in the projected cone on a large change. Extinction still follows the air.
+                    // A lamp can change colour at constant brightness. Test each channel so
+                    // an overlapping steady beam can keep its history. Leave extinction alone.
                     if (beam || params.portal_sun.y > 0.0) {
-                        const float now = dot(light, vec3(1.0));
-                        const float old = dot(history.rgb, vec3(1.0));
-                        const float ratio = min(now, old) / max(max(now, old), 1e-6);
-                        // A moved or deleted beam no longer visits the cells it lit.
-                        // Reject a large drop there while the old region is available.
-                        bool lost = false;
-                        if (now < old && ratio < 0.8) {
+                        const vec3 ratio = (min(light, history.rgb) + 1e-6) / (max(light, history.rgb) + 1e-6);
+                        if (any(lessThan(ratio, vec3(0.8)))) {
+                            // A moved or deleted beam no longer visits the cells it lit.
+                            bool changed = false;
                             for (int i = 0; i < int(params.portal_sun.y); ++i) {
                                 const vec4 area = params.old_beams[i];
-                                lost = lost || distance(q, area.xyz) <= area.w;
+                                changed = changed || distance(q, area.xyz) <= area.w;
                             }
-                        }
-                        if (beam || lost) {
-                            const float keep = min(params.size.w, mix(lost ? 0.0 : 0.25, 1.0, smoothstep(0.25, 0.8, ratio)));
-                            result.rgb = mix(light, history.rgb, keep);
+                            if (beam || changed) {
+                                const vec3 keep = changed ? smoothstep(vec3(0.5), vec3(0.8), ratio)
+                                    : mix(vec3(0.25), vec3(1.0), smoothstep(vec3(0.25), vec3(0.8), ratio));
+                                const vec3 filtered = mix(light, history.rgb, min(vec3(params.size.w), keep));
+                                // Outside the current beam only remove light that has gone away.
+                                result.rgb = beam ? filtered : min(result.rgb, filtered);
+                            }
                         }
                     }
                 }

@@ -982,6 +982,31 @@ void test_portal_lamps(Gpu& g) {
             assert(energy() < .01f);
         }
 
+        // Pan across a 45-degree beam 0.8 pixels wide. At the start it cuts
+        // two equal triangles from the pixel. Then cover the positive half
+        // with a 5 mm strip midway between the source and its opening.
+        auto diagonal = entry;
+        diagonal.rotation = Quatf::axis_angle({0, 0, 1}, 45);
+        diagonal.size.x = .02f;
+        const auto corner = [](f32 distance) {
+            const f32 side = std::max(0.f, 1.f - std::sqrt(2.f) * distance);
+            return .5f * side * side;
+        };
+        for (f32 pan : {0.f, .125f, .25f, .375f, .5f}) {
+            auto thin = room(spot, lamp);
+            thin.debug.light_grid = spot;
+            thin.camera.position += diagonal.rotation.rotate({.05f * pan, 0, 0});
+            thin.portals.push_back({diagonal, exit});
+            const auto coverage = [&] {
+                g.frame(thin);
+                return srgb_to_linear(g.at({79, 60}).r / 255.f) / full_pixel;
+            };
+            const f32 area = pan <= .4f ? 1 - corner(.4f - pan) : corner(pan - .4f);
+            assert(std::abs(coverage() - (area - corner(pan + .4f))) < .025f);
+            assert(thin.draw(g.box, Mat4f::trs({21, 0, .0025f}, {}, {.001f, 1, .005f}), {.color = colors::black}));
+            assert(std::abs(coverage() - (corner(pan) - corner(pan + .4f))) < .075f);
+        }
+
         // Follow a dim lamp from the source room through the plane into the receiver.
         // The unfolded lamp supplies a nonsaturated reference on both sides.
         for (float z : {-.5f, -.002f, 0.f, .002f, .5f}) {
@@ -1243,6 +1268,21 @@ void test_portal_lamp_transport(Gpu& g) {
         moved.lights.spots.front().position = {0, 0, 10};
         moved.lights.spots.front().direction = {0, 0, 1};
         check_return(moved);
+
+        if (fog) {
+            // Swap red for green at constant total brightness under a steady blue beam.
+            auto overlap = moving(Path::Linked);
+            auto& lamp = overlap.lights.spots.front();
+            lamp.color = {48, 0, 0};
+            overlap.add_point_light({.position = lamp.position, .color = {0, 0, 48}, .radius = 7, .volumetric = 2});
+            g.accumulate(history, overlap, 32);
+            const auto red = g.at({80, 60});
+            assert(red.r > 100 && red.g < 10 && red.b > 100);
+            lamp.color = {0, 48, 0};
+            g.accumulate(history, overlap, 2);
+            const auto green = g.at({80, 60});
+            assert(green.r < 10 && std::abs(green.g - red.r) < 10 && std::abs(green.b - red.b) < 5);
+        }
     }
     // Both doors are within both lamp radii. Only the first beam reaches the
     // measured wall. Keep its lamp at the boundary of the finer voxel window.
