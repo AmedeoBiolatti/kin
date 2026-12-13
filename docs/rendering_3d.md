@@ -3543,15 +3543,22 @@ view_size, view_options)` draws the surfaces into the collected scene and render
 
   On meshes and in fog, a shadowed image fades just inside the opening. The projection fits
   the two axes separately, so a tall slit uses the full width of its map. The fade spans three
-  texels on each axis at the opening times the lamp's `shadow_softness`. Without a map the aperture
-  stays sharp and range still applies, but geometry and further openings on the source side cannot
+  texels on each axis at the opening times the lamp's `shadow_softness`. Without a map there is
+  no inward fade. Range still applies, but geometry and further openings on the source side cannot
   cast shadows. Without a free light entry the lamp contributes no linked light to surfaces or fog.
+
+  On meshes, when that fade covers less than half a pixel, the shader blends in the fraction of
+  the pixel that sees the lamp through the opening. It samples the shadow inside the covered part.
+  This keeps a narrow beam visible as it passes between pixel centres, even without a shadow map.
+  Coverage treats the two axes separately, so it is approximate for diagonal edges.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
   the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,
   including the source lamp's `volumetric` multiplier. No extra shadow map is needed for fog.
-  When a door cuts off a shadowed beam, a large change in scattered light shortens the fog's
-  lighting history inside the beam. The air's extinction keeps its usual history.
+  A large change in scattered light shortens the fog's lighting history inside the beam. If a lamp
+  or opening moves or disappears, the renderer also checks for a drop in light within the old lamp
+  range around the entry. This uses the sum of the three colour channels, so a change of hue alone
+  can leave a trail. The air's extinction keeps its usual history.
   Particle lighting still uses the original lamp positions.
 
   GI voxel lighting selects lamp images separately so an off-screen wall can bounce light into view
@@ -3565,8 +3572,11 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   temporarily retain less irradiance history. Slower GI levels give more weight to each new
   sample. This leaves probe distance history and the ray budget unchanged. Detection uses
   bounding spheres and the opening edges, so large objects near a beam can still trigger it.
-  The longest lamp range on that link bounds the affected probes.
-  See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors).
+  Changes to a linked lamp or either opening also shorten history around the old and new entry
+  positions. Each region uses the longest lamp range on that link. The view tracks up to 16 recent
+  regions, replacing the oldest first. Nearby unrelated bounce can respond faster too.
+  See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors)
+  and [moving lights](rendering_quality.md#q55-moving-portals-and-subpixel-lighting).
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.

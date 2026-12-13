@@ -936,6 +936,7 @@ void test_portal_lamps(Gpu& g) {
         };
         const int tight = rim(.25f), normal = rim(1), wide = rim(2);
         assert(tight > normal + 5 && normal > wide + 5 && wide > 0);
+        const f32 full_pixel = srgb_to_linear(g.at({80, 60}).r / 255.f);
 
         // A 2 cm slit tilted across the beam. Keep the lamp's image fixed and zoom
         // in enough to see the lit centre and both edges at 70 degrees.
@@ -957,6 +958,47 @@ void test_portal_lamps(Gpu& g) {
             assert(narrow.draw(g.box, Mat4f::trs(blocker, {}, {.2f, .2f, .2f}), {.color = colors::black}));
             g.frame(narrow);
             assert(g.at({80, 60}).r < 5);
+        }
+
+        // The beam projects to 0.8 pixels. Moving it a pixel should redistribute
+        // the light between neighbours without switching the whole beam on and off.
+        for (int step = 0; step <= 8; ++step) {
+            auto slit = entry;
+            slit.position.x = .05f * step / 8;
+            slit.size.x = .02f;
+            auto thin = room(spot, lamp);
+            thin.debug.light_grid = spot;
+            thin.portals.push_back({slit, exit});
+            g.frame(thin);
+            const auto energy = [&] {
+                f32 sum = 0;
+                for (int x = 77; x <= 82; ++x)
+                    sum += srgb_to_linear(g.at({f32(x), 60}).r / 255.f);
+                return sum / full_pixel;
+            };
+            assert(std::abs(energy() - .8f) < .06f);
+            assert(thin.draw(g.box, Mat4f::trs({21, 0, 0}, {}, {.25f, 1, 1}), {.color = colors::black}));
+            g.frame(thin);
+            assert(energy() < .01f);
+        }
+
+        // Follow a dim lamp from the source room through the plane into the receiver.
+        // The unfolded lamp supplies a nonsaturated reference on both sides.
+        for (float z : {-.5f, -.002f, 0.f, .002f, .5f}) {
+            auto unfolded = image;
+            unfolded.position = {0, 0, z};
+            unfolded.color = {.75f, .75f, .75f};
+            g.frame(room(spot, unfolded));
+            const int expected = g.at({100, 60}).r;
+            auto crossing = unfolded;
+            if (z < 0) {
+                crossing.position = portal_point(entry, exit, unfolded.position);
+                crossing.direction = lamp.direction;
+            }
+            auto linked = room(spot, crossing);
+            linked.portals.push_back({entry, exit});
+            g.frame(linked);
+            assert(std::abs(g.at({100, 60}).r - expected) <= 2);
         }
 
         // Move the lamp sideways. A fixed source blocker lies on the centre ray only at the
@@ -1170,6 +1212,37 @@ void test_portal_lamp_transport(Gpu& g) {
         const int reopened = door(3, fog ? 6 : 24);
         std::cerr << (fog ? "fog" : "bounce") << " door " << open << ' ' << closed << ' ' << reopened << '\n';
         assert(open > 80 && closed < 20 && reopened > .8f * open);
+
+        // Keep geometry fixed. A dim fill keeps fog history alive when the last
+        // visible linked lamp disappears. Reuse the view as the link comes back.
+        const auto moving = [&](Path path) {
+            auto s = room(fog, true, path);
+            s.lights.cache_shadows = true;
+            s.fog.volumetric.history = .9f;
+            if (fog)
+                s.add_point_light({.position = {.5f, .5f, 2}, .color = {.0001f, .0001f, .0001f}, .radius = 2});
+            return s;
+        };
+        auto history = g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = fog}).value_or({});
+        assert(history);
+        const auto lit = moving(Path::Linked);
+        g.accumulate(history, lit, 64);
+        const int steady = g.at({80, 60}).g;
+        assert(steady > 80);
+        const auto check_return = [&](const Scene3D& away) {
+            g.accumulate(history, away, fog ? 4 : 32);
+            assert(g.at({80, 60}).g < 20);
+            g.accumulate(history, lit, fog ? 6 : 32);
+            assert(g.at({80, 60}).g > .8f * steady);
+        };
+        check_return(moving(Path::Unlinked));
+        auto shifted = moving(Path::Linked);
+        shifted.portals[0].entry.position.x = -6;
+        check_return(shifted);
+        auto moved = moving(Path::Linked);
+        moved.lights.spots.front().position = {0, 0, 10};
+        moved.lights.spots.front().direction = {0, 0, 1};
+        check_return(moved);
     }
     // Both doors are within both lamp radii. Only the first beam reaches the
     // measured wall. Keep its lamp at the boundary of the finer voxel window.

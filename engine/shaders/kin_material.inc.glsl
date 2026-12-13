@@ -1301,11 +1301,43 @@ vec3 kin_point_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour
 #endif
 }
 
+// Project a pixel onto the opening along rays to the lamp. When the edge filter
+// is subpixel, integrate the covered interval instead of testing only the centre.
+// Move the shadow lookup onto that interval too, or the map can miss a blocker.
+float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 receiver) {
+    const vec4 plane = frame.portal[i].plane;
+    const float along = dot(plane.xyz, to);
+    if (along >= -1e-6) return 0.0;
+    const float t = -dot(plane, vec4(receiver, 1.0)) / along;
+    if (t <= 0.0 || t >= 1.0) return 0.0;
+    const vec3 x = frame.portal[i].x.xyz, y = frame.portal[i].y.xyz;
+    const vec3 u = dx - to * (dot(plane.xyz, dx) / along);
+    const vec3 v = dy - to * (dot(plane.xyz, dy) / along);
+    const vec2 pixel = (1.0 - t) * (abs(vec2(dot(x, u), dot(y, u))) + abs(vec2(dot(x, v), dot(y, v))));
+    const vec2 half_size = vec2(frame.portal[i].direction.w, frame.portal[i].aperture.x);
+    const vec4 at = vec4(receiver + t * to, 1.0);
+    const vec2 centre = vec2(dot(frame.portal[i].x, at), dot(frame.portal[i].y, at));
+    const vec2 margin = half_size - abs(centre);
+    if (all(greaterThanEqual(margin, 0.5 * pixel))) return 1.0;
+    if (any(lessThanEqual(margin, -0.5 * pixel))) return 0.0;
+    const vec2 lo = max(centre - 0.5 * pixel, -half_size);
+    const vec2 hi = min(centre + 0.5 * pixel, half_size);
+    const vec2 scale = 1.0 / max(pixel, vec2(1e-9));
+    const vec2 width = layer < 0 ? vec2(0.0) : kin_lamp_filter_width(half_size, -along * (1.0 - t), layer);
+    const vec2 blend = 1.0 - smoothstep(vec2(0.25), vec2(0.5), width * scale);
+    const vec2 inside = step(vec2(0.0), margin);
+    const vec2 fraction = mix(clamp((hi - lo) * scale, 0.0, 1.0), inside, lessThan(pixel, vec2(1e-9)));
+    const vec2 coverage = mix(inside, fraction, blend);
+    const vec2 shift = max(blend, 1.0 - inside) * ((lo + hi) * 0.5 - centre) / (1.0 - t);
+    receiver += x * shift.x + y * shift.y;
+    return coverage.x * coverage.y;
+}
+
 // A spot light's: a point light's falloff inside a cone (glTF's punctual spot: the square of the linear step of the
 // cosine between the inner and the outer angle; axis.w the outer's, more.x 1 / (cos inner - cos outer)), its shadow
 // from its layer of the local array (more.y, -1: none). A portal lamp stores the link in more.z.
 // Both kinds use one perspective map. A transported point has a constant cone and more.w = 1.
-vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour, vec4 axis, vec4 more) {
+vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour, vec4 axis, vec4 more, vec3 dx, vec3 dy) {
     const vec3 to = at.xyz - vWorld;
     const float d2 = dot(to, to);
     const float r2 = d2 / (at.w * at.w);
@@ -1313,8 +1345,12 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
     const vec3 toward = to * inversesqrt(max(d2, 1e-8));
     const float step_in_cone = clamp((dot(-toward, axis.xyz) - axis.w) * more.x, 0.0, 1.0);
     float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
+    vec3 receiver = vWorld;
     if (k > 0.0 && frame.portal_sun.x > 0.0) {
-        k *= kin_lamp_aperture(vWorld, to, more);
+        if (more.z > 0.0)
+            k *= kin_slit_coverage(int(more.z) - 1, int(more.y), to, dx, dy, receiver);
+        if (k > 0.0)
+            k *= kin_lamp_aperture(receiver, at.xyz - receiver, more);
     }
     if (k <= 0.0) {
         return vec3(0.0);
@@ -1327,7 +1363,7 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
         && (!behind || kin_backlit(s))
 #endif
     ) {
-        seen = local_shadow(int(more.y), through_offset, toward, sqrt(d2));
+        seen = local_shadow_at(int(more.y), through_offset, toward, sqrt(d2), receiver);
     }
     const Surface sphere = kin_sphere_light(s, colour.w, d2);
 #ifdef KIN_DIRECT_LIGHT
@@ -1501,7 +1537,11 @@ vec3 kin_lit_surface(KinSurface surface) {
     // Compute derivatives before the varying sun-facing branch as well as
     // cascade selection/blending and map-edge exits.
     vec3 world_dx = vec3(0.0), world_dy = vec3(0.0);
-    if (sun_derivatives()) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
+    bool need_derivatives = sun_derivatives();
+#ifdef KIN_LIGHTS
+    need_derivatives = need_derivatives || locals.local.y > 0.0;
+#endif
+    if (need_derivatives) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
 #ifdef KIN_LIGHTS
     const vec3 offset_normal = shadow_offset_normal(n); // the moon's and the local lights' shadows, as the sun's
 #endif
@@ -1586,7 +1626,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         for (uint j = 0u; j < count; ++j) {
             const KinGridLight g = grid_lights[grid_cells[first + j]];
             light += g.axis.w < -1.5 ? kin_point_light(s, n, offset_normal, g.at, g.colour, g.cone.y)
-                                     : kin_spot_light(s, n, offset_normal, g.at, g.colour, g.axis, g.cone);
+                                     : kin_spot_light(s, n, offset_normal, g.at, g.colour, g.axis, g.cone, world_dx, world_dy);
         }
     } else {
 #endif
@@ -1618,7 +1658,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     const int spot_count = int(locals.counts.x + locals.local.y);
     for (int i = 0; i < spot_count; ++i) {
         light += kin_spot_light(s, n, offset_normal, locals.spots[4 * i], locals.spots[4 * i + 1],
-                                locals.spots[4 * i + 2], locals.spots[4 * i + 3]);
+                                locals.spots[4 * i + 2], locals.spots[4 * i + 3], world_dx, world_dy);
     }
 #endif
 #ifdef KIN_LIGHT_GRID

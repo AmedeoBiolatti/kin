@@ -154,11 +154,11 @@ float sunlight(vec3 n) {
 // the reference moved toward the light by a bias of texels that grows with the surface's slope to it. Reverse Z, a
 // perspective depth: depth(d) = near (far / d - 1) / (far - near). -1 where the point is outside the map's view.
 // `offset_normal` is shadow_offset_normal's: the push and the slope are the mesh's own, not a normal map's.
-float local_light(int layer, vec3 offset_normal, vec3 l) {
+float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world) {
     const vec4 a = locals.local_a[kin_local_light(layer)];
     const vec4 b = locals.local_b[kin_local_light(layer)];
-    const float texel_world = kin_local_clip(layer, vWorld).w * a.y;
-    const vec4 clip = kin_local_clip(layer, vWorld + offset_normal * (b.y * texel_world));
+    const float texel_world = kin_local_clip(layer, world).w * a.y;
+    const vec4 clip = kin_local_clip(layer, world + offset_normal * (b.y * texel_world));
     if (clip.w <= a.z) {
         return -1.0;
     }
@@ -186,14 +186,22 @@ float local_light(int layer, vec3 offset_normal, vec3 l) {
     return lit / 9.0;
 }
 
+float local_light(int layer, vec3 offset_normal, vec3 l) {
+    return local_light_at(layer, offset_normal, l, vWorld);
+}
+
 // Its share of the light, with the shadow faded out toward `b.w` from the light (1: no shadow, or not in the map's view).
-float local_shadow(int layer, vec3 offset_normal, vec3 l, float distance) {
-    float lit = local_light(layer, offset_normal, l);
+float local_shadow_at(int layer, vec3 offset_normal, vec3 l, float distance, vec3 world) {
+    float lit = local_light_at(layer, offset_normal, l, world);
     if (lit < 0.0) {
         return 1.0;
     }
     const float end = locals.local_b[kin_local_light(layer)].w;
     return mix(lit, 1.0, smoothstep(0.8 * end, end, distance));
+}
+
+float local_shadow(int layer, vec3 offset_normal, vec3 l, float distance) {
+    return local_shadow_at(layer, offset_normal, l, distance, vWorld);
 }
 
 // A point light's: the face its direction from the light falls in (the axis it is longest along), its layer of the

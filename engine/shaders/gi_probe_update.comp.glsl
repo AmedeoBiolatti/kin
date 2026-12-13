@@ -33,7 +33,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     uvec4 batch; // y: the batch's probes, z: rays a probe
     mat4 rotation;
     vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings), z: changing openings
-    Opening openings[8];
+    Opening openings[16]; // previous and current receiving regions
 } p;
 
 shared vec4 found[256];

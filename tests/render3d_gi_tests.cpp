@@ -78,9 +78,9 @@ struct UpdateFixture {
         float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings, changing openings
         struct Opening {
             Vec4f area, history;
-        } openings[8]{};
+        } openings[16]{};
     } params;
-    static_assert(sizeof(Uniforms) == 464);
+    static_assert(sizeof(Uniforms) == 720);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;

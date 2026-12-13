@@ -63,6 +63,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     vec4 cloud_toward;
     vec4 portal_sun;
     KinPortalSun portal[8];
+    vec4 old_beams[8]; // previous receiving centres and lamp ranges that changed
 } params;
 
 #include "kin_cloud_shadow.inc.glsl"
@@ -259,9 +260,9 @@ vec3 in_scattered(vec3 p, vec3 dir, out bool beam) {
         if (k <= 0.0) {
             continue;
         }
+        beam = beam || l.cone.z > 0.0;
         if (l.cone.y >= 0.0) {
             const int layer = spot ? int(l.cone.y) : int(l.cone.y) + cube_face(-toward);
-            beam = beam || l.cone.z > 0.0;
             k *= fog_local_shadow(layer, p, sqrt(d2));
         }
         // Henyey-Greenstein over 4 pi: what a unit of air sends toward the camera of the light it takes in.
@@ -344,12 +345,23 @@ void main() {
                     result = mix(result, history, params.size.w);
                     // A shutter can extinguish a beam between frames. Shorten light history only
                     // in the projected cone on a large change. Extinction still follows the air.
-                    if (beam) {
+                    if (beam || params.portal_sun.y > 0.0) {
                         const float now = dot(light, vec3(1.0));
                         const float old = dot(history.rgb, vec3(1.0));
                         const float ratio = min(now, old) / max(max(now, old), 1e-6);
-                        const float keep = min(params.size.w, mix(0.25, 1.0, smoothstep(0.25, 0.8, ratio)));
-                        result.rgb = mix(light, history.rgb, keep);
+                        // A moved or deleted beam no longer visits the cells it lit.
+                        // Reject a large drop there while the old region is available.
+                        bool lost = false;
+                        if (now < old && ratio < 0.8) {
+                            for (int i = 0; i < int(params.portal_sun.y); ++i) {
+                                const vec4 area = params.old_beams[i];
+                                lost = lost || distance(q, area.xyz) <= area.w;
+                            }
+                        }
+                        if (beam || lost) {
+                            const float keep = min(params.size.w, mix(lost ? 0.0 : 0.25, 1.0, smoothstep(0.25, 0.8, ratio)));
+                            result.rgb = mix(light, history.rgb, keep);
+                        }
                     }
                 }
             }

@@ -374,6 +374,15 @@ struct GpuSharedFence {
     ~GpuSharedFence(); // waits for it first: a fence is never released unsignalled
     bool signaled() const;
 };
+// Fog and GI select different lamp lists. Each tracks the receiving regions of
+// its own list, including the last frame in which a link was still present.
+struct PortalLampRegion {
+    Vec3f centre{};
+    f32 reach = 0;
+    u64 key = 0;
+};
+using PortalLampRegions = std::array<PortalLampRegion, max_portal_sun_maps>;
+
 class GpuView3D final : public IViewBackend3D {
 public:
     Texture texture() const override;
@@ -457,6 +466,7 @@ private:
     // its 3 x 3 neighbourhood's), R32F.
     std::array<GpuTexture, 2> _fog_volume_reach;
     ShadowSlots3D _portal_lamp_slots; // ranks within the spare spot slots of this view
+    PortalLampRegions _fog_lamps{};
     u32 _fog_volume_written = 0; // the one of _fog_volume the last render wrote
     bool _fog_volume_valid = false;
     Mat4f _fog_volume_previous{};
@@ -593,7 +603,13 @@ private:
         std::array<std::vector<Bounds3D>, max_gi_levels> waiting_changes; // what changed, each level's, not yet made
         std::vector<Bounds3D> last_changes; // what changed in the last render something did, and its tick
         u32 last_change_tick = 0;
-        std::array<u32, max_portal_sun_maps> lamp_change{}; // last geometry edit within each linked lamp's reach
+        PortalLampRegions lamps{};
+        struct LampChange {
+            Vec3f centre{};
+            f32 reach = 0;
+            u32 tick = 0;
+        };
+        std::array<LampChange, 2 * max_portal_sun_maps> lamp_changes{}; // old and new receiving regions
         u32 ticks = 0; // renders that had the GI scene
         u64 renders = 0;
         GpuTexture irradiance, moments, probe_data;

@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <kin/core/hash.hpp>
 #include <kin/platform/log.hpp>
 #include <utility>
 
@@ -526,6 +527,28 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
             consider(scene.lights.spots[j], j);
     }
     return lamps;
+}
+
+PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const GridLight> images) {
+    PortalLampRegions regions{};
+    for (const GridLight& image : images) {
+        const u32 i = u32(image.cone[2]) - 1;
+        auto& region = regions[i];
+        if (!region.reach) {
+            const auto& link = plan.links[i];
+            region.centre = link.entry.position;
+            region.key = hash_bytes(&link, sizeof(link));
+        }
+        region.reach = std::max(region.reach, image.at[3]);
+        // The image order can change with the camera. Sum the individual hashes,
+        // excluding the map slot and link index, so a change of rank has no effect.
+        region.key += hash_bytes(&image, offsetof(GridLight, cone) + sizeof(f32));
+    }
+    return regions;
+}
+
+bool contains_region(const PortalLampRegions& regions, const PortalLampRegion& region) {
+    return std::ranges::any_of(regions, [&](const auto& r) { return r.reach > 0 && r.key == region.key; });
 }
 
 namespace {

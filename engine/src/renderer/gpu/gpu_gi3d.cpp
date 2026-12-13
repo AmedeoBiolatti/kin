@@ -149,7 +149,7 @@ struct GiUpdateUniforms {
     struct Opening {
         Vec4f area;                 // centre and reach
         f32 history[max_gi_levels]; // irradiance history cap per level
-    } openings[max_portal_sun_maps];
+    } openings[2 * max_portal_sun_maps];
 };
 static_assert(sizeof(GiUpdateUniforms::Opening) == 32);
 
@@ -2551,14 +2551,41 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         list.push_back(q);
     }
     // Keep the entire ordinary light budget, then fill spare entries independently of the visible spots.
-    std::array<f32, max_portal_sun_maps> lamp_reach{};
+    const auto first_image = list.size();
+    std::array<bool, max_portal_sun_maps> blocked{};
     for (const auto& lamp : portal_lamps(scene, portals, nullptr, false, max_gi_lights - list.size())) {
         list.push_back(lamp.packed());
-        lamp_reach[lamp.link] = std::max(lamp_reach[lamp.link], lamp.image.radius);
-        if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && g.lamp_change[lamp.link] != g.ticks &&
+        if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && !blocked[lamp.link] &&
             portal_beam_changed(lamp, portals, g.last_changes))
-            g.lamp_change[lamp.link] = g.ticks;
+            blocked[lamp.link] = true;
     }
+    const auto lamps = portal_lamp_regions(portals, std::span{list}.subspan(first_image));
+    if (fresh) {
+        g.lamp_changes = {};
+    } else {
+        // A disappearing image leaves no current link to visit. Keep both ends of a
+        // move until the old bounce has drained, even if the portal list is now empty.
+        const auto changed = [&](const PortalLampRegion& area) {
+            auto* oldest = &g.lamp_changes.front();
+            for (auto& c : g.lamp_changes) {
+                if (c.tick && length_squared(c.centre - area.centre) <= g.cell * g.cell) {
+                    c.reach = std::max(c.reach, area.reach + length(c.centre - area.centre));
+                    c.tick = g.ticks;
+                    return;
+                }
+                if (!c.tick || g.ticks - c.tick > g.ticks - oldest->tick)
+                    oldest = &c;
+            }
+            *oldest = {area.centre, area.reach, g.ticks};
+        };
+        for (const auto& old : g.lamps)
+            if (old.reach > 0 && !contains_region(lamps, old))
+                changed(old);
+        for (u32 i = 0; i < portals.count; ++i)
+            if (lamps[i].reach > 0 && (blocked[i] || !contains_region(g.lamps, lamps[i])))
+                changed(lamps[i]);
+    }
+    g.lamps = lamps;
     const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GridLight));
     ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GridLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
     if (!list.empty()) {
@@ -2810,10 +2837,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         // Aim for four sweeps of faster updates, retaining 0.6^8 (under 2%) over
         // at least two visits. Each bounce first waits for a probe and a light sweep.
         u32 changing = 0;
-        for (u32 i = 0; i < portals.count; ++i) {
-            if (!g.lamp_change[i] || lamp_reach[i] <= 0)
+        for (auto& change : g.lamp_changes) {
+            if (!change.tick)
                 continue;
-            const u32 age = g.ticks - g.lamp_change[i];
+            const u32 age = g.ticks - change.tick;
             auto& opening = u.openings[changing];
             bool active = false;
             u32 given = 0;
@@ -2834,11 +2861,11 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 active |= recent;
             }
             if (active) {
-                const Vec3f p = portals.links[i].entry.position;
-                opening.area = {p.x, p.y, p.z, lamp_reach[i]};
+                const Vec3f p = change.centre;
+                opening.area = {p.x, p.y, p.z, change.reach};
                 ++changing;
             } else {
-                g.lamp_change[i] = 0;
+                change.tick = 0;
             }
         }
         put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, f32(changing), 0.0f);

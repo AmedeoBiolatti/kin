@@ -2,6 +2,7 @@
 
 #include "gpu_device.hpp"
 #include "gpu_frame3d.hpp"
+#include "gpu_lighting3d.hpp"
 #include "gpu_pass3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
@@ -43,10 +44,11 @@ struct FogVolumeUniforms {
     f32 sun_shadow[4]; // cascades (0: none), the view depth they reach
     f32 cloud_map[4];  // the clouds' shadow (kin_cloud_shadow's map and toward; toward.w 0: none)
     f32 cloud_toward[4];
-    f32 portal_sun[4]; // x: opening count
+    f32 portal_sun[4]; // x: opening count, y: changed regions from the previous render
     PortalSunLight portal[max_portal_sun_maps];
+    Vec4f old_beams[max_portal_sun_maps];
 };
-static_assert(sizeof(FogVolumeUniforms) == 1840);
+static_assert(sizeof(FogVolumeUniforms) == 1968);
 // fog_volume_depth.comp's.
 struct FogReachUniforms {
     f32 unproject_zw[4];
@@ -584,6 +586,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         put(g.cone, {cone.scale, layer, 0.0f}, 0.0f);
         list.push_back(g);
     }
+    const auto first_image = list.size();
     for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
         const f32 k = intensity * std::max(ctx.portal_volumetric[i], 0.f);
         if (k <= 0)
@@ -672,6 +675,14 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
                                std::fmod(0.5f + n * 0.5497004779f, 1.0f)}
                        : Vec3f{0.5f, 0.5f, 0.5f};
     FogVolumeUniforms u{};
+    const auto lamps = portal_lamp_regions(ctx.portal_sun, std::span{list}.subspan(first_image));
+    if (previous) {
+        u32 count = 0;
+        for (const auto& old : view._fog_lamps)
+            if (old.reach > 0 && !contains_region(lamps, old))
+                u.old_beams[count++] = {old.centre.x, old.centre.y, old.centre.z, old.reach};
+        u.portal_sun[1] = f32(count);
+    }
     u.portal_sun[0] = f32(ctx.portal_sun.count);
     std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.count, u.portal);
     put(u.eye, eye, depth);
@@ -813,6 +824,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         SDL_EndGPUComputePass(pass);
     }
     view._fog_volume_written = written;
+    view._fog_lamps = lamps;
     view._fog_volume_valid = true;
     view._fog_volume_previous = view_projection;
     view._fog_volume_eye = eye;

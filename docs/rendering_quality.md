@@ -11,6 +11,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.2](#q52-lamp-light-in-gi-and-volumetric-fog) follows that light into a diffuse bounce and the air.
 [Q5.3](#q53-portal-edges-and-moving-doors) checks the aperture, shared shadow maps and a closing door.
 [Q5.4](#q54-narrow-openings-and-two-doors) checks slit lighting and independent doors across GI levels.
+[Q5.5](#q55-moving-portals-and-subpixel-lighting) follows moving lamps and openings and measures flicker and residual light.
 
 ## What was measured
 
@@ -791,6 +792,77 @@ measurements show no clear change in GPU cost. All 79 earlier planar captures ma
 as did the four samples in every frame of the 520-frame partition run without portals.
 Open `out/runs/renderer-q54/index.html` locally for the 72 comparisons and door traces.
 
+## Q5.5 moving portals and subpixel lighting
+
+The [quarter-turn rooms](../tests/render3d_planar_tests.cpp) expose two different problems.
+When a projected lamp disappeared, the old beam could linger in fog and diffuse bounce.
+When a narrow beam moved between pixel centres, it could disappear even with nothing in its way.
+Open `out/runs/renderer-q55/index.html` locally to move the beam and compare the history traces.
+
+### Moving and removing light
+
+With the geometry fixed, we disabled the link, shifted the entry 6 m, shifted the exit 6 m
+or moved the lamp into the receiving room beyond the patch's range. Each run started with
+80 lit frames, kept the change for 112 frames and restored the original scene for 64.
+The four changes gave the same first crossing times for each row below. We measured mean
+green in the central 7 × 7 pixels at 160 × 120. Recovery uses the final 24 lit frames before
+the change as its reference.
+
+| Effect | Frames to fall below 20/255, Q5.4 → Q5.5 | Frames to regain 90%, Q5.4 → Q5.5 |
+|---|---:|---:|
+| Fog, either lamp | 25 → 1 | 4 → 4 |
+| Diffuse bounce, point | >112 → 23 | 60 → 6 |
+| Diffuse bounce, spot | >112 → 19 | 62 → 6 |
+
+Each view remembers where linked lamps lit the scene. Fog rejects stale scattered light on
+a large drop within the old range. A dim fill kept fog running with history 0.9, 4-pixel tiles
+and 48 slices over 3 m. GI temporarily reduces irradiance history near both the old and new
+entry. The single 96 × 32 × 96 window used 25 cm cells, up to 2,048 probe updates per frame
+and 128 rays per probe. The change adds no passes or rays.
+
+For direct light we also walked each lamp through the plane in 12 positions from 2 m behind
+to 50 cm in front, including the plane and 2 mm on either side. Centre red and red 20 pixels
+off centre matched the unfolded room exactly in all 48 comparisons in both versions.
+
+### A beam moving by one pixel
+
+The mesh shader estimates how much of a pixel sees the opening when the shadow filter spans
+less than half a pixel. Moving the shadow lookup into that overlap keeps a source blocker
+effective even when the pixel centre misses the opening. The estimate treats the two axes
+independently. The test used horizontal and vertical slits, point and spot lamps, a 256² map
+and 33 positions spaced 1/32 pixel apart. Each measurement sums ten wall pixels after decoding
+red to linear light and divides by one fully lit pixel (red 193).
+
+| Projected width | Equivalent lit pixels, Q5.4 | Q5.5 | Largest step, Q5.5 |
+|---:|---:|---:|---:|
+| 0.4 px | 0–1 | 0.397–0.404 | 0.006 |
+| 0.8 px | 0–1 | 0.796–0.804 | 0.008 |
+| 1 px | 0–1 | 0.994–1.005 | 0.009 |
+| 1.6 px | 1–2 | 1.589–1.608 | 0.014 |
+| 4 px | 3–4 | 3.973–4.005 | 0.027 |
+
+All 660 blocked measurements stayed black. The 79 existing planar captures matched Q5.4
+byte for byte. All four samples matched in every frame of the 520-frame partition test
+without portals.
+
+### Cost of enabling one spot lamp through a link
+
+The [paired GPU procedure](#cost-with-gi-or-fog-active) measured the median cost of enabling
+the link within each version at 960 × 720 on the RTX 4080 Laptop GPU. These totals include
+all GPU passes. The fixed entry was 2 m square. In motion, direct light used a 0.8-pixel
+beam and the other two scenes moved the square entry up to 2 m sideways. Fog used 8-pixel
+tiles. GI kept the probe settings above.
+
+| Scene | Fixed, Q5.4 → Q5.5 | Moving, Q5.4 → Q5.5 |
+|---|---:|---:|
+| Direct | +59 → +62 µs | +44 → +46 µs |
+| Fog | +23 → +23 µs | +25 → +24 µs |
+| GI | +23 → +22 µs | +25 → +29 µs |
+
+Direct lighting cost about 2–3 µs more in these scenes. The middle halves of the paired
+measurements overlapped for fog and GI. Moving GI had the widest spread, 22–30 µs in Q5.4
+and 25–38 µs in Q5.5. Bistro has no matching scene for a cross-engine comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -803,8 +875,8 @@ Open `out/runs/renderer-q54/index.html` locally for the 72 comparisons and door 
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Test moving the openings themselves and moving lamps between rooms.
-   Check for stale light after disabling a link and for flicker as a slit crosses a pixel.
+5. **Linked portals.** Check diagonal slits during a camera pan and thin blockers near the rim.
+   Test overlapping beams and lamps that change hue while their summed brightness stays constant.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

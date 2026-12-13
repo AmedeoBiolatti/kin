@@ -23,6 +23,9 @@ struct PortalLamp {
 std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum* camera,
                                      bool baked, std::size_t limit);
 
+PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const GridLight> images);
+bool contains_region(const PortalLampRegions& regions, const PortalLampRegion& region);
+
 // The shaders' output flag (FrameUniforms flags.x): 0 as it is, 1 sRGB-encoded (a gamma target), 2 compressed
 // (ViewOptions3D::compress: x / (1 + x)) then encoded, 3 compressed only.
 inline f32 output_flag(bool encode, bool compress) {
