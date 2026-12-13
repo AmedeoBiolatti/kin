@@ -21,6 +21,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.12](#q512-partial-beam-movement) measures lag when a moving lamp still lights the same patch of fog.
 [Q5.13](#q513-turning-and-crossing-lamps-in-fog) tracks a spot turning in place and two lamps crossing behind one opening.
 [Q5.14](#q514-steady-shadows-as-a-doorway-opens) checks whether a fixed shadow changes as the opening grows taller.
+[Q5.15](#q515-sampling-long-slits) measures the cost of long slits and tracks both dimensions changing together.
 
 ## What was measured
 
@@ -1547,6 +1548,77 @@ the middle halves overlapped in the repeat. Near the former switch the
 same grid can replace a blend that needed 34 comparisons. Ordinary
 lamps retain their nine comparisons.
 
+## Q5.15 sampling long slits
+
+For long slits the [surface filter](rendering_3d.md#mirrors-and-portals)
+can use three parallel lines of eight staggered samples. The 24 comparisons have
+equal weight and distinct positions along the long axis. This saves one
+comparison and the work of calculating and normalizing 25 corner weights.
+The [shader](../engine/shaders/kin_shadows.inc.glsl) keeps the weighted grid
+for projected pixels with appreciable corner tapers.
+
+The [height sweeps](#height-sweeps) kept the same maximum brightness range
+of **0.32 percentage points** for both lamp kinds. Mean pixel error fell
+from 1.52% to 1.51% for spots and from 1.35% to 1.29% for points.
+On the earlier half-blocked long slits it rose from 1.08% to 1.23%.
+An early version let a bilinear sample cross the edge of a fully blocked slit.
+Requiring space for at least one texel per sample kept all 810 blocked
+crops black. The previous [moving blocker tests](#q510-moving-cameras-and-oblique-blockers)
+and all 79 planar captures matched Q5.14.
+
+### Changing both opening dimensions
+
+We widened the beam from 0.6 to 2.2 pixels around a fixed 0.2-pixel strip.
+The height grew, shrank or grew during a one-pixel camera pan. Each motion
+used two wall slopes (0° and 65°), four opening rolls (0°, 25°, 45° and
+90°), five strip offsets and 65 frames. The point and spot lamps gave
+identical readings in these 120 sequences.
+
+Widening the opening changes the amount of light that should reach the wall.
+Step error measures how far the frame-to-frame change in total light deviates
+from the [geometric reference](#a-strip-across-a-corner), in percentage
+points of the open beam. The last column gives the largest such error
+across each set of 40 sequences. The maxima agreed across builds, though
+individual traces differ.
+
+| Height in pixels | Q5.14 mean pixel error | Q5.15 mean pixel error | Largest step error |
+|---|---:|---:|---:|
+| 16 to 52 | 1.31% | 1.43% | 5.69 pts |
+| 12 to 2 | 1.55% | 1.60% | 5.69 pts |
+| 1 to 3 with camera pan | 2.19% | 2.19% | 6.05 pts |
+
+On the flat wall with rolls of 0° and 45°, a 4 × 4 trial and an 8 × 2 trial
+raised the largest step error during growth from 3.99 to 6.26 and 5.92
+points respectively. The 8 × 3 filter limited it to 4.30 points.
+The [regression test](../tests/render3d_planar_tests.cpp) checks the lit
+width as both dimensions grow and looks for leaks when the strip covers
+the entire slit. Open `out/runs/renderer-q515/index.html` locally for the
+traces and the corresponding 6 × 6 crops.
+
+### GPU cost of the 8 × 3 filter
+
+We repeated the [paired test](#gpu-cost-of-sampling-across-a-slit) on the
+RTX 4080 Laptop GPU at 960 × 720 with a cached 256² spot map. Each entry
+is the median extra GPU time for one link over 96 groups. We alternated
+the shader order across four runs of 24 groups and discarded a warm-up run.
+
+| Scene | Q5.14 | Q5.15 |
+|---|---:|---:|
+| Pan across a 2 m tall slit | 60.34 µs | 49.39 µs |
+| Pan across a slit near the former switch | 51.49 µs | 46.62 µs |
+| Fixed 2 m opening | 80.85 µs | 72.50 µs |
+| Pan across a 0.8-pixel diamond | 51.47 µs | 50.97 µs |
+| Pan across a square near the switch | 53.98 µs | 53.58 µs |
+
+The tall slit cost **18% less**. The middle half of the measurements
+fell from 59.32–62.55 µs to 48.50–50.78 µs. The diamond and moving
+square showed little change, with overlapping ranges.
+
+Loop structure mattered on this GPU. A separate 24-sample loop brought
+the tall slit down to 53.99 µs but increased the fixed opening to 88.27 µs
+and the diamond to 56.93 µs. Sharing the loop with the ordinary 3 × 3
+filter avoided both slowdowns and preserved the sample order.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1559,8 +1631,8 @@ lamps retain their nine comparisons.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Measure whether fewer samples along the short axis can reduce the cost
-   of tall slits without bringing back brightness drift. Check both dimensions changing together.
+5. **Linked portals.** Check rolling slits and thin moving blockers as the projected
+   pixel crosses the boundary between the 8 × 3 and weighted filters.
    Check slow changes in beam direction near a reversal against a stationary lamp's noise.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 

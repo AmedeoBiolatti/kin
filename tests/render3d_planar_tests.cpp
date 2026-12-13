@@ -1116,6 +1116,33 @@ void test_portal_lamps(Gpu& g) {
             }
         }
 
+        // Grow both dimensions around a fixed strip. The ends stay outside
+        // the four rows. Each sees the slit width minus the 0.2 px strip.
+        for (int step = 0; step <= 16; ++step) {
+            const f32 t = step / 16.f;
+            const f32 width = .6f + 1.6f * t;
+            auto scene = room(spot, lamp);
+            scene.camera.position += Vec3f{.0125f, .01875f, 0};
+            auto slit = entry;
+            slit.size = {.025f * width, .4f + .9f * t};
+            scene.portals.push_back({slit, exit});
+            assert(scene.draw(g.box, Mat4f::trs({21, 0, 0}, {}, {.001f, 2, .0025f}), {.color = colors::black}));
+            const f32 lit_width = energy(scene) / (4 * full_pixel);
+            assert(std::abs(lit_width - (width - .2f)) < .05f);
+        }
+
+        // A strip exactly covering the slit must also block the last
+        // fraction of a pixel, including the bilinear filter at the edge.
+        for (f32 pan : {.375f, .625f}) {
+            auto scene = room(spot, lamp);
+            scene.camera.position += Vec3f{.05f * pan, .025f * pan, 0};
+            auto slit = entry;
+            slit.size.x = .02f;
+            scene.portals.push_back({slit, exit});
+            assert(scene.draw(g.box, Mat4f::trs({21, 0, 0}, {}, {.001f, 1, .01f}), {.color = colors::black}));
+            assert(energy(scene) == 0.f);
+        }
+
         // Follow a dim lamp from the source room through the plane into the receiver.
         // The unfolded lamp supplies a nonsaturated reference on both sides.
         for (float z : {-.5f, -.002f, 0.f, .002f, .5f}) {

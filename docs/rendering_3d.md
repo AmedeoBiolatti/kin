@@ -3558,11 +3558,18 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   opening. If the pixel covers many shadow texels, the shader staggers the shadow
   samples over the visible intervals. The wider interval in shadow texels
   selects the grid. Up to three filter spacings the shader uses 3 × 3 samples.
-  From three to six it blends the 3 × 3 and 5 × 5 results. Beyond six it uses
-  only the 5 × 5 grid. This keeps samples across a narrow slit in place as
+  From three to six it blends the 3 × 3 and 5 × 5 results. Beyond six it
+  normally uses the 5 × 5 grid. This keeps samples across a narrow slit in place as
   [the opening grows taller](rendering_quality.md#q514-steady-shadows-as-a-doorway-opens).
   Each sample follows the depth of a tilted receiver. The larger grid breaks up straight rows to
   reduce [flicker from moving shadows](rendering_quality.md#q510-moving-cameras-and-oblique-blockers).
+
+  For a [long, nearly axis-aligned footprint](rendering_quality.md#q515-sampling-long-slits),
+  the shader staggers 24 comparisons along three parallel lines and skips the corner weights.
+  The projected pixel must be over four times as long on one axis as the other,
+  with each corner taper at most half a shadow texel wide. The longer visible
+  interval must cover at least 24 texels and 24 filter spacings. This leaves
+  half a texel at each end for bilinear filtering, even at a fully blocked edge.
   Thin blockers can still pass between samples.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
