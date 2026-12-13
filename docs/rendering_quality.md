@@ -26,6 +26,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6](#q6-hardware-ray-query-gi) compares hardware and voxel tracing at two probe grid sizes on a static Bistro street.
 [Q6.1](#q61-moving-textured-cutouts) checks hardware GI as the camera crosses a grid boundary and a lit cutout moves.
 [Q6.2](#q62-textured-bistro) compares imported materials, cutouts and emissive maps in three Bistro views.
+[Q6.3](#q63-native-memory-and-cpu-cost) measures the cost of sizing the native buffers and indexing meshes.
 
 ## What was measured
 
@@ -1891,6 +1892,57 @@ Normal, roughness and occlusion maps affect raster shading. Deforming meshes,
 blended surfaces, local lights and environment maps remain outside the native
 profile. The local comparison and raw measurements are in
 `out/runs/renderer-q62/index.html` and `measurements.zip` in the native worktree.
+
+## Q6.3 native memory and CPU cost
+
+**The same Bistro frames used 983 MiB less native memory.** Median CPU
+render time fell 41% at rest and 29% during the sweep. GPU time changed
+little. The 81 hardware captures, including all matched camera positions,
+were byte-identical to Q6.2. The [Q6.2 image scores](#q62-textured-bistro)
+still apply.
+
+| Bistro path | Native MiB | Tracked peak MiB | CPU still / moving, ms | GPU still / moving, ms |
+|---|---:|---:|---:|---:|
+| Q6.2 hardware | 1,536 | 2,795 | 4.40 / 4.57 | 2.28 / 3.15 |
+| Size buffers from scene | 553 | 1,812 | 4.60 / 5.19 | 2.29 / 3.11 |
+| Also index meshes | 553 | 1,812 | 2.58 / 3.24 | 2.28 / 3.12 |
+| Voxel control | 0 | 1,324 | 1.89 / 2.30 | 1.26 / 1.95 |
+
+The implementation is on `experiment/renderer3d-ray-cost`. With the same
+1,536 MiB ceiling as Q6.2, `611f1587` sizes two buffers from unique geometry,
+hit attributes, queued snapshots and Vulkan build requirements. Large probe
+scenes use exact triangle counts and leave bounded spare space. The native
+allocation fell 64% and the largest sampled Kin allocation total fell 35%.
+The total includes the native buffers. CPU geometry copies and GPU driver
+overhead are separate. The default 32 MiB pool and camera shadows keep their
+previous policy. A later scene that outgrows the fitted buffers can fall back
+to voxels for a frame while Kin retires the cache.
+
+At `19fb7f49` a persistent mesh lookup replaces repeated scans of the mesh
+list. Each instance and its material share the lookup result. Moving the
+camera still required no additional builds after the first frame's 960 mesh
+structures and one scene structure. In separate Linux instruction profiles,
+samples inside `prepare_scene` fell from 4,865 to 189 at the same sampling
+period. These counts cover that function alone.
+
+### Measurement conditions
+
+On 14 December 2026 the RTX 4080 Laptop GPU and Core i9-13900HX ran six
+interleaved rounds. One-second GPU process samples showed no competing
+compute process in rounds 1, 5 and 6. The table uses only those complete
+rounds. Each path used the same set of CPU performance cores. Other CPU
+work and thermal clock changes remained possible. The Q6.2 row here is a
+fresh run of `b249abc7` alongside the new builds.
+
+Each cell takes the median of three run medians over the same Q6.2 shots
+and frame windows. CPU time measures the elapsed render call. Within each
+round the combined changes reduced CPU time by 19–59% at rest and 11–54%
+in motion. GPU differences went both ways, from −2.8% to +2.2% at rest
+and −1.6% to +5.3% in motion. Voxel GI remains cheaper on this workload.
+
+The Vulkan integration test and four GI tests passed. The native worktree's
+`out/runs/renderer-q63/measurements.zip` contains the CSVs, profiles, checks,
+capture hashes and analysis scripts, including runs excluded for contention.
 
 ## What to improve and how to check it
 
