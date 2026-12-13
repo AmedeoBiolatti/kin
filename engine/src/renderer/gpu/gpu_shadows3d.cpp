@@ -644,14 +644,19 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             append(dynamic_pieces);
     }
     const bool cache_on = lights.cache_shadows;
+    // Fog can need the identity of a portal map even when the map is drawn
+    // every frame. Only overlapping lamp images need this extra check.
+    const bool fog_history =
+        ctx.portal_shadow_pass && ctx.fog_volume_wanted && ctx.lu.local[1] > 1 && ctx.scene.fog.volumetric.history > 0;
+    const auto track = [&](const LocalView& view) { return ctx.shadow_history || (fog_history && !view.portal_sun); };
     std::array<u8, view_limit> deferred{}, compact{};
     for (u32 v = 0; v < _local_views.size(); ++v) {
         // Immutable opaque selections are already validated by the gather key.
         // Keep them in the source-relative program, rather than expanding them
         // merely to serialize the same transforms for every map every frame.
-        compact[v] = hits[v] && plans[v]->rigid && cache_on && !ctx.shadow_history && !ctx.public_local;
-        deferred[v] =
-            hits[v] && (!cache_on || compact[v]) && !ctx.shadow_history && !ctx.public_local && !_local_views[v].gi_sun;
+        const bool reusable = hits[v] && !track(_local_views[v]) && !ctx.public_local;
+        compact[v] = reusable && plans[v]->rigid && cache_on;
+        deferred[v] = reusable && (!cache_on || compact[v]) && !_local_views[v].gi_sun;
     }
     const GpuFrustum& camera = ctx.frustums[0];
     const bool culled = ctx.scene.cull;
@@ -1354,7 +1359,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                                                         : LocalCache::Array::Local;
         const auto* particles = particle_cast_view(view.view_projection);
         // (The GI's sun map always: the GI's own, and the map kept is the one it would draw again.)
-        bool cacheable = (cache_on || ctx.shadow_history || view.gi_sun) && (!particles || !particles->unstable);
+        bool cacheable = (cache_on || track(view) || view.gi_sun) && (!particles || !particles->unstable);
         if (cacheable) {
             std::vector<u8>& bytes = _local_payload;
             bytes.clear();
@@ -1433,7 +1438,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             }
             if (cacheable) {
                 const bool same = cache.valid && cache.compact == bool(compact[v]) && cache.payload == bytes;
-                if (ctx.shadow_history && (!same || !cache.fingerprinted)) {
+                if (track(view) && (!same || !cache.fingerprinted)) {
                     // Views share map slots, but each view's temporal identity
                     // follows its own content even after another view used it.
                     cache.revision = 1469598103934665603ull;

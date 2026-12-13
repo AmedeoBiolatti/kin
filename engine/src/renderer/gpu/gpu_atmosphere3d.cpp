@@ -587,6 +587,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         list.push_back(g);
     }
     const auto first_image = list.size();
+    decltype(view._fog_lamp_shadows) shadows{};
     for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
         const f32 k = intensity * std::max(ctx.portal_volumetric[i], 0.f);
         if (k <= 0)
@@ -596,6 +597,17 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
             g.colour[c] *= k;
         if (!local_maps)
             g.cone[1] = -1;
+        // Fog has no use for the point/spot flag of a projected lamp. Tell
+        // the volume when either half of its map changed since this view's
+        // last render. Other views may have used the slot in between.
+        g.cone[3] = 0;
+        if (g.cone[1] >= 0 && ctx.lu.local[1] > 1 && settings.history > 0) {
+            const u32 slot = u32(g.cone[1]);
+            const u32 first = portal_lamp_cache + 2 * slot;
+            shadows[slot] = {_local_cache[first].revision, _local_cache[first + 1].revision};
+            if (shadows[slot] != view._fog_lamp_shadows[slot])
+                g.cone[3] = 1;
+        }
         list.push_back(g);
     }
     // The sun and the fill light (VolumetricFog3D::sun_and_moon), scattered as the main pass's fog scatters the sun.
@@ -825,6 +837,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     }
     view._fog_volume_written = written;
     view._fog_lamps = lamps;
+    view._fog_lamp_shadows = shadows;
     view._fog_volume_valid = true;
     view._fog_volume_previous = view_projection;
     view._fog_volume_eye = eye;

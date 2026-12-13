@@ -1358,8 +1358,8 @@ void test_portal_lamp_transport(Gpu& g) {
 
     // Two entries face the same wall. A shutter in the red room should leave
     // the blue bounce following the same sequence of probe updates as before.
-    const auto overlap = [&](bool closed) {
-        auto scene = room(false, true, Path::Linked);
+    const auto overlap = [&](bool closed, bool fog = false) {
+        auto scene = room(fog, true, Path::Linked);
         auto lamp = scene.lights.spots.front();
         scene.lights.spots.clear();
         scene.portals.clear();
@@ -1371,7 +1371,7 @@ void test_portal_lamp_transport(Gpu& g) {
             b.position.z = 4.f * side;
             scene.portals.push_back({a, b});
             lamp.position.z = b.position.z;
-            lamp.color = {side < 0 ? 36.f : 0.f, 0, side > 0 ? 36.f : 0.f};
+            lamp.color = {side < 0 || fog ? 36.f : 0.f, 0, side > 0 ? 36.f : 0.f};
             scene.add_spot_light(lamp);
         }
         assert(scene.draw(g.box, Mat4f::trs({9, closed ? 0.f : 3.f, -4}, {}, {.125f, 2, 2}), {.color = colors::black}));
@@ -1386,6 +1386,29 @@ void test_portal_lamp_transport(Gpu& g) {
     g.accumulate(pair, overlap(true), 24);
     const auto result = g.at({80, 60});
     assert(result.r < 20 && std::abs(result.b - control.b) < 3);
+
+    // Both spots now contribute red in fog. Only the steady spot contributes
+    // blue, so its blue level is also the reference red with the shutter closed.
+    if (g.r3d.capabilities().local_shadows) {
+        for (bool cached : {false, true}) {
+            auto fog_view =
+                g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
+            assert(fog_view);
+            const auto shutter = [&](bool closed, int frames) {
+                auto scene = overlap(closed, true);
+                scene.lights.cache_shadows = cached;
+                scene.fog.volumetric.history = .9f;
+                g.accumulate(fog_view, scene, frames);
+                return g.at({80, 60});
+            };
+            const auto lit = shutter(false, 32);
+            const auto blocked = shutter(true, 2);
+            const auto back = shutter(false, 2);
+            assert(lit.b > 80 && lit.r > lit.b + 30);
+            assert(std::abs(blocked.b - lit.b) < 4 && std::abs(blocked.r - blocked.b) < 5);
+            assert(std::abs(back.r - lit.r) < 5 && std::abs(back.b - lit.b) < 4);
+        }
+    }
     std::cout << "planar: local lamps through portals in fog and GI\n";
 }
 

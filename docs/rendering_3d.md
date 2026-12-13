@@ -3563,7 +3563,11 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   or opening moves or disappears, the renderer also checks for a drop in light within the old lamp
   range around the entry. Each colour channel responds independently. A lamp switching from red
   to green can keep the history of an overlapping blue beam. Beams that contribute to the same
-  channel still share its history. The air's extinction keeps its usual history.
+  channel share its history. With multiple projected lamps, the view also tracks changes to
+  each lamp's shadow casters on both sides of the link. Inside a changed beam, the filter
+  responds to smaller differences in that lamp's channels for that frame. This works with
+  shadow caching on or off. The air's extinction keeps its usual history. See the
+  [two-lamp shutter test](rendering_quality.md#q58-overlapping-lamps-in-fog).
   Particle lighting still uses the original lamp positions.
 
   GI voxel lighting selects lamp images separately so an off-screen wall can bounce light into view

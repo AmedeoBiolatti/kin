@@ -467,6 +467,7 @@ private:
     std::array<GpuTexture, 2> _fog_volume_reach;
     ShadowSlots3D _portal_lamp_slots; // ranks within the spare spot slots of this view
     PortalLampRegions _fog_lamps{};
+    std::array<std::array<u64, 2>, max_spot_shadow_maps> _fog_lamp_shadows{}; // receiver and source revisions
     u32 _fog_volume_written = 0; // the one of _fog_volume the last render wrote
     bool _fog_volume_valid = false;
     Mat4f _fog_volume_previous{};

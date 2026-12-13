@@ -26,7 +26,7 @@ struct FogLight {
     vec4 at;     // position, radius
     vec4 colour; // linear rgb, the square of the light's size
     vec4 axis;   // a spot's way and the cosine of its outer angle (a point light: w is -2)
-    vec4 cone;   // x: 1 / (cos inner - cos outer), y: shadow layer (-1: none), z: one-based link (0: ordinary)
+    vec4 cone;   // x: 1 / (cos inner - cos outer), y: shadow layer (-1: none), z: one-based link, w: map changed
 };
 layout(set = 0, binding = 5) uniform sampler2D uCloudShadow; // the clouds' shadow map (kin_cloud_shadow)
 layout(std430, set = 0, binding = 6) readonly buffer FogLights { FogLight lights[]; };
@@ -231,8 +231,9 @@ void gather_lights() {
 
 // The light the lights shine on `p` that the air scatters toward the camera along `dir` (the view ray), per unit of
 // extinction.
-vec3 in_scattered(vec3 p, vec3 dir, out bool beam) {
+vec3 in_scattered(vec3 p, vec3 dir, out bool beam, out vec3 shadow_change) {
     beam = false;
+    shadow_change = vec3(0.0);
     const float g = params.jitter.w;
     const float g2 = g * g;
     const bool all_lights = group_count > MAX_GROUP_LIGHTS;
@@ -261,6 +262,9 @@ vec3 in_scattered(vec3 p, vec3 dir, out bool beam) {
             continue;
         }
         beam = beam || l.cone.z > 0.0;
+        // Test the footprint before sampling the shadow. A closed shutter
+        // still needs to clear the light that this cell saw last frame.
+        if (l.cone.w > 0.0) shadow_change = max(shadow_change, l.colour.rgb);
         if (l.cone.y >= 0.0) {
             const int layer = spot ? int(l.cone.y) : int(l.cone.y) + cube_face(-toward);
             k *= fog_local_shadow(layer, p, sqrt(d2));
@@ -328,7 +332,9 @@ void main() {
     const vec3 dir = ray / ray_length;
     const float sigma = density_at(p, depth * ray_length);
     bool beam = false;
-    vec3 light = sigma > 0.0 ? (in_scattered(p, dir, beam) + directional_scattered(p, dir, depth)) * sigma : vec3(0.0);
+    vec3 shadow_change = vec3(0.0);
+    vec3 light = sigma > 0.0 ? (in_scattered(p, dir, beam, shadow_change) + directional_scattered(p, dir, depth)) * sigma
+                             : vec3(0.0);
     vec4 result = vec4(light, sigma);
 
     // The history: where the cell's middle was in the last frame's volume.
@@ -347,7 +353,8 @@ void main() {
                     // an overlapping steady beam can keep its history. Leave extinction alone.
                     if (beam || params.portal_sun.y > 0.0) {
                         const vec3 ratio = (min(light, history.rgb) + 1e-6) / (max(light, history.rgb) + 1e-6);
-                        if (any(lessThan(ratio, vec3(0.8)))) {
+                        const bvec3 affected = greaterThan(shadow_change, vec3(0.0));
+                        if (any(affected) || any(lessThan(ratio, vec3(0.8)))) {
                             // A moved or deleted beam no longer visits the cells it lit.
                             bool changed = false;
                             for (int i = 0; i < int(params.portal_sun.y); ++i) {
@@ -355,8 +362,11 @@ void main() {
                                 changed = changed || distance(q, area.xyz) <= area.w;
                             }
                             if (beam || changed) {
-                                const vec3 keep = changed ? smoothstep(vec3(0.5), vec3(0.8), ratio)
+                                vec3 keep = changed ? smoothstep(vec3(0.5), vec3(0.8), ratio)
                                     : mix(vec3(0.25), vec3(1.0), smoothstep(vec3(0.25), vec3(0.8), ratio));
+                                // Another beam can mask most of a shutter's change in the sum.
+                                // Respond to smaller differences only while the map changes.
+                                keep = mix(keep, smoothstep(vec3(0.8), vec3(1.0), ratio), affected);
                                 const vec3 filtered = mix(light, history.rgb, min(vec3(params.size.w), keep));
                                 // Outside the current beam only remove light that has gone away.
                                 result.rgb = beam ? filtered : min(result.rgb, filtered);

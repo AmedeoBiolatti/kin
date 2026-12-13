@@ -14,6 +14,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.5](#q55-moving-portals-and-subpixel-lighting) follows moving lamps and openings and measures flicker and residual light.
 [Q5.6](#q56-diagonal-beams-and-colour-changes) checks thin blockers during a pan and overlapping lamps in fog.
 [Q5.7](#q57-tiny-openings-and-overlapping-beams) tests tilted walls and a shutter behind one of two portals.
+[Q5.8](#q58-overlapping-lamps-in-fog) measures the shutter response when both beams light the same colour channel.
 
 ## What was measured
 
@@ -1019,6 +1020,63 @@ and all fully blocked crops remained black. Open `out/runs/renderer-q57/index.ht
 locally to compare the wall crops, reference and time traces. These are Kin tests.
 Bistro has no equivalent scene for a cross-engine comparison.
 
+## Q5.8 overlapping lamps in fog
+
+When two red spots lit the same air, closing a shutter on one took 20 frames to
+remove 90% of its light. Reopening it took 16 frames to recover. The steady spot
+reduced the relative change in the sum, so the filter kept blending in old light.
+**Both transitions took one frame in Q5.8.**
+
+With multiple projected lamps and fog history enabled, each view remembers the
+shadow fingerprints of the receiver and source passes for each projected map.
+On a change, the shader checks the beam before the shadow lookup, so it can also
+find cells now in shadow. It drops the old light in the affected channels when the
+smaller value is at most 80% of the larger one. For smaller changes it smoothly
+restores the usual history weight. Unchanged maps keep the previous filter.
+
+### Response and flicker
+
+We repeated the [two-portal shutter test](#a-shutter-behind-one-of-two-portals)
+at 160 × 120 with 256² maps, 90% fog history and 48 slices over 3 m in 4-pixel tiles.
+Each pair of numbers gives frames to dim and recover, measured at 90% of the
+change in mean red over the central 7 × 7 pixels.
+
+| Shuttered lamp relative to steady lamp | Q5.7 spots, cached | Q5.7 points, uncached | Q5.8 both cases |
+|---|---:|---:|---:|
+| ¼ power | 22 / 22 | 22 / 22 | 1 / 1 |
+| ½ power | 23 / 21 | 23 / 20 | 1 / 1 |
+| Equal power | 20 / 16 | 20 / 16 | 1 / 1 |
+| Double power | 16 / 7 | 16 / 7 | 1 / 1 |
+
+Simply making the filter more sensitive wherever two beams shared a channel also
+worked at equal power. But a stationary shutter covering half the beam exposed
+more flicker. Over the last 120 of 160 frames, the mean frame-to-frame RMS change
+in red across the image rose from 0.134 to 0.236 levels out of 255 for spots and
+from 0.222 to 0.321 for points. Q5.8 retained the original readings. With blue as
+the steady lamp, every blue sample matched Q5.7.
+
+### Cost and limits
+
+The [paired GPU procedure](#cost-with-gi-or-fog-active) measured the additional time
+for two links with two red spots at 960 × 720, 8-pixel fog tiles and 256² maps on
+the RTX 4080 Laptop GPU. Each build ran twice, reversing the order for the second
+pair, for 48 timing groups per case. With cached shadows the median changed from
+55.3 to 55.1 µs with the shutter fixed and 56.9 to 58.8 µs with it moving. The
+middle halves overlapped in both cases. Uncached timings suffered frequent stalls
+under concurrent GPU load and were inconclusive.
+
+No extra GPU pass or texture is needed. The GPU timings exclude CPU work to
+fingerprint shadow casters, including when map caching is off. A map that cannot
+be fingerprinted can trigger the faster response every frame. Lamps still share
+one history per colour channel.
+
+We also tested two conservative bounds on projected pixel size to skip detailed
+surface filtering on wide openings. Neither consistently improved both the wide
+opening and the narrow beam during a pan. The Q5.7 surface shader is unchanged.
+All 79 planar captures and 2,560 earlier colour history samples matched exactly.
+Open `out/runs/renderer-q58/index.html` locally for the three filters and shutter
+traces. These controlled Kin rooms have no equivalent in the Bistro comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1031,8 +1089,9 @@ Bistro has no equivalent scene for a cross-engine comparison.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check the delayed fog response to a shutter when both lamps contribute
-   to the same channel. Track a thin blocker moving across a corner at grazing angles.
+5. **Linked portals.** Track a thin blocker moving across a corner at grazing angles.
+   Measure fog stability with continuously moving casters and the CPU cost of tracking
+   large caster sets with shadow caching off.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
