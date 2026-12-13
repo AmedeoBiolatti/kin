@@ -183,7 +183,7 @@ struct Dispatch {
         as.pAccelerationStructures = &d.snapshot->handle;
         VkDescriptorBufferInfo buffers[5] = {{out->rays, 0, out->ray_bytes},
                                              {out->list, 0, out->list_bytes},
-                                             {d.pool->input->buffer, 0, (d.pool->limits.bytes / 4) & ~u64(255)},
+                                             {d.pool->input->buffer, 0, d.pool->input_bytes},
                                              {d.pool->input->buffer, d.probe_input.offset + probe_material_offset,
                                               std::max<u64>(1, d.snapshot->instances.size()) * sizeof(ProbeMaterial)},
                                              {d.pool->input->buffer, d.probe_input.offset, sizeof(NativeRayProbes)}};
@@ -312,7 +312,7 @@ struct NativeRayScene::State {
         bool masked, mapped;
     };
     std::vector<Copy> copies;
-    std::vector<const GpuMesh3D*> wanted;
+    std::vector<MeshInput> wanted;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     std::shared_ptr<Snapshot> current;
     std::shared_ptr<Pool> pool;
@@ -466,22 +466,28 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             native_require(draw.first <= rows.size() && draw.count <= rows.size() - draw.first,
                            "native instance range");
             native_require(draw.count <= state.limits.instances - copies.size(), "native instance budget exhausted");
-            if (std::find(wanted.begin(), wanted.end(), mesh.get()) == wanted.end())
-                wanted.push_back(mesh.get());
+            const bool mapped = probes && (draw.material.texture || draw.material.emissive_texture);
+            auto input = std::find_if(wanted.begin(), wanted.end(), [&](const MeshInput& v) { return v.mesh == mesh.get(); });
+            if (input == wanted.end())
+                wanted.push_back({mesh.get(), mapped});
+            else
+                input->mapped |= mapped;
             native_require(wanted.size() <= state.limits.meshes, "native mesh budget exhausted");
             for (u32 i = 0; i < draw.count; ++i) {
                 const auto& m = rows[draw.first + i].transform;
                 copies.push_back({mesh, m, draw.material.double_sided, determinant(m),
-                                  draw.material.blend == Blend3D::Mask,
-                                  probes && (draw.material.texture || draw.material.emissive_texture)});
+                                  draw.material.blend == Blend3D::Mask, mapped});
             }
         }
         // No camera/frustum/group bounds enter this collector: off-screen casters stay present.
         std::erase_if(state.cache, [&](const MeshEntry& entry) {
-            return entry.mesh.expired() || std::find(wanted.begin(), wanted.end(), entry.key) == wanted.end();
+            return entry.mesh.expired() || std::none_of(wanted.begin(), wanted.end(),
+                                                        [&](const MeshInput& v) { return v.mesh == entry.key; });
         });
         if (!state.pool) {
-            auto pool = std::make_shared<Pool>(*state.alive, state.budget, state.pipeline, state.limits, state.stats);
+            const auto probe_bytes = probes ? probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances : 0;
+            auto pool = std::make_shared<Pool>(*state.alive, state.budget, state.pipeline, state.limits, state.stats,
+                                               wanted, probe_bytes);
             state.pool_owner =
                 state.device->own_native(pool, [](void* p) noexcept { static_cast<Pool*>(p)->cleanup(); });
             state.pool = std::move(pool);
@@ -751,7 +757,7 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             pipeline = {gpu, owner};
             state.stats->descriptor_sets += 64;
         }
-        native_require((state.limits.bytes / 4) <= pipeline.gpu->device_properties.limits.maxStorageBufferRange,
+        native_require(state.pool->input_bytes <= pipeline.gpu->device_properties.limits.maxStorageBufferRange,
                        "native GI input arena exceeds storage binding limit");
         state.pool->warm_probes(probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances, counted);
         state.probe_counted = counted;
