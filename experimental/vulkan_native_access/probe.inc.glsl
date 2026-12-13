@@ -78,21 +78,35 @@ vec3 vertex(uint first) {
 #ifdef KIN_PROBE_MAPS
 #include "probe_material.inc.glsl"
 #endif
+// Both segments share the same origin and distance convention. If the
+// near query misses, the second query can ignore the proven transparent
+// cutouts. Overlap the ranges so no ordinary surface falls in a seam.
+void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction) {
+    float split = uintBitsToFloat(p.batch.x);
+    for (int pass = 0; pass < 2; ++pass) {
+        float limit = pass == 0 && split > 0.0 ? split : p.tuning.x;
+        rayQueryInitializeEXT(ray, scene, flags, pass == 0 ? 255 : 1, origin, p.tuning.z, direction, limit);
+        while (rayQueryProceedEXT(ray)) {
+#ifdef KIN_PROBE_MAPS
+            if (rayQueryGetIntersectionTypeEXT(ray, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
+                covered(rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false),
+                        rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
+                        rayQueryGetIntersectionBarycentricsEXT(ray, false),
+                        mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, false)),
+                        rayQueryGetIntersectionTEXT(ray, false)))
+                rayQueryConfirmIntersectionEXT(ray);
+#endif
+        }
+        if (split == 0.0 || rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+            break;
+    }
+}
+
 float sun_visibility(vec3 at, vec3 n, vec3 toward) {
     COUNT(secondary_sun_queries);
     rayQueryEXT ray;
-    rayQueryInitializeEXT(
-        ray, scene, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-        255, at + n * p.tuning.y, p.tuning.z, toward, p.tuning.x);
-    while (rayQueryProceedEXT(ray)) {
-#ifdef KIN_PROBE_MAPS
-        if (rayQueryGetIntersectionTypeEXT(ray, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            covered(rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false),
-                    rayQueryGetIntersectionPrimitiveIndexEXT(ray, false), rayQueryGetIntersectionBarycentricsEXT(ray, false),
-                    mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, false)), rayQueryGetIntersectionTEXT(ray, false)))
-            rayQueryConfirmIntersectionEXT(ray);
-#endif
-    }
+    trace_scene(ray, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
+                at + n * p.tuning.y, toward);
     return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
 
@@ -155,16 +169,7 @@ void main() {
     rayQueryEXT ray;
     // Closest hits include backs: the existing probe classifier needs negative back-face distances.
     COUNT_PRIMARY();
-    rayQueryInitializeEXT(ray, scene, gl_RayFlagsNoneEXT, 255, origin, p.tuning.z, way, p.tuning.x);
-    while (rayQueryProceedEXT(ray)) {
-#ifdef KIN_PROBE_MAPS
-        if (rayQueryGetIntersectionTypeEXT(ray, false) == gl_RayQueryCandidateIntersectionTriangleEXT &&
-            covered(rayQueryGetIntersectionInstanceCustomIndexEXT(ray, false),
-                    rayQueryGetIntersectionPrimitiveIndexEXT(ray, false), rayQueryGetIntersectionBarycentricsEXT(ray, false),
-                    mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, false)), rayQueryGetIntersectionTEXT(ray, false)))
-            rayQueryConfirmIntersectionEXT(ray);
-#endif
-    }
+    trace_scene(ray, gl_RayFlagsNoneEXT, origin, way);
     if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         COUNT_LIGHT(misses);
         OUTPUT(vec4(mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5), 1e4));

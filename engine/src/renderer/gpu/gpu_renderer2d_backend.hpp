@@ -56,6 +56,10 @@ public:
         return std::exchange(_texture, std::move(texture));
     }
     bool mipmapped() const { return _mipmapped; }
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+    // Upper bound across the 2x2 and 1x1 levels of an immutable square BC3 texture.
+    u8 native_tail_alpha = 255;
+#endif
     // Render targets store premultiplied alpha; sampling them out uses the
     // premultiplied blend (matches the SDL backend's BLEND_PREMULTIPLIED).
     bool premultiplied() const { return _premultiplied; }

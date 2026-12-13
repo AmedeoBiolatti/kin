@@ -7,6 +7,7 @@
 #include "native_probe_shader.hpp"
 #include "gpu_vulkan_timing.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <unordered_map>
@@ -295,6 +296,44 @@ double determinant(const Mat4f& m) {
     native_require(det != 0 && std::isfinite(det), "singular native instance transform");
     return det;
 }
+// Lower bound on UV area per unit mesh area, shared by every instance.
+// A single bad triangle rules out skipping this mesh. Pad both cross products
+// for float rounding, especially for nearly parallel edges.
+float minimum_uv_density(const GpuMesh3D& mesh) {
+    const auto& v = mesh.gi_triangles;
+    const auto& attributes = mesh.native_vertices;
+    if (attributes.size() != v.size())
+        return 0;
+    float density = std::numeric_limits<float>::max();
+    for (std::size_t i = 0; i + 2 < v.size(); i += 3) {
+        const auto p = attributes[i].uv, q = attributes[i + 1].uv, r = attributes[i + 2].uv;
+        const float u = (q.x - p.x) * (r.y - p.y), w = (q.y - p.y) * (r.x - p.x);
+        const auto a = v[i + 1] - v[i], b = v[i + 2] - v[i];
+        const float uv = std::abs(u - w) - 1e-4f * (std::abs(u) + std::abs(w));
+        const float area = length(cross(a, b)) + 1e-4f * length(a) * length(b);
+        if (!(uv > 1e-12f && area > 1e-12f && std::isfinite(uv / area)))
+            return 0;
+        density = std::min(density, uv / area);
+    }
+    return density;
+}
+
+// The product of the maximum absolute row and column sums bounds the
+// squared stretch, hence the maximum area expansion under this transform.
+float area_expansion(const Mat4f& m) {
+    float rows = 0, columns = 0;
+    for (int i = 0; i < 3; ++i) {
+        float row = 0, column = 0;
+        for (int j = 0; j < 3; ++j) {
+            row += std::abs(m.at(i, j));
+            column += std::abs(m.at(j, i));
+        }
+        rows = std::max(rows, row);
+        columns = std::max(columns, column);
+    }
+    // Mesh areas below 1e-12 are rejected above. Preserve the shader's 1e-20 area floor.
+    return std::max(rows * columns, 1e-8f);
+}
 } // namespace native_ray
 using namespace native_ray;
 struct NativeRayScene::State {
@@ -307,6 +346,7 @@ struct NativeRayScene::State {
     struct CachedMesh {
         MeshEntry entry;
         std::size_t index = 0;
+        float uv_density = -1;
     };
     std::unordered_map<const GpuMesh3D*, CachedMesh> cache;
     struct Copy {
@@ -315,7 +355,9 @@ struct NativeRayScene::State {
         bool double_sided;
         double det;
         bool masked;
+        float cutout_density;
     };
+    float cutout_density = 0;
     std::vector<Copy> copies;
     std::vector<MeshInput> wanted;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
@@ -476,17 +518,34 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             auto& entry = cached.entry;
             if (cached.index >= wanted.size() || wanted[cached.index].entry != &entry) {
                 native_require(wanted.size() < state.limits.meshes, "native mesh budget exhausted");
-                if (entry.mesh.expired() || entry.serial != mesh->serial || entry.content != mesh->content)
+                if (entry.mesh.expired() || entry.serial != mesh->serial || entry.content != mesh->content) {
                     entry = {mesh.get(), mesh, mesh->serial, mesh->content, {}};
+                    cached.uv_density = -1;
+                }
                 cached.index = wanted.size();
                 wanted.push_back({&entry, mapped});
             } else {
                 wanted[cached.index].mapped |= mapped;
             }
+            const auto& material = draw.material;
+            const bool masked = material.blend == Blend3D::Mask;
+            const auto* texture = masked ? GpuRenderer3D::gpu_texture(material.texture) : nullptr;
+            float density = 0;
+            // Opacity and tint can only decrease alpha. Leave room for filtering
+            // and endpoint rounding, including at the cutoff itself.
+            if (texture && texture->native_tail_alpha < 255 &&
+                texture->native_tail_alpha + 2 < material.alpha_cutoff * 255.f) {
+                if (cached.uv_density < 0)
+                    cached.uv_density = minimum_uv_density(*mesh);
+                density = cached.uv_density;
+            }
             for (u32 i = 0; i < draw.count; ++i) {
                 const auto& m = rows[draw.first + i].transform;
-                copies.push_back({&entry, m, draw.material.double_sided, determinant(m),
-                                  draw.material.blend == Blend3D::Mask});
+                // Only group dense cutouts (at least one tile per square unit).
+                // Sparse UVs would push the shared split too far out to save traversal.
+                const float world_density = density > 0 ? density / area_expansion(m) : 0;
+                copies.push_back({&entry, m, material.double_sided, determinant(m), masked,
+                                  world_density >= 1 && std::isfinite(world_density) ? world_density : 0});
             }
         }
         // No camera/frustum/group bounds enter this collector: off-screen casters stay present.
@@ -518,7 +577,8 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             for (int row = 0; row < 3; ++row)
                 for (int column = 0; column < 4; ++column)
                     instance.transform.matrix[row][column] = copy.transform.at(row, column);
-            instance.mask = 255;
+            // The second segment of trace_scene selects bit 0 only.
+            instance.mask = copy.cutout_density > 0 ? 2 : 255;
             instance.instanceCustomIndex = static_cast<u32>(instances.size());
             // Vulkan facing is determined in object space: mirror parity must be explicit.
             instance.flags = copy.double_sided ? VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR
@@ -698,6 +758,19 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             state.maps.push_back(b);
             return u32(state.maps.size());
         };
+        // Sampler and UV edits can change the safe range without rebuilding the TLAS.
+        const auto cutout_scale = [&](const Material3D& m, u32 base) {
+            const auto* gpu = GpuRenderer3D::gpu_texture(m.texture);
+            const auto sampler = m.texture_samplers[0].value_or(legacy_sampler3d(gpu->scale_mode(), m.wrap_u, m.wrap_v));
+            if (sampler.mip == MipFilter3D::None || renderer->_anisotropy != 1 || renderer->_lod_bias != 0)
+                return 0.f;
+            // A fallback sampler may disable mips. Only trust a known material sampler.
+            const auto bound = state.maps[base - 1].sampler;
+            const bool known = std::any_of(renderer->_samplers.begin(), renderer->_samplers.end(),
+                                           [bound](const auto& s) { return s.second == bound; });
+            return known ? std::abs(m.uv_scale.x * m.uv_scale.y) : 0.f;
+        };
+        float min_density = std::numeric_limits<float>::max();
         for (const auto& draw : scene.draws()) {
             if (!draw.count)
                 continue;
@@ -708,7 +781,11 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             u32 decode = 0;
             const auto base = bind(m.texture, m, 0, decode);
             const auto emission = bind(m.emissive_texture, m, 4, decode);
+            float draw_density = std::numeric_limits<float>::max();
             for (u32 i = 0; i < draw.count; ++i) {
+                const float density = state.copies[state.materials.size()].cutout_density;
+                if (density > 0)
+                    draw_density = std::min(draw_density, density);
                 const auto tint = rows[draw.first + i].tint;
                 const auto channel = [](u8 a, u8 b) {
                     return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
@@ -736,7 +813,12 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                                "native GI emission overflow");
                 state.materials.push_back(material);
             }
+            if (draw_density < std::numeric_limits<float>::max()) {
+                const float scaled = draw_density * cutout_scale(m, base);
+                min_density = std::isfinite(scaled) ? std::min(min_density, scaled) : 0;
+            }
         }
+        state.cutout_density = min_density < std::numeric_limits<float>::max() ? min_density : 0;
         const bool mapped = !state.maps.empty();
         const u32 mode = u32(counted) | (u32(adaptive) << 1) | (u32(mapped) << 2);
         auto& pipeline = state.probe_pipelines[mode];
@@ -842,6 +924,12 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         d->query_log = query_log;
         d->source_render = source_render;
         d->probe_counter = state.pool->probe_counters[slot];
+        // sample_map reaches the 2x2 mip when density * pi * distance^2 >= rays.
+        // Add a margin for LOD precision. No split when any near-only draw is unsafe.
+        const float split = state.cutout_density > 0
+                                ? 1.125f * std::sqrt(float(params.batch[2]) / (3.14159265f * state.cutout_density))
+                                : 0;
+        d->probes.batch[0] = split > params.tuning.z && split < params.tuning.x ? std::bit_cast<u32>(split) : 0;
         d->probes.batch[3] = u32(state.materials.size());
         auto* data = static_cast<u8*>(state.pool->mapped) + d->probe_input.offset;
         std::memcpy(data, &d->probes, sizeof(d->probes));

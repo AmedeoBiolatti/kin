@@ -1065,6 +1065,37 @@ allocation ceiling, mapping lifetime and snapshot retirement rules stay the
 same. Compare device memory telemetry alongside Kin's tracked bytes. Use
 the Q6.2 commands with identical assets, ray counts and camera paths.
 
+### Q6.5 distance bounds for alpha-tested surfaces
+
+A ray through a dense canopy can test hundreds of triangles after its mip
+footprint has made every leaf transparent. For a square power-of-two BC3
+texture with a complete mip chain, Kin bounds the alpha of the last two
+levels at upload. Both levels fit in one block each. The bound includes
+the explicit opaque selector and leaves two alpha codes of headroom below
+the material cutoff. Other textures keep the full test.
+
+The mesh cache records the smallest UV area per unit surface area across
+all triangles. Degenerate triangles disable the optimization. A bound on
+the instance transform's area expansion converts the result to world
+space. Instances covering at least one UV tile per square unit before
+material tiling can join the short-range group. Changing a texture or
+cutoff across that eligibility boundary updates the TLAS instance mask.
+The BLAS stays valid. UV and sampler edits only affect the query range.
+
+For the smallest adjusted density `d` in the group and `n` rays per probe,
+the existing footprint reaches the 2 × 2 mip at `sqrt(n / (pi * d))`.
+The CPU adds 12.5% distance headroom. Unknown samplers, disabled mips,
+anisotropy, nonzero sampler bias or an unusable range select the original
+single traversal. With a valid range, a primary or sun ray checks all
+geometry up to that distance. On a miss it traces the full interval again
+with the short-range group excluded. The overlap avoids a gap at the
+boundary. All other surfaces still participate at every distance.
+
+Repeat the Q6.2 commands and compare against Q6.4 with the same sampler
+settings and budget. The native proof covers near leaves, opaque surfaces
+behind cutouts, changes to tiling, scale and mip filtering, secondary sun
+blockers and the opaque BC3 selector.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
@@ -1096,7 +1127,9 @@ sleeping/inside/active states at gather entry, invalid entries, primary queries,
 misses, geometric front/back hits, double-sided back hits, secondary sun queries
 and invalid hit metadata. In ordinary mode, inside probes still trace. Double-sided backs are a
 subset of back hits; active does not assert a later lighting contribution.
-These counters measure query calls, not hardware node visits or intersection instructions.
+The counters count logical rays. A Q6.5 ray that continues after a near miss
+issues two Vulkan queries and contributes one outcome. Hardware node visits
+and candidate intersection counts are outside this telemetry.
 
 The [D validation record](../../GI_FIXED.md#67-d-correctness-and-quality-validation-2026-11-12)
 covers hardware/software correctness and bounded image comparisons. The subsequent

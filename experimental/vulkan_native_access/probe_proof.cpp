@@ -536,6 +536,60 @@ void check_native_probes(App& app) {
             hit = gather()[0];
             need(std::abs(hit.x - .23f) < .01f && hit.y == 0 && hit.z == 0, "BC1 colour decoded once");
         }
+        // The base level covers the plane. The two coarsest mips are transparent.
+        CompressedImage bc3{.format = TextureFormat::Bc3RgbaUnorm, .size = {4, 4}};
+        for (int side : {4, 2, 1}) {
+            std::vector<u8> block(16);
+            block[0] = side == 4 ? 255 : 0;
+            bc3.levels.push_back({{side, side}, block});
+        }
+        if (auto leaves = renderer.create_texture_compressed(bc3)) {
+            const auto leaf = raster.create_mesh(meshes::plane({.25f, .25f})).value_or({});
+            Material3D cutout;
+            cutout.blend = Blend3D::Mask;
+            cutout.texture = leaves;
+            cutout.alpha_cutoff = .5f;
+            cutout.texture_samplers[0] = TextureSampler3D{};
+            material = {};
+            material.set_emission({0, 0, 1});
+            const auto through = [&](float z, float scale = 1.f) {
+                source(4);
+                const auto transform = Mat4f::translation({hit_x * z * .5f, 0, z}) * Mat4f::rotation_x(-90) *
+                                       Mat4f::scaling({scale, 1, scale});
+                need(bool(scene.draw(leaf, transform, cutout)), "BC3 cutout in front of emitter");
+                return gather()[0];
+            };
+            need(through(.15f).w < .2f, "near cutout keeps full resolution coverage");
+            const auto far = through(2);
+            need(far.z == 1 && std::abs(far.w - 4 / .9375f) < .001f, "far cutout reveals the next opaque hit");
+            const auto builds = cache.stats().tlas_builds;
+            cutout.texture_samplers[0]->mip = MipFilter3D::None;
+            need(through(2).w < 3, "disabled mip filtering keeps the distant blocker");
+            cutout.texture_samplers[0]->mip = MipFilter3D::Linear;
+            cutout.uv_scale = {.01f, .01f};
+            need(through(2).w < 3 && cache.stats().tlas_builds == builds, "low UV density restores distant coverage");
+            cutout.uv_scale = {1, 1};
+            need(through(2, 32).w < 3, "world transform changes the cutout footprint");
+
+            material = {};
+            params.sun_direction = {.70710678f, 0, -.70710678f, 1};
+            params.sun_colour = {1, 1, 1, 0};
+            cutout.double_sided = true;
+            const auto sunlight = [&](MipFilter3D filter) {
+                source(2);
+                cutout.texture_samplers[0]->mip = filter;
+                const auto transform = Mat4f::translation({hit_x + 1, 0, 1}) * Mat4f::rotation_x(-90);
+                need(bool(scene.draw(leaf, transform, cutout)), "BC3 sun blocker");
+                return gather()[0].x;
+            };
+            need(sunlight(MipFilter3D::None) == 0 && std::abs(sunlight(MipFilter3D::Linear) - cosine) < .001f,
+                 "secondary rays respect the selected cutout mip");
+            params = base_params;
+            // In BC3's six-alpha palette, selector 7 is opaque even with zero endpoints.
+            bc3.levels.back().bytes[2] = 7;
+            cutout.texture = renderer.create_texture_compressed(bc3);
+            need(through(2).w < 3, "opaque BC3 selector in the last mip prevents distance culling");
+        }
         std::cout << "PASS native GI material sampling, emission, primary and secondary masks, texture updates\n";
     }
     material = {};
