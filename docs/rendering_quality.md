@@ -9,6 +9,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5](#q5-linked-portals) compares a linked portal with a direct view of the same room as the eye crosses.
 [Q5.1](#q51-point-and-spot-lights-through-one-link) checks local lamps against the same path unfolded into one room.
 [Q5.2](#q52-lamp-light-in-gi-and-volumetric-fog) follows that light into a diffuse bounce and the air.
+[Q5.3](#q53-portal-edges-and-moving-doors) checks the aperture, shared shadow maps and a closing door.
 
 ## What was measured
 
@@ -679,6 +680,56 @@ eight warm-up groups precede 24 measured groups of four renders (off, on, on, of
 Vulkan timestamps cover GPU passes without readbacks. These small Kin scenes measure
 one light path. Bistro has no equivalent portal for a cross-engine comparison.
 
+## Q5.3 portal edges and moving doors
+
+The [one-link reference](#one-link-lamp-reference) shows how the frame of a real opening filters
+light at its edges. Q5.3 fades the projected light inward over three shadow texels at the default
+softness. This needs no extra texture reads. Mean absolute RGB errors over the 160 × 120 images
+fell in all six cases, measured in 8-bit levels against the unfolded room.
+
+| Lamp | Clear, Q5.2 → Q5.3 | Source blocker | Receiver blocker |
+|---|---:|---:|---:|
+| Point | 0.683 → 0.052 | 0.809 → 0.178 | 0.754 → 0.123 |
+| Spot | 0.197 → 0.059 | 0.385 → 0.247 | 0.239 → 0.101 |
+
+Neither clear image lit any pixels outside the rectangle. Every pixel more than two pixels
+inside matched Q5.2. At the last lit pixel halfway up the right edge, point-light red fell
+from 162 to 122, close to the reference's 118. Doubling `shadow_softness` lowered it to 70.
+
+### Sharing the last map
+
+One ordinary spot kept its map while two projected point lights competed for the second.
+For 12 frames the green lamp alternated between 2% weaker and 2% stronger than the red one.
+The map changed hands 11 times in Q5.2 and zero times in Q5.3. The 1.5× preference for the
+current holder still let green take over when it became 60% stronger. Across 18 frames
+including the return to a near tie, local shadow draws fell from 27 to 5. The planar test
+also fills all 16 visible entries, reorders the named lamps and cuts the budget to one map.
+
+### Closing and reopening the door
+
+In the Q5.2 rooms a black door on the lamp side moved across the beam after 80 open frames.
+It stayed shut for 128 frames and reopened for 56. The table counts frames until mean green
+in the central 7 × 7 pixels first fell below 20 out of 255 or recovered above 90% of the
+last 24 open frames' mean. Each run kept the same view throughout. Fog used history 0.9.
+
+| Effect | Frames to darken, Q5.2 → Q5.3 | Frames to recover, Q5.2 → Q5.3 |
+|---|---:|---:|
+| Fog, either lamp | 25 → 2 | 17 → 4 |
+| GI, point | >128 → 23 | >56 → 6 |
+| GI, spot | >128 → 19 | >56 → 6 |
+
+Fog reacts to a large change in scattered light inside the shadowed beam. GI caps nearby
+probes' irradiance history at 0.6 after geometry changes near either opening. The window
+allows three lighting sweeps and eight probe updates at the average batch rate. The change
+adds no rays or passes. Repeating the [moving partition](#q21-through-q25-at-the-same-ray-budget)
+without portals reproduced all four sampled values across all 520 frames.
+
+With the Q5.2 timing setup and a point light at 960 × 720, enabling the link added a median
+27 µs with GI and 21 µs with fog when the door was fixed open. Moving the door raised those
+costs to 29 µs and 32 µs. Each number covers all GPU passes over 24 paired groups on the
+RTX 4080 Laptop GPU. These compare linked and unlinked Q5.3 renders. Open
+`out/runs/renderer-q53/index.html` locally for edge crops, response curves and map ownership.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -691,9 +742,8 @@ one light path. Bistro has no equivalent portal for a cross-engine comparison.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check many visible lamps competing for the last shadow slot and compare
-   soft aperture edges with the [unfolded reference](#one-link-lamp-reference). Check how
-   quickly fog history and probe lighting settle when a moving door closes the beam.
+5. **Linked portals.** Compare very narrow and oblique openings with the unfolded room.
+   Move a blocker near several links and check smoothing across GI levels and outside the beam.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

@@ -469,7 +469,7 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
         const auto& [entry, exit] = plan.links[i];
         const f32 width = plan.lights[i].direction[3], height = plan.lights[i].aperture[0];
         const Quatf turn = portal_rotation(exit, entry);
-        const auto consider = [&](const auto& source) {
+        const auto consider = [&](const auto& source, u32 index) {
             const f32 intensity = std::max({source.color.r, source.color.g, source.color.b});
             if (!(intensity > 0 && source.radius > 0) || (baked && source.bake == LightBake3D::Baked))
                 return;
@@ -512,16 +512,18 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
             const auto before =
                 std::ranges::find_if(lamps, [&](const PortalLamp& l) { return l.importance < strength; });
             if (lamps.size() < limit || before != lamps.end()) {
-                lamps.insert(before, PortalLamp{image, i, !spot, strength});
+                const u64 name = source.id ? (1ull << 32) | source.id : u64(index) + 1;
+                const u64 key = (u64(i) << 48) | (u64(spot) << 40) | name;
+                lamps.insert(before, PortalLamp{image, i, !spot, key, strength});
                 if (lamps.size() > limit)
                     lamps.pop_back();
             }
         };
         // A lamp outside the camera frustum can light a visible surface through an off-screen exit.
-        for (const auto& light : scene.lights.points)
-            consider(light);
-        for (const auto& light : scene.lights.spots)
-            consider(light);
+        for (u32 j = 0; j < scene.lights.points.size(); ++j)
+            consider(scene.lights.points[j], j);
+        for (u32 j = 0; j < scene.lights.spots.size(); ++j)
+            consider(scene.lights.spots[j], j);
     }
     return lamps;
 }
@@ -707,18 +709,34 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         portal_lamps(scene, ctx.portal_sun, &ctx.frustums[0], ctx.baked != nullptr,
                      _lights_available && ctx.spots.size() < max_spot_lights ? max_spot_lights - ctx.spots.size() : 0);
     std::array<u32, max_spot_shadow_maps> portal_sizes{};
-    u32 slot = 0;
-    for (auto& lamp : lamps) {
-        if (!maps_possible || !lamp.image.shadow_enabled)
-            continue;
-        while (slot < spot_cap && std::ranges::find(spot_slot_of, i32(slot)) != spot_slot_of.end())
-            ++slot;
-        if (slot == spot_cap)
-            break;
-        lamp.slot = i32(slot);
-        portal_sizes[slot] = local_resolution(lamp.image, lights);
-        side = std::max(side, portal_sizes[slot++]);
-        any_spot_map = true;
+    // Keep ownership by source and link across changes in importance order. Each view has its
+    // own set of candidates. Ordinary spots always get their physical slots first.
+    auto& slots = ctx.view->_portal_lamp_slots;
+    if (maps_possible && !lamps.empty() && asked && spot_cap) {
+        std::array<u32, max_spot_shadow_maps> spare{};
+        u32 count = 0;
+        for (u32 slot = 0; slot < spot_cap; ++slot)
+            if (std::ranges::find(spot_slot_of, i32(slot)) == spot_slot_of.end())
+                spare[count++] = slot;
+        slots.held.resize(count);
+        slots.keep = 1;
+        std::array<ShadowRequest3D, max_spot_lights> requests{};
+        for (std::size_t k = 0; k < lamps.size(); ++k)
+            if (lamps[k].image.shadow_enabled)
+                requests[k] = {lamps[k].key, lamps[k].importance};
+        std::vector<i32> assigned;
+        assign_shadow_slots(slots, {requests.data(), lamps.size()}, shadow_hysteresis, assigned);
+        for (std::size_t k = 0; k < lamps.size(); ++k) {
+            if (assigned[k] < 0)
+                continue;
+            const u32 slot = spare[assigned[k]];
+            lamps[k].slot = i32(slot);
+            portal_sizes[slot] = local_resolution(lamps[k].image, lights);
+            side = std::max(side, portal_sizes[slot]);
+            any_spot_map = true;
+        }
+    } else {
+        slots.held.clear();
     }
     if ((any_spot_map || any_point_map) && _local_map && side < _local_side) {
         if (++_local_smaller < _release_after)

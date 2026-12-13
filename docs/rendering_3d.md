@@ -3536,13 +3536,21 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   ranks lamp images by shadow importance. A shadowed image of either kind takes one spare
   `max_shadowed_spots` slot. A perspective map fitted to the opening covers both segments, including
   the source side outside the camera view. Both clipped passes share its depth, and a second opening
-  can block the beam in this map. The cache reuses the map only when both passes are unchanged. Without
-  a map, the aperture and range still apply but geometry and further openings on the source side cannot
+  can block the beam in this map. The cache reuses the map only when both passes are unchanged.
+  Among the selected images, each view gives the previous map holders the same 1.5× importance
+  multiplier as ordinary lights. Keep links in a stable order and give lamps unique nonzero `id`
+  values if their order changes. Unnamed lamps use their position in the source list.
+
+  On meshes and in fog, a shadowed image fades just inside the opening. The fade spans three
+  shadow texels at the opening times the lamp's `shadow_softness`. Without a map the aperture
+  stays sharp and range still applies, but geometry and further openings on the source side cannot
   cast shadows. Without a free light entry the lamp contributes no linked light to surfaces or fog.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
   the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,
   including the source lamp's `volumetric` multiplier. No extra shadow map is needed for fog.
+  When a door cuts off a shadowed beam, a large change in scattered light shortens the fog's
+  lighting history inside the beam. The air's extinction keeps its usual history.
   Particle lighting still uses the original lamp positions.
 
   GI voxel lighting selects lamp images separately so an off-screen wall can bounce light into view
@@ -3551,7 +3559,11 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   even with local shadow maps off. Both segments share the ray's 512-step limit. Keep the lamp and
   both ends of the link inside the GI windows. A missing segment, an exhausted budget or another
   opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
-  their own four-crossing limit.
+  their own four-crossing limit. Voxel rays still test a sharp opening. Changes to voxel geometry
+  near either end temporarily reduce irradiance history for probes near the receiving opening.
+  This uses the longest linked lamp range to bound the search, so nearby motion outside the
+  actual beam can also reduce smoothing. Probe distance history and the ray budget stay unchanged.
+  See the [door and aperture measurements](rendering_quality.md#q53-portal-edges-and-moving-doors).
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.

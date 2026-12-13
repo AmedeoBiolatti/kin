@@ -28,12 +28,14 @@ layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
     uvec4 batch; // y: the batch's probes, z: rays a probe
     mat4 rotation;
-    vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings)
+    vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings), z: changing openings
+    vec4 openings[8]; // xyz: receiving opening, w: lamp reach
 } p;
 
 shared vec4 found[256];
 shared vec3 ways[256];
 shared uint backs;
+shared float irradiance_history;
 shared float updates; // the probe's updates so far
 shared vec2 moments_inside[196];   // the moments' tile inside its border, after this update
 shared vec4 irradiance_inside[36]; // the irradiance's
@@ -105,6 +107,17 @@ void main() {
     if (local == 0u) {
         backs = 0u;
         updates = imageLoad(uIrradiance, ivec3(probe.xy * 8 + 1, probe.z)).a;
+        irradiance_history = p.misc.x;
+        if (p.misc.z > 0.0) {
+            const ivec3 first = ivec3(p.probes.level[k].xyz);
+            const float spacing = p.probes.level[k].w;
+            const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
+            for (int i = 0; i < int(p.misc.z); ++i) {
+                if (distance(at, p.openings[i].xyz) <= p.openings[i].w + spacing) {
+                    irradiance_history = min(irradiance_history, 0.6);
+                }
+            }
+        }
     }
     barrier();
     for (uint r = local; r < n; r += 256u) {
@@ -157,7 +170,7 @@ void main() {
         const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
         vec4 value = imageLoad(uIrradiance, at);
         if (total > 1e-6) {
-            value = vec4(mix(sum / total, value.rgb, keep), counted);
+            value = vec4(mix(sum / total, value.rgb, min(keep, irradiance_history)), counted);
             imageStore(uIrradiance, at, value);
         }
         irradiance_inside[i] = value;

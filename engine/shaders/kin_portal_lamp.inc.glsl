@@ -21,4 +21,25 @@ float kin_lamp_path(vec3 world, vec3 to, int link) {
     return hit == link ? nearest : -1.0;
 }
 
+#ifdef KIN_LIGHTS_BINDING
+// Filter only the inside of a shadowed image. The three-tap width at the opening is
+// independent of receiver depth. Zero spacing and lamps without maps keep the exact cut.
+float kin_lamp_aperture(vec3 world, vec3 to, vec4 cone) {
+    const int link = int(cone.z);
+    const float t = kin_lamp_path(world, to, link);
+    if (t < 0.0) return 0.0;
+    if (link == 0 || cone.y < 0.0) return 1.0;
+    const int i = link - 1;
+    const int layer = int(cone.y);
+    const float depth = -dot(KIN_LAMP_FRAME.portal[i].plane, vec4(world + to, 1.0));
+    const float width = 3.0 * depth * locals.local_a[layer].y * locals.local_b[layer].z;
+    if (width <= 0.0) return 1.0;
+    const vec4 at = vec4(world + t * to, 1.0);
+    const vec2 half_size = vec2(KIN_LAMP_FRAME.portal[i].direction.w, KIN_LAMP_FRAME.portal[i].aperture.x);
+    const vec2 margin = half_size - abs(vec2(dot(KIN_LAMP_FRAME.portal[i].x, at), dot(KIN_LAMP_FRAME.portal[i].y, at)));
+    const vec2 coverage = smoothstep(vec2(0.0), vec2(width), margin);
+    return coverage.x * coverage.y;
+}
+#endif
+
 #undef KIN_LAMP_FRAME

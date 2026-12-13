@@ -65,15 +65,14 @@ layout(std140, set = 2, binding = 0) uniform Params {
     KinPortalSun portal[8];
 } params;
 
-#define KIN_LAMP_FRAME params
-#include "kin_portal_lamp.inc.glsl"
-
 #include "kin_cloud_shadow.inc.glsl"
 
 #define KIN_LIGHTS_SET 2
 #define KIN_LIGHTS_BINDING 1
 const int MAX_LIGHTS = 16;
 #include "kin_local_lights.inc.glsl"
+#define KIN_LAMP_FRAME params
+#include "kin_portal_lamp.inc.glsl"
 
 const float PI = 3.14159265358979;
 
@@ -231,7 +230,8 @@ void gather_lights() {
 
 // The light the lights shine on `p` that the air scatters toward the camera along `dir` (the view ray), per unit of
 // extinction.
-vec3 in_scattered(vec3 p, vec3 dir) {
+vec3 in_scattered(vec3 p, vec3 dir, out bool beam) {
+    beam = false;
     const float g = params.jitter.w;
     const float g2 = g * g;
     const bool all_lights = group_count > MAX_GROUP_LIGHTS;
@@ -253,11 +253,15 @@ vec3 in_scattered(vec3 p, vec3 dir) {
             const float step_in_cone = clamp((dot(-toward, l.axis.xyz) - l.axis.w) * l.cone.x, 0.0, 1.0);
             k *= step_in_cone * step_in_cone;
         }
-        if (k <= 0.0 || kin_lamp_path(p, to, int(l.cone.z)) < 0.0) {
+        if (k > 0.0 && params.portal_sun.x > 0.0) {
+            k *= kin_lamp_aperture(p, to, l.cone);
+        }
+        if (k <= 0.0) {
             continue;
         }
         if (l.cone.y >= 0.0) {
             const int layer = spot ? int(l.cone.y) : int(l.cone.y) + cube_face(-toward);
+            beam = beam || l.cone.z > 0.0;
             k *= fog_local_shadow(layer, p, sqrt(d2));
         }
         // Henyey-Greenstein over 4 pi: what a unit of air sends toward the camera of the light it takes in.
@@ -322,7 +326,8 @@ void main() {
     const float ray_length = length(ray);
     const vec3 dir = ray / ray_length;
     const float sigma = density_at(p, depth * ray_length);
-    vec3 light = sigma > 0.0 ? (in_scattered(p, dir) + directional_scattered(p, dir, depth)) * sigma : vec3(0.0);
+    bool beam = false;
+    vec3 light = sigma > 0.0 ? (in_scattered(p, dir, beam) + directional_scattered(p, dir, depth)) * sigma : vec3(0.0);
     vec4 result = vec4(light, sigma);
 
     // The history: where the cell's middle was in the last frame's volume.
@@ -337,6 +342,15 @@ void main() {
                 const vec4 history = textureLod(uHistory, was, 0.0);
                 if (history.a >= 0.0) { // (not near a cell left unlit last frame)
                     result = mix(result, history, params.size.w);
+                    // A shutter can extinguish a beam between frames. Shorten light history only
+                    // in the projected cone on a large change. Extinction still follows the air.
+                    if (beam) {
+                        const float now = dot(light, vec3(1.0));
+                        const float old = dot(history.rgb, vec3(1.0));
+                        const float ratio = min(now, old) / max(max(now, old), 1e-6);
+                        const float keep = min(params.size.w, mix(0.25, 1.0, smoothstep(0.25, 0.8, ratio)));
+                        result.rgb = mix(light, history.rgb, keep);
+                    }
                 }
             }
         }

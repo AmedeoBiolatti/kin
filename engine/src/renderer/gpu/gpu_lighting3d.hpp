@@ -12,6 +12,7 @@ struct PortalLamp {
     SpotLightSource3D image;
     u32 link;
     bool point;
+    u64 key; // link, lamp kind and source id (or list index)
     f32 importance;
     i32 slot = -1;
 

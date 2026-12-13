@@ -456,6 +456,7 @@ private:
     // Per column of its cells, the view depth they are lit to (fog_volume_depth.comp: the tile's farthest surface, then
     // its 3 x 3 neighbourhood's), R32F.
     std::array<GpuTexture, 2> _fog_volume_reach;
+    ShadowSlots3D _portal_lamp_slots; // ranks within the spare spot slots of this view
     u32 _fog_volume_written = 0; // the one of _fog_volume the last render wrote
     bool _fog_volume_valid = false;
     Mat4f _fog_volume_previous{};
@@ -592,6 +593,7 @@ private:
         std::array<std::vector<Bounds3D>, max_gi_levels> waiting_changes; // what changed, each level's, not yet made
         std::vector<Bounds3D> last_changes; // what changed in the last render something did, and its tick
         u32 last_change_tick = 0;
+        std::array<u32, max_portal_sun_maps> lamp_change{}; // last geometry edit within each linked lamp's reach
         u32 ticks = 0; // renders that had the GI scene
         u64 renders = 0;
         GpuTexture irradiance, moments, probe_data;

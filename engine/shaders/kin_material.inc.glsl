@@ -1312,8 +1312,11 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
     const float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
     const vec3 toward = to * inversesqrt(max(d2, 1e-8));
     const float step_in_cone = clamp((dot(-toward, axis.xyz) - axis.w) * more.x, 0.0, 1.0);
-    const float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
-    if (k <= 0.0 || kin_lamp_path(vWorld, to, int(more.z)) < 0.0) {
+    float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
+    if (k > 0.0 && frame.portal_sun.x > 0.0) {
+        k *= kin_lamp_aperture(vWorld, to, more);
+    }
+    if (k <= 0.0) {
         return vec3(0.0);
     }
     float seen = 1.0;

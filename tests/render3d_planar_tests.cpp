@@ -254,6 +254,9 @@ struct Gpu {
     void accumulate(const Scene3D& scene, int frames, bool hdr = false) {
         auto view = r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = hdr}).value_or({});
         assert(view);
+        accumulate(view, scene, frames);
+    }
+    void accumulate(View3D& view, const Scene3D& scene, int frames) {
         for (int frame = 0; frame < frames; ++frame) {
             r.clear(colors::black);
             assert(r3d.render(view, scene));
@@ -829,7 +832,8 @@ void test_portal_lamps(Gpu& g) {
             scene.add_point_light({.position = light.position,
                                    .color = light.color,
                                    .radius = light.radius,
-                                   .shadow_enabled = light.shadow_enabled});
+                                   .shadow_enabled = light.shadow_enabled,
+                                   .shadow_softness = light.shadow_softness});
         assert(scene.draw(g.box, Mat4f::trs({0, 0, 2.125f}, {}, {9, 7, .25f}), {.color = colors::white}));
         return scene;
     };
@@ -919,6 +923,20 @@ void test_portal_lamps(Gpu& g) {
         g.frame(scene);
         assert(g.at({80, 60}).r < 5); // distance includes both segments
 
+        // The last pixel inside the opening fades with the shadow filter. Never light the
+        // first one outside, and keep the interior unchanged.
+        const auto rim = [&](float softness) {
+            auto filtered = lamp;
+            filtered.shadow_softness = softness;
+            auto edge = room(spot, filtered);
+            edge.portals.push_back({entry, exit});
+            g.frame(edge);
+            assert(g.at({80, 60}).r > 185 && g.at({120, 60}).r == 0);
+            return g.at({119, 60}).r;
+        };
+        const int tight = rim(.25f), normal = rim(1), wide = rim(2);
+        assert(tight > normal + 5 && normal > wide + 5 && wide > 0);
+
         // Move the lamp sideways. A fixed source blocker lies on the centre ray only at the
         // middle position. Pack the projected map alongside the smaller of two ordinary spots.
         for (f32 z : {0.f, .8f, 0.f}) {
@@ -957,6 +975,36 @@ void test_portal_lamps(Gpu& g) {
         g.frame(direct);
         assert(g.at({80, 60}).r > 185);
     }
+    // An ordinary spot takes the first map. A blocker covers both contenders, so the
+    // colour that disappears identifies the last map's owner. Keep IDs across reordering.
+    const auto contest = [&](float green, bool reverse, u32 budget = 2) {
+        auto scene = room(false, lamp);
+        scene.lights.points.clear();
+        scene.portals.push_back({entry, exit});
+        scene.lights.max_shadowed_spots = budget;
+        scene.add_spot_light({.position = {-2, 0, 1}, .direction = {0, 0, 1}, .radius = 1.5f, .shadow_enabled = true});
+        scene.add_point_light(
+            {.position = {22, 0, -.8f}, .color = {10, 0, 0}, .radius = 8, .shadow_enabled = true, .id = 1});
+        scene.add_point_light(
+            {.position = {22, 0, .8f}, .color = {0, green, 0}, .radius = 8, .shadow_enabled = true, .id = 2});
+        if (reverse)
+            std::swap(scene.lights.points[0], scene.lights.points[1]);
+        for (u32 id = 3; id <= 15; ++id)
+            scene.add_point_light(
+                {.position = lamp.position, .color = {0, 0, .1f}, .radius = 8, .shadow_enabled = true, .id = id});
+        assert(scene.draw(g.box, Mat4f::trs({21, 0, 0}, {}, {.1f, 2, 2}), {.color = colors::black}));
+        g.frame(scene);
+        assert(g.r3d.debug_stats().spot_slot[0] >= 0);
+        return g.at({80, 60});
+    };
+    const auto first = contest(9.8f, false);
+    const auto close = contest(10.2f, true);
+    assert(first.r < 5 && close.r < 5 && first.g > 150 && close.g > 150);
+    assert(g.r3d.debug_stats().local_shadow_cached >= 2);
+    const auto stronger = contest(16, false);
+    assert(stronger.r > 150 && stronger.g < 5);
+    const auto taken = contest(16, true, 1);
+    assert(taken.r > 150 && taken.g > 150);
     std::cout << "planar: point and spot lamps through portals\n";
 }
 
@@ -1084,6 +1132,22 @@ void test_portal_lamp_transport(Gpu& g) {
                 assert(std::abs(full - linked) <= 3);
             }
         }
+        // Keep one history through closing and reopening a door in the source room.
+        auto view = g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = fog}).value_or({});
+        assert(view);
+        const auto door = [&](float z, int frames) {
+            auto scene = room(fog, false, Path::Linked);
+            scene.lights.cache_shadows = true;
+            scene.fog.volumetric.history = .9f;
+            assert(scene.draw(g.box, Mat4f::trs({9, 0, z}, {}, {.25f, 3, 3}), {.color = colors::black}));
+            g.accumulate(view, scene, frames);
+            return g.at({80, 60}).g;
+        };
+        const int open = door(3, 64);
+        const int closed = door(0, fog ? 5 : 24);
+        const int reopened = door(3, fog ? 6 : 24);
+        std::cerr << (fog ? "fog" : "bounce") << " door " << open << ' ' << closed << ' ' << reopened << '\n';
+        assert(open > 80 && closed < 20 && reopened > .8f * open);
     }
     std::cout << "planar: local lamps through portals in fog and GI\n";
 }
