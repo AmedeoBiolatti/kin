@@ -1,0 +1,194 @@
+// Optional external workload. Like scene_bench, uses the stock renderer's source-frame GPU times.
+#include <algorithm>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <kin/assets/content.hpp>
+#include <kin/assets/image.hpp>
+#include <kin/core/json_value.hpp>
+#include <kin/platform/app.hpp>
+#include <kin/render3d/assets3d.hpp>
+#include <kin/render3d/renderer3d.hpp>
+#include <kin/renderer/backend.hpp>
+#include <kin/renderer/renderer2d.hpp>
+#include <stdexcept>
+#include <unordered_set>
+
+using namespace kin;
+namespace {
+void require(bool ok, const std::string& why) {
+    if (!ok)
+        throw std::runtime_error(why);
+}
+const JsonValue::Array& elements(const JsonValue& row, std::string_view key) {
+    const auto* v = row.find(key);
+    require(v && v->is_array(), "invalid Bistro array " + std::string(key));
+    return v->items();
+}
+
+void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root) {
+    auto bytes = read_content_file(root / "level/level.json");
+    require(bool(bytes), "missing baked level");
+    auto parsed = parse_json(*bytes);
+    require(parsed.value && parsed.value->is_object(), "invalid level JSON");
+    const auto& level = *parsed.value;
+    const auto& models = elements(level, "models");
+    const auto* overrides = level.find("materials");
+    require(overrides && overrides->is_object(), "missing material overrides");
+    std::vector<AssetHandle<Model3D>> loaded(models.size());
+    std::vector<Texture> maps;
+    u64 triangles = 0;
+    u32 parts = 0, masked = 0, emissive = 0, excluded = 0;
+    for (auto group : {"statics", "bodies"}) {
+        for (const auto& placement : elements(level, group)) {
+            const auto idx = placement.int_at("model", -1);
+            if (idx < 0 || placement.bool_at("night"))
+                continue;
+            const auto& row = models.at(idx);
+            const auto& m = elements(placement, "matrix");
+            require(m.size() == 12, "invalid placement matrix");
+            Mat4f world = Mat4f::identity();
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 4; ++c)
+                    world.at(r, c) = float(m[c < 3 ? r * 3 + c : 9 + r].as_number());
+            auto& handle = loaded.at(idx);
+            if (!handle) {
+                auto model = assets.load_model("models/" + row.string_at("name") + ".glb");
+                require(bool(model), diagnostics3d_text(model.diagnostics));
+                handle = std::move(*model);
+            }
+            // The port encodes additive glass outside glTF. Its node names use #n for extra surfaces.
+            std::unordered_set<std::string> additive;
+            for (const auto& part : elements(row, "parts")) {
+                unsigned i = 0;
+                for (const auto& name : elements(part, "materials")) {
+                    const auto* info = overrides->find(name.as_string());
+                    if (info && info->int_at("blend_mode") != 0)
+                        additive.insert(part.string_at("name") + (i ? "#" + std::to_string(i) : ""));
+                    ++i;
+                }
+            }
+            for (const auto& part : handle->parts) {
+                auto material = part.material;
+                if (additive.contains(part.name) || material.blend == Blend3D::Alpha) {
+                    ++excluded;
+                    continue;
+                }
+                material.emissive *= .02f; // fixed conversion of the baked emission strengths for this sun
+                require(bool(scene.draw(part.mesh, world * part.transform, material)), "Bistro submission");
+                triangles += part.mesh.triangle_count();
+                ++parts;
+                masked += material.blend == Blend3D::Mask;
+                emissive += bool(material.emissive_texture);
+                for (auto* tex : {&material.texture, &material.emissive_texture})
+                    if (*tex && std::find(maps.begin(), maps.end(), *tex) == maps.end())
+                        maps.push_back(*tex);
+            }
+        }
+    }
+    require(masked && emissive && maps.size() > 1, "expected textured, masked and emissive surfaces");
+    std::cout << "parts " << parts << " triangles " << triangles << " masked " << masked << " emission maps "
+              << emissive << " unique maps " << maps.size() << " excluded " << excluded << std::endl;
+}
+} // namespace
+
+int run_material_bench(int argc, char** argv) {
+    const bool track = argc == 6 && std::string_view(argv[5]) == "--track";
+    require(argc == 5 || track, "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--track]");
+    const std::filesystem::path root = argv[2];
+    const std::string mode = argv[3], prefix = argv[4];
+    require(mode == "rt" || mode == "voxel" || mode == "off", "invalid GI mode");
+    constexpr int width = 512, height = 320;
+    App app;
+    auto& window = app.create_window({.title = "Kin material benchmark", .width = width, .height = height, .hidden = true});
+    Renderer2D renderer(make_render_backend(window, false, true, true));
+    Renderer3D r3d(renderer);
+    Assets3D assets(r3d, root);
+    Scene3D scene;
+    scene.lights.sun = {.direction = {.6f, .8f, .15f}, .color = {2.5f, 2.3f, 2.f}};
+    scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    scene.lights.shadow_area = {{-150, -30, -150}, {150, 100, 150}};
+    scene.lights.shadow_cascades = 4;
+    scene.lights.shadow_resolution = 2048;
+    scene.lights.shadow_distance = 100;
+    scene.lights.cache_shadows = true;
+    auto& gi = scene.global_illumination;
+    gi.enabled = mode != "off";
+    gi.area = scene.lights.shadow_area;
+    gi.cell = .5f;
+    gi.side = 96;
+    gi.height = 64;
+    gi.levels = 1;
+    gi.emitters = GiEmitters3D::Probes;
+    gi.probes.spacing = 4;
+    gi.probes.per_render = 1024;
+    gi.probes.rays = 32;
+    gi.probes.hysteresis = .9f;
+    gi.probes.native_ray_query = mode == "rt";
+    gi.probes.max_native_bytes = 1536ull << 20;
+    scene.debug.gi_sun_map = true;
+    scene.debug.native_gpu_timestamps = true;
+    submit(scene, assets, root);
+    auto view = r3d.create_view({width, height}, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
+    require(bool(view), "create material benchmark view");
+    struct Shot {
+        std::string name;
+        Vec3f eye, direction;
+    };
+    const Shot shots[] = {{"cafe", {-3.035f, 1.655f, 5.09f}, {.3371f, 0, -.9415f}},
+                          {"street", {-14, 1.655f, 6}, {.877f, 0, -.4805f}},
+                          {"terrace", {-1.9f, 1.655f, -5.9f}, {0, .08716f, -.99619f}}};
+    std::ofstream cpu(prefix + ".csv"), gpu(prefix + ".gpu.csv");
+    cpu << "frame,cpu_ms,payload,native_bytes,probes,rays,active,blas,tlas,blocks,shadow_cached\n";
+    gpu << "frame,blas,tlas,sun,geometry,blas_ms,tlas_ms,gather,main,output,view\n";
+    auto target = renderer.create_render_target({width, height});
+    const auto capture = [&](const std::string& name) {
+        Image image;
+        {
+            auto scope = renderer.scoped_render_target(target);
+            renderer.clear(colors::black);
+            renderer.draw_texture(view.texture(), {0, 0, float(width), float(height)});
+            require(renderer.read_rgba({0, 0, width, height}, image.rgba, image.size), "capture");
+        }
+        renderer.present();
+        require(save_image(image, prefix + "-" + name + ".png"), "write capture");
+    };
+    int frame = 0;
+    for (const auto& shot : shots) {
+        const int frames = gi.enabled ? 384 : 16;
+        for (int i = 0; i < frames; ++i, ++frame) {
+            Vec3f eye = shot.eye;
+            if (i >= 256 && i < 352)
+                eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;
+            scene.camera = Camera3D::look_at(eye, eye + shot.direction, 75);
+            scene.camera.z_far = 250;
+            const auto start = std::chrono::steady_clock::now();
+            require(bool(r3d.render(view, scene)), "render failed");
+            const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+            const auto& s = r3d.debug_stats();
+            require(s.ray_gi_active == gi.probes.native_ray_query && s.ray_gi_fallback.empty(),
+                    "unexpected GI selection " + s.ray_gi_fallback);
+            require(!gi.enabled || (s.gi_lit && s.gi_resolved && s.gi_rays == 32768), "probe budget changed");
+            require(s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() &&
+                        !s.native_gpu_timing_skipped && !s.device_waits, "timing or device wait");
+            cpu << frame << ',' << ms << ',' << renderer.backend_stats().gpu_memory.payload_bytes() << ','
+                << s.ray_gi_native_bytes << ',' << s.gi_probes << ',' << s.gi_rays << ',' << s.ray_gi_active << ',' << s.ray_gi_blas_builds << ','
+                << s.ray_gi_tlas_builds << ',' << s.gi_blocks << ',' << s.shadow_cached << '\n';
+            for (u32 j = 0; j < s.native_gpu_timing_count; ++j) {
+                const auto& t = s.native_gpu_timings[j];
+                gpu << t.source_render - 1 << ',' << t.blas_builds << ',' << t.tlas_builds;
+                for (auto v : t.ms)
+                    gpu << ',' << v;
+                gpu << '\n';
+            }
+            renderer.present();
+            // The sweep crosses the same positions at i and 606-i. Keep readbacks out of timing runs.
+            if (track && ((i >= 255 && i <= 351 && i != 303 && (i - 255) % 4 == 0) || i == 375 || i == 379))
+                capture(shot.name + "-" + std::to_string(i));
+        }
+        capture(shot.name);
+    }
+    require(bool(cpu) && bool(gpu), "write timings");
+    return 0;
+}

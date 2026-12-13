@@ -1379,7 +1379,7 @@ bool GpuFrame::record_native(const GpuTexture& output, const GpuTexture& depth, 
 bool GpuFrame::record_native_probes(const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
                                     const GpuTexture& irradiance, const GpuTexture& moments,
                                     const std::shared_ptr<NativeGpuResource>& owner, NativeProbeRecorder recorder,
-                                    bool cycle) {
+                                    bool cycle, std::span<const SDL_GPUTextureSamplerBinding> maps) {
     if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
         owner->_device != _device->handle() || !recorder || !rays.belongs_to(_device->handle()) ||
         !list.belongs_to(_device->handle()) || !probes.belongs_to(_device->handle()) ||
@@ -1407,7 +1407,8 @@ bool GpuFrame::record_native_probes(const GpuBuffer& rays, const GpuBuffer& list
     };
     const bool result =
         kin_vk_record_probes(_device->handle(), _command_buffer, rays.handle(), list.handle(), probes.handle(),
-                             irradiance.handle(), moments.handle(), cycle, invoke, &call);
+                             irradiance.handle(), moments.handle(), cycle, maps.data(), u32(maps.size()),
+                             invoke, &call);
     if (!call.invoked && added)
         _native_owners.pop_back();
     if (call.invoked && !result)

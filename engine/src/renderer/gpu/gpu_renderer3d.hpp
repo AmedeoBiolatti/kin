@@ -181,6 +181,12 @@ public:
     std::vector<Vec3f> gi_triangles;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool native_uniform_colour = false;
+    struct NativeVertex {
+        Vec2f uv;
+        Vec3f normal;
+    };
+    static_assert(sizeof(NativeVertex) == 5 * sizeof(float));
+    std::vector<NativeVertex> native_vertices; // triangle order, only on texture-capable ray devices
 #endif
 };
 constexpr u32 gi_run_triangles = 64;
@@ -500,6 +506,7 @@ private:
     struct Gi {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         std::shared_ptr<NativeRayScene> ray_scene;
+        u64 ray_budget = 0;
         bool ray_selected = false;
         bool adaptive_on = false;
         u32 adaptive_epoch = 0, adaptive_offset = 0, adaptive_count = 0;
@@ -673,6 +680,9 @@ public:
 
 private:
     friend class GpuPreparedScene3D;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    friend class NativeRayScene;
+#endif
     friend struct LocalShadowDepthProbe; // Focused regression access; no public shadow-map exposure.
     bool preparation_live(u64 frame) const;
     bool validate_material_inputs(const Scene3D&, std::span<const Texture> outputs = {},
@@ -810,6 +820,7 @@ private:
     bool record_output(SDL_GPUCommandBuffer*, const GpuTexture& source, const GpuTexture& target,
                        const GpuTexture* bloom, const OutputOptions3D&, RenderDebugStats3D&,
                        SDL_GPUBuffer* exposure = nullptr);
+    static const GpuTextureBackend* gpu_texture(const Texture&);
     const GpuTextureBackend* post_texture(const Texture&, bool attachment) const;
     // Temporal anti-aliasing's targets for the view, made or kept; false if they can't be.
     bool ensure_taa_targets(GpuView3D& view, bool sharpen);

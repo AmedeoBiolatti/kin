@@ -2878,9 +2878,19 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
         if (retain_triangles) {
             const std::size_t triangles = level0_count / 3;
             mesh->gi_triangles.reserve(triangles * 3);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            const bool mapped = !mesh->dynamic && !source.skinned() && !source.morphed() &&
+                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+            if (mapped)
+                mesh->native_vertices.reserve(triangles * 3);
+#endif
             for (std::size_t i = 0; i < triangles * 3; ++i) {
                 const std::size_t v = data.indices.empty() ? i : data.indices[i];
                 mesh->gi_triangles.push_back(v < vertex_count ? data.vertices[v].position : Vec3f{});
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                if (mapped && v < vertex_count)
+                    mesh->native_vertices.push_back({data.vertices[v].uv, data.vertices[v].normal});
+#endif
             }
         }
         if (mesh->dynamic && _morph_pipeline) {
@@ -4338,8 +4348,15 @@ bool GpuRenderer3D::meter_exposure(SDL_GPUCommandBuffer* commands, GpuView3D& vi
     return true;
 }
 
+const GpuTextureBackend* GpuRenderer3D::gpu_texture(const Texture& texture) {
+    const auto* backend = texture.backend().get();
+    return backend && backend->kind() == ITextureBackend::Kind::Gpu
+               ? static_cast<const GpuTextureBackend*>(backend)
+               : nullptr;
+}
+
 const GpuTextureBackend* GpuRenderer3D::post_texture(const Texture& texture, bool attachment) const {
-    const auto* gpu = dynamic_cast<const GpuTextureBackend*>(texture.backend().get());
+    const auto* gpu = gpu_texture(texture);
     const auto usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (attachment ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
     return gpu && gpu->texture() && gpu->texture().belongs_to(_device->handle()) && !texture.array_layers() &&
                    gpu->texture().format() == hdr_format && (gpu->texture().usage() & usage) == usage
@@ -6627,10 +6644,7 @@ void GpuRenderer3D::resume_2d() {
 
 SDL_GPUTextureSamplerBinding GpuRenderer3D::texture_binding(const Texture& texture, Wrap3D wrap_u, Wrap3D wrap_v,
                                                             std::optional<TextureSampler3D> sampler) {
-    const ITextureBackend* backend = texture.backend().get();
-    const auto* gpu = backend && backend->kind() == ITextureBackend::Kind::Gpu
-                          ? static_cast<const GpuTextureBackend*>(backend)
-                          : nullptr;
+    const auto* gpu = gpu_texture(texture);
     return gpu && gpu->texture() && gpu->texture().handle() != _drawn_picture
                ? SDL_GPUTextureSamplerBinding{gpu->texture().handle(), sampler_for(*gpu, wrap_u, wrap_v, sampler)}
                : SDL_GPUTextureSamplerBinding{_owner->_white.handle(), _owner->_sampler_linear};

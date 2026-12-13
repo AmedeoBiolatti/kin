@@ -1,11 +1,13 @@
 #include "gpu_native_ray_resources.hpp"
 #include "gpu_native_ray_scene.hpp"
 #include "gpu_renderer2d_backend.hpp"
+#include "gpu_renderer3d.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <kin/assets/texture_file.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
@@ -85,6 +87,7 @@ void check_native_probes(App& app) {
     auto& window = app.create_window({.title = "native GI probe proof", .width = 96, .height = 96, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
     auto& device = backend->native_device();
+    auto* gpu = static_cast<GpuRenderer3D*>(backend->renderer_3d());
     Renderer2D renderer(std::move(backend));
     Renderer3D raster(renderer);
     auto mesh = raster.create_mesh(meshes::plane({100, 100})).value_or({});
@@ -128,7 +131,7 @@ void check_native_probes(App& app) {
                  "probe occluder submission");
     };
     auto gather = [&] {
-        need(cache.prepare_probes(scene, shader, error), error);
+        need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
         auto frame = device.begin_frame();
         need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error), error);
         frame.submit();
@@ -411,9 +414,94 @@ void check_native_probes(App& app) {
                  counted_stats.blas_builds == 1 && counted_stats.descriptor_sets == 192,
              "query-mode toggles reuse native arenas and acceleration structures");
     }
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device.handle()), "kin.vulkan.rt.maps", false)) {
+        need(renderer.set_color_space(ColorSpace::Linear), "sRGB colour texture setup");
+        const u8 cells[] = {255, 0, 0, 255, 0, 255, 0, 0};
+        const auto texture = renderer.create_texture_from_rgba(cells, {2, 1});
+        renderer.set_scale_mode(texture, ScaleMode::Nearest);
+        material = {.emissive = 1, .texture = texture};
+        material.wrap_u = Wrap3D::Repeat;
+        source(2);
+        const auto across = gather();
+        need(across[0].y == 1 && across[1].x == 1, "barycentric UVs cross the middle of the plane");
+        material.uv_scale = {0, 0};
+        material.uv_offset = {1.25f, .5f};
+        source(2);
+        auto hit = gather()[0];
+        need(hit.x == 1 && hit.y == 0 && hit.z == 0, "wrapped red base-relative emission");
+        const auto warm = cache.stats();
+        material.uv_offset.x = .75f;
+        source(2);
+        hit = gather()[0];
+        need(hit.x == 0 && hit.y == 1, "opaque surface samples RGB independently of alpha");
+        material.texture_samplers[0] = TextureSampler3D{.mip = MipFilter3D::None};
+        material.uv_offset.x = .5f;
+        source(2);
+        hit = gather()[0];
+        need(std::abs(hit.x - .5f) < .01f && std::abs(hit.y - .5f) < .01f, "bilinear base map");
+        material.texture_samplers[0].reset();
+        material.uv_offset.x = .25f;
+        const u8 blue[] = {0, 0, 255, 255};
+        material.emissive_texture = renderer.create_texture_from_rgba(blue, {1, 1});
+        material.set_emission({1, 1, .25f}, 2);
+        source(2);
+        hit = gather()[0];
+        need(hit.x == 0 && hit.y == 0 && hit.z == .5f, "separate emission colour and map");
+        need(cache.stats().blas_builds == warm.blas_builds && cache.stats().tlas_builds == warm.tlas_builds,
+             "map and sampler edits reuse both acceleration structures");
+        material.blend = Blend3D::Mask;
+        material.uv_offset.x = .75f;
+        source(2);
+        need(gather()[0].w == 1e4f, "cutout primary sees the sky");
+        const auto masked = cache.stats();
+        material.uv_offset.x = .25f;
+        source(2);
+        need(std::abs(gather()[0].w - 2 / .9375f) < .001f, "cutout primary sees the plane");
+        need(renderer.update_texture(texture, {0, 0}, {2, 1}, cells), "base texture update");
+        const u8 hole[] = {255, 255, 255, 0};
+        need(renderer.update_texture(texture, {0, 0}, {1, 1}, hole), "punch hole in current backing");
+        need(gather()[0].w == 1e4f && cache.stats().tlas_builds == masked.tlas_builds,
+             "updated mask is visible without a TLAS rebuild");
+        material = {};
+        params.sun_direction = {.70710678f, 0, -.70710678f, 1};
+        params.sun_colour = {1, 1, 1, 0};
+        source(2);
+        blocker.blend = Blend3D::Mask;
+        blocker.texture = texture;
+        blocker.uv_scale = {0, 0};
+        blocker.uv_offset = {.25f, .5f};
+        need(bool(scene.draw(mesh, Mat4f::translation({hit_x + 1, 0, 1}) * Mat4f::rotation_x(-90) *
+                                       Mat4f::scaling({.005f, .005f, .005f}), blocker)), "cutout sun blocker");
+        need(std::abs(gather()[0].x - cosine) < .001f, "secondary sun ray crosses a hole");
+        need(renderer.update_texture(texture, {0, 0}, {2, 1}, cells), "restore opaque texel");
+        need(gather()[0].x == 0, "opaque texel blocks the secondary sun ray");
+        params = base_params;
+        // Mip chains stop when the shorter side reaches one. The 2x2 checker
+        // has one predictable linear-light mip, unlike the 2x1 coverage strip.
+        const u8 checker[] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255};
+        const auto minified = renderer.create_texture_from_rgba(checker, {2, 2});
+        renderer.set_scale_mode(minified, ScaleMode::Mipmapped);
+        material = {.emissive = 1, .texture = minified};
+        material.uv_scale = {4096, 4096};
+        source(2);
+        hit = gather()[0];
+        need(std::abs(hit.x - .5f) < .02f && std::abs(hit.y - .5f) < .02f, "minified map selects the mip");
+        need(renderer.set_color_space(ColorSpace::Gamma), "restore colour texture setup");
+        // The gamma pipeline views sRGB BC1 as UNORM. Endpoint 0 is red 16/31.
+        CompressedImage bc1{.format = TextureFormat::Bc1RgbaSrgb, .size = {4, 4}};
+        bc1.levels.push_back({{4, 4}, {0, 0x80, 0, 0, 0, 0, 0, 0}});
+        if (auto compressed = renderer.create_texture_compressed(bc1)) {
+            material = {.emissive = 1, .texture = compressed};
+            source(2);
+            hit = gather()[0];
+            need(std::abs(hit.x - .23f) < .01f && hit.y == 0 && hit.z == 0, "BC1 colour decoded once");
+        }
+        std::cout << "PASS native GI material sampling, emission, primary and secondary masks, texture updates\n";
+    }
+    material = {};
     material.blend = Blend3D::Mask;
     source(2);
-    need(!cache.prepare_probes(scene, shader, error) && !error.empty(), "cutout GI is refused before native recording");
+    need(!cache.prepare_probes(scene, shader, error) && !error.empty(), "a cutout without a base map is refused");
     cache.clear();
     device.wait_idle();
     need(cache.stats().native_bytes == 0 && cache.stats().buffer_frees == cache.stats().buffer_allocations,
@@ -438,14 +526,17 @@ void check_native_probes(App& app) {
     Material3D glow;
     glow.set_emission({.2f, .1f, .05f});
     need(bool(stock.draw(cube, Mat4f::identity(), glow)), "stock GI test geometry");
-    auto picture = [&](bool native) {
+    auto picture = [&](bool native, bool supported = true) {
+        const bool admitted = native && supported && stock.lights.points.empty();
         stock.global_illumination.probes.native_ray_query = native;
         auto view = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
         for (int i = 0; i < 12; ++i) {
             need(bool(raster.render(view, stock)), "stock GI render");
             const auto& s = raster.debug_stats();
-            need(s.ray_gi_counting_active ==
-                     (native && stock.lights.points.empty() && stock.debug.native_gi_query_counts),
+            if (admitted && i == 1)
+                need(s.ray_gi_blas_builds == 1 && s.ray_gi_tlas_builds == 1,
+                     "initial voxel allocation preserves the prepared native scene");
+            need(s.ray_gi_counting_active == (admitted && stock.debug.native_gi_query_counts),
                  "stock GI uses counted gather only when requested and admitted");
             need(stock.debug.native_gi_query_counts || s.ray_gi_query_count == 0,
                  "default-off view has no query completion sink");
@@ -453,9 +544,9 @@ void check_native_probes(App& app) {
         }
         const auto& stats = raster.debug_stats();
         need(stats.gi_resolved && stats.gi_lit, "stock GI probe resolve");
-        if (native && stock.lights.points.empty())
+        if (admitted)
             need(stats.ray_gi_active && stats.ray_gi_fallback.empty(), "stock RT GI admitted");
-        if (native && !stock.lights.points.empty())
+        if (native && !admitted)
             need(!stats.ray_gi_active && !stats.ray_gi_fallback.empty(),
                  "unsupported native GI selects voxel fallback");
         auto target = renderer.create_render_target({64, 64});
@@ -471,6 +562,15 @@ void check_native_probes(App& app) {
         return pixels;
     };
     const auto native_picture = picture(true);
+    stock.clear();
+    auto glass = glow;
+    glass.blend = Blend3D::Alpha;
+    glass.color.a = 120;
+    need(bool(stock.draw(cube, Mat4f::identity(), glass)), "submit blended surface");
+    const auto blended = picture(false);
+    need(picture(true, false) == blended, "blended surface falls back to the same voxel pixels");
+    stock.clear();
+    need(bool(stock.draw(cube, Mat4f::identity(), glow)), "restore opaque surface");
     stock.debug.native_gi_query_counts = true;
     need(picture(true) == native_picture, "stock counted gather preserves update/resolve pixels");
     auto counted_a = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});

@@ -8,6 +8,7 @@
 #include <string>
 
 namespace kin::gpu {
+class GpuRenderer3D;
 struct NativeGpuTimestamp;
 // Per-view bounded completion sink, retained independently of the scene cache and in-flight dispatches.
 struct NativeProbeQueryLog {
@@ -73,7 +74,7 @@ public:
     bool prepare(const Scene3D&, std::string& error);
     static bool validate_probe_scene(const Scene3D&, std::string& error);
     bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false,
-                        bool adaptive = false);
+                        bool adaptive = false, GpuRenderer3D* renderer = nullptr);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});
@@ -86,6 +87,7 @@ public:
     NativeRaySceneStats stats() const;
 
 private:
+    bool prepare_scene(const Scene3D&, std::string& error, bool probes);
     struct State;
     std::unique_ptr<State> _state;
 };

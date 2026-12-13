@@ -53,7 +53,7 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 5, including queue-family identity, timestamp-only recording and optional persistent probe-buffer recording).
+and callback are internal experiment interfaces (ABI 6, including queue-family identity, timestamp-only recording, persistent probe buffers and sampled material maps).
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -958,21 +958,69 @@ cached, and is refreshed on demand after caster or sun changes. Raster direct su
 shadows are unchanged.
 It is a correctness/performance prototype, with no production material parity claim.
 
-The first supported profile is static stock opaque, uniform-colour, nonmetallic
-meshes, including instance tint, independent/base-relative emission and double-sided
-surfaces. Hits return distance and emission plus diffuse sun lighting (a secondary
-visibility ray) and previous-probe irradiance. Misses return ambient/ground ambient;
-one-sided back hits return negative distance for the existing inside classifier.
-Textures, vertex colour variation, custom surfaces/shaders, skin/morph/dynamic meshes,
-local/fill lights, sky/environment maps, exact area emitters and particle/weather/
-overlay geometry fall back to the ordinary voxel gather, with a reason in
-`RenderDebugStats3D::ray_gi_fallback`. Changing gather backend invalidates probe
-history. Native recording failures after admission fail the frame rather than
-switching an already recorded frame to another backend.
+### Q6.2 textured probe hits
+
+Static stock opaque and masked meshes support material colour, instance tint,
+base-relative and independent emission, and two-sided surfaces. Mapped hits
+interpolate mesh UVs and shading normals. Geometry still decides back faces and
+ray offsets. Both probe and sun visibility rays test masked candidates against
+the base alpha cutoff, including material and instance opacity. Plain opaque
+instances require no candidate checks. The separate native camera-shadow
+experiment still requires opaque casters.
+
+The gather binds the raster base and emissive textures directly. Material UV
+scale, offset, wrapping and filter settings apply. The explicit mip footprint
+uses a quarter of the probe ray angular spacing, hit distance and the triangle's
+UV-to-world area ratio. This isotropic estimate can soften distant foliage or
+miss grazing-angle detail. Hardware decodes sRGB textures. The shader decodes sRGB bytes in UNORM views, including BC1, BC3, BC7 and ASTC 4 × 4. Like voxel GI, the bounce treats metals as diffuse
+and ignores normal, occlusion and metallic-roughness maps. Raster shading keeps
+its full material.
+
+The mapped variant needs nonuniform sampled-image indexing and room for 128
+map/sampler pairs plus three atlases. Repeated pairs share one slot. Devices
+without that feature can still use plain hits. Changing a texture, sampler or
+UV transform wakes adaptive probes while reusing geometry. Changing a draw
+between opaque and masked updates the instance flags and rebuilds the TLAS.
+A mesh on a mapped-capable native device retains 60 bytes of UVs and normals
+per static level-zero triangle on the CPU. The native arena uploads those
+attributes once per mapped BLAS slot. The scene uses at most 2,048 meshes and
+2,048 instances. Its per-view fixed arena defaults to 32 MiB and can be sized
+with `probes.max_native_bytes`. One quarter holds host-visible input.
+
+Unsupported maps, exhausted budgets, blending, non-white vertex colours,
+custom surfaces, skinned/morphed/dynamic meshes, local/fill lights, sky or
+environment maps, exact area emitters, particles, weather and overlays select
+voxel gathering. Check `RenderDebugStats3D::ray_gi_fallback` for the reason.
+Changing gather backend invalidates history. Native recording failures after
+admission fail the frame.
+
+The optional workload uses the external Bistro port's baked content directory
+containing `level/level.json` and `models/`. In a native Vulkan build, run
+the following from a writable capture directory with `BENCH` set to the
+absolute path of `kin_vulkan_scene_bench`.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt R1
+"$BENCH" --gi-bistro "$CONTENT" voxel V1
+"$BENCH" --gi-bistro "$CONTENT" off D
+"$BENCH" --gi-bistro "$CONTENT" rt RT --track
+"$BENCH" --gi-bistro "$CONTENT" voxel VT --track
+```
+
+The three 512 × 320 cameras use a daytime sun, black environment and the same
+non-blended surfaces. Night-only placements and additive and blended parts are
+excluded. Baked emission strengths use a fixed 0.02 scale. The native run requests
+a 1,536 MiB arena. Each prefix yields a CPU and a source-frame GPU timing CSV
+and final images. For each 384-frame GI shot, compare frames 128–255 at rest
+and 256–351 in motion. Compare the paired images from the separate tracking
+runs at frames `i` and `606 - i` for `i = 255, 259, ..., 299`. Their readbacks
+disturb timing. The GI-off control uses 16 frames per shot.
+
+### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
 single-level 3D atlases (probe data RGBA16F, irradiance RGBA16F, moments RG16F).
-ABI 5 permits preserving the writable ray buffer between recordings for adaptive
+ABI 6 adds the optional 2D map/sampler array and retains the ABI 5 option of preserving the writable ray buffer between recordings for adaptive
 state; ordinary gather still cycles it. The bridge resolves current buffer/texture backings, uses SDL's compute prepare/
 cycle/track transitions, and restores default usage. Views and buffers cannot escape
 the callback. GI reuses the sun implementation's AS cache/pool code; each view's GI state owns

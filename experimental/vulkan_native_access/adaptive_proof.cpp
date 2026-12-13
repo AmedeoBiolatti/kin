@@ -307,6 +307,15 @@ void check_native_adaptive_probes(App& app) {
     wake("ambient", [&] { scene.lights.ambient = {.1f, .2f, .3f}; });
     wake("ground ambient", [&] { scene.lights.ground_ambient = {.enabled = true, .color = {.3f, .1f, .2f}}; });
     wake("albedo/tint", [&] { glow.color = Color::rgb(50, 120, 200); });
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device.handle()), "kin.vulkan.rt.maps", false)) {
+        const u8 white[] = {255, 255, 255, 255}, blue[] = {0, 0, 255, 255};
+        wake("emission map", [&] { glow.emissive_texture = renderer.create_texture_from_rgba(white, {1, 1}); });
+        wake("texel edit", [&] {
+            need(renderer.update_texture(glow.emissive_texture, {0, 0}, {1, 1}, blue), "edit adaptive map");
+        });
+        wake("sampler", [&] { glow.texture_samplers[4] = TextureSampler3D{}; });
+        wake("map removal", [&] { glow.emissive_texture = {}; });
+    }
     wake("camera", [&] { scene.camera = Camera3D::look_at({.2f, 2, 6}, {0, 0, 0}, 50); });
     const auto sleeping = samples.rbegin()->second.sleeping_probes;
     wake("new geometry in previously sleeping region", [&] { extra = true; });

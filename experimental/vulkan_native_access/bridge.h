@@ -8,7 +8,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define KIN_VK_BRIDGE_ABI 5
+#define KIN_VK_BRIDGE_ABI 6
+#define KIN_VK_PROBE_MAPS 128
 typedef struct KinVkContext {
     Uint32 abi;
     VkInstance instance;
@@ -38,6 +39,8 @@ typedef struct KinVkProbeOutput {
     VkDeviceSize ray_bytes, list_bytes;
     VkImageView probes, irradiance, moments; /* sampled 3D current backings, callback-only */
     Uint32 probe_width, probe_height, probe_depth;
+    const VkDescriptorImageInfo* maps; /* callback-only sampler/image pairs */
+    Uint32 map_count;
 } KinVkProbeOutput;
 typedef bool (*KinVkProbeRecorder)(const KinVkContext*, const KinVkProbeOutput*, void*);
 /* Bounded GI gather: SDL storage output/list and existing sampled probe atlases.
@@ -45,7 +48,7 @@ typedef bool (*KinVkProbeRecorder)(const KinVkContext*, const KinVkProbeOutput*,
  * Every resolved backing is pinned through submission. */
 bool kin_vk_record_probes(SDL_GPUDevice*, SDL_GPUCommandBuffer*, SDL_GPUBuffer* rays, SDL_GPUBuffer* list,
                           SDL_GPUTexture* probes, SDL_GPUTexture* irradiance, SDL_GPUTexture* moments, bool cycle,
-                          KinVkProbeRecorder, void*);
+                          const SDL_GPUTextureSamplerBinding* maps, Uint32 map_count, KinVkProbeRecorder, void*);
 /* Try RT, then baseline; no RT capability is published on fallback. */
 SDL_GPUDevice* kin_vk_create_device(bool debug, bool request_rt, const char* additional_extension);
 bool kin_vk_context(SDL_GPUDevice* device, Uint32 abi, KinVkContext* out);

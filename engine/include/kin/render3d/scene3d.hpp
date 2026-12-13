@@ -677,6 +677,8 @@ struct GiProbes3D {
     // Opt-in stable 16-ray classification plus conservative GPU convergence/periodic refresh.
     // `rays` remains the lighting budget; classification rays are additional and share the total ray cap.
     bool native_adaptive_updates = false;
+    // Fixed per-view arena for geometry, hit attributes and acceleration structures.
+    u64 max_native_bytes = 32ull * 1024 * 1024;
 #endif
 };
 

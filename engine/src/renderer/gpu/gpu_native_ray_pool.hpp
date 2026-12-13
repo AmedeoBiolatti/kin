@@ -62,7 +62,7 @@ struct AsSlot {
     VkDeviceAddress address = 0;
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     VkAccelerationStructureBuildGeometryInfoKHR build{};
-    Range input, storage, scratch;
+    Range input, storage, scratch, attributes;
     u32 capacity = 0, count = 0;
     bool built = false;
     Pending pending;
@@ -123,7 +123,7 @@ struct Pool {
             const auto max_blas = std::size_t(limits.meshes) * (recordings + 1);
             blas.reserve(max_blas);
             snapshots.reserve(recordings + 1);
-            inputs.init(host_bytes, max_blas + recordings + 3);
+            inputs.init(host_bytes, 2 * max_blas + recordings + probe_inputs.size() + 3);
             storage.init(device_bytes, 2 * (max_blas + recordings + 1) + 2 + probe_counters.size());
             descriptor_pool = gpu.make_pool(recordings);
             for (auto& descriptor : descriptors) {
@@ -160,6 +160,7 @@ struct Pool {
         slot.handle = VK_NULL_HANDLE;
         slot.address = 0;
         inputs.release(slot.input);
+        inputs.release(slot.attributes);
         storage.release(slot.storage);
         storage.release(slot.scratch);
         slot.capacity = 0;
@@ -288,6 +289,8 @@ struct Pool {
             create(**best, count, type);
         }
         auto result = *best;
+        // Reassignment is fence-safe here. Never reuse hit data from the previous mesh.
+        inputs.release(result->attributes);
         result->count = count;
         result->built = false;
         result->pending = {};
@@ -302,6 +305,14 @@ struct Pool {
         std::memcpy(static_cast<u8*>(mapped) + result->input.offset, source.gi_triangles.data(),
                     source.gi_triangles.size() * sizeof(Vec3f));
         return result;
+    }
+    void hit_attributes(Blas& slot, const GpuMesh3D& mesh) {
+        native_require(mesh.native_vertices.size() == u64(slot.count) * 3, "missing native hit attributes");
+        if (!slot.attributes.size) {
+            const auto bytes = mesh.native_vertices.size() * sizeof(GpuMesh3D::NativeVertex);
+            slot.attributes = inputs.take(bytes);
+            std::memcpy(static_cast<u8*>(mapped) + slot.attributes.offset, mesh.native_vertices.data(), bytes);
+        }
     }
     std::shared_ptr<Snapshot> scene(std::span<const VkAccelerationStructureInstanceKHR> instances,
                                     std::span<const MeshEntry> meshes) {

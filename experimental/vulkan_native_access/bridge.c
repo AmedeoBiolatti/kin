@@ -15,6 +15,7 @@ SDL_GPUDevice* kin_vk_create_device(bool debug, bool request_rt, const char* add
         VkPhysicalDeviceRayQueryFeaturesKHR query = {0};
         core.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         core.bufferDeviceAddress = VK_TRUE;
+        core.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
         core.pNext = &accel;
         accel.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
         accel.accelerationStructure = VK_TRUE;
@@ -34,6 +35,15 @@ SDL_GPUDevice* kin_vk_create_device(bool debug, bool request_rt, const char* add
         SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
         SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &options);
         SDL_GPUDevice* device = SDL_CreateGPUDeviceWithProperties(props);
+        /* Preserve the original untextured ray path on devices without descriptor indexing. */
+        if (!device && !additional_extension) {
+            SDL_ClearError();
+            core.shaderSampledImageArrayNonUniformIndexing = VK_FALSE;
+            device = SDL_CreateGPUDeviceWithProperties(props);
+        }
+        if (device)
+            SDL_SetBooleanProperty(SDL_GetGPUDeviceProperties(device), "kin.vulkan.rt.maps",
+                                   core.shaderSampledImageArrayNonUniformIndexing != VK_FALSE);
         SDL_DestroyProperties(props);
         if (device)
             return device;
@@ -138,7 +148,8 @@ void kin_vk_retain_fence(SDL_GPUFence* fence) {
 
 bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUBuffer* rays,
                           SDL_GPUBuffer* list, SDL_GPUTexture* probes, SDL_GPUTexture* irradiance,
-                          SDL_GPUTexture* moments, bool cycle, KinVkProbeRecorder recorder, void* user) {
+                          SDL_GPUTexture* moments, bool cycle, const SDL_GPUTextureSamplerBinding* maps,
+                          Uint32 map_count, KinVkProbeRecorder recorder, void* user) {
     KinVkContext context;
     if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
         return false;
@@ -163,6 +174,19 @@ bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands,
             info->format != (i == 2 ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT : SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT))
             return SDL_SetError("Kin probe bridge invalid atlas descriptor");
     }
+    VkDescriptorImageInfo images[KIN_VK_PROBE_MAPS];
+    if (map_count > KIN_VK_PROBE_MAPS || (map_count && !maps))
+        return SDL_SetError("Kin probe material binding limit");
+    for (Uint32 i = 0; i < map_count; ++i) {
+        VulkanTextureContainer* t = (VulkanTextureContainer*)maps[i].texture;
+        VulkanSampler* s = (VulkanSampler*)maps[i].sampler;
+        if (!t || !s || t->header.info.type != SDL_GPU_TEXTURETYPE_2D ||
+            t->header.info.sample_count != SDL_GPU_SAMPLECOUNT_1 ||
+            !(t->header.info.usage & SDL_GPU_TEXTUREUSAGE_SAMPLER))
+            return SDL_SetError("Kin probe bridge invalid material map");
+        images[i] = (VkDescriptorImageInfo){s->sampler, t->activeTexture->fullView,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
     const SDL_GPUTextureCreateInfo* p = &textures[0]->header.info;
     for (Uint32 i = 1; i < 3; ++i) {
         const SDL_GPUTextureCreateInfo* a = &textures[i]->header.info;
@@ -173,6 +197,10 @@ bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands,
     }
     for (Uint32 i = 0; i < 3; ++i)
         VULKAN_INTERNAL_TrackTexture(cmd, textures[i]->activeTexture);
+    for (Uint32 i = 0; i < map_count; ++i) {
+        VULKAN_INTERNAL_TrackTexture(cmd, ((VulkanTextureContainer*)maps[i].texture)->activeTexture);
+        VULKAN_INTERNAL_TrackSampler(cmd, (VulkanSampler*)maps[i].sampler);
+    }
     const SDL_GPUStorageBufferReadWriteBinding binding = {rays, cycle};
     VULKAN_BeginComputePass(commands, NULL, 0, &binding, 1);
     VULKAN_BindComputeStorageBuffers(commands, 0, &list, 1);
@@ -186,7 +214,7 @@ bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands,
                                        textures[2]->activeTexture->fullView,
                                        p->width,
                                        p->height,
-                                       p->layer_count_or_depth};
+                                       p->layer_count_or_depth, images, map_count};
     const bool result = recorder(&context, &resolved, user);
     VULKAN_EndComputePass(commands);
     return result;

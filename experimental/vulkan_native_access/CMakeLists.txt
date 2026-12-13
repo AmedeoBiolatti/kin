@@ -18,7 +18,7 @@ endif()
 
 if(KIN_EXPERIMENTAL_3D)
     # Separate process/CLI: bounded external-asset performance workload, never a CTest dependency/download.
-    add_executable(kin_vulkan_scene_bench EXCLUDE_FROM_ALL scene_bench.cpp)
+    add_executable(kin_vulkan_scene_bench EXCLUDE_FROM_ALL scene_bench.cpp material_bench.cpp)
     target_link_libraries(kin_vulkan_scene_bench PRIVATE kin::engine)
     target_sources(kin_engine PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu/gpu_native_ray_scene.cpp")
     target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp probe_proof.cpp adaptive_proof.cpp probe_room.cpp)
@@ -41,9 +41,26 @@ if(KIN_EXPERIMENTAL_3D)
             DEPENDS "${probe}.comp.glsl" "${depfile_tool}" DEPFILE "${counted_depfile}" VERBATIM)
         list(APPEND shadow_shaders "${counted_shader}")
     endforeach()
-    target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders})
+    # Devices without non-uniform sampler indexing keep the existing plain shaders.
+    foreach(probe IN ITEMS probe probe_adaptive)
+        foreach(variant IN ITEMS maps maps_counted)
+            set(defines -DKIN_PROBE_MAPS)
+            if(variant STREQUAL "maps_counted")
+                list(APPEND defines -DKIN_PROBE_COUNTS)
+            endif()
+            set(mapped "${CMAKE_CURRENT_BINARY_DIR}/${probe}_${variant}.comp.spv")
+            add_custom_command(OUTPUT "${mapped}"
+                COMMAND "${KIN_VK_GLSLC}" -fshader-stage=compute ${defines} -I "${KIN_SHADER_INCLUDE_DIR}"
+                    -MD -MF "${mapped}.d" -MT "${mapped}" -o "${mapped}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/${probe}.comp.glsl"
+                COMMAND "${CMAKE_COMMAND}" "-DDEPFILE=${mapped}.d" "-DOUTPUT=${mapped}" -P "${depfile_tool}"
+                DEPENDS "${probe}.comp.glsl" "${depfile_tool}" DEPFILE "${mapped}.d" VERBATIM)
+            list(APPEND mapped_shaders "${mapped}")
+        endforeach()
+    endforeach()
+    target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders} ${mapped_shaders})
     kin_embed_files(kin_engine NAME native_ray_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv")
-    kin_embed_files(kin_engine NAME native_probe_shader FILES
+    kin_embed_files(kin_engine NAME native_probe_shader FILES ${mapped_shaders}
         "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv" "${CMAKE_CURRENT_BINARY_DIR}/probe_counted.comp.spv"
         "${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive.comp.spv" "${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive_counted.comp.spv")
     # The engine target lives in another CMake directory; give its generated source an explicit producer.

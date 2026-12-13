@@ -909,11 +909,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             // Admission already ran before the shadow passes. Preserve it while recreating the voxel volumes.
             auto ray_scene = std::move(g.ray_scene);
+            const u64 ray_budget = g.ray_budget;
             const bool ray_selected = g.ray_selected;
 #endif
             g = {};
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             g.ray_scene = std::move(ray_scene);
+            g.ray_budget = ray_budget;
             g.ray_selected = ray_selected;
 #endif
             const SDL_GPUTextureUsageFlags usage =
@@ -2289,8 +2291,13 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
         try {
             if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
                 throw std::runtime_error("native GI ray queries were not enabled on this device");
-            if (!g.ray_scene)
-                g.ray_scene = std::make_shared<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"));
+            if (!g.ray_scene || g.ray_budget != settings.max_native_bytes) {
+                g.ray_scene.reset();
+                g.ray_budget = settings.max_native_bytes;
+                g.ray_scene = std::make_shared<NativeRayScene>(
+                    *_device, native_ray_shader("shadow.comp.spv"),
+                    NativeRaySceneLimits{.meshes = 2048, .instances = 2048, .bytes = g.ray_budget});
+            }
             const bool counted = scene.debug.native_gi_query_counts;
             const bool adaptive = settings.native_adaptive_updates;
             if (adaptive && !_gi_update_adaptive) {
@@ -2303,7 +2310,7 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
                 scene,
                 native_probe_shader(adaptive ? (counted ? "probe_adaptive_counted.comp.spv" : "probe_adaptive.comp.spv")
                                              : (counted ? "probe_counted.comp.spv" : "probe.comp.spv")),
-                stats.ray_gi_fallback, counted, adaptive);
+                stats.ray_gi_fallback, counted, adaptive, this);
             if (g.ray_selected && counted && !view._gi_query_log)
                 view._gi_query_log = std::make_shared<NativeProbeQueryLog>();
         } catch (const std::exception& e) {
