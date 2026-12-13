@@ -22,6 +22,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.13](#q513-turning-and-crossing-lamps-in-fog) tracks a spot turning in place and two lamps crossing behind one opening.
 [Q5.14](#q514-steady-shadows-as-a-doorway-opens) checks whether a fixed shadow changes as the opening grows taller.
 [Q5.15](#q515-sampling-long-slits) measures the cost of long slits and tracks both dimensions changing together.
+[Q5.16](#q516-rolling-slits-and-turning-lamps) checks rolling openings, moving strips and slow reversals in fog.
 
 ## What was measured
 
@@ -1619,6 +1620,72 @@ the tall slit down to 53.99 µs but increased the fixed opening to 88.27 µs
 and the diamond to 56.93 µs. Sharing the loop with the ordinary 3 × 3
 filter avoided both slowdowns and preserved the sample order.
 
+## Q5.16 rolling slits and turning lamps
+
+### Rolling a slit past the filter change
+
+With a fixed strip across a slowly rolling opening, the total light could jump
+by **3.51 percentage points** in one frame. The opening had barely moved, but
+its shadow had switched from 24 equally weighted samples to a different grid
+of 25. The [surface filter](../engine/shaders/kin_shadows.inc.glsl) now blends
+the results as the wider corner taper grows from half a shadow texel to three.
+Only that transition uses both grids. The worst step fell to **0.56 points**.
+
+We rolled a 0.8 × 52 pixel slit around 0° and 90° on the flat and 65° walls,
+using the [five strip offsets and geometric reference](#changing-both-opening-dimensions).
+In the moving cases the 0.2-pixel strip travelled 0.32 pixels across the beam.
+Each row covers 20 sequences of 65 frames. Point and spot results agreed.
+The step columns give the largest error in frame-to-frame light change as a
+share of the open beam. The pixel columns give mean absolute pixel error.
+
+| Roll and strip motion | Q5.15 step | Q5.16 step | Q5.15 pixel | Q5.16 pixel |
+|---|---:|---:|---:|---:|
+| 1°, fixed | 3.51 pts | 0.56 pts | 1.95% | 1.58% |
+| 1°, moving | 4.55 pts | 4.23 pts | 1.89% | 1.56% |
+| 6°, moving | 4.90 pts | 4.27 pts | 1.78% | 1.72% |
+
+Thin moving blockers can still pass between samples. On the earlier sweeps
+where both dimensions grew, mean pixel error rose from 1.43% to 1.44%.
+The largest step fell from 5.69 to 5.26 points. All 810 completely blocked
+crops stayed black. The original height and moving-strip checks matched
+Q5.15 across 23,530 readings.
+
+### Reversing a spotlight in fog
+
+The [96-frame turn](#continuous-turns-and-crossings) slowed enough near
+its reversal that the fog kept too much old light. For a turning spotlight
+the [fog pass](../engine/src/renderer/gpu/gpu_atmosphere3d.cpp) now shortens
+history starting at about 0.019° per render and reaches full response near
+0.095°. Translation and point lights retain their previous thresholds.
+
+We repeated the 5° to 16° turn in both directions. Each reference pose
+settled for 48 frames before averaging the next 16. The values below are
+absolute errors in red on a 0–255 scale, averaged across the image.
+
+| Cycle | Q5.15 mean | Q5.16 mean | Q5.15 worst frame | Q5.16 worst frame |
+|---|---:|---:|---:|---:|
+| 32 frames | 0.216 | 0.204 | 0.486 | 0.384 |
+| 96 frames | 0.405 | 0.204 | 1.685 | 0.445 |
+
+A stationary lamp at 10° had an RMS frame-to-frame change of 0.117 levels.
+The small 0.02° and 0.1° sweeps measured 0.208 and 0.211. All three
+matched Q5.15. A fivefold increase in sensitivity also reduced the slow
+turn's error but raised the 0.1° sweep to 0.213. We kept the threefold
+increase. The [planar tests](../tests/render3d_planar_tests.cpp) check
+the reversal with maps on and off and roll the slit with both a fixed
+and a moving strip. Open `out/runs/renderer-q516/index.html` locally
+for the 60 roll sequences and both spotlight traces.
+
+### Cost of the rolling transition
+
+The [paired GPU test](#gpu-cost-of-sampling-across-a-slit) used 96 groups per
+shader on the RTX 4080 Laptop GPU. During a pan with a ±0.4° roll, the
+median cost of one link rose from 65.33 to 67.81 µs. The middle halves
+overlapped (59.22–67.81 and 56.52–70.76 µs). The earlier 48-group trial
+also showed a small increase, from 62.54 to 64.51 µs. With no roll the
+tall slit measured 48.11 and 49.47 µs. The fixed 2 m opening measured
+69.95 and 70.90 µs. The transition can take 49 comparisons per pixel.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1631,10 +1698,10 @@ filter avoided both slowdowns and preserved the sample order.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check rolling slits and thin moving blockers as the projected
-   pixel crosses the boundary between the 8 × 3 and weighted filters.
-   Check slow changes in beam direction near a reversal against a stationary lamp's noise.
-   Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
+5. **Linked portals.** The [one-link tests](#q516-rolling-slits-and-turning-lamps)
+   cover rolling slits and slow reversals. Keep the thin moving strip as a check
+   on future sampling changes. Direct sunlight and local lamps cross one link.
+   GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
 check the cost with paired runs without readbacks. Keep sample settings and shader changes in separate

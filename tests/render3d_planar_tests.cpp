@@ -1131,6 +1131,27 @@ void test_portal_lamps(Gpu& g) {
             assert(std::abs(lit_width - (width - .2f)) < .05f);
         }
 
+        // Roll a horizontal slit past the change of shadow filter. A thin
+        // strip moves with the opening and stays inside it throughout.
+        for (bool moving : {false, true}) {
+            f32 last = 0;
+            for (int step = -12; step <= 12; ++step) {
+                auto scene = room(spot, lamp);
+                scene.camera.position += Vec3f{.0125f, .01875f, 0};
+                auto slit = entry;
+                slit.rotation = Quatf::axis_angle({0, 0, 1}, 90.f + step / 64.f);
+                slit.size = {.02f, 1.3f};
+                scene.portals.push_back({slit, exit});
+                const f32 z = moving ? -.0031f + .004f * step / 64.f : 0.f;
+                assert(scene.draw(g.box, Mat4f::trs({21, 0, z}, {}, {.001f, 2, .0025f}), {.color = colors::black}));
+                const f32 fraction = energy(scene) / (4 * .8f * full_pixel);
+                assert(std::abs(fraction - .75f) < .06f);
+                if (step != -12)
+                    assert(std::abs(fraction - last) < (moving ? .045f : .015f));
+                last = fraction;
+            }
+        }
+
         // A strip exactly covering the slit must also block the last
         // fraction of a pixel, including the bilinear filter at the edge.
         for (f32 pan : {.375f, .625f}) {
@@ -1587,6 +1608,25 @@ void test_portal_lamp_transport(Gpu& g) {
             const auto aimed = centre(48);
             assert(straight.r > aimed.r + 5 && std::abs(turned.r - aimed.r) <= 1);
             assert(std::abs(turned.b - straight.b) <= 1);
+
+            // Slow down, reverse and revisit the same pose. Compare the
+            // moving red beam to settled fog under the steady blue beam.
+            const auto turn = [&](f32 angle, int frames) {
+                scene.lights.spots.front().direction = Quatf::axis_angle({0, 0, 1}, -angle).rotate({-1, 0, 0});
+                centre(frames);
+                f32 red = 0;
+                for (int y = 57; y <= 63; ++y)
+                    for (int x = 77; x <= 83; ++x)
+                        red += g.at({f32(x), f32(y)}).r;
+                return red / 49.f;
+            };
+            const f32 settled_red = turn(16.f, 48);
+            for (int step = -12; step <= 1; ++step) {
+                const f32 angle = 10.5f + 5.5f * std::cos(step * pi_v / 48.f);
+                const f32 red = turn(angle, step == -12 ? 24 : 1);
+                if (std::abs(step) <= 1)
+                    assert(std::abs(red - settled_red) < 1.f);
+            }
 
             // The red point light still reaches the centre after moving.
             for (const auto& spot : scene.lights.spots)

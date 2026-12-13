@@ -199,8 +199,10 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
     // ordinary PCF. Leave at least half a texel at each end of the slit
     // so the bilinear filter cannot pick up light past a blocking edge.
     const float span = max(pixel.span.x, pixel.span.y);
-    const bool slit = span >= 24.0 * max(b.z, 1.0) && max(pixel.ramp.x, pixel.ramp.y) <= 0.5 &&
+    const float ramp = max(pixel.ramp.x, pixel.ramp.y);
+    const bool slit = span >= 24.0 * max(b.z, 1.0) && ramp < 3.0 &&
                       max(pixel.radius.x, pixel.radius.y) > 4.0 * min(pixel.radius.x, pixel.radius.y);
+    float equal_weight = 0.0;
     if (slit || all(equal(spread, vec2(0.0)))) {
         const vec2 major = pixel.span.x > pixel.span.y ? vec2(1.0, 0.0) : vec2(0.0, 1.0);
         const vec2 along = slit ? major * (span / 24.0) : vec2(0.0, b.z);
@@ -218,7 +220,11 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
                 lit += texture(uLocalShadow, vec4(q, c.z, ref - dot(tap_gradient, tap)));
             }
         }
-        return lit / (slit ? 24.0 : 9.0);
+        if (!slit) return lit / 9.0;
+        // Rolling a slit moves the corners across the pixel. Fade into
+        // the weighted grid instead of moving all the samples at once.
+        equal_weight = lit / 24.0;
+        if (ramp <= 0.5) return equal_weight;
     }
     // Let the wider interval choose the grid. Opening the ends of a slit
     // should leave the samples across its width in place.
@@ -256,7 +262,7 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
         }
         result += (side == 3 ? 1.0 - blend : blend) * lit / max(total, 1e-6);
     }
-    return result;
+    return slit ? mix(equal_weight, result, smoothstep(0.5, 3.0, ramp)) : result;
 }
 
 float local_light(int layer, vec3 offset_normal, vec3 l) {

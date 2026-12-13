@@ -12,6 +12,11 @@ releases may change APIs.
 - Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
   with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
   The default of zero keeps the fixed filter.
+- Point and spot lights can shine through [one linked portal](rendering_3d.md#mirrors-and-portals)
+  onto surfaces, into diffuse GI and through volumetric fog. Rebuild cooked materials
+  and custom surface shaders to include the new lighting path.
+- `kin_import_material godot --graphs` preserves [backlighting](rendering_quality.md#q4-materials)
+  from lit Standard and ORM materials and the VisualShader Backlight output.
 - Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
   with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
   before or after temporal resolve and reuse the view's depth and normals.
@@ -29,6 +34,9 @@ releases may change APIs.
 
 ### Fixed
 
+- [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
+  crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
+  moving lamps more closely where their beams overlap.
 - 3D [screen-space reflections](rendering_quality.md#q3-reflections) fall back to local probes or the
   environment when a newly visible surface would otherwise reflect the previous frame's blocker.
 - 3D GI probes now trace through empty parts of partially covered voxels on both sides of surfaces.

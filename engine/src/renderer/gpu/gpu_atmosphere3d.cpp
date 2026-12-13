@@ -718,10 +718,13 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
             const auto& old = view._fog_lamps[k].image;
             const Vec3f delta{old.at[0] - image.at[0], old.at[1] - image.at[1], old.at[2] - image.at[2]};
             if (view._fog_lamps[k].source == sources[i]) {
-                // Measure a turn by the displacement of the axis at the lamp's
-                // radius. Point images have a zero axis on both frames.
+                // A spot's falloff can sweep past a cell even when the axis
+                // barely moves near a reversal. Start shortening history at
+                // a third of the translation threshold. Points have no axis.
                 const Vec3f turn{old.axis[0] - image.axis[0], old.axis[1] - image.axis[1], old.axis[2] - image.axis[2]};
-                motion2 = std::max(length_squared(delta), radius * radius * length_squared(turn));
+                constexpr f32 turn_scale = 3.f;
+                motion2 =
+                    std::max(length_squared(delta), turn_scale * turn_scale * radius * radius * length_squared(turn));
                 break;
             }
             motion2 = std::min(motion2, length_squared(delta));

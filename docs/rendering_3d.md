@@ -3565,11 +3565,14 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   reduce [flicker from moving shadows](rendering_quality.md#q510-moving-cameras-and-oblique-blockers).
 
   For a [long, nearly axis-aligned footprint](rendering_quality.md#q515-sampling-long-slits),
-  the shader staggers 24 comparisons along three parallel lines and skips the corner weights.
-  The projected pixel must be over four times as long on one axis as the other,
-  with each corner taper at most half a shadow texel wide. The longer visible
+  the shader staggers 24 comparisons along three parallel lines. The projected
+  pixel must be over four times as long on one axis as the other. The longer visible
   interval must cover at least 24 texels and 24 filter spacings. This leaves
   half a texel at each end for bilinear filtering, even at a fully blocked edge.
+  Up to half a texel of corner taper, all samples have equal weight.
+  As [the opening rolls](rendering_quality.md#q516-rolling-slits-and-turning-lamps),
+  the shader blends this result with the weighted 5 × 5 grid until the larger
+  taper reaches three texels. Only the weighted grid runs beyond that point.
   Thin blockers can still pass between samples.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
@@ -3586,8 +3589,10 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   When a projected lamp moves, even a small change in the combined light can be real.
   The filter [responds faster inside the moving beam](rendering_quality.md#q512-partial-beam-movement)
   as the lamp travels from 0.1% to 0.5% of its radius per render. For a spot it
-  also measures how far a turn moves the beam axis at that radius and uses the
-  larger distance. Smaller movements keep the usual response to limit sampling noise.
+  also measures how far a turn moves the beam axis at that radius. A turn gets
+  three times the weight of a translation, so the response ramps up between
+  about 0.019° and 0.095° per render, even when the lamp stays in place.
+  The stronger response wins. Smaller movements keep the usual response to limit sampling noise.
 
   To track [turns and crossings](rendering_quality.md#q513-turning-and-crossing-lamps-in-fog),
   the view identifies each source by link index, lamp kind and light `id`.
