@@ -130,10 +130,10 @@ void check_native_probes(App& app) {
             need(bool(scene.draw(mesh, Mat4f::translation({0, 0, 1}) * Mat4f::rotation_x(-90), Material3D{})),
                  "probe occluder submission");
     };
-    auto gather = [&] {
-        need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+    auto gather_with = [&](NativeRayScene& target) {
+        need(target.prepare_probes(scene, shader, error, false, false, gpu), error);
         auto frame = device.begin_frame();
-        need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error), error);
+        need(target.record_probes(frame, rays, list, probes, irradiance, moments, params, error), error);
         frame.submit();
         std::vector<u8> bytes;
         need(device.read_buffer(rays.handle(), 0, 256, bytes), "probe ray readback");
@@ -141,6 +141,7 @@ void check_native_probes(App& app) {
         std::memcpy(result.data(), bytes.data(), 256);
         return result;
     };
+    auto gather = [&] { return gather_with(cache); };
     auto verify = [&](const auto& samples, float plane, bool back, bool black) {
         for (u32 i = 0; i < 16; ++i) {
             const float z = 1.f - (2.f * i + 1) / 16;
@@ -162,6 +163,14 @@ void check_native_probes(App& app) {
         }
     };
     source(2);
+    {
+        // Nine pending instance and material ranges alone exceed this limit.
+        NativeRayScene bounded(device, KIN_VK_SHADOW_SHADER,
+                               {.meshes = 1, .instances = 32768, .bytes = 33ull << 20});
+        need(!bounded.prepare_probes(scene, shader, error) && !error.empty() && !bounded.recordable(error) &&
+                 bounded.stats().buffer_allocations == 0,
+             "reject over-budget probe snapshots before allocating either native arena");
+    }
     need(cache.prepare_probes(scene, shader, error), error);
     {
         auto cancelled = device.begin_frame();
@@ -429,6 +438,37 @@ void check_native_probes(App& app) {
         source(2);
         auto hit = gather()[0];
         need(hit.x == 1 && hit.y == 0 && hit.z == 0, "wrapped red base-relative emission");
+        {
+            // The first instance of the plane has no texture. A later one still needs its hit attributes.
+            constexpr u64 limit = 256ull << 20;
+            NativeRayScene fitted(device, KIN_VK_SHADOW_SHADER, {.meshes = 2, .instances = 3, .bytes = limit});
+            const auto dense = raster.create_mesh(meshes::plane({100, 100}, 17)).value_or({});
+            auto plane = [&](const Mesh3D& shape, float z, const Material3D& surface) {
+                need(bool(scene.draw(shape, Mat4f::translation({0, 0, z}) * Mat4f::rotation_x(-90), surface)),
+                     "shared probe plane");
+            };
+            Material3D blue;
+            blue.set_emission({0, 0, 1});
+            scene.clear();
+            plane(mesh, 6, {});
+            plane(dense, 4, blue);
+            plane(mesh, 2, material);
+            const auto red = gather_with(fitted)[0];
+            const auto first = fitted.stats();
+            need(red.x == 1 && red.z == 0 && first.native_bytes < limit && first.blas_builds == 2 &&
+                     first.cached_meshes == 2 && first.instances == 3, "size the arena for unique mapped geometry");
+            scene.clear();
+            plane(dense, 1, blue);
+            plane(mesh, 2, material);
+            const auto closer = gather_with(fitted)[0];
+            const auto next = fitted.stats();
+            need(closer.x == 0 && closer.z == 1 && next.blas_builds == first.blas_builds &&
+                     next.tlas_builds == first.tlas_builds + 1 && next.buffer_allocations == first.buffer_allocations &&
+                     next.native_bytes == first.native_bytes, "draw reordering reuses the fitted mesh structures");
+            source(2);
+            need(gather_with(fitted)[0].x == 1 && fitted.stats().cached_meshes == 1,
+                 "removing the first draw preserves the remaining mesh and material");
+        }
         const auto warm = cache.stats();
         material.uv_offset.x = .75f;
         source(2);

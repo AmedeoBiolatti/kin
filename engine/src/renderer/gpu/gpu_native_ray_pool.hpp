@@ -69,15 +69,15 @@ struct AsSlot {
     Pending pending;
 };
 struct Blas : AsSlot {};
-struct MeshInput {
-    const GpuMesh3D* mesh;
-    bool mapped;
-};
 struct MeshEntry {
     const GpuMesh3D* key = nullptr;
     std::weak_ptr<IMeshBackend3D> mesh;
     u64 serial = 0, content = 0;
     std::shared_ptr<Blas> blas;
+};
+struct MeshInput {
+    MeshEntry* entry;
+    bool mapped;
 };
 struct Snapshot : AsSlot {
     std::vector<VkAccelerationStructureInstanceKHR> instances;
@@ -117,22 +117,24 @@ struct Pool {
         fitted = true;
         const auto scratch_align = gpu.properties.minAccelerationStructureScratchOffsetAlignment;
         const auto storage_bytes = [&](const VkAccelerationStructureBuildSizesInfoKHR& sizes) {
-            return Ranges::aligned(sizes.accelerationStructureSize) + Ranges::aligned(sizes.buildScratchSize + scratch_align);
+            return Ranges::aligned(sizes.accelerationStructureSize) +
+                   Ranges::aligned(sizes.buildScratchSize + scratch_align);
         };
         AsSlot slot;
         const auto top = describe(slot, limits.instances, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
-        VkDeviceSize device_bytes = probe_inputs.size() *
-            (storage_bytes(top) + Ranges::aligned(sizeof(NativeGiQueries3D)));
-        input_bytes = probe_inputs.size() *
-            (Ranges::aligned(u64(slot.capacity) * sizeof(VkAccelerationStructureInstanceKHR)) + Ranges::aligned(probe_bytes));
+        VkDeviceSize device_bytes =
+            probe_inputs.size() * (storage_bytes(top) + Ranges::aligned(sizeof(NativeGiQueries3D)));
+        const auto instances = Ranges::aligned(u64(slot.capacity) * sizeof(VkAccelerationStructureInstanceKHR));
+        input_bytes = probe_inputs.size() * (instances + Ranges::aligned(probe_bytes));
         for (const auto& source : meshes) {
-            const auto count = source.mesh->gi_triangles.size() / 3;
+            const auto count = source.entry->key->gi_triangles.size() / 3;
             native_require(count && count <= UINT32_MAX / 3, "native mesh primitive limit");
             const auto sizes = describe(slot, u32(count), VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
             device_bytes += storage_bytes(sizes);
             input_bytes += Ranges::aligned(count * 3 * sizeof(Vec3f));
             if (source.mapped)
-                input_bytes += Ranges::aligned(source.mesh->native_vertices.size() * sizeof(GpuMesh3D::NativeVertex));
+                input_bytes +=
+                    Ranges::aligned(source.entry->key->native_vertices.size() * sizeof(GpuMesh3D::NativeVertex));
         }
         native_require(input_bytes + device_bytes <= limits.bytes, "native fixed arena exhausted");
         // Preserve the usual small-scene headroom when a level starts empty.
@@ -258,7 +260,8 @@ struct Pool {
         const bool top = type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         const auto maximum = top ? gpu.properties.maxInstanceCount : gpu.properties.maxPrimitiveCount;
         native_require(count <= maximum, "native AS primitive/instance limit");
-        const auto capacity = !top && fitted ? count : u32(std::min<u64>(maximum, std::bit_ceil(u64(std::max(1u, count)))));
+        const auto capacity =
+            !top && fitted ? count : u32(std::min<u64>(maximum, std::bit_ceil(u64(std::max(1u, count)))));
         slot.capacity = capacity;
         slot.geometry = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
         if (top) {
@@ -369,14 +372,17 @@ struct Pool {
         }
     }
     std::shared_ptr<Snapshot> scene(std::span<const VkAccelerationStructureInstanceKHR> instances,
-                                    std::span<const MeshEntry> meshes) {
+                                    std::span<const MeshInput> meshes) {
         KIN_PROFILE_SCOPE("ray.tlas.create");
         auto result =
             take(snapshots, u32(instances.size()), VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, recordings + 1);
         result->instances.reserve(limits.instances);
         result->meshes.reserve(limits.meshes);
         result->instances.assign(instances.begin(), instances.end());
-        result->meshes.assign(meshes.begin(), meshes.end());
+        result->meshes.clear();
+        // A queued snapshot must own its BLAS references even after the next cache edit.
+        for (const auto& mesh : meshes)
+            result->meshes.push_back(*mesh.entry);
         if (!instances.empty())
             std::memcpy(static_cast<u8*>(mapped) + result->input.offset, instances.data(), instances.size_bytes());
         return result;

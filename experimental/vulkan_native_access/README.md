@@ -984,8 +984,8 @@ between opaque and masked updates the instance flags and rebuilds the TLAS.
 A mesh on a mapped-capable native device retains 60 bytes of UVs and normals
 per static level-zero triangle on the CPU. The native arena uploads those
 attributes once per mapped BLAS slot. The scene uses at most 2,048 meshes and
-2,048 instances. Its per-view fixed arena defaults to 32 MiB and can be sized
-with `probes.max_native_bytes`. One quarter holds host-visible input.
+2,048 instances. Set the per-view ceiling with `probes.max_native_bytes`.
+See [Q6.3](#q63-scene-preparation-and-memory) for the allocation policy.
 
 Unsupported maps, exhausted budgets, blending, non-white vertex colours,
 custom surfaces, skinned/morphed/dynamic meshes, local/fill lights, sky or
@@ -1009,12 +1009,45 @@ absolute path of `kin_vulkan_scene_bench`.
 
 The three 512 × 320 cameras use a daytime sun, black environment and the same
 non-blended surfaces. Night-only placements and additive and blended parts are
-excluded. Baked emission strengths use a fixed 0.02 scale. The native run requests
-a 1,536 MiB arena. Each prefix yields a CPU and a source-frame GPU timing CSV
+excluded. Baked emission strengths use a fixed 0.02 scale. The native run allows
+up to 1,536 MiB. Each prefix yields a CPU and a source-frame GPU timing CSV
 and final images. For each 384-frame GI shot, compare frames 128–255 at rest
 and 256–351 in motion. Compare the paired images from the separate tracking
 runs at frames `i` and `606 - i` for `i = 255, 259, ..., 299`. Their readbacks
 disturb timing. The GI-off control uses 16 frames per shot.
+
+### Q6.3 scene preparation and memory
+
+A view with a probe budget above 32 MiB sizes its two buffers on first use.
+The CPU collects each unique mesh in first-draw order and includes UVs and
+normals if any of its draws uses a map. The allocator queries Vulkan for
+bottom-level acceleration structure (BLAS) storage and scratch space using
+each actual triangle count. It also accounts for nine top-level structures
+(TLAS), material snapshots, query counters and alignment. The remaining
+budget allows up to 8 MiB extra for inputs and 24 MiB for device storage.
+These views skip preallocating eight spares sized for the largest mesh.
+Small probe budgets and the camera-shadow path retain the fixed split of
+one quarter host input and three quarters device storage.
+
+The buffers stay fixed while the view uses this cache. Large changes to the
+mesh set can exhaust its spare space even below the configured ceiling.
+In that case the stock renderer uses voxel GI for that frame, releases the
+cache through the existing retirement path and sizes a fresh one on the next
+attempt. A scene above the ceiling stays on voxel GI. Check `ray_gi_native_bytes`
+for actual allocation and `ray_gi_fallback` for rejected requests.
+
+The mesh lookup table persists across frames. The renderer verifies mesh
+lifetime, serial and content before reuse. Reordering draws changes instance
+order without invalidating unchanged BLASes. The lookup table never determines
+shader indices. The ordered draw list does, and queued snapshots retain
+ownership of the structures they reference.
+
+For a comparison, use independent processes and alternate build order.
+Match GPU samples by source frame and compare CPU render-call times separately.
+The CPU CSV's `payload` includes the native buffers. The GPU CSV's `blas` and
+`tlas` counts show work in the source frame, while the CPU CSV reports builds
+through the previous submission. Compare captures against the same gather path
+with direct image equality, including the separate `--track` runs.
 
 ### Native probe recording
 

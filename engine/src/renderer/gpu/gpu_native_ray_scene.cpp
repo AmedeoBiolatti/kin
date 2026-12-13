@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstring>
+#include <unordered_map>
 
 namespace kin::gpu {
 namespace native_ray {
@@ -303,13 +304,17 @@ struct NativeRayScene::State {
     std::shared_ptr<NativeRayBudget> budget = std::make_shared<NativeRayBudget>();
     std::shared_ptr<NativeRaySceneStats> stats = std::make_shared<NativeRaySceneStats>();
     Pipeline pipeline;
-    std::vector<MeshEntry> cache, entries;
+    struct CachedMesh {
+        MeshEntry entry;
+        std::size_t index = 0;
+    };
+    std::unordered_map<const GpuMesh3D*, CachedMesh> cache;
     struct Copy {
-        std::shared_ptr<GpuMesh3D> mesh;
+        const MeshEntry* entry;
         Mat4f transform;
         bool double_sided;
         double det;
-        bool masked, mapped;
+        bool masked;
     };
     std::vector<Copy> copies;
     std::vector<MeshInput> wanted;
@@ -342,7 +347,6 @@ struct NativeRayScene::State {
         pipeline.owner =
             d.own_native(pipeline.gpu, [](void* p) noexcept { static_cast<NativeRayResources*>(p)->cleanup(); });
         cache.reserve(options.meshes);
-        entries.reserve(options.meshes);
         wanted.reserve(options.meshes);
         copies.reserve(options.instances);
         instances.reserve(options.instances);
@@ -396,7 +400,7 @@ void NativeRayScene::clear() {
     state.probes_ready = false;
     state.cache.clear();
     state.copies.clear();
-    state.entries.clear();
+    state.wanted.clear();
     state.instances.clear();
     state.recordings.clear();
     state.maps.clear();
@@ -411,10 +415,11 @@ void NativeRayScene::clear() {
 }
 NativeRaySceneStats NativeRayScene::stats() const {
     auto result = *_state->stats;
-    result.blas_fast_build =
-        _state->cache.empty()
-            ? _state->limits.blas_fast_build
-            : bool(_state->cache.front().blas->build.flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR);
+    result.blas_fast_build = _state->limits.blas_fast_build;
+    if (!_state->cache.empty()) {
+        const auto flags = _state->cache.begin()->second.entry.blas->build.flags;
+        result.blas_fast_build = bool(flags & VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR);
+    }
     result.native_bytes = _state->budget->used;
     result.peak_native_bytes = _state->budget->peak;
     result.buffer_allocations = _state->budget->allocations;
@@ -432,11 +437,9 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
     state.probes_ready = false;
     auto& copies = state.copies;
     auto& wanted = state.wanted;
-    auto& entries = state.entries;
     auto& instances = state.instances;
     copies.clear();
     wanted.clear();
-    entries.clear();
     instances.clear();
     try {
         native_require(state.valid(), "native scene device is unavailable or moved");
@@ -467,23 +470,31 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
                            "native instance range");
             native_require(draw.count <= state.limits.instances - copies.size(), "native instance budget exhausted");
             const bool mapped = probes && (draw.material.texture || draw.material.emissive_texture);
-            auto input = std::find_if(wanted.begin(), wanted.end(), [&](const MeshInput& v) { return v.mesh == mesh.get(); });
-            if (input == wanted.end())
-                wanted.push_back({mesh.get(), mapped});
-            else
-                input->mapped |= mapped;
-            native_require(wanted.size() <= state.limits.meshes, "native mesh budget exhausted");
+            // Map nodes keep stable addresses across rehashes. The index is valid
+            // only if this prepare has already put this node in the ordered list.
+            auto& cached = state.cache[mesh.get()];
+            auto& entry = cached.entry;
+            if (cached.index >= wanted.size() || wanted[cached.index].entry != &entry) {
+                native_require(wanted.size() < state.limits.meshes, "native mesh budget exhausted");
+                if (entry.mesh.expired() || entry.serial != mesh->serial || entry.content != mesh->content)
+                    entry = {mesh.get(), mesh, mesh->serial, mesh->content, {}};
+                cached.index = wanted.size();
+                wanted.push_back({&entry, mapped});
+            } else {
+                wanted[cached.index].mapped |= mapped;
+            }
             for (u32 i = 0; i < draw.count; ++i) {
                 const auto& m = rows[draw.first + i].transform;
-                copies.push_back({mesh, m, draw.material.double_sided, determinant(m),
-                                  draw.material.blend == Blend3D::Mask, mapped});
+                copies.push_back({&entry, m, draw.material.double_sided, determinant(m),
+                                  draw.material.blend == Blend3D::Mask});
             }
         }
         // No camera/frustum/group bounds enter this collector: off-screen casters stay present.
-        std::erase_if(state.cache, [&](const MeshEntry& entry) {
-            return entry.mesh.expired() || std::none_of(wanted.begin(), wanted.end(),
-                                                        [&](const MeshInput& v) { return v.mesh == entry.key; });
-        });
+        if (state.cache.size() != wanted.size())
+            std::erase_if(state.cache, [&](const auto& item) {
+                const auto& cached = item.second;
+                return cached.index >= wanted.size() || wanted[cached.index].entry != &cached.entry;
+            });
         if (!state.pool) {
             const auto probe_bytes = probes ? probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances : 0;
             auto pool = std::make_shared<Pool>(*state.alive, state.budget, state.pipeline, state.limits, state.stats,
@@ -495,29 +506,14 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             while (state.recordings.size() < 9)
                 state.add_recording();
         }
+        for (const auto& input : wanted) {
+            auto& entry = *input.entry;
+            if (!entry.blas)
+                entry.blas = state.pool->mesh(*entry.key);
+            if (input.mapped)
+                state.pool->hit_attributes(*entry.blas, *entry.key);
+        }
         for (const auto& copy : copies) {
-            auto found = std::find_if(state.cache.begin(), state.cache.end(),
-                                      [&](const MeshEntry& entry) { return entry.key == copy.mesh.get(); });
-            if (found != state.cache.end() &&
-                (found->serial != copy.mesh->serial || found->content != copy.mesh->content)) {
-                state.cache.erase(found);
-                found = state.cache.end();
-            }
-            if (found == state.cache.end()) {
-                MeshEntry entry;
-                entry.key = copy.mesh.get();
-                entry.mesh = copy.mesh;
-                entry.serial = copy.mesh->serial;
-                entry.content = copy.mesh->content;
-                entry.blas = state.pool->mesh(*copy.mesh);
-                state.cache.push_back(std::move(entry));
-                found = std::prev(state.cache.end());
-            }
-            const auto& entry = *found;
-            if (copy.mapped)
-                state.pool->hit_attributes(*entry.blas, *copy.mesh);
-            if (std::none_of(entries.begin(), entries.end(), [&](const MeshEntry& e) { return e.blas == entry.blas; }))
-                entries.push_back(entry);
             VkAccelerationStructureInstanceKHR instance{};
             for (int row = 0; row < 3; ++row)
                 for (int column = 0; column < 4; ++column)
@@ -530,7 +526,7 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
                                                : 0;
             if (copy.masked)
                 instance.flags |= VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
-            instance.accelerationStructureReference = entry.blas->address;
+            instance.accelerationStructureReference = copy.entry->blas->address;
             instances.push_back(instance);
         }
         if (state.current && state.current->instances.size() == instances.size() &&
@@ -540,7 +536,7 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             return true;
         }
         state.current.reset();
-        state.current = state.pool->scene(instances, entries);
+        state.current = state.pool->scene(instances, wanted);
         ++state.geometry_revision;
         state.stats->instances = static_cast<u32>(instances.size());
         if (probes)
@@ -550,6 +546,9 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
     } catch (const std::exception& e) {
         error = e.what();
         state.current.reset();
+        state.copies.clear();
+        state.wanted.clear();
+        std::erase_if(state.cache, [](const auto& item) { return !item.second.entry.blas; });
         state.stats->instances = 0;
         return false;
     }
@@ -658,6 +657,8 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
         state.textures.clear();
         if (!validate_probe_scene(scene, error) || !prepare_scene(scene, error, true))
             return false;
+        const bool maps_enabled = SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(state.device->handle()),
+                                                         "kin.vulkan.rt.maps", false);
         const auto bind = [&](const Texture& texture, const Material3D& m, u32 channel, u32& decode) -> u32 {
             if (!texture)
                 return 0;
@@ -666,8 +667,7 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                                !gpu->premultiplied() && !gpu->array_layers() &&
                                gpu->texture().handle() != renderer->_drawn_picture,
                            "native GI requires a sampled colour map on the same renderer");
-            native_require(SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(state.device->handle()),
-                                                 "kin.vulkan.rt.maps", false), "native GI descriptor indexing unavailable");
+            native_require(maps_enabled, "native GI descriptor indexing unavailable");
             switch (gpu->texture().format()) {
             // Gamma renderers keep sRGB bytes in UNORM views, including compressed DDS maps.
             case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
@@ -703,10 +703,8 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                 continue;
             const auto& m = draw.material;
             const auto rows = draw.batch ? draw.batch.instances() : scene.instances();
-            auto mesh = std::dynamic_pointer_cast<GpuMesh3D>(draw.mesh.backend());
-            auto entry = std::find_if(state.cache.begin(), state.cache.end(),
-                                      [&](const MeshEntry& e) { return e.key == mesh.get(); });
-            native_require(entry != state.cache.end(), "native GI missing geometry entry");
+            // Every accepted GI draw contributes its instances in material order.
+            const auto* entry = state.copies[state.materials.size()].entry;
             u32 decode = 0;
             const auto base = bind(m.texture, m, 0, decode);
             const auto emission = bind(m.emissive_texture, m, 4, decode);

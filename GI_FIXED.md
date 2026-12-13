@@ -181,6 +181,10 @@ The stock GI path allows 2,048 meshes and 2,048 instances per view. Direct
 users of the lower-level cache default to 64 and 1,024. The default 32 MiB
 arena uses two native buffer allocations. Set
 `scene.global_illumination.probes.max_native_bytes` for larger scenes.
+Above 32 MiB, [Q6.3](experimental/vulkan_native_access/README.md#q63-scene-preparation-and-memory)
+treats the setting as a ceiling. The initial allocation depends on unique
+geometry, mapped hit attributes and driver-reported build sizes. A later scene
+that outgrows this cache can trigger voxel fallback and a fresh allocation.
 Nine fence-retired ranges hold immutable parameter and material snapshots.
 Each shader variant allocates 64 descriptor sets on first use.
 
