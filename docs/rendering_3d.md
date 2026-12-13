@@ -3575,6 +3575,13 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   A red lamp can leave without resetting the history of a steady blue beam. Two lamps
   contributing red still share one red history.
 
+  When a projected lamp moves, even a small change in their combined light can be real.
+  The filter [responds faster inside the moving beam](rendering_quality.md#q512-partial-beam-movement)
+  as the distance to the nearest previous projected lamp grows from 0.1% to 0.5% of
+  the lamp's radius per render. Below that range it keeps the usual response to
+  avoid amplifying sampling noise. Another lamp close to the new position can
+  slow the response. A spot turning in place keeps the usual response too.
+
   With multiple projected lamps the view also tracks each lamp's shadow casters on both
   sides of the link. A [moving shutter](rendering_quality.md#q58-overlapping-lamps-in-fog)
   triggers the faster response in that lamp's channels for one frame, with shadow caching

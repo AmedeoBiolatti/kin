@@ -26,7 +26,7 @@ struct FogLight {
     vec4 at;     // position, radius
     vec4 colour; // linear rgb, the square of the light's size
     vec4 axis;   // a spot's way and the cosine of its outer angle (a point light: w is -2)
-    vec4 cone;   // x: 1 / (cos inner - cos outer), y: shadow layer (-1: none), z: one-based link, w: image or map changed
+    vec4 cone;   // x: 1 / (cos inner - cos outer), y: shadow layer (-1: none), z: one-based link, w: history cutoff
 };
 layout(set = 0, binding = 5) uniform sampler2D uCloudShadow; // the clouds' shadow map (kin_cloud_shadow)
 layout(std430, set = 0, binding = 6) readonly buffer FogLights { FogLight lights[]; };
@@ -230,9 +230,9 @@ void gather_lights() {
 
 // The light the lights shine on `p` that the air scatters toward the camera along `dir` (the view ray), per unit of
 // extinction.
-vec3 in_scattered(vec3 p, vec3 dir, out bool beam, out vec3 beam_change) {
+vec3 in_scattered(vec3 p, vec3 dir, out bool beam, out vec3 beam_cutoff) {
     beam = false;
-    beam_change = vec3(0.0);
+    beam_cutoff = vec3(0.0);
     const float g = params.jitter.w;
     const float g2 = g * g;
     const bool all_lights = group_count > MAX_GROUP_LIGHTS;
@@ -263,7 +263,10 @@ vec3 in_scattered(vec3 p, vec3 dir, out bool beam, out vec3 beam_change) {
         beam = beam || l.cone.z > 0.0;
         // Test the footprint before sampling the shadow. A closed shutter
         // still needs to clear the light that this cell saw last frame.
-        if (l.cone.w > 0.0) beam_change = max(beam_change, l.colour.rgb);
+        if (l.cone.w > 0.0) {
+            const vec3 cutoff = mix(vec3(0.0), vec3(l.cone.w), greaterThan(l.colour.rgb, vec3(0.0)));
+            beam_cutoff = max(beam_cutoff, cutoff);
+        }
         if (l.cone.y >= 0.0) {
             const int layer = spot ? int(l.cone.y) : int(l.cone.y) + cube_face(-toward);
             k *= fog_local_shadow(layer, p, sqrt(d2));
@@ -331,8 +334,8 @@ void main() {
     const vec3 dir = ray / ray_length;
     const float sigma = density_at(p, depth * ray_length);
     bool beam = false;
-    vec3 beam_change = vec3(0.0);
-    vec3 light = sigma > 0.0 ? (in_scattered(p, dir, beam, beam_change) + directional_scattered(p, dir, depth)) * sigma
+    vec3 beam_cutoff = vec3(0.0);
+    vec3 light = sigma > 0.0 ? (in_scattered(p, dir, beam, beam_cutoff) + directional_scattered(p, dir, depth)) * sigma
                              : vec3(0.0);
     vec4 result = vec4(light, sigma);
 
@@ -353,20 +356,24 @@ void main() {
                     if (beam || params.portal_sun.y > 0.0) {
                         // The old image no longer visits the cells it lit. Only clear a
                         // drop in channels that lamp carried, within its previous reach.
+                        vec3 lost = vec3(0.0);
                         for (int i = 0; i < int(params.portal_sun.y); ++i) {
                             const FogLight old = lights[int(params.forward.w) + i];
                             const vec3 delta = q - old.at.xyz;
                             if (dot(delta, delta) < old.at.w * old.at.w) {
-                                beam_change = max(beam_change, mix(vec3(0.0), old.colour.rgb, lessThan(light, history.rgb)));
+                                lost = max(lost, old.colour.rgb);
                             }
                         }
-                        const bvec3 affected = greaterThan(beam_change, vec3(0.0));
+                        const vec3 drop = mix(vec3(0.0), lost, lessThan(light, history.rgb));
+                        const bvec3 affected = greaterThan(max(beam_cutoff, drop), vec3(0.0));
                         if (beam || any(affected)) {
                             const vec3 ratio = (min(light, history.rgb) + 1e-6) / (max(light, history.rgb) + 1e-6);
                             vec3 keep = beam ? mix(vec3(0.25), vec3(1.0), smoothstep(vec3(0.25), vec3(0.8), ratio))
                                              : vec3(1.0);
-                            // An overlapping beam can mask most of the change in the sum.
-                            keep = mix(keep, smoothstep(vec3(0.8), vec3(1.0), ratio), affected);
+                            // Raise the cutoff only inside the new beam of a move.
+                            // The old sphere also covers air the lamp never lit.
+                            const vec3 cutoff = params.portal_sun.y > 0.0 ? max(vec3(0.8), beam_cutoff) : vec3(0.8);
+                            keep = mix(keep, smoothstep(cutoff, vec3(1.0), ratio), affected);
                             result.rgb = mix(light, history.rgb, min(vec3(params.size.w), keep));
                         }
                     }

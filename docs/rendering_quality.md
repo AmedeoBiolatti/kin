@@ -18,6 +18,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.9](#q59-moving-blockers-and-grazing-angles) follows a moving strip across a tilted wall and measures CPU work for large caster sets.
 [Q5.10](#q510-moving-cameras-and-oblique-blockers) measures flicker during camera motion and changes in opening size.
 [Q5.11](#q511-moving-lamps-in-fog) follows a weaker lamp leaving and returning to a steady beam.
+[Q5.12](#q512-partial-beam-movement) measures lag when a moving lamp still lights the same patch of fog.
 
 ## What was measured
 
@@ -1322,6 +1323,85 @@ extra pass, texture or shadow map is needed.
 Open `out/runs/renderer-q511/index.html` locally to compare the three filters.
 These controlled Kin rooms have no equivalent in the archived Bistro comparison.
 
+## Q5.12 partial beam movement
+
+Moving a point light up 1.8 m left both lamps shining into the centre of the
+[two-portal room](#q511-moving-lamps-in-fog). The fog took six frames to dim
+and two to recover. **Both changes took one frame in Q5.12.** At 1.2 m the
+change was smaller and harder to distinguish from noise. It took 20 and 27
+frames before the change, also one frame each afterwards.
+
+We used the same 90% response measure over the central 7 × 7 pixels, with
+48 warm-up frames, 56 frames at the raised position and 56 back at the start.
+The [regression](../tests/render3d_planar_tests.cpp) compares the first frame
+with a settled view and checks the steady lamp's blue channel independently.
+
+| Point lamp rise | Q5.11 with maps | Q5.12 with maps | Q5.11 without maps | Q5.12 without maps |
+|---|---:|---:|---:|---:|
+| 0.8 m | 9 / 20 | 1 / 1 | 9 / 20 | 1 / 1 |
+| 1.2 m | 20 / 27 | 1 / 1 | 20 / 27 | 1 / 1 |
+| 1.5 m | 24 / 25 | 1 / 1 | 31 / 25 | 5 / 1 |
+| 1.8 m | 6 / 2 | 1 / 1 | 6 / 3 | 1 / 1 |
+| 1.8 m, quarter power | 15 / 16 | 1 / 1 | 15 / 16 | 1 / 1 |
+
+Pairs give frames to dim and recover. Without maps the 1.5 m move took five
+frames to cross the 90% threshold. Red fell from 165 to 157.94 in the first
+frame and settled at 157 on a 0–255 scale.
+
+### Movement and sampling noise
+
+Q5.11 discarded lighting history in a changed beam when the dimmer sample
+was at most 80% of the brighter one. Raising this ratio to 98% for every
+change amplified sampling noise. When the red lamp moved just 5 mm up and
+back, mean frame-to-frame RMS change in red rose from 0.279 to 0.421 for a
+spot and from 0.478 to 0.516 for a point. Q5.12 kept the original readings.
+
+The view measures the distance from each changed projected lamp to the nearest
+previous image. It smoothly raises the ratio from 80% to 98% as the distance
+grows from 0.1% to 0.5% of the lamp radius per render, or 7 to 35 mm for
+these lamps. The higher ratio applies only inside the new beam, in its colour
+channels, when an old image also changed or disappeared. Shadow changes alone
+and light lost outside the beam keep the earlier filter. A nearby second image
+can make the renderer underestimate movement.
+
+For each of 320 lamp and camera positions we held the scene still for 48
+frames and averaged the next 16 to make a reference. We then measured mean
+absolute red error across the 160 × 120 image during uninterrupted sweeps
+of 1.8 m up and back. The two camera pans moved ±10 cm sideways. Points
+used uncached 256² maps and spots used cached 256² maps.
+
+| Sweep | Q5.11 | Q5.12 |
+|---|---:|---:|
+| Point, 32 frames | 1.707 | 0.220 |
+| Spot, 32 frames | 1.791 | 0.204 |
+| Point, 96 frames | 1.189 | 0.228 |
+| Spot, 96 frames | 1.796 | 0.177 |
+| Point, 32 frames with pan | 1.574 | 0.235 |
+| Spot, 32 frames with pan | 1.707 | 0.208 |
+
+Giving each sweep equal weight, mean error fell from **1.63 to 0.21 levels**.
+The worst frame fell from 3.66 to 0.68. All 79 planar captures and 1,920
+shutter samples matched the previous runs. Streaming the geometry matched
+the retained run across 2,560 frames. Open `out/runs/renderer-q512/index.html`
+locally to inspect the traces and switch between moves and sweeps.
+
+### GPU cost of partial movement
+
+We repeated the [paired GPU test](#streamed-geometry-and-cost) with equal-power
+lamps on the RTX 4080 Laptop GPU. These medians measure the extra time for the
+two links at 960 × 720, with 8-pixel fog tiles and 48 groups per build. The
+moving point rose or returned by 1.8 m each group.
+
+| Scene | Q5.11 | Q5.12 |
+|---|---:|---:|
+| Fixed spots, cached maps | 39.09 µs | 40.85 µs |
+| Sweeping spot, cached maps | 42.69 µs | 45.61 µs |
+| Moving point, streamed geometry and cached maps | 55.10 µs | 53.72 µs |
+| Moving point, retained geometry without maps | 30.98 µs | 33.75 µs |
+
+The middle halves overlapped in all four cases. The timings exclude CPU work
+to find the nearest of at most 16 previous images for each unmatched lamp.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1334,8 +1414,8 @@ These controlled Kin rooms have no equivalent in the archived Bistro comparison.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check how much fog history to keep when only part of a
-   beam moves out of an opening and another lamp shares its colour.
+5. **Linked portals.** Check fog history when a spot turns in place or two
+   projected lamps pass close to one another.
    Test whether the two surface grids can agree more closely as a doorway opens.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 

@@ -22,6 +22,8 @@ namespace {
 
 // The stretches each ray of the fog's sunlit share is walked in (closer together near the camera).
 constexpr u32 fog_sun_steps = 16;
+// Below this ratio of dimmer to brighter light a changed beam drops its lighting history.
+constexpr f32 fog_changed_ratio = .8f;
 // fog_volume.comp's Params (Fog3D::volumetric).
 struct FogVolumeUniforms {
     f32 eye[4];     // w: the volume's depth
@@ -606,7 +608,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
             const u32 first = portal_lamp_cache + 2 * slot;
             shadows[slot] = {_local_cache[first].revision, _local_cache[first + 1].revision};
             if (shadows[slot] != view._fog_lamp_shadows[slot])
-                g.cone[3] = 1;
+                g.cone[3] = fog_changed_ratio;
         }
         list.push_back(g);
     }
@@ -702,10 +704,21 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         u32 j = 0;
         while (j < view._fog_lamp_count && (matched[j] || view._fog_lamps[j].key != keys[i]))
             ++j;
-        if (j == view._fog_lamp_count)
-            image.cone[3] = 1;
-        else
+        if (j < view._fog_lamp_count) {
             matched[j] = true;
+            continue;
+        }
+        // The nearest previous image bounds movement from below, even when lamps
+        // change rank. A nearby second lamp can only make us keep more history.
+        // Ramp up from 0.1% to 0.5% of the range so tiny shifts don't amplify jitter.
+        f32 nearest2 = image.at[3] * image.at[3];
+        for (u32 k = 0; k < view._fog_lamp_count; ++k) {
+            const auto& old = view._fog_lamps[k].image;
+            const Vec3f delta{old.at[0] - image.at[0], old.at[1] - image.at[1], old.at[2] - image.at[2]};
+            nearest2 = std::min(nearest2, length_squared(delta));
+        }
+        const f32 t = std::clamp((std::sqrt(nearest2) / image.at[3] - .001f) / .004f, 0.f, 1.f);
+        image.cone[3] = std::lerp(fog_changed_ratio, .98f, t * t * (3 - 2 * t));
     }
     // Old images are only for rejecting history. Keep them out of the light grid.
     if (previous) {
