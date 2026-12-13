@@ -205,29 +205,40 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
         }
         return lit / 9.0;
     }
-    // At a tiny opening both axes can be undersampled. A fourth row and
-    // column reduce the light lost when a thin blocker crosses a heavy tap.
-    // Keep the original kernel radius and stagger the rows across the span.
-    const int side = all(greaterThan(spread, vec2(0.0))) ? 4 : 3;
-    const float outer = 0.5 * float(side - 1);
-    const vec2 step_size = spread * (3.0 / float(side));
+    // When the second axis starts to spread, a hard grid switch can move
+    // a stationary shadow. Fade in the corner weights and the finer grid
+    // over one more filter spacing. Only that interval needs both grids.
+    const vec2 taper = smoothstep(vec2(0.0), vec2(max(b.z, 1e-5)), spread);
+    const float blend = min(taper.x, taper.y);
+    const int first = blend == 1.0 ? 5 : 3;
+    const int last = blend == 0.0 ? 3 : 5;
     const vec2 inv_ramp = 1.0 / max(pixel.ramp, vec2(1e-6));
-    float lit = 0.0, total = 0.0;
-    for (int y = 0; y < side; ++y) {
-        for (int x = 0; x < side; ++x) {
-            const vec2 axis = vec2(x, y) - outer;
-            const vec2 tap = axis * (b.z / outer) + (axis + vec2(axis.y, -axis.x) / float(side)) * step_size;
-            const vec2 q = clamp(base + tap * texel, lo, hi);
-            // A diagonal pixel narrows at its corners. Both map axes run
-            // opposite the opening axes (the view looks along +Z, V down).
-            const vec2 d = pixel.radius - abs(pixel.offset - tap);
-            const vec2 density = mix(vec2(1.0), clamp(d * inv_ramp, 0.0, 1.0), greaterThan(spread, vec2(0.0)));
-            const float weight = density.x * density.y;
-            lit += weight * texture(uLocalShadow, vec4(q, c.z, ref - dot(gradient, tap)));
-            total += weight;
+    float result = 0.0;
+    for (int side = first; side <= last; side += 2) {
+        const float outer = 0.5 * float(side - 1);
+        const vec2 step_size = spread * (3.0 / float(side));
+        float lit = 0.0, total = 0.0;
+        for (int y = 0; y < side; ++y) {
+            for (int x = 0; x < side; ++x) {
+                const vec2 axis = vec2(x, y) - outer;
+                // Swap the inner and outer offsets on the 5x5 grid. Each
+                // axis still has 25 distinct positions, but an oblique strip
+                // no longer crosses a whole straight row at once.
+                const vec2 across = vec2(axis.y, -axis.x);
+                const vec2 stagger = side == 5 ? 3.0 * sign(across) - across : across;
+                const vec2 tap = axis * (b.z / outer) + (axis + stagger / float(side)) * step_size;
+                const vec2 q = clamp(base + tap * texel, lo, hi);
+                // Both map axes run opposite the opening axes.
+                const vec2 d = pixel.radius - abs(pixel.offset - tap);
+                const vec2 density = mix(vec2(1.0), clamp(d * inv_ramp, 0.0, 1.0), taper);
+                const float weight = density.x * density.y;
+                lit += weight * texture(uLocalShadow, vec4(q, c.z, ref - dot(gradient, tap)));
+                total += weight;
+            }
         }
+        result += (side == 3 ? 1.0 - blend : blend) * lit / max(total, 1e-6);
     }
-    return lit / max(total, 1e-6);
+    return result;
 }
 
 float local_light(int layer, vec3 offset_normal, vec3 l) {

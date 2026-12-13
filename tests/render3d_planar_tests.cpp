@@ -1039,13 +1039,7 @@ void test_portal_lamps(Gpu& g) {
         // Sweep a quarter-width strip across a 0.8-pixel diamond. At grazing
         // incidence the light changes gradually while the strip stays inside.
         diagonal.size = {.02f, .02f};
-        const auto energy = [&](bool blocked, f32 z = 0.f) {
-            auto scene = room(spot, lamp, 80);
-            scene.camera.position = {.0125f, .01875f, .4f};
-            scene.camera.clip_plane.w = -.5f;
-            scene.portals.push_back({diagonal, exit});
-            if (blocked)
-                assert(scene.draw(g.box, Mat4f::trs({21, 0, z}, {}, {.001f, 1, .0025f}), {.color = colors::black}));
+        const auto energy = [&](const Scene3D& scene) {
             g.frame(scene);
             f32 sum = 0;
             for (int y = 58; y <= 61; ++y)
@@ -1053,15 +1047,60 @@ void test_portal_lamps(Gpu& g) {
                     sum += srgb_to_linear(g.at({f32(x), f32(y)}).r / 255.f);
             return sum;
         };
-        const f32 clear = energy(false);
+        const auto grazing = [&](f32 tilt, f32 pan) {
+            auto scene = room(spot, lamp, tilt);
+            scene.camera.position = {.05f * (.25f + pan), .05f * (.375f + .5f * pan), .4f};
+            scene.camera.clip_plane.w = -.5f;
+            scene.portals.push_back({diagonal, exit});
+            return scene;
+        };
+        const f32 clear = energy(grazing(80, 0));
         assert(clear > .04f);
         f32 previous = 0;
         for (int step = -8; step <= 8; ++step) {
-            const f32 light = energy(true, .01f * step * 1.25f / 32) / clear;
+            auto scene = grazing(80, 0);
+            const f32 z = .01f * step * 1.25f / 32;
+            assert(scene.draw(g.box, Mat4f::trs({21, 0, z}, {}, {.001f, 1, .0025f}), {.color = colors::black}));
+            const f32 light = energy(scene) / clear;
             assert(light > .6f && light < .9f);
             if (step > -8)
                 assert(std::abs(light - previous) < .1f);
             previous = light;
+        }
+
+        // A strip tilted along a row of staggered samples used to switch
+        // several of them together during a pan across the beam centre.
+        const auto tilt = Quatf::axis_angle({1, 0, 0}, 14);
+        const auto across = tilt.rotate({0, 0, 1});
+        const f32 travel = .01f * (std::abs(across.z) + std::abs(across.y) + .25f);
+        for (int step = -8; step <= 8; ++step) {
+            const f32 pan = step / 64.f;
+            auto scene = grazing(75, pan);
+            const auto centre = Vec3f{21, 0, 0} + across * (travel * pan);
+            assert(scene.draw(g.box, Mat4f::trs(centre, tilt, {.001f, 1, .0025f}), {.color = colors::black}));
+            const f32 light = energy(scene);
+            assert(light > .04f);
+            if (step > -8)
+                assert(std::abs(light - previous) < .2f * previous);
+            previous = light;
+        }
+
+        // Raising the top and lowering the bottom of a slit leaves its
+        // centre and the blocker fixed. Changing grids should be gradual.
+        int last = 0;
+        for (int step = 0; step <= 20; ++step) {
+            auto scene = room(spot, lamp);
+            scene.camera.position += Vec3f{.0125f, .01875f, 0};
+            auto slit = entry;
+            slit.size = {.02f, .7f + .008f * step};
+            scene.portals.push_back({slit, exit});
+            assert(scene.draw(g.box, Mat4f::trs({21, 0, -.0031f}, {}, {.001f, 2, .0025f}), {.color = colors::black}));
+            g.frame(scene);
+            const int red = g.at({80, 60}).r;
+            assert(red > 110 && red < 160);
+            if (step)
+                assert(std::abs(red - last) <= 3);
+            last = red;
         }
 
         // Follow a dim lamp from the source room through the plane into the receiver.

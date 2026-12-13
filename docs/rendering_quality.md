@@ -16,6 +16,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.7](#q57-tiny-openings-and-overlapping-beams) tests tilted walls and a shutter behind one of two portals.
 [Q5.8](#q58-overlapping-lamps-in-fog) measures the shutter response when both beams light the same colour channel.
 [Q5.9](#q59-moving-blockers-and-grazing-angles) follows a moving strip across a tilted wall and measures CPU work for large caster sets.
+[Q5.10](#q510-moving-cameras-and-oblique-blockers) measures flicker during camera motion and changes in opening size.
 
 ## What was measured
 
@@ -1168,6 +1169,73 @@ on and off during motion gave the same results. All 79 planar captures and the
 locally to step through the sweep and compare the fog and CPU measurements.
 These rooms have no equivalent in the archived Bistro comparison.
 
+## Q5.10 moving cameras and oblique blockers
+
+A strip tilted by 14° lined up with several samples in the Q5.9 grid. When the
+camera and strip moved together, the light on the wall jumped by **26.57 percentage
+points** of the open beam in one frame. Q5.10 reduced the largest jump in that
+test to **13.45 points** across all angles. A second problem appeared when the
+opening grew taller. Switching grids changed the brightness even with a stationary
+camera and blocker.
+
+The [surface filter](../engine/shaders/kin_shadows.inc.glsl) now swaps the inner
+and outer offsets of a staggered 5 × 5 grid to break up straight rows. The
+3 × 3 grid still handles ordinary lamps and slits that need extra sampling along
+only one axis. When the second axis needs more samples, the filter gradually
+applies the corner weights and blends the two grids. Moving the sample positions
+between grids instead left a jump of 8.35 points in the stationary scene.
+
+### Changes between frames
+
+We repeated the [strip test](#a-strip-across-a-corner) with a spot lamp, wall
+slopes of 0° and 75°, opening rolls of 0° and 45°, and eight strip angles from
+−45° to 75°. The camera moved one pixel horizontally and half a pixel vertically.
+Each motion used 64 sequences of 65 frames. The last row uses 36 more sequences
+with a fixed strip at nine offsets. Only the opening height changes, leaving the
+geometric reference constant inside the crop.
+
+| Motion | Largest step, Q5.9 | Reordered 4 × 4 with blending | Q5.10 | Mean pixel error, Q5.9 → Q5.10 |
+|---|---:|---:|---:|---:|
+| Strip only | 32.29 | 19.70 | 11.28 | 4.08% → 3.46% |
+| Camera only | 13.36 | 11.03 | 7.89 | 5.99% → 5.35% |
+| Camera and strip | 26.57 | 17.56 | 13.45 | 3.92% → 3.31% |
+| Opening height only | 8.29 | 1.33 | 1.22 | 3.19% → 3.42% |
+
+Steps measure the absolute change in total light as percentage points of the
+unobstructed beam. Pixel error uses the same per-frame geometric comparison as
+Q5.9. Over the whole height sweep the largest brightness range remained about
+8.4 points. Blending spreads the change over more frames. It can still leave
+a bias when the two grids disagree.
+
+A separate point-light check used a 60° wall, a 0.8-pixel beam rolled by 25°
+and 18 strip angles from −85° to 85°. The largest step across all three motions
+fell from 22.32 to 14.08 points. For camera motion alone the mean error rose
+from 7.52% to 7.74%. On the original 3,120-frame Q5.9 sweep the mean error fell
+from 3.87% to 3.61%, while the worst frame rose from 13.19% to 14.50%.
+All 810 fully blocked crops remained black.
+
+### GPU cost of the transition
+
+We chose the 5 × 5 grid for the smaller jumps with oblique blockers. The cost
+peaks in the transition, where the shader performs 34 shadow comparisons.
+The [paired GPU procedure](#cost-with-gi-or-fog-active) measured the additional
+time for the link on the RTX 4080 Laptop GPU at 960 × 720, with a spot lamp,
+a cached 256² map and 48 groups per shader. The last two pans hold the opening
+near the switch to exercise both grids.
+
+| Scene | Median GPU time, Q5.9 → Q5.10 |
+|---|---:|
+| Fixed 2 m opening | 81.9 → 82.0 µs |
+| Pan across a 0.8-pixel diamond | 49.5 → 51.8 µs |
+| Pan across a tall slit near the switch | 50.0 → 56.3 µs |
+| Pan across a square near the switch | 50.2 → 55.6 µs |
+
+The built shader matched the 5 × 5 trial across all 14,950 spot-light captures,
+including the unfolded views. All 79 saved planar images matched Q5.9.
+Open `out/runs/renderer-q510/index.html` locally to inspect individual frames,
+both candidate grids and the geometric reference. These controlled Kin rooms
+have no equivalent in the archived Bistro comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1180,9 +1248,9 @@ These rooms have no equivalent in the archived Bistro comparison.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check the transition between nine and sixteen shadow samples
-   as a doorway opens. Compare the remaining steps with a moving camera and with
-   oblique blockers. Measure fog history with moving lamps and streamed geometry.
+5. **Linked portals.** Measure fog history with moving lamps and streamed geometry.
+   Check for residual light when two beams overlap and one moves out of view.
+   Test whether the two surface grids can agree more closely as a doorway opens.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
