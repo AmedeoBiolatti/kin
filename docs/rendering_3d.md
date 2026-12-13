@@ -3567,15 +3567,18 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
   the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,
   including the source lamp's `volumetric` multiplier. No extra shadow map is needed for fog.
-  A large change in scattered light shortens the fog's lighting history inside the beam. If a lamp
-  or opening moves or disappears, the renderer also checks for a drop in light within the old lamp
-  range around the entry. Each colour channel responds independently. A lamp switching from red
-  to green can keep the history of an overlapping blue beam. Beams that contribute to the same
-  channel share its history. With multiple projected lamps, the view also tracks changes to
-  each lamp's shadow casters on both sides of the link. Inside a changed beam, the filter
-  responds to smaller differences in that lamp's channels for that frame. This works with
-  shadow caching on or off. The air's extinction keeps its usual history. See the
-  [two-lamp shutter test](rendering_quality.md#q58-overlapping-lamps-in-fog).
+  A large change in scattered light shortens the fog's lighting history inside the beam.
+  Each view tracks individual projected lamps, including lamps that share an opening.
+  When a lamp or link changes, the filter responds to smaller differences inside the new
+  beam. Within the old projected lamp's range it also checks for a drop in the colours
+  that lamp carried. This works [with or without shadow maps](rendering_quality.md#q511-moving-lamps-in-fog).
+  A red lamp can leave without resetting the history of a steady blue beam. Two lamps
+  contributing red still share one red history.
+
+  With multiple projected lamps the view also tracks each lamp's shadow casters on both
+  sides of the link. A [moving shutter](rendering_quality.md#q58-overlapping-lamps-in-fog)
+  triggers the faster response in that lamp's channels for one frame, with shadow caching
+  on or off. The air's extinction keeps its usual history.
   Particle lighting still uses the original lamp positions.
 
   GI voxel lighting selects lamp images separately so an off-screen wall can bounce light into view

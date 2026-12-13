@@ -374,8 +374,7 @@ struct GpuSharedFence {
     ~GpuSharedFence(); // waits for it first: a fence is never released unsignalled
     bool signaled() const;
 };
-// Fog and GI select different lamp lists. Each tracks the receiving regions of
-// its own list, including the last frame in which a link was still present.
+// GI tracks the receiving region of each link, including the last frame in which it was still present.
 struct PortalLampRegion {
     Vec3f centre{};
     f32 reach = 0;
@@ -466,7 +465,13 @@ private:
     // its 3 x 3 neighbourhood's), R32F.
     std::array<GpuTexture, 2> _fog_volume_reach;
     ShadowSlots3D _portal_lamp_slots; // ranks within the spare spot slots of this view
-    PortalLampRegions _fog_lamps{};
+    // Unlike a GI region, a fog beam can lose just one of several lamps at the same opening.
+    struct FogLamp {
+        u64 key;
+        GridLight image;
+    };
+    std::array<FogLamp, max_spot_lights> _fog_lamps{};
+    u32 _fog_lamp_count = 0;
     std::array<std::array<u64, 2>, max_spot_shadow_maps> _fog_lamp_shadows{}; // receiver and source revisions
     u32 _fog_volume_written = 0; // the one of _fog_volume the last render wrote
     bool _fog_volume_valid = false;

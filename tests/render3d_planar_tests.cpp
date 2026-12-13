@@ -1505,6 +1505,26 @@ void test_portal_lamp_transport(Gpu& g) {
             assert(scene.draw(g.box, Mat4f::trs({9, 0, -4}, {}, {.125f, 2, 2}), {.color = colors::black}));
             g.accumulate(fog_view, scene, 2);
             assert(std::abs(g.at({80, 60}).r - blocked.r) < 5);
+
+            // Put both lamps behind the open entry. The weaker one leaves and
+            // returns, including a run with streamed geometry and no shadow maps.
+            scene.debug.retain_scene_instances = cached;
+            auto& lamp = scene.lights.spots.front();
+            lamp.position = scene.lights.spots.back().position;
+            lamp.color.r = 9;
+            for (auto& spot : scene.lights.spots)
+                spot.shadow_enabled = cached;
+            g.accumulate(fog_view, scene, 24);
+            const auto weak = g.at({80, 60});
+            assert(weak.r > weak.b + 10);
+            lamp.position.y = 10;
+            g.accumulate(fog_view, scene, 1);
+            const auto gone = g.at({80, 60});
+            assert(std::abs(gone.b - weak.b) < 4 && std::abs(gone.r - gone.b) < 4);
+            lamp.position.y = 0;
+            g.accumulate(fog_view, scene, 1);
+            const auto returned = g.at({80, 60});
+            assert(std::abs(returned.r - weak.r) < 4 && std::abs(returned.b - weak.b) < 4);
         }
     }
     std::cout << "planar: local lamps through portals in fog and GI\n";

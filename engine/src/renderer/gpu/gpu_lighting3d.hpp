@@ -23,6 +23,7 @@ struct PortalLamp {
 std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum* camera,
                                      bool baked, std::size_t limit);
 
+u64 portal_lamp_image_hash(const GridLight& image);
 PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const GridLight> images);
 bool contains_region(const PortalLampRegions& regions, const PortalLampRegion& region);
 

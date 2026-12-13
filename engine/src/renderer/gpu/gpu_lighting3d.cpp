@@ -529,6 +529,11 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
     return lamps;
 }
 
+// Camera motion can reorder the images. Exclude the map slot, link index and flags.
+u64 portal_lamp_image_hash(const GridLight& image) {
+    return hash_bytes(&image, offsetof(GridLight, cone) + sizeof(f32));
+}
+
 PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const GridLight> images) {
     PortalLampRegions regions{};
     for (const GridLight& image : images) {
@@ -540,9 +545,7 @@ PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const
             region.key = hash_bytes(&link, sizeof(link));
         }
         region.reach = std::max(region.reach, image.at[3]);
-        // The image order can change with the camera. Sum the individual hashes,
-        // excluding the map slot and link index, so a change of rank has no effect.
-        region.key += hash_bytes(&image, offsetof(GridLight, cone) + sizeof(f32));
+        region.key += portal_lamp_image_hash(image);
     }
     return regions;
 }

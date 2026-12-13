@@ -17,6 +17,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.8](#q58-overlapping-lamps-in-fog) measures the shutter response when both beams light the same colour channel.
 [Q5.9](#q59-moving-blockers-and-grazing-angles) follows a moving strip across a tilted wall and measures CPU work for large caster sets.
 [Q5.10](#q510-moving-cameras-and-oblique-blockers) measures flicker during camera motion and changes in opening size.
+[Q5.11](#q511-moving-lamps-in-fog) follows a weaker lamp leaving and returning to a steady beam.
 
 ## What was measured
 
@@ -1236,6 +1237,91 @@ Open `out/runs/renderer-q510/index.html` locally to inspect individual frames,
 both candidate grids and the geometric reference. These controlled Kin rooms
 have no equivalent in the archived Bistro comparison.
 
+## Q5.11 moving lamps in fog
+
+When a quarter-power red spot moved out of an opening, the fog took **23 frames**
+to lose 90% of that lamp's contribution. The second lamp still supplied red,
+so the drop looked small to the fog filter. Without a shadow map the light
+also took 22 frames to return. **Both changes took one frame in Q5.11.**
+
+We repeated the [two-lamp test](#q58-overlapping-lamps-in-fog) with red from
+both lamps and blue from the steady lamp alone. After 48 warm-up frames the
+red lamp moved 10 m up for 56 frames, then returned for 56 frames. Times below
+count frames to reach 90% of the change in mean red over the central 7 × 7
+pixels, using the last 16 frames before each move for the two reference levels.
+Spots used cached 256² maps and points used uncached 256² maps. We also ran both
+without maps.
+
+| Moving lamp power | Q5.10 spot, dim / recover | Q5.10 point, dim / recover | Q5.10 spot without maps | Q5.10 point without maps | Q5.11 all four |
+|---|---:|---:|---:|---:|---:|
+| ¼ | 23 / 1 | 22 / 1 | 23 / 22 | 22 / 22 | 1 / 1 |
+| ½ | 19 / 1 | 20 / 1 | 19 / 21 | 20 / 20 | 1 / 1 |
+| Equal | 1 / 1 | 1 / 1 | 1 / 15 | 1 / 14 | 1 / 1 |
+| Double | 1 / 1 | 1 / 1 | 1 / 7 | 1 / 7 | 1 / 1 |
+
+### Keeping the second beam steady
+
+Each view matches projected lamps by their light parameters and link poses,
+independently of their order and shadow slots. A new image gets the faster
+response inside its beam. An unmatched old image goes at the end of the fog
+light buffer for one frame, outside the list used to light the air. It can only
+shorten history where light fell within its range, in channels it supplied.
+The [regression](../tests/render3d_planar_tests.cpp) also covers two lamps
+behind the same opening.
+
+We tried the faster response across all channels in the old range first.
+It cleared the trail but made a steady blue beam flicker. With an equal-power
+red lamp sweeping 1.9 m up and back every 32 frames, we measured the mean
+frame-to-frame RMS change in blue over the full 160 × 120 image for 112 frames.
+
+| Lamp | Q5.10 | All channels | Q5.11 | Both stationary, Q5.11 |
+|---|---:|---:|---:|---:|
+| Spot | 0.151 | 0.204 | 0.133 | 0.132 |
+| Point | 0.268 | 0.286 | 0.208 | 0.210 |
+| Spot without maps | 0.155 | 0.207 | 0.132 | 0.138 |
+| Point without maps | 0.326 | 0.339 | 0.240 | 0.262 |
+
+Values are levels out of 255. We also moved the camera sideways by ±10 cm
+during the spot sweep. Compared with the same motion with history off, mean
+absolute error in central red fell from 2.31 levels in Q5.10 to 1.95 in Q5.11.
+The history-off run samples cell centres and gives a reference for the timing
+of the light change.
+
+The old range bounds the whole lamp, including cells outside the old opening.
+Overlapping contributions to one channel still share its history. Moving an
+equal-power point light up just 1.8 m left part of its beam visible. With maps
+it still took 6 frames to dim and 2 to recover. Without maps this improved
+from 15 / 17 to 6 / 3.
+
+### Streamed geometry and cost
+
+The mapped runs included 256 opaque boxes near the edge of the source beam.
+Streaming the geometry brought the retained instance count from 257 to
+zero. The central samples, full-frame red and blue checksums and RMS changes
+matched across all 2,240 frames. All 79 planar captures, 1,920 shutter samples
+and 1,280 fog colour-switch samples matched the earlier runs.
+
+We timed the [extra GPU work for the two links](#cost-with-gi-or-fog-active)
+at 960 × 720 with 8-pixel fog tiles, a half-power moving spot and a steady
+spot on the RTX 4080 Laptop GPU. The first run's unlinked control varied
+from 135 to 934 µs. We repeated all four cases with an extra warm-up run
+per build. These are medians over 48 groups per build, reversing the build
+order halfway through. Each group renders the linked view twice.
+
+| Scene | Q5.10 | Q5.11 |
+|---|---:|---:|
+| Fixed lamps, cached maps | 41.56 µs | 44.25 µs |
+| Continuous sweep, cached maps | 46.27 µs | 47.70 µs |
+| Lamp leaves or returns each group, streamed geometry and cached maps | 36.02 µs | 36.26 µs |
+| Lamp leaves or returns each group, retained geometry without maps | 24.68 µs | 26.85 µs |
+
+All four medians rose, with overlapping middle halves in every case. The
+timings exclude CPU work to match up to 16 projected lamps per view. No
+extra pass, texture or shadow map is needed.
+
+Open `out/runs/renderer-q511/index.html` locally to compare the three filters.
+These controlled Kin rooms have no equivalent in the archived Bistro comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1248,8 +1334,8 @@ have no equivalent in the archived Bistro comparison.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Measure fog history with moving lamps and streamed geometry.
-   Check for residual light when two beams overlap and one moves out of view.
+5. **Linked portals.** Check how much fog history to keep when only part of a
+   beam moves out of an opening and another lamp shares its colour.
    Test whether the two surface grids can agree more closely as a doorway opens.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
