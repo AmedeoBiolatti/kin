@@ -76,9 +76,11 @@ struct UpdateFixture {
         u32 batch[4]{0, 1, 16, 0};
         Mat4f rotation = Mat4f::identity();
         float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings, changing openings
-        Vec4f openings[8]{};
+        struct Opening {
+            Vec4f area, history;
+        } openings[8]{};
     } params;
-    static_assert(sizeof(Uniforms) == 336);
+    static_assert(sizeof(Uniforms) == 464);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;
@@ -253,15 +255,16 @@ void update_contracts(Window& window) {
     // A changed opening affects irradiance only near its receiving end. The visibility
     // moments still describe the local walls and keep their usual history.
     f.params.misc[0] = .9f;
-    f.params.misc[2] = 1;
+    f.params.misc[2] = 2;
+    f.params.openings[0] = {{0, 0, 0, 2}, {1, .2f, .2f, .2f}}; // this level has already settled
     for (bool nearby : {false, true}) {
-        f.params.openings[0] = {nearby ? 1.f : 10.f, 0, 0, 2};
+        f.params.openings[1] = {{nearby ? 1.f : 10.f, 0, 0, 2}, {.36f, .6f, .6f, .6f}};
         f.reset({0x4000, 0x4400, 0x4800, 0x4200});
         f.run();
         near(f.moments[0], .625f, "opening change preserves distance history");
         near(f.moments[1], .4375f, "opening change preserves squared distance history");
         if (nearby)
-            need(f.texel(3, 3) < 1.7f && f.texel(3, 3) > 1, "nearby opening shortens irradiance history");
+            near(f.texel(3, 3), 1.36f, "nearby opening uses this level's irradiance history");
         else
             constant({1.75f, 3.5f, 7, 4});
     }

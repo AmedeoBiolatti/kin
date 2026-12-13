@@ -24,12 +24,16 @@ layout(set = 1, binding = 2, rgba16f) uniform image3D uProbeData;
 
 #include "kin_gi.inc.glsl"
 
+struct Opening {
+    vec4 area; // xyz: receiving opening, w: lamp reach
+    vec4 history; // irradiance history cap per level
+};
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
     uvec4 batch; // y: the batch's probes, z: rays a probe
     mat4 rotation;
     vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings), z: changing openings
-    vec4 openings[8]; // xyz: receiving opening, w: lamp reach
+    Opening openings[8];
 } p;
 
 shared vec4 found[256];
@@ -113,8 +117,9 @@ void main() {
             const float spacing = p.probes.level[k].w;
             const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
             for (int i = 0; i < int(p.misc.z); ++i) {
-                if (distance(at, p.openings[i].xyz) <= p.openings[i].w + spacing) {
-                    irradiance_history = min(irradiance_history, 0.6);
+                const vec4 area = p.openings[i].area;
+                if (distance(at, area.xyz) <= area.w + spacing) {
+                    irradiance_history = min(irradiance_history, p.openings[i].history[k]);
                 }
             }
         }

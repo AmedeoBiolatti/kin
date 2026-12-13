@@ -3541,8 +3541,9 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   multiplier as ordinary lights. Keep links in a stable order and give lamps unique nonzero `id`
   values if their order changes. Unnamed lamps use their position in the source list.
 
-  On meshes and in fog, a shadowed image fades just inside the opening. The fade spans three
-  shadow texels at the opening times the lamp's `shadow_softness`. Without a map the aperture
+  On meshes and in fog, a shadowed image fades just inside the opening. The projection fits
+  the two axes separately, so a tall slit uses the full width of its map. The fade spans three
+  texels on each axis at the opening times the lamp's `shadow_softness`. Without a map the aperture
   stays sharp and range still applies, but geometry and further openings on the source side cannot
   cast shadows. Without a free light entry the lamp contributes no linked light to surfaces or fog.
 
@@ -3559,11 +3560,13 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   even with local shadow maps off. Both segments share the ray's 512-step limit. Keep the lamp and
   both ends of the link inside the GI windows. A missing segment, an exhausted budget or another
   opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
-  their own four-crossing limit. Voxel rays still test a sharp opening. Changes to voxel geometry
-  near either end temporarily reduce irradiance history for probes near the receiving opening.
-  This uses the longest linked lamp range to bound the search, so nearby motion outside the
-  actual beam can also reduce smoothing. Probe distance history and the ray budget stay unchanged.
-  See the [door and aperture measurements](rendering_quality.md#q53-portal-edges-and-moving-doors).
+  their own four-crossing limit. Voxel rays still test a sharp opening. When changed geometry
+  intersects either segment of a projected lamp's beam, probes near the receiving opening
+  temporarily retain less irradiance history. Slower GI levels give more weight to each new
+  sample. This leaves probe distance history and the ray budget unchanged. Detection uses
+  bounding spheres and the opening edges, so large objects near a beam can still trigger it.
+  The longest lamp range on that link bounds the affected probes.
+  See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors).
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.

@@ -10,6 +10,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.1](#q51-point-and-spot-lights-through-one-link) checks local lamps against the same path unfolded into one room.
 [Q5.2](#q52-lamp-light-in-gi-and-volumetric-fog) follows that light into a diffuse bounce and the air.
 [Q5.3](#q53-portal-edges-and-moving-doors) checks the aperture, shared shadow maps and a closing door.
+[Q5.4](#q54-narrow-openings-and-two-doors) checks slit lighting and independent doors across GI levels.
 
 ## What was measured
 
@@ -730,6 +731,66 @@ costs to 29 µs and 32 µs. Each number covers all GPU passes over 24 paired gro
 RTX 4080 Laptop GPU. These compare linked and unlinked Q5.3 renders. Open
 `out/runs/renderer-q53/index.html` locally for edge crops, response curves and map ownership.
 
+## Q5.4 narrow openings and two doors
+
+The square shadow projection used to fit the longer side of the opening. On a 2 cm × 2 m
+slit tilted 70°, the fade consumed the entire beam. At 256² the centre measured 86 against
+193 in the unfolded room. Fitting the two axes separately restored 193 for both lamp types
+without increasing the map size. The normal offset uses the smaller texel to keep shadow
+lookups inside the map. The larger texel still sets the depth bias.
+
+| Shadow map | Mean RGB error, Q5.3 | Q5.4 | Improved / tied / worse |
+|---|---:|---:|---:|
+| 64² | 8.254 | 1.410 | 24 / 0 / 0 |
+| 256² | 3.734 | 0.929 | 24 / 0 / 0 |
+| 1024² | 1.447 | 0.896 | 12 / 10 / 2 |
+
+Each row averages 24 images equally. The [one-link setup](#one-link-lamp-reference) used
+point and spot lamps, widths of 2, 5, 15 and 100 cm and tilts of 0°, 45° and 70°. The lamp
+image stayed fixed. The orthographic camera zoomed in for the narrower openings. The
+reference used ordinary 4096² shadows through a 1 mm thick physical frame. Mean absolute
+RGB error covers the part of the 160 × 120 wall in front of the entry plane. The rest can
+see the unfolded lamp directly. At 1024² the 1 m opening at 70° increased error by 0.082
+and 0.073 levels for point and spot. No linked image lit a pixel outside the opening
+predicted by intersecting the receiver ray with the entry plane.
+
+### Independent doors
+
+Two spot lamps face exits 5 m apart. Only one beam lights the wall that bounces onto the
+measured panel. After 128 warm-up frames the other door shuts for 96 frames. It reopens as
+the first shuts for 128 frames, then both stay open for 64. We sampled mean green in the
+central 7 × 7 pixels. The largest deviation while the other door was shut, measured against
+a run with it open, fell from 2.57 to 0.081 levels across the six cases. Testing changed
+geometry against both beam segments avoids shortening history just because the other door
+is within lamp range.
+
+| GI levels | Probes per frame | Frames to fall below 20, Q5.3 → Q5.4 | Frames to regain 90%, Q5.3 → Q5.4 |
+|---:|---:|---:|---:|
+| 1 | 128 | >128 → 67 | >64 → 3 |
+| 2 | 128 | >128 → 75 | >64 → 43 |
+| 3 | 128 | >128 → 57 | >64 → 30 |
+| 1 | 512 | 73 → 49 | 41 → 25 |
+| 2 | 512 | 55 → 25 | 29 → 11 |
+| 3 | 512 | 48 → 44 | 26 → 22 |
+
+The thresholds use the first crossing after each move and the 96-frame mean before the
+first door shut. The update phase matters, especially at 128 probes per frame. Compare
+within rows. For one, two and three levels the requested window sides were 128, 64 and
+48 cells respectively, with 32 cells of height, 25 cm base cells and 128 rays per probe.
+Each level now uses its share of the probe budget to estimate the interval between visits.
+After allowing for voxel updates and two bounces, eight, four or two faster updates retain
+under 2% of the previous irradiance. No extra rays or passes are scheduled.
+
+### GPU cost and checks
+
+Using the Q5.2 timing procedure at 960 × 720, enabling both links with two GI levels and
+512 probe updates added a median 27 µs with a fixed door and 29 µs in motion. Fog through
+a 5 cm opening added 14 and 18 µs respectively. Q5.3 measured 28, 30, 15 and 19 µs in
+the same order. The middle halves of all paired timing distributions overlapped. These
+measurements show no clear change in GPU cost. All 79 earlier planar captures matched,
+as did the four samples in every frame of the 520-frame partition run without portals.
+Open `out/runs/renderer-q54/index.html` locally for the 72 comparisons and door traces.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -742,8 +803,8 @@ RTX 4080 Laptop GPU. These compare linked and unlinked Q5.3 renders. Open
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Compare very narrow and oblique openings with the unfolded room.
-   Move a blocker near several links and check smoothing across GI levels and outside the beam.
+5. **Linked portals.** Test moving the openings themselves and moving lamps between rooms.
+   Check for stale light after disabling a link and for flicker as a slit crosses a pixel.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

@@ -529,8 +529,8 @@ std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& 
 }
 
 namespace {
-// Off-axis perspective centred on the aperture, independent of the actual spot's cone. The square
-// circumscribes the smaller opening with a guard band for PCF. The shader clips the exact rectangle.
+// Fit each axis of the off-axis perspective to the common opening, including a PCF guard band.
+// A slit gets the same number of shadow samples across it as a square opening.
 LocalShadowView3D portal_lamp_view(const PortalLamp& lamp, const PortalSunPlan& plan, u32 resolution) {
     const auto& entry = plan.links[lamp.link].entry;
     const auto& aperture = plan.lights[lamp.link];
@@ -538,16 +538,17 @@ LocalShadowView3D portal_lamp_view(const PortalLamp& lamp, const PortalSunPlan& 
     const Vec3f forward = entry.rotation.rotate({0, 0, 1}), up = entry.rotation.rotate({0, 1, 0});
     const Mat4f view = Mat4f::look_at(light.position, light.position + forward, up);
     const Vec3f centre = view.apply(entry.position);
-    const f32 half =
-        std::max(aperture.direction[3], aperture.aperture[0]) * (1.f + 2.f * shadow_guard_texels / f32(resolution));
+    const f32 guard = 1.f + 2.f * shadow_guard_texels / f32(resolution);
+    const f32 x = aperture.direction[3] * guard, y = aperture.aperture[0] * guard;
     LocalShadowView3D v;
-    v.tan_half = half / -centre.z;
+    v.tan_half = std::max(x, y) / -centre.z; // conservative texel size for depth bias
     v.near_plane = std::max(light.shadow_near_plane, .001f);
     v.far_plane = std::max(local_shadow_far(light.shadow_distance, light.radius), 2 * v.near_plane);
     Mat4f projection = Mat4f::perspective(90, 1, v.near_plane, v.far_plane);
-    projection.at(0, 0) = projection.at(1, 1) = 1.f / v.tan_half;
-    projection.at(0, 2) = centre.x / half;
-    projection.at(1, 2) = centre.y / half;
+    projection.at(0, 0) = -centre.z / x;
+    projection.at(1, 1) = -centre.z / y;
+    projection.at(0, 2) = centre.x / x;
+    projection.at(1, 2) = centre.y / y;
     v.view_projection = projection * view;
     return v;
 }
@@ -894,6 +895,10 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         const u32 map = u32(lamp.slot), res = places[map].size;
         auto v = portal_lamp_view(lamp, ctx.portal_sun, res);
         set_layer(map, v, res, l, l.radius);
+        // Pushing a receiver along its normal by a long-axis texel can leave a narrow map.
+        const auto& opening = ctx.portal_sun.lights[lamp.link];
+        const f32 x = opening.direction[3], y = opening.aperture[0];
+        lu.local_b[4 * map + 1] *= std::min(x, y) / std::max(x, y);
         const auto& [entry, exit] = ctx.portal_sun.links[lamp.link];
         const Vec3f normal = entry.rotation.rotate({0, 0, 1});
         auto receiver = make_view(v, map, res, 0, lamp.link, l.position, l.radius, l.position, normal);

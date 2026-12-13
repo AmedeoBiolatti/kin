@@ -146,8 +146,12 @@ struct GiUpdateUniforms {
     u32 batch[4];
     f32 rotation[16];
     f32 misc[4];                         // hysteresis, the farthest distance kept (in spacings), changing openings
-    Vec4f openings[max_portal_sun_maps]; // centre and reach
+    struct Opening {
+        Vec4f area;                 // centre and reach
+        f32 history[max_gi_levels]; // irradiance history cap per level
+    } openings[max_portal_sun_maps];
 };
+static_assert(sizeof(GiUpdateUniforms::Opening) == 32);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -411,6 +415,36 @@ void gather_boxes(std::vector<Bounds3D>& boxes, std::size_t most) {
 bool overlaps(const Bounds3D& a, const Bounds3D& b) {
     return a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z &&
            b.min.z <= a.max.z;
+}
+
+// A changed object can shadow a linked lamp on either side of the opening. In each
+// room test its bounding sphere against the four planes from the lamp to the edges.
+bool portal_beam_changed(const PortalLamp& lamp, const PortalSunPlan& plan, std::span<const Bounds3D> changes) {
+    const auto& [entry, exit] = plan.links[lamp.link];
+    const auto& opening = plan.lights[lamp.link];
+    const auto segment = [&](const PortalPose3D& pose, Vec3f light, f32 sign) {
+        const Quatf local = pose.rotation.conjugate();
+        const Vec3f p = local.rotate(light - pose.position);
+        const f32 depth = -sign * p.z;
+        const f32 w = opening.direction[3], h = opening.aperture[0];
+        const f32 nx = std::hypot(depth, std::abs(p.x) + w), ny = std::hypot(depth, std::abs(p.y) + h);
+        for (const Bounds3D& b : changes) {
+            const f32 r = b.radius(), reach = lamp.image.radius + r;
+            if (length_squared(b.center() - light) > reach * reach)
+                continue;
+            const Vec3f q = local.rotate(b.center() - pose.position);
+            const f32 t = sign * (q.z - p.z); // axial distance from lamp toward the receiver
+            if (q.z < -r || t < -r)
+                continue;
+            // Project onto the opening without dividing by t. Expand by the sphere
+            // radius times the longer of each pair of side normals.
+            if (std::abs(depth * q.x + sign * q.z * p.x) <= w * t + r * nx &&
+                std::abs(depth * q.y + sign * q.z * p.y) <= h * t + r * ny)
+                return true;
+        }
+        return false;
+    };
+    return segment(entry, lamp.image.position, 1) || segment(exit, portal_point(entry, exit, lamp.image.position), -1);
 }
 
 // The turn for the rays of update `n`, the same each run: an axis and an angle from a hash of n.
@@ -2521,6 +2555,9 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     for (const auto& lamp : portal_lamps(scene, portals, nullptr, false, max_gi_lights - list.size())) {
         list.push_back(lamp.packed());
         lamp_reach[lamp.link] = std::max(lamp_reach[lamp.link], lamp.image.radius);
+        if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && g.lamp_change[lamp.link] != g.ticks &&
+            portal_beam_changed(lamp, portals, g.last_changes))
+            g.lamp_change[lamp.link] = g.ticks;
     }
     const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GridLight));
     ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GridLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
@@ -2650,6 +2687,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     const u32 rays = std::clamp(settings.rays, 16u, 256u);
     const u32 most = std::max(1u, max_gi_rays / rays);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
+    const u32 weights = (1u << levels) - 1;
+    const auto level_share = [&](u32 room, u32 k, u32 given) {
+        return k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+    };
     std::vector<u32> batch;
     batch.reserve(batch_size);
     const std::size_t taken = std::min<std::size_t>(g.pending.size(), batch_size);
@@ -2661,14 +2702,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     g.pending.erase(g.pending.begin(), g.pending.begin() + static_cast<std::ptrdiff_t>(taken));
     {
         const u32 room = static_cast<u32>(batch_size - batch.size());
-        u32 weights = 0;
-        for (u32 k = 0; k < levels; ++k) {
-            weights += 1u << (levels - 1 - k);
-        }
         u32 given = 0;
         for (u32 k = 0; k < levels; ++k) {
             // The last level takes what the others' rounding left.
-            const u32 share = k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+            const u32 share = level_share(room, k, given);
             given += share;
             const u32 until = static_cast<u32>(batch.size()) + share;
             u32& next = g.next[k];
@@ -2769,24 +2806,40 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
-        // A door can change the illumination of a wall in a different room without changing
-        // any voxels near that wall. Allow the direct light and two bounces to leave the
-        // voxel field, then eight probe updates (0.6^8 retains less than 2%).
-        const u32 settle = 3 * gi_light_turns + 8 * ((total + batch_size - 1) / batch_size);
+        // A slow level may refresh a probe only once in several lighting sweeps.
+        // Aim for four sweeps of faster updates, retaining 0.6^8 (under 2%) over
+        // at least two visits. Each bounce first waits for a probe and a light sweep.
         u32 changing = 0;
         for (u32 i = 0; i < portals.count; ++i) {
-            const f32 r = lamp_reach[i];
-            if (r <= 0)
+            if (!g.lamp_change[i] || lamp_reach[i] <= 0)
                 continue;
-            const auto& [entry, exit] = portals.links[i];
-            const Vec3f extent{r, r, r};
-            if (g.ticks - g.last_change_tick == 1 && std::ranges::any_of(g.last_changes, [&](const Bounds3D& b) {
-                    return overlaps(b, {exit.position - extent, exit.position + extent}) ||
-                           overlaps(b, {entry.position - extent, entry.position + extent});
-                }))
-                g.lamp_change[i] = g.ticks;
-            if (g.lamp_change[i] && g.ticks - g.lamp_change[i] < settle)
-                u.openings[changing++] = {entry.position.x, entry.position.y, entry.position.z, r};
+            const u32 age = g.ticks - g.lamp_change[i];
+            auto& opening = u.openings[changing];
+            bool active = false;
+            u32 given = 0;
+            for (u32 k = 0; k < levels; ++k) {
+                const u32 share = level_share(batch_size, k, given);
+                given += share;
+                const u32 period = share ? (per_level + share - 1) / share : per_level;
+                u32 steps = 8;
+                f32 keep = .6f;
+                while (steps > 2 && steps * period > 4 * gi_light_turns) {
+                    steps /= 2;
+                    keep *= keep;
+                }
+                // The door can be in the coarsest voxel window even for a nearby probe.
+                const u32 delay = (4u << (levels - 1)) + gi_light_turns + 2 * (period + gi_light_turns);
+                const bool recent = age < delay + steps * period;
+                opening.history[k] = recent ? keep : 1.f;
+                active |= recent;
+            }
+            if (active) {
+                const Vec3f p = portals.links[i].entry.position;
+                opening.area = {p.x, p.y, p.z, lamp_reach[i]};
+                ++changing;
+            } else {
+                g.lamp_change[i] = 0;
+            }
         }
         put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, f32(changing), 0.0f);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{

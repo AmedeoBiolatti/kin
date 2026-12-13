@@ -37,7 +37,9 @@ float kin_lamp_aperture(vec3 world, vec3 to, vec4 cone) {
     const vec4 at = vec4(world + t * to, 1.0);
     const vec2 half_size = vec2(KIN_LAMP_FRAME.portal[i].direction.w, KIN_LAMP_FRAME.portal[i].aperture.x);
     const vec2 margin = half_size - abs(vec2(dot(KIN_LAMP_FRAME.portal[i].x, at), dot(KIN_LAMP_FRAME.portal[i].y, at)));
-    const vec2 coverage = smoothstep(vec2(0.0), vec2(width), margin);
+    // The map fills both axes. local_a gives the larger texel size for depth bias.
+    const vec2 filter_width = half_size * (width / max(half_size.x, half_size.y));
+    const vec2 coverage = smoothstep(vec2(0.0), filter_width, margin);
     return coverage.x * coverage.y;
 }
 #endif

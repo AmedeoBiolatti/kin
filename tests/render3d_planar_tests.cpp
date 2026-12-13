@@ -937,6 +937,28 @@ void test_portal_lamps(Gpu& g) {
         const int tight = rim(.25f), normal = rim(1), wide = rim(2);
         assert(tight > normal + 5 && normal > wide + 5 && wide > 0);
 
+        // A 2 cm slit tilted across the beam. Keep the lamp's image fixed and zoom
+        // in enough to see the lit centre and both edges at 70 degrees.
+        for (bool horizontal : {false, true}) {
+            auto slit = entry;
+            slit.rotation = Quatf::axis_angle(horizontal ? Vec3f{1, 0, 0} : Vec3f{0, 1, 0}, 70);
+            slit.size = horizontal ? Vec2f{2, .02f} : Vec2f{.02f, 2};
+            auto source = lamp;
+            source.position = portal_point(slit, exit, image.position);
+            source.direction = portal_rotation(slit, exit).rotate(image.direction);
+            auto narrow = room(spot, source);
+            narrow.camera.height = .6f;
+            narrow.portals.push_back({slit, exit});
+            g.frame(narrow);
+            assert(g.at({80, 60}).r > 185);
+            for (float side : {-3.f, 3.f})
+                assert(g.at(horizontal ? Vec2f{80, 60 + side} : Vec2f{80 + side, 60}).r == 0);
+            const Vec3f blocker = portal_point(slit, exit, {0, 0, -1});
+            assert(narrow.draw(g.box, Mat4f::trs(blocker, {}, {.2f, .2f, .2f}), {.color = colors::black}));
+            g.frame(narrow);
+            assert(g.at({80, 60}).r < 5);
+        }
+
         // Move the lamp sideways. A fixed source blocker lies on the centre ray only at the
         // middle position. Pack the projected map alongside the smaller of two ordinary spots.
         for (f32 z : {0.f, .8f, 0.f}) {
@@ -1149,6 +1171,48 @@ void test_portal_lamp_transport(Gpu& g) {
         std::cerr << (fog ? "fog" : "bounce") << " door " << open << ' ' << closed << ' ' << reopened << '\n';
         assert(open > 80 && closed < 20 && reopened > .8f * open);
     }
+    // Both doors are within both lamp radii. Only the first beam reaches the
+    // measured wall. Keep its lamp at the boundary of the finer voxel window.
+    const auto doors = [&](bool first, bool second) {
+        auto scene = room(false, true, Path::Linked);
+        auto& gi = scene.global_illumination;
+        gi.area = {{-16, -4, -8}, {16, 4, 8}};
+        gi.levels = 2;
+        gi.side = 64;
+        gi.probes.per_render = 128;
+        auto other = scene.portals.front();
+        other.exit.position.z = 5;
+        other.entry.position.x = -11;
+        scene.portals.push_back(other);
+        auto light = scene.lights.spots.front();
+        light.position.z = 5;
+        scene.add_spot_light(light);
+        const auto shutter = [&](float z, bool closed) {
+            const Vec3f p{9, closed ? 0.f : 3.f, z};
+            assert(scene.draw(g.box, Mat4f::trs(p, {}, {.25f, 2, 2}), {.color = colors::black}));
+        };
+        shutter(0, first);
+        shutter(5, second);
+        return scene;
+    };
+    const auto panel = [&] {
+        int green = 0;
+        for (int y = 57; y <= 63; ++y)
+            for (int x = 77; x <= 83; ++x)
+                green += g.at({f32(x), f32(y)}).g;
+        return green / 49.f;
+    };
+    g.accumulate(doors(false, false), 160);
+    const float steady = panel();
+    auto view = g.r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(view && steady > 80);
+    g.accumulate(view, doors(false, false), 128);
+    g.accumulate(view, doors(false, true), 32);
+    assert(g.r3d.debug_stats().gi_levels == 2 && std::abs(panel() - steady) < 1.f);
+    g.accumulate(view, doors(true, false), 128);
+    assert(panel() < 20);
+    g.accumulate(view, doors(false, false), 64);
+    assert(panel() > .8f * steady);
     std::cout << "planar: local lamps through portals in fog and GI\n";
 }
 
