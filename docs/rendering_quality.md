@@ -15,6 +15,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.6](#q56-diagonal-beams-and-colour-changes) checks thin blockers during a pan and overlapping lamps in fog.
 [Q5.7](#q57-tiny-openings-and-overlapping-beams) tests tilted walls and a shutter behind one of two portals.
 [Q5.8](#q58-overlapping-lamps-in-fog) measures the shutter response when both beams light the same colour channel.
+[Q5.9](#q59-moving-blockers-and-grazing-angles) follows a moving strip across a tilted wall and measures CPU work for large caster sets.
 
 ## What was measured
 
@@ -1077,6 +1078,96 @@ All 79 planar captures and 2,560 earlier colour history samples matched exactly.
 Open `out/runs/renderer-q58/index.html` locally for the three filters and shutter
 traces. These controlled Kin rooms have no equivalent in the Bistro comparison.
 
+## Q5.9 moving blockers and grazing angles
+
+A thin strip crossing a diagonal opening could change the total light by **21.45%
+of the open beam in one frame**. Geometry predicted at most 2.40%. The most
+heavily weighted shadow sample could switch all at once as the strip passed it.
+Q5.9 reduces the largest jump to **10.83%**. It uses a staggered 4 × 4 grid
+only when both visible intervals exceed the normal shadow filter width.
+Ordinary lamps and slits with only one undersampled axis keep nine comparisons.
+
+### A strip across a corner
+
+The [quarter-turn room](../tests/render3d_planar_tests.cpp) used point and spot
+lamps with 256² maps at 160 × 120. A 1 mm thick strip halfway from the lamp to the
+opening swept from clear to clear in 65 positions. It covered a quarter of the
+width when inside the beam. We tested square beams 0.8 and 2 pixels wide, rolled
+by 0°, 25° and 45°, on four wall slopes. That gives 3,120 frames.
+
+For each pixel we divided linear red by the corresponding value on the fully lit
+wall in the unfolded room. The reference clips the projected pixel to the opening
+and subtracts the strip, ignoring its thickness. Each frame's error is the sum of
+absolute differences over the 6 × 6 crop divided by the reference light in that
+crop. The mean gives each frame equal weight.
+
+| Shadow sampling | Mean error | Worst frame | Largest change in total light |
+|---|---:|---:|---:|
+| Q5.8, nine weighted samples | 5.50% | 24.68% | 21.45% |
+| Nine samples spaced by covered area | 4.55% | 18.27% | 10.84% |
+| Q5.9, up to 16 weighted samples | 3.87% | 13.19% | 10.83% |
+| 25 weighted samples on every spread grid | 3.63% | 13.23% | 7.49% |
+
+Spacing by area increased error on half-blocked long slits from 2.75% to 4.64%
+in the [earlier pan](#q57-tiny-openings-and-overlapping-beams). Q5.9 kept the
+2.75% result and all 810 fully blocked crops stayed black. The larger 25-sample
+grid reduced the average error by another 0.24 percentage points. We kept the
+smaller grid to limit the extra lookups. At 80° the mean error fell from 5.86%
+to 4.42%. The remaining steps can still be visible.
+
+The [paired GPU procedure](#cost-with-gi-or-fog-active) measured the additional
+time for the link at 960 × 720 with a spot lamp and a cached 256² map on the
+RTX 4080 Laptop GPU. Over 48 timing groups per shader, the median rose from
+46.1 to 48.7 µs during a pan across a 0.8-pixel diamond. It changed from 81.5 to
+80.9 µs for a fixed 2 m opening, where the middle halves overlapped.
+
+### A moving shutter in fog
+
+In the [two-portal room](#q58-overlapping-lamps-in-fog), a shutter on the red
+spot moved 35 cm either side of centre, first with a 64-frame period and then
+with a 16-frame period. For the last 32 frames it moved just 5 mm either way.
+The other spot added red and blue. With 90% history, mean red over the central
+7 × 7 pixels differed from the history-off run by 0.15, 0.19 and 1.02 levels
+out of 255 on average, respectively. The largest difference was 3.04 levels.
+The history-off run samples the volume differently, so this measures agreement
+between the two modes. Mean blue varied by less than 0.13 levels.
+
+### CPU time for portal shadows
+
+Q5.8 read the fixed transforms again to detect changes in fog, even when the
+renderer had saved the caster selection. Q5.9 saves a fingerprint of that
+selection's rigid opaque rows. It still checks the moving batch each frame.
+The first streamed frames use the same grouping so that warming the cache
+doesn't disturb the lighting. Shadow map reuse still checks exact inputs.
+
+The table gives median CPU time in µs inside `build_local_shadows` for the
+portal passes only. A Release build on a Core i9-13900HX rendered the same two
+spots and one moving shutter with 32 fixed boxes per draw, LOD off and 90% fog
+history. Each version ran twice in reverse order, with 16 warm-up and 72 timed
+frames per run. These measurements exclude GPU drawing and readback.
+
+| Extra fixed casters | Map cache off, Q5.8 → Q5.9 | Map cache on, Q5.8 → Q5.9 |
+|---:|---:|---:|
+| 0 | 5.3 → 5.6 | 5.1 → 5.6 |
+| 1,024 | 30.8 → 8.3 | 34.6 → 8.3 |
+| 4,096 | 135.2 → 9.4 | 115.8 → 8.9 |
+| 16,384 | 472.5 → 21.7 | 547.3 → 21.1 |
+
+The gain depends on [retaining the selection](rendering_3d.md#scenes).
+With 16,384 fixed casters and map caching off, the two Q5.8 medians were
+474 and 472 µs. With caching on they varied from 472 to 842 µs.
+We repeated the 16,384-caster test four times per version on the same four
+performance cores with map caching off. The pooled median fell from 476 to
+22 µs with retention. For streamed draws, the middle halves overlapped with
+both a moving and a stationary shutter. We saw no consistent gain there.
+
+All 1,664 shutter samples, including warm-up, matched Q5.8 in mean red and blue,
+frame difference and the full-frame red/blue checksum. Switching selection reuse
+on and off during motion gave the same results. All 79 planar captures and the
+1,920 earlier shutter samples matched. Open `out/runs/renderer-q59/index.html`
+locally to step through the sweep and compare the fog and CPU measurements.
+These rooms have no equivalent in the archived Bistro comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1089,9 +1180,9 @@ traces. These controlled Kin rooms have no equivalent in the Bistro comparison.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Track a thin blocker moving across a corner at grazing angles.
-   Measure fog stability with continuously moving casters and the CPU cost of tracking
-   large caster sets with shadow caching off.
+5. **Linked portals.** Check the transition between nine and sixteen shadow samples
+   as a doorway opens. Compare the remaining steps with a moving camera and with
+   oblique blockers. Measure fog history with moving lamps and streamed geometry.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

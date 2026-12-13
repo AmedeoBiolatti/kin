@@ -160,7 +160,7 @@ struct KinShadowFootprint {
 const KinShadowFootprint kin_plain_shadow = KinShadowFootprint(vec2(0), vec2(0), vec2(0), vec2(0), vec2(0));
 
 // The share of a local light's shadow map that lets this surface point's light through (a spot's map, or a face of a
-// point light's cube; `layer` is the map's index, locals.local_c its place in the array): nine comparisons in the layer's corner of the array, from a point pushed a little off the surface,
+// point light's cube; `layer` is the map's index, locals.local_c its place in the array): comparisons in the layer's corner of the array, from a point pushed a little off the surface,
 // the reference moved toward the light by a bias of texels that grows with the surface's slope to it. Reverse Z, a
 // perspective depth: depth(d) = near (far / d - 1) / (far - near). -1 where the point is outside the map's view.
 // `offset_normal` is shadow_offset_normal's: the push and the slope are the mesh's own, not a normal map's.
@@ -193,8 +193,7 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
     const vec4 c = locals.local_c[layer];
     const vec2 base = c.xy + uv * a.x;
     const vec2 lo = c.xy + vec2(0.5 * texel), hi = c.xy + vec2(a.x - 0.5 * texel);
-    // A portal slit can project many map texels onto one pixel. Spread the
-    // same nine taps into nine distinct positions along each undersampled axis.
+    // A portal slit can project many map texels onto one pixel.
     const vec2 spread = max(pixel.span / 3.0 - b.z, vec2(0.0));
     if (all(equal(spread, vec2(0.0)))) {
         float lit = 0.0;
@@ -206,11 +205,18 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
         }
         return lit / 9.0;
     }
+    // At a tiny opening both axes can be undersampled. A fourth row and
+    // column reduce the light lost when a thin blocker crosses a heavy tap.
+    // Keep the original kernel radius and stagger the rows across the span.
+    const int side = all(greaterThan(spread, vec2(0.0))) ? 4 : 3;
+    const float outer = 0.5 * float(side - 1);
+    const vec2 step_size = spread * (3.0 / float(side));
     const vec2 inv_ramp = 1.0 / max(pixel.ramp, vec2(1e-6));
     float lit = 0.0, total = 0.0;
-    for (int y = -1; y <= 1; ++y) {
-        for (int x = -1; x <= 1; ++x) {
-            const vec2 tap = vec2(x, y) * b.z + (vec2(x, y) + vec2(y, -x) / 3.0) * spread;
+    for (int y = 0; y < side; ++y) {
+        for (int x = 0; x < side; ++x) {
+            const vec2 axis = vec2(x, y) - outer;
+            const vec2 tap = axis * (b.z / outer) + (axis + vec2(axis.y, -axis.x) / float(side)) * step_size;
             const vec2 q = clamp(base + tap * texel, lo, hi);
             // A diagonal pixel narrows at its corners. Both map axes run
             // opposite the opening axes (the view looks along +Z, V down).

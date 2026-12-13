@@ -437,10 +437,13 @@ This costs 12 bytes per full-detail triangle on qualifying meshes, shared by all
 casters use the same vertices, UVs and winding as the colour draw.
 
 Shadow preparation compiles selected copy spans into depth-command metadata and read-only source spans first.
-Live selections have independent scratch storage; unchanged static rows can feed the compiler read-only from their
-saved plan when no image/history fingerprint is needed. Cached programs supply contiguous index sources; live rows
-supply source-relative spans. Streamed union slots and cluster runs are assigned in source order before emission,
-preserving prepared-upload reuse and copy correspondence.
+Live selections have independent scratch storage. Unchanged static rows can feed the compiler directly from their
+saved plan. For a rigid opaque selection, the plan key also identifies those rows for map reuse. Portal fog
+stores a hash of the fixed rows with the plan and combines it with current map settings and live caster data.
+Streaming and retained draws use the same content for this check, so admitting a plan preserves fog history.
+Particle shadow history still uses the full set of caster records. Cached programs supply contiguous index
+sources and live rows supply source-relative spans. Streamed union slots and cluster runs are assigned in
+source order before emission, preserving prepared-upload reuse and copy correspondence.
 
 The compiler holds one 128-row locality window on the stack. It orders row indices, then emits compatible depth
 runs directly, including merges across adjacent windows. Exact current comparator keys validate a saved permutation;
@@ -3552,9 +3555,12 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   This keeps a narrow beam visible as it passes between pixel centres, even without a shadow map.
   At a diagonal edge, the filter accounts for the taper of the pixel's corners. When two
   edges cut the same pixel, it measures the intersection of the projected pixel and the
-  opening. If the pixel covers many shadow texels, the shader distributes the same nine
-  shadow samples over the visible intervals. It adjusts the comparison depth at each
-  sample to follow a tilted receiver. A thin blocker can still fall between samples.
+  opening. If the pixel covers many shadow texels, the shader staggers the shadow
+  samples over the visible intervals. It uses a 4 × 4 grid when both intervals
+  exceed the usual filter width. A long narrow slit keeps the 3 × 3 grid when only
+  one axis exceeds that width. Each sample follows the depth of a tilted receiver.
+  A [moving strip](rendering_quality.md#q59-moving-blockers-and-grazing-angles)
+  can still pass between samples.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
   the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,

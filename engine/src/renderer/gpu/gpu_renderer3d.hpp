@@ -1789,6 +1789,7 @@ private:
         u64 frame = 0, tests = 0;
         bool observed = false, valid = false;
         bool rigid = false; // every saved direct row has immutable opaque depth inputs
+        std::optional<u64> fog_casters; // content of those rows, independent of retention and map slots
         struct Row {
             u32 ref, first, count;
         };

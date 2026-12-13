@@ -1036,6 +1036,34 @@ void test_portal_lamps(Gpu& g) {
             }
         }
 
+        // Sweep a quarter-width strip across a 0.8-pixel diamond. At grazing
+        // incidence the light changes gradually while the strip stays inside.
+        diagonal.size = {.02f, .02f};
+        const auto energy = [&](bool blocked, f32 z = 0.f) {
+            auto scene = room(spot, lamp, 80);
+            scene.camera.position = {.0125f, .01875f, .4f};
+            scene.camera.clip_plane.w = -.5f;
+            scene.portals.push_back({diagonal, exit});
+            if (blocked)
+                assert(scene.draw(g.box, Mat4f::trs({21, 0, z}, {}, {.001f, 1, .0025f}), {.color = colors::black}));
+            g.frame(scene);
+            f32 sum = 0;
+            for (int y = 58; y <= 61; ++y)
+                for (int x = 78; x <= 81; ++x)
+                    sum += srgb_to_linear(g.at({f32(x), f32(y)}).r / 255.f);
+            return sum;
+        };
+        const f32 clear = energy(false);
+        assert(clear > .04f);
+        f32 previous = 0;
+        for (int step = -8; step <= 8; ++step) {
+            const f32 light = energy(true, .01f * step * 1.25f / 32) / clear;
+            assert(light > .6f && light < .9f);
+            if (step > -8)
+                assert(std::abs(light - previous) < .1f);
+            previous = light;
+        }
+
         // Follow a dim lamp from the source room through the plane into the receiver.
         // The unfolded lamp supplies a nonsaturated reference on both sides.
         for (float z : {-.5f, -.002f, 0.f, .002f, .5f}) {
@@ -1374,7 +1402,9 @@ void test_portal_lamp_transport(Gpu& g) {
             lamp.color = {side < 0 || fog ? 36.f : 0.f, 0, side > 0 ? 36.f : 0.f};
             scene.add_spot_light(lamp);
         }
-        assert(scene.draw(g.box, Mat4f::trs({9, closed ? 0.f : 3.f, -4}, {}, {.125f, 2, 2}), {.color = colors::black}));
+        if (!fog)
+            assert(scene.draw(g.box, Mat4f::trs({9, closed ? 0.f : 3.f, -4}, {}, {.125f, 2, 2}),
+                              {.color = colors::black}));
         return scene;
     };
     const auto open = overlap(false);
@@ -1394,19 +1424,48 @@ void test_portal_lamp_transport(Gpu& g) {
             auto fog_view =
                 g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
             assert(fog_view);
+            auto scene = overlap(false, true);
+            scene.lights.cache_shadows = cached;
+            scene.fog.volumetric.history = .9f;
+            scene.lod.enabled = false;
+            // Enough opaque draws for a retained selection, away from the beam centre.
+            for (int row = 0; row < 32; ++row) {
+                std::array<MeshInstance3D, 8> boxes;
+                for (int i = 0; i < 8; ++i)
+                    boxes[i].transform = Mat4f::trs({8.2f, .02f * row - .3f, -3.7f + .02f * i}, {}, {.01f, .01f, .01f});
+                assert(scene.draw_instanced(g.box, boxes, {.color = Color::rgb(10 + row, 0, 0)}));
+            }
+            std::array<MeshInstance3D, 1> door{};
+            auto batch = InstanceBatch3D::create(g.box, {door.begin(), door.end()}).value_or({});
+            assert(batch && scene.draw_instanced(batch, {.color = colors::black}));
             const auto shutter = [&](bool closed, int frames) {
-                auto scene = overlap(closed, true);
-                scene.lights.cache_shadows = cached;
-                scene.fog.volumetric.history = .9f;
+                door[0].transform = Mat4f::trs({9, closed ? 0.f : 3.f, -4}, {}, {.125f, 2, 2});
+                assert(batch.update(0, door));
                 g.accumulate(fog_view, scene, frames);
                 return g.at({80, 60});
             };
-            const auto lit = shutter(false, 32);
+            // Admitting the fixed selection must not reset history in still fog.
+            scene.debug.cache_local_shadow_gather = false;
+            shutter(false, 8);
+            const auto reference = g.pixels;
+            scene.debug.cache_local_shadow_gather = true;
+            fog_view = g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
+            assert(fog_view);
+            shutter(false, 8);
+            assert(g.pixels == reference);
+            const auto lit = shutter(false, 24);
+            const auto& stats = g.r3d.debug_stats();
+            if (stats.direct_retained_instances)
+                assert(stats.local_gather_cached_copies >= 256);
             const auto blocked = shutter(true, 2);
             const auto back = shutter(false, 2);
             assert(lit.b > 80 && lit.r > lit.b + 30);
             assert(std::abs(blocked.b - lit.b) < 4 && std::abs(blocked.r - blocked.b) < 5);
             assert(std::abs(back.r - lit.r) < 5 && std::abs(back.b - lit.b) < 4);
+            // Changing the fixed casters must invalidate the selection too.
+            assert(scene.draw(g.box, Mat4f::trs({9, 0, -4}, {}, {.125f, 2, 2}), {.color = colors::black}));
+            g.accumulate(fog_view, scene, 2);
+            assert(std::abs(g.at({80, 60}).r - blocked.r) < 5);
         }
     }
     std::cout << "planar: local lamps through portals in fog and GI\n";
