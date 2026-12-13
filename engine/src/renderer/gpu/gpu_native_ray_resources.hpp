@@ -160,8 +160,31 @@ public:
         set_layout = VK_NULL_HANDLE;
         native_bytes = 0;
     }
+    enum class Mapping { None, Host, PreferLocal };
+    struct MemoryTypes {
+        uint32_t first = VK_MAX_MEMORY_TYPES, retry = VK_MAX_MEMORY_TYPES;
+    };
+    static MemoryTypes memory_types(const VkPhysicalDeviceMemoryProperties& memory, const VkMemoryRequirements& needs,
+                                    Mapping mapping) {
+        constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        const auto required = mapping == Mapping::None ? local : host;
+        MemoryTypes types;
+        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+            const auto& type = memory.memoryTypes[i];
+            if (!(needs.memoryTypeBits & (1u << i)) || (type.propertyFlags & required) != required ||
+                memory.memoryHeaps[type.heapIndex].size < needs.size)
+                continue;
+            if (mapping != Mapping::PreferLocal)
+                return {i};
+            auto& choice = (type.propertyFlags & local) ? types.first : types.retry;
+            if (choice == VK_MAX_MEMORY_TYPES)
+                choice = i;
+        }
+        return types.first == VK_MAX_MEMORY_TYPES ? MemoryTypes{types.retry} : types;
+    }
     Buffer& buffer(VkDeviceSize bytes, VkBufferUsageFlags usage, const void* data = nullptr,
-                   bool host_visible = false) {
+                   Mapping mapping = Mapping::None) {
         KIN_PROFILE_SCOPE("ray.buffer");
         auto& b = *buffers.emplace_back(std::make_unique<Buffer>());
         VkBufferCreateInfo ci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
@@ -172,24 +195,22 @@ public:
         vkGetBufferMemoryRequirements(context.device, b.buffer, &needs);
         native_require(needs.size <= budget->limit && budget->used <= budget->limit - needs.size,
                        "native allocation budget");
-        auto flags = (data || host_visible) ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
-                                            : VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
-        uint32_t type = memory.memoryTypeCount;
-        for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
-            if ((needs.memoryTypeBits & (1u << i)) && (memory.memoryTypes[i].propertyFlags & flags) == flags) {
-                type = i;
-                break;
-            }
-        native_require(type < memory.memoryTypeCount, "native memory type");
+        const auto types = memory_types(memory, needs, data ? Mapping::Host : mapping);
+        native_require(types.first != VK_MAX_MEMORY_TYPES, "native memory type");
         VkMemoryAllocateFlagsInfo af{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
         af.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
         VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         ai.pNext = &af;
         ai.allocationSize = needs.size;
-        ai.memoryTypeIndex = type;
+        ai.memoryTypeIndex = types.first;
         {
             KIN_PROFILE_SCOPE("ray.memory.allocate");
-            native_vkcheck(vkAllocateMemory(context.device, &ai, nullptr, &b.memory), "allocate native memory");
+            auto result = vkAllocateMemory(context.device, &ai, nullptr, &b.memory);
+            if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && types.retry != VK_MAX_MEMORY_TYPES) {
+                ai.memoryTypeIndex = types.retry;
+                result = vkAllocateMemory(context.device, &ai, nullptr, &b.memory);
+            }
+            native_vkcheck(result, "allocate native memory");
             ++budget->allocations;
         }
         b.bytes = needs.size;

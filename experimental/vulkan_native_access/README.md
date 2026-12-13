@@ -1049,6 +1049,22 @@ The CPU CSV's `payload` includes the native buffers. The GPU CSV's `blas` and
 through the previous submission. Compare captures against the same gather path
 with direct image equality, including the separate `--track` runs.
 
+### Q6.4 probe input placement
+
+Masked candidates and committed hits read positions, UVs and normals from
+the input buffer on every gather. For probe budgets above 32 MiB, allocate
+the required device storage for acceleration structures and scratch first.
+Then prefer a device-local memory type for the input buffer that also allows
+coherent CPU writes. Check the buffer's allowed types and heap sizes. If no local
+memory type qualifies or the local allocation returns
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`, use a compatible coherent host type when
+available. Smaller pools and camera shadows keep their original placement.
+
+This can increase video memory use on discrete GPUs. The two buffer sizes,
+allocation ceiling, mapping lifetime and snapshot retirement rules stay the
+same. Compare device memory telemetry alongside Kin's tracked bytes. Use
+the Q6.2 commands with identical assets, ray counts and camera paths.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

@@ -156,15 +156,25 @@ struct Pool {
             if (probe_bytes)
                 native_require(input_bytes <= gpu.device_properties.limits.maxStorageBufferRange,
                                "native GI input arena exceeds storage binding limit");
-            input = &gpu.buffer(input_bytes,
-                                VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
-                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                nullptr, true);
+            using Mapping = NativeRayResources::Mapping;
+            const auto allocate_input = [&](Mapping mapping) {
+                input = &gpu.buffer(input_bytes,
+                                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    nullptr, mapping);
+            };
+            // Fixed splits spend the remaining budget after the driver's input alignment.
+            if (!fitted)
+                allocate_input(Mapping::Host);
             const auto device_bytes = fitted ? fitted_bytes : (limits.bytes - gpu.budget->used) & ~u64(255);
             native_require(device_bytes, "native fixed arena budget");
             device = &gpu.buffer(device_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
                                                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                                                    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            // Large scenes know both sizes. Reserve mandatory AS storage before trying
+            // to keep the attributes read by every probe hit in local memory too.
+            if (fitted)
+                allocate_input(Mapping::PreferLocal);
             native_vkcheck(gpu.vkMapMemory(gpu.context.device, input->memory, 0, input_bytes, 0, &mapped),
                            "map native input arena");
             const auto max_blas = std::size_t(limits.meshes) * (recordings + 1);
