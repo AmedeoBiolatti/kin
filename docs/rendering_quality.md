@@ -19,6 +19,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.10](#q510-moving-cameras-and-oblique-blockers) measures flicker during camera motion and changes in opening size.
 [Q5.11](#q511-moving-lamps-in-fog) follows a weaker lamp leaving and returning to a steady beam.
 [Q5.12](#q512-partial-beam-movement) measures lag when a moving lamp still lights the same patch of fog.
+[Q5.13](#q513-turning-and-crossing-lamps-in-fog) tracks a spot turning in place and two lamps crossing behind one opening.
 
 ## What was measured
 
@@ -1402,6 +1403,81 @@ moving point rose or returned by 1.8 m each group.
 The middle halves overlapped in all four cases. The timings exclude CPU work
 to find the nearest of at most 16 previous images for each unmatched lamp.
 
+## Q5.13 turning and crossing lamps in fog
+
+Turning a red spot 9° under a steady magenta beam left the fog too bright.
+It took 17 frames to dim and 29 to recover. Two point lights exchanging
+places behind the same opening took 13 frames each way. **Both moves now
+take one frame each way** with 256² shadow maps or with maps off.
+
+In both cases the nearest previous lamp was at the new position. Q5.13
+uses the [source and link](rendering_3d.md#mirrors-and-portals) already tracked
+for shadows to measure each lamp's own movement. A spot also moves its
+beam axis when it turns. At the lamp's radius, a turn of about 0.057° to
+0.29° per render spans the same response range as the 0.1% to 0.5%
+translation in Q5.12. The larger movement sets the response inside the
+new beam. The fog shader and the response outside the beam are unchanged.
+
+The [Q5.12 test](#q512-partial-beam-movement) measures frames to reach 90%
+of the change in mean red over the central 7 × 7 pixels, first dimming and
+then recovering. Times agreed with maps on and off.
+
+| Move | Q5.12 | Q5.13 |
+|---|---:|---:|
+| Spot turns 7° | 20 / 27 | 1 / 1 |
+| Spot turns 9° | 17 / 29 | 1 / 1 |
+| Spot turns 10° at quarter power | 20 / 24 | 1 / 1 |
+| Spots exchange heights 15 cm apart | 9 / 7 | 1 / 1 |
+| Points exchange heights 50 cm apart | 13 / 13 | 1 / 1 |
+
+The steady blue channel matched throughout the turns. Small sweeps of
+0.02° and 0.1° over 16 frames kept the same frame-to-frame RMS change
+in red, 0.207 and 0.209 levels respectively. The
+[planar test](../tests/render3d_planar_tests.cpp) also reverses point light
+submission order during the exchange. In a separate 640-frame run without
+maps, alternating the submission order with stable IDs preserved all centre
+readings. Two frames had different red image hashes.
+
+### Continuous turns and crossings
+
+For each of 256 poses we let the fog settle for 48 frames and averaged
+the next 16. The table gives mean absolute red error across the 160 × 120
+image against those references. The spot turned from 5° to 16° and back.
+The crossing lamps passed twice per cycle, each moving ±60 cm for spots
+or ±85 cm for points. The two camera pans moved ±10 cm sideways.
+
+| Sweep | Q5.12 | Q5.13 |
+|---|---:|---:|
+| Turning spot, 32 frames | 2.420 | 0.216 |
+| Turning spot, 96 frames | 1.959 | 0.405 |
+| Crossing spots, 32 frames | 0.304 | 0.218 |
+| Crossing points, 32 frames | 0.370 | 0.292 |
+| Turning spot, 32 frames with pan | 2.285 | 0.217 |
+| Crossing spots, 32 frames with pan | 0.312 | 0.227 |
+
+Weighting each sweep equally, mean error fell from **1.275 to 0.263 levels**
+on a 0–255 scale. The worst frame fell from 3.66 to 1.69. The largest
+remaining error came just before the slow spot reversed direction. All 79
+planar captures, 1,920 shutter samples and 2,560 translation samples matched
+Q5.12. Open `out/runs/renderer-q513/index.html` locally to inspect the traces.
+
+### GPU cost of tracking turns and crossings
+
+We repeated the [paired GPU test](#streamed-geometry-and-cost) at 960 × 720
+on the RTX 4080 Laptop GPU with 8-pixel fog tiles and cached 256² maps.
+These are median costs of enabling the two links over 48 groups per build.
+
+| Scene | Q5.12 | Q5.13 |
+|---|---:|---:|
+| Fixed spots | 44.55 µs | 42.18 µs |
+| Turning spot | 44.52 µs | 40.23 µs |
+| Crossing spots | 52.14 µs | 48.42 µs |
+| Crossing points | 40.79 µs | 40.22 µs |
+
+The middle halves overlapped in all four cases. Times with links disabled
+also fell, so these runs do not establish a speedup. GPU timings exclude
+the CPU work to match up to 16 projected lamps per view.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1414,9 +1490,8 @@ to find the nearest of at most 16 previous images for each unmatched lamp.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check fog history when a spot turns in place or two
-   projected lamps pass close to one another.
-   Test whether the two surface grids can agree more closely as a doorway opens.
+5. **Linked portals.** Test whether the two surface grids can agree more closely as a doorway opens.
+   Check slow changes in beam direction near a reversal against a stationary lamp's noise.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

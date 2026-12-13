@@ -913,6 +913,7 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         const GridLight g = lamp.packed();
         std::memcpy(lu.spots + 16 * (ctx.spots.size() + k), &g, sizeof(g));
         ctx.portal_volumetric[k] = l.volumetric;
+        ctx.portal_lamp_keys[k] = lamp.key;
         if (lamp.slot < 0)
             continue;
         // The lamp may be the only map in this view. The two clipped phases are recorded with

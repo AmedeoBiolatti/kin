@@ -245,6 +245,7 @@ struct GpuRenderer3D::FrameCtx {
     bool portal_shadow_pass = false;
     PortalSunPlan portal_sun;
     f32 portal_volumetric[max_spot_lights]{}; // scales for the lamp images in lu
+    u64 portal_lamp_keys[max_spot_lights]{};  // source and link for each image, including unshadowed lamps
     std::vector<LocalView> portal_lamp_views; // clipped receiver/source pairs sharing a perspective map
     SurfaceStage3D surface_stage = SurfaceStage3D::All;
     const GpuTexture* particle_depth = nullptr;

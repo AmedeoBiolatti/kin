@@ -467,7 +467,8 @@ private:
     ShadowSlots3D _portal_lamp_slots; // ranks within the spare spot slots of this view
     // Unlike a GI region, a fog beam can lose just one of several lamps at the same opening.
     struct FogLamp {
-        u64 key;
+        u64 key;    // light parameters and link poses
+        u64 source; // PortalLamp::key, stable when the lamp moves or turns
         GridLight image;
     };
     std::array<FogLamp, max_spot_lights> _fog_lamps{};

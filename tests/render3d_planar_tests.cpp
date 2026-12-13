@@ -1527,11 +1527,28 @@ void test_portal_lamp_transport(Gpu& g) {
             assert(std::abs(returned.r - weak.r) < 4 && std::abs(returned.b - weak.b) < 4);
         }
 
-        // The red point light still reaches the centre after moving. Compare
-        // the first frame with the same pose after the fog has settled.
+        // Compare the first frame of a move with the same pose after the fog has settled.
         for (bool maps : {false, true}) {
             auto scene = overlap(false, true);
             scene.fog.volumetric.history = .9f;
+            auto fog_view =
+                g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
+            assert(fog_view);
+            const auto centre = [&](int frames) {
+                g.accumulate(fog_view, scene, frames);
+                return g.at({80, 60});
+            };
+            // Turning a spot leaves its position fixed, and the blue beam stays steady.
+            for (auto& spot : scene.lights.spots)
+                spot.shadow_enabled = maps;
+            const auto straight = centre(32);
+            scene.lights.spots.front().direction = Quatf::axis_angle({0, 0, 1}, -9).rotate({-1, 0, 0});
+            const auto turned = centre(1);
+            const auto aimed = centre(48);
+            assert(straight.r > aimed.r + 5 && std::abs(turned.r - aimed.r) <= 1);
+            assert(std::abs(turned.b - straight.b) <= 1);
+
+            // The red point light still reaches the centre after moving.
             for (const auto& spot : scene.lights.spots)
                 scene.add_point_light({.position = spot.position,
                                        .color = spot.color,
@@ -1539,13 +1556,9 @@ void test_portal_lamp_transport(Gpu& g) {
                                        .volumetric = spot.volumetric,
                                        .shadow_enabled = maps});
             scene.lights.spots.clear();
-            auto fog_view =
-                g.r3d.create_view(extent, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
-            assert(fog_view);
             const auto sample = [&](f32 y, int frames) {
                 scene.lights.points.front().position.y = y;
-                g.accumulate(fog_view, scene, frames);
-                return g.at({80, 60});
+                return centre(frames);
             };
             const auto start = sample(0, 32);
             for (f32 y : {1.8f, 1.2f}) {
@@ -1556,6 +1569,22 @@ void test_portal_lamp_transport(Gpu& g) {
                 assert(std::abs(moved.r - settled.r) <= 1 && std::abs(back.r - start.r) <= 1);
                 assert(std::abs(moved.b - start.b) <= 1 && std::abs(back.b - start.b) <= 1);
             }
+
+            // Both point lights use one opening and exchange places. Reverse
+            // submission order too, so only the source IDs follow their motion.
+            auto& points = scene.lights.points;
+            points[0].id = 1;
+            points[1].id = 2;
+            points[0].position = {10, 1.15f, 4};
+            points[1].position.y = 1.65f;
+            points[1].color.r = 9;
+            const auto apart = centre(48);
+            std::swap(points[0].position, points[1].position);
+            std::swap(points[0], points[1]);
+            const auto crossed = centre(1);
+            const auto rest = centre(48);
+            assert(apart.r > rest.r + 5 && rest.b > apart.b + 10);
+            assert(std::abs(crossed.r - rest.r) <= 2 && std::abs(crossed.b - rest.b) <= 2);
         }
     }
     std::cout << "planar: local lamps through portals in fog and GI\n";

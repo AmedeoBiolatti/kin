@@ -3575,12 +3575,18 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   A red lamp can leave without resetting the history of a steady blue beam. Two lamps
   contributing red still share one red history.
 
-  When a projected lamp moves, even a small change in their combined light can be real.
+  When a projected lamp moves, even a small change in the combined light can be real.
   The filter [responds faster inside the moving beam](rendering_quality.md#q512-partial-beam-movement)
-  as the distance to the nearest previous projected lamp grows from 0.1% to 0.5% of
-  the lamp's radius per render. Below that range it keeps the usual response to
-  avoid amplifying sampling noise. Another lamp close to the new position can
-  slow the response. A spot turning in place keeps the usual response too.
+  as the lamp travels from 0.1% to 0.5% of its radius per render. For a spot it
+  also measures how far a turn moves the beam axis at that radius and uses the
+  larger distance. Smaller movements keep the usual response to limit sampling noise.
+
+  To track [turns and crossings](rendering_quality.md#q513-turning-and-crossing-lamps-in-fog),
+  the view identifies each source by link index, lamp kind and light `id`.
+  Keep the links in a stable order. Give moving lights unique nonzero IDs if
+  their submission order can change. With `id` zero, the renderer uses the light's
+  index in the point or spot list. If the view has no previous image of that
+  source, it estimates motion from the nearest previous projected lamp.
 
   With multiple projected lamps the view also tracks each lamp's shadow casters on both
   sides of the link. A [moving shutter](rendering_quality.md#q58-overlapping-lamps-in-fog)

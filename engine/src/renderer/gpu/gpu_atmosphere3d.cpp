@@ -589,11 +589,13 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         list.push_back(g);
     }
     const u32 first_image = static_cast<u32>(list.size());
+    std::array<u64, max_spot_lights> sources{};
     decltype(view._fog_lamp_shadows) shadows{};
     for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
         const f32 k = intensity * std::max(ctx.portal_volumetric[i], 0.f);
         if (k <= 0)
             continue;
+        sources[list.size() - first_image] = ctx.portal_lamp_keys[i];
         GridLight g = ctx.lu.portal_lamp(i);
         for (int c = 0; c < 3; ++c)
             g.colour[c] *= k;
@@ -708,16 +710,24 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
             matched[j] = true;
             continue;
         }
-        // The nearest previous image bounds movement from below, even when lamps
-        // change rank. A nearby second lamp can only make us keep more history.
-        // Ramp up from 0.1% to 0.5% of the range so tiny shifts don't amplify jitter.
-        f32 nearest2 = image.at[3] * image.at[3];
+        // Two lamps can exchange positions. Prefer this source's own motion,
+        // falling back to the nearest position if it has no previous image.
+        const f32 radius = image.at[3];
+        f32 motion2 = radius * radius;
         for (u32 k = 0; k < view._fog_lamp_count; ++k) {
             const auto& old = view._fog_lamps[k].image;
             const Vec3f delta{old.at[0] - image.at[0], old.at[1] - image.at[1], old.at[2] - image.at[2]};
-            nearest2 = std::min(nearest2, length_squared(delta));
+            if (view._fog_lamps[k].source == sources[i]) {
+                // Measure a turn by the displacement of the axis at the lamp's
+                // radius. Point images have a zero axis on both frames.
+                const Vec3f turn{old.axis[0] - image.axis[0], old.axis[1] - image.axis[1], old.axis[2] - image.axis[2]};
+                motion2 = std::max(length_squared(delta), radius * radius * length_squared(turn));
+                break;
+            }
+            motion2 = std::min(motion2, length_squared(delta));
         }
-        const f32 t = std::clamp((std::sqrt(nearest2) / image.at[3] - .001f) / .004f, 0.f, 1.f);
+        // Ramp up from 0.1% to 0.5% of the range so tiny shifts don't amplify jitter.
+        const f32 t = std::clamp((std::sqrt(motion2) / radius - .001f) / .004f, 0.f, 1.f);
         image.cone[3] = std::lerp(fog_changed_ratio, .98f, t * t * (3 - 2 * t));
     }
     // Old images are only for rejecting history. Keep them out of the light grid.
@@ -869,7 +879,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     view._fog_volume_written = written;
     view._fog_lamp_count = lamp_count;
     for (u32 i = 0; i < lamp_count; ++i)
-        view._fog_lamps[i] = {keys[i], list[first_image + i]};
+        view._fog_lamps[i] = {keys[i], sources[i], list[first_image + i]};
     view._fog_lamp_shadows = shadows;
     view._fog_volume_valid = true;
     view._fog_volume_previous = view_projection;
