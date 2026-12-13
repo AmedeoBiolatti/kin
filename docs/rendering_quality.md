@@ -28,6 +28,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.2](#q62-textured-bistro) compares imported materials, cutouts and emissive maps in three Bistro views.
 [Q6.3](#q63-native-memory-and-cpu-cost) measures the cost of sizing the native buffers and indexing meshes.
 [Q6.4](#q64-gpu-memory-for-probe-hits) measures the effect of keeping hit data in video memory.
+[Q6.5](#q65-distant-cutouts) checks when probe rays can skip distant foliage.
 
 ## What was measured
 
@@ -1995,6 +1996,62 @@ The native Vulkan test passed on NVIDIA and lavapipe. Four GI tests passed
 on NVIDIA. The native worktree's
 `out/runs/renderer-q64/measurements.zip` contains both sets of timings,
 GPU samples, scripts, checks and final captures.
+
+## Q6.5 distant cutouts
+
+**Hardware gathering took 58% less GPU time at rest and 59% less in motion.**
+The full GPU view took 30% less time at rest and 21% less in motion at
+the median. All 81 captures matched Q6.4 byte for byte, including the
+paired camera positions. The [Q6.2 scores](#q62-textured-bistro) still apply.
+
+| Bistro path | Gather still / moving, ms | Full view still / moving, ms | Moving view p95, ms |
+|---|---:|---:|---:|
+| Q6.4 hardware | 0.768 / 0.850 | 1.718 / 2.505 | 3.144 |
+| Q6.5 hardware | 0.324 / 0.349 | 1.199 / 1.986 | 5.131 |
+| Voxel control | 0.072 / 0.084 | 1.132 / 1.844 | 2.766 |
+
+### Why the cypresses cost so much
+
+On Q6.4 a primary ray tested up to 481 masked candidates and a sun ray
+up to 300. Dense cypress meshes accounted for most of the longest rays.
+When the ray footprint covers a large patch of foliage, the texture
+sampler reads a coarse mip where the whole patch may already be below
+the alpha cutoff. Limiting the number of layers changed all three views.
+
+In `5a6ec398` on `experiment/renderer3d-ray-cutouts`, Kin checks whether
+every texel in the last two mips of a square power-of-two BC3 texture falls
+below the cutoff. It bounds the corresponding distance from triangle UVs,
+instance scale, material tiling and the ray budget. A first query checks all
+surfaces up to that distance. On a miss, the second checks the full range
+while excluding only the proven transparent group. Nearby leaves still
+block light and opaque geometry behind the cutouts remains visible.
+
+The optimization requires a complete mip chain. Other formats keep their
+normal alpha tests. Unsupported sampling, anisotropy and nonzero texture
+LOD bias disable the split. No new GPU buffers were required. Both native
+paths used 553 MiB and scheduled 32,768 ray slots per update.
+
+### Timing and verification
+
+On 14 December 2026 the RTX 4080 Laptop GPU ran five interleaved rounds
+using the [Q6.2 views and frame windows](#q62-textured-bistro). The table
+reports the median of five run medians or five run percentiles. The
+full view includes gather. Q6.4 was rerun alongside Q6.5. One-second
+process samples showed no competing GPU compute job.
+
+**The slowest moving frames remain a concern.** The full-view p95
+increased from 3.14 to 5.13 ms. Three of five Q6.5 runs and one voxel
+run had a stretch of slow frames on the street. The extra two rounds
+sampled GPU clocks every 100 ms. In one slow Q6.5 run the clock fell from
+1,455 MHz to 510 MHz during the street shot. Sun, geometry and main
+pass times rose together. The measurements do not establish the cause.
+Gather alone improved at p95 from 1.29 to 0.91 ms in motion. CPU medians
+changed from 1.81 to 1.82 ms at rest and from 2.29 to 2.24 ms in motion.
+
+The native Vulkan test passed on NVIDIA and lavapipe. Four GI tests passed
+on NVIDIA. The 2D backend passed a syntax check with the experiment disabled.
+The native worktree's `out/runs/renderer-q65/measurements.zip` contains
+the timing CSVs, diagnostic counts, captures, comparison scripts and checks.
 
 ## What to improve and how to check it
 
