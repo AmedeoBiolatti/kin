@@ -25,6 +25,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.16](#q516-rolling-slits-and-turning-lamps) checks rolling openings, moving strips and slow reversals in fog.
 [Q6](#q6-hardware-ray-query-gi) compares hardware and voxel tracing at two probe grid sizes on a static Bistro street.
 [Q6.1](#q61-moving-textured-cutouts) checks hardware GI as the camera crosses a grid boundary and a lit cutout moves.
+[Q6.2](#q62-textured-bistro) compares imported materials, cutouts and emissive maps in three Bistro views.
 
 ## What was measured
 
@@ -1817,6 +1818,79 @@ Open `out/runs/renderer-q6/motion.html` locally for the views, traces and
 downloadable experiment. The trial uses a known rigid emitter and one
 registered texture. General material import, filtering, deformation and
 automatic detection of changed lights remain open.
+
+## Q6.2 textured Bistro
+
+**Hardware queries reduced mean RGB error by 28% across the three views.**
+The largest visual change was in the shaded street. The purple spill on the
+paving diminished, though the hardware result was still too dark under the
+awnings. The camera also returned to a more consistent image.
+
+The implementation is on `experiment/renderer3d-ray-materials` at `b249abc7`
+in the native Vulkan experiment. It uses Kin's asset loader and raster texture
+samplers, interpolates UVs and vertex normals, and estimates a mip level from
+the ray footprint. Both primary and sun rays can pass through holes in an
+alpha-tested surface. Direct sun shadows still use four raster cascades.
+The benchmark checks native admission on every frame.
+
+| View | Voxel RGB ↓ | Hardware RGB ↓ | Voxel FLIP ↓ | Hardware FLIP ↓ | Voxel return Δ ↓ | Hardware return Δ ↓ |
+|---|---:|---:|---:|---:|---:|---:|
+| Café | 14.85 | 10.04 | 0.181 | 0.124 | 1.19 | 0.38 |
+| Street | 15.19 | 11.01 | 0.196 | 0.143 | 1.30 | 0.39 |
+| Terrace | 9.36 | 7.28 | 0.134 | 0.105 | 1.06 | 0.61 |
+| Mean | 13.13 | 9.44 | 0.170 | 0.124 | 1.18 | 0.46 |
+
+RGB is the full-image mean absolute difference from Cycles in 0–255 levels.
+With GI disabled it averaged 14.00. The two 128-sample Cycles seeds differed
+by 2.77–3.15 levels. Both individually favoured hardware queries in each view.
+The reference averages the seeds before tone mapping. Shadows, raster material
+response and antialiasing also affect the scores. Among pixels with all three
+channels at or below 5 in the GI-off control, hardware GI undershot Cycles by
+3.77 levels on average, while voxels overshot by 2.41.
+
+The daytime workload submits 3,078,481 triangles in 1,030 draws with 107
+distinct base or emissive textures, 103 masked draws and 96 emissive-map draws.
+The cameras share a 512 × 320 view. Kin and Cycles use a black environment,
+one sun and a 0.02 multiplier on baked emission. Both omit additive and blended
+surfaces. The 48 m grid updates 1,024 of 9,216 probes per frame with 32 rays
+each and 0.9 history. For each shot the camera moves 1.6 m and back after
+256 stationary frames. Return Δ compares 12 matching pairs per shot from
+separate readback runs. It includes history and sampling noise. The still
+images use frame 383, after 32 more stationary frames.
+
+### Textured scene cost and limits
+
+| Whole-view measurements | Voxel | Hardware |
+|---|---:|---:|
+| Stationary GPU median, ms (range of run medians) | 11.93 (10.71–11.95) | 13.07 (9.49–13.14) |
+| Moving GPU median, ms (range of run medians) | 19.38 (15.13–19.38) | 20.21 (15.74–20.33) |
+| Stationary CPU render call, ms | 2.01 | 3.65 |
+| Moving CPU render call, ms | 2.52 | 4.21 |
+| Largest sampled Kin GPU allocation total, MiB | 1,324 | 2,795 |
+
+These are medians of three interleaved runs per path on the RTX 4080 Laptop
+GPU. Each run pools frames 128–255 and 256–351 separately across all shots.
+The timing windows exclude capture readbacks. Final images matched exactly
+between repeats and the separate motion captures for each path. A concurrent
+GPU workload kept the GPU busy and sampled clocks ranged from 210 to 675 MHz.
+The higher hardware medians warrant an idle-GPU retest before drawing a
+speed conclusion. The CPU measurement covers elapsed time inside the render call
+and can include waiting.
+
+The first frame built 960 mesh acceleration structures and one scene structure.
+All were reused through camera motion. The native run requests a 1,536 MiB
+arena per view, included in the allocation total above. Kin tracks buffers,
+textures and transfers. Driver overhead and actual residency can differ.
+The default stays at 32 MiB for small scenes. CPU copies of UVs
+and normals add 60 bytes per retained static triangle on mapped-capable devices.
+The hardware path shares the existing texture images and allows 128 distinct
+texture/sampler pairs. Unsupported scenes fall back to voxel GI.
+
+The prototype still approximates metals as diffuse for bounce lighting.
+Normal, roughness and occlusion maps affect raster shading. Deforming meshes,
+blended surfaces, local lights and environment maps remain outside the native
+profile. The local comparison and raw measurements are in
+`out/runs/renderer-q62/index.html` and `measurements.zip` in the native worktree.
 
 ## What to improve and how to check it
 
