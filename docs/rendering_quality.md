@@ -27,6 +27,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.1](#q61-moving-textured-cutouts) checks hardware GI as the camera crosses a grid boundary and a lit cutout moves.
 [Q6.2](#q62-textured-bistro) compares imported materials, cutouts and emissive maps in three Bistro views.
 [Q6.3](#q63-native-memory-and-cpu-cost) measures the cost of sizing the native buffers and indexing meshes.
+[Q6.4](#q64-gpu-memory-for-probe-hits) measures the effect of keeping hit data in video memory.
 
 ## What was measured
 
@@ -1943,6 +1944,57 @@ and −1.6% to +5.3% in motion. Voxel GI remains cheaper on this workload.
 The Vulkan integration test and four GI tests passed. The native worktree's
 `out/runs/renderer-q63/measurements.zip` contains the CSVs, profiles, checks,
 capture hashes and analysis scripts, including runs excluded for contention.
+
+## Q6.4 GPU memory for probe hits
+
+**Hardware gathering took 25% less GPU time both at rest and in motion.**
+The full GPU view took 13% less time at rest and 10% less in motion.
+All 81 captures matched Q6.3 byte for byte. The
+[Q6.2 quality comparison](#q62-textured-bistro) still applies.
+Voxel gathering remains faster on these views.
+
+| Bistro path | Gather still / moving, ms | Full view still / moving, ms | Sampled GPU memory, MiB |
+|---|---:|---:|---:|
+| Q6.3 hardware | 1.241 / 1.273 | 2.313 / 3.128 | 1,794 |
+| Q6.4 hardware | 0.927 / 0.951 | 2.008 / 2.829 | 2,048 |
+| Voxel control | 0.084 / 0.085 | 1.262 / 1.948 | 1,500 |
+
+On this RTX 4080 Laptop GPU, the first available coherent CPU mapping put
+geometry in system memory. The GPU reads positions, UVs and normals for
+masked candidates and surface shading every frame. In `fbcac205` on
+`experiment/renderer3d-ray-gather`, probe budgets over 32 MiB reserve
+acceleration structures and scratch space first. The input buffer then
+prefers CPU-writable video memory. It can still use coherent system memory
+if the local type is unavailable or runs out of space. The default pool,
+camera shadows, shader code and ray schedule are unchanged.
+
+Both hardware builds allocated 553 MiB in the two native buffers and
+peaked at 1,812 MiB tracked by Kin. The last column is the median of
+per-run peaks sampled once a second by `nvidia-smi` for the whole process.
+It includes other GPU resources and can miss brief peaks.
+
+### Measuring the change
+
+The final comparison used three interleaved rounds on 14 December 2026,
+including fresh Q6.3 runs at `19fb7f49`. Each timing is the median of the
+three run medians over the [same views and frame windows](#q62-textured-bistro).
+The full view includes the gather. Each update scheduled 32,768 rays.
+Each hardware run built 960 mesh structures and one scene structure on
+the first frame and reused them throughout. One-second samples showed
+no competing compute process. GPU clocks and CPU load varied. Median
+CPU render time changed from 2.49 to 2.50 ms at rest and from 3.02 to
+3.08 ms in motion. The paired CPU changes went both ways.
+
+Earlier trials grouped rays by direction, checked opaque blockers first
+or cached texture dimensions. None gave a consistent improvement across
+both camera conditions. Forcing all hits opaque greatly reduced gather
+time but filled holes in cutouts. That diagnostic points to alpha testing
+as the next cost to investigate.
+
+The native Vulkan test passed on NVIDIA and lavapipe. Four GI tests passed
+on NVIDIA. The native worktree's
+`out/runs/renderer-q64/measurements.zip` contains both sets of timings,
+GPU samples, scripts, checks and final captures.
 
 ## What to improve and how to check it
 
