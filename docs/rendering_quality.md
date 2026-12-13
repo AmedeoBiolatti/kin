@@ -24,6 +24,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.15](#q515-sampling-long-slits) measures the cost of long slits and tracks both dimensions changing together.
 [Q5.16](#q516-rolling-slits-and-turning-lamps) checks rolling openings, moving strips and slow reversals in fog.
 [Q6](#q6-hardware-ray-query-gi) compares hardware and voxel tracing at two probe grid sizes on a static Bistro street.
+[Q6.1](#q61-moving-textured-cutouts) checks hardware GI as the camera crosses a grid boundary and a lit cutout moves.
 
 ## What was measured
 
@@ -1753,6 +1754,69 @@ The next comparison should move through a grid boundary with textured,
 alpha-tested geometry and track flicker, coverage and rebuild cost. The local
 comparison is in `out/runs/renderer-q6/index.html`. The adjacent
 `measurements.zip` contains the harness, settings, captures and raw timings.
+
+## Q6.1 moving textured cutouts
+
+**Shorten history near the moving light.** In this experiment, doing so cut
+settling time from 119 to 56 frames at the same ray budget. It also raised
+the largest frame-to-frame change after stopping from 0.69 to 1.53 RGB
+levels. Fixed history still gave the steadiest image.
+
+The Q6 Vulkan prototype rejects textured and masked materials. This test
+extended a private build of `0728ee6d` for one two-sided, emissive quad.
+An 8 × 8 nearest-filtered RGBA texture and six UVs share the existing
+per-recording upload buffer. Only the cutout instance requires candidate
+checks. Both the primary probe ray and its sun visibility ray reject hits
+below 0.5 alpha. The accepted hit uses the linearised texel for diffuse
+colour and emission. With the texture unregistered, all 456 captured
+frames of the fallback matched ordinary voxel GI pixel for pixel.
+
+The 384 × 240 view uses Q6's million triangles, 48 m grid and 1,024 probe
+updates of 32 rays. The camera travels 1.6 m and back in frames 256–351.
+The sign then slides 3.6 m in frames 384–431. Cycles uses coloured faces
+for the opaque texels and open space for the holes. RGB error averages
+eight poses against two 256-sample renders per pose, averaged in linear
+light. Forcing the sign solid for ray queries raised error from 14.34 to
+15.56, ignoring it raised error to 16.78, and using grey raised it to 14.82.
+The visible raster material stayed the same in these controls.
+
+| Gather and history weight | RGB error ↓ | Frames to settle ↓ | Mean step ↓ | Worst step ↓ |
+|---|---:|---:|---:|---:|
+| Voxel, fixed 0.9 | 21.19 | 218 | 0.141 | 1.16 |
+| Hardware, fixed 0.9 | 14.34 | 119 | 0.098 | 0.69 |
+| Hardware, global 0.5 | 14.77 | 110 | 0.288 | 3.33 |
+| Hardware, global 0.7 | 14.50 | 65 | 0.186 | 2.00 |
+| Hardware, local 0.7 | 14.37 | 56 | 0.138 | 1.53 |
+| Hardware, local 0.7 for light only | 14.37 | 56 | 0.138 | 1.53 |
+
+Settling counts from frame 431 until full-image mean absolute difference
+stays under one RGB level through frame 695. Each path uses a fixed 0.9
+control with the sign at its destination throughout. Steps measure mean
+absolute RGB change between consecutive frames over the first 64 frames
+after stopping. They include recovery and noise. The local trial follows
+the last 27 frames of sign travel. It uses a sphere around the midpoint
+with radius 5 m plus half the distance travelled. The weight returns to
+0.9 between half and full radius. Both reduced weights stay in effect
+for 18 frames after the slide and return to 0.9 over the next 18.
+
+### Cost of motion
+
+On the RTX 4080 Laptop GPU the two camera crossings at frames 287 and 320
+each rebuilt 96 voxel blocks and no acceleration structures. Across 48
+matched outward and return poses, the mean image difference was 1.64 RGB
+levels for voxels and 1.41 for hardware. The moving sign required one
+top-level build each frame, with all five mesh structures reused.
+
+Three interleaved runs per path without readback gave median slide times
+of 3.19 ms for voxels and 3.02 ms for fixed hardware GI. The hardware
+gather took 91 µs and the top-level build 79 µs. Raster sun shadows took
+1.63 ms. In a separate interleaved comparison fixed and local hardware
+history took 2.80 and 2.82 ms. Clock variation limits speed comparisons.
+
+Open `out/runs/renderer-q6/motion.html` locally for the views, traces and
+downloadable experiment. The trial uses a known rigid emitter and one
+registered texture. General material import, filtering, deformation and
+automatic detection of changed lights remain open.
 
 ## What to improve and how to check it
 
