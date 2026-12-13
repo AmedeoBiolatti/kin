@@ -205,11 +205,14 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
         }
         return lit / 9.0;
     }
-    // When the second axis starts to spread, a hard grid switch can move
-    // a stationary shadow. Fade in the corner weights and the finer grid
-    // over one more filter spacing. Only that interval needs both grids.
-    const vec2 taper = smoothstep(vec2(0.0), vec2(max(b.z, 1e-5)), spread);
-    const float blend = min(taper.x, taper.y);
+    // Let the wider interval choose the grid. Opening the ends of a slit
+    // should leave the samples across its width in place.
+    const float widest = max(spread.x, spread.y);
+    const float spacing = max(b.z, 1e-5);
+    const float blend = smoothstep(0.0, spacing, widest);
+    // The stagger couples the two axes. Fade in the short axis's corner
+    // weights gradually, until its spread reaches a third of the longer one.
+    const vec2 taper = smoothstep(vec2(0.0), vec2(max(spacing, widest / 3.0)), spread);
     const int first = blend == 1.0 ? 5 : 3;
     const int last = blend == 0.0 ? 3 : 5;
     const vec2 inv_ramp = 1.0 / max(pixel.ramp, vec2(1e-6));

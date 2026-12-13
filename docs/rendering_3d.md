@@ -3556,11 +3556,12 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   At a diagonal edge, the filter accounts for the taper of the pixel's corners. When two
   edges cut the same pixel, it measures the intersection of the projected pixel and the
   opening. If the pixel covers many shadow texels, the shader staggers the shadow
-  samples over the visible intervals. It keeps the 3 × 3 grid when only one
-  interval exceeds the usual filter width. As the second interval grows from
-  three to six filter spacings, the shader blends the results of the 3 × 3 and
-  5 × 5 grids. Beyond that it uses only the 5 × 5 grid. Each sample follows
-  the depth of a tilted receiver. The larger grid breaks up straight rows to
+  samples over the visible intervals. The wider interval in shadow texels
+  selects the grid. Up to three filter spacings the shader uses 3 × 3 samples.
+  From three to six it blends the 3 × 3 and 5 × 5 results. Beyond six it uses
+  only the 5 × 5 grid. This keeps samples across a narrow slit in place as
+  [the opening grows taller](rendering_quality.md#q514-steady-shadows-as-a-doorway-opens).
+  Each sample follows the depth of a tilted receiver. The larger grid breaks up straight rows to
   reduce [flicker from moving shadows](rendering_quality.md#q510-moving-cameras-and-oblique-blockers).
   Thin blockers can still pass between samples.
 

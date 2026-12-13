@@ -20,6 +20,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.11](#q511-moving-lamps-in-fog) follows a weaker lamp leaving and returning to a steady beam.
 [Q5.12](#q512-partial-beam-movement) measures lag when a moving lamp still lights the same patch of fog.
 [Q5.13](#q513-turning-and-crossing-lamps-in-fog) tracks a spot turning in place and two lamps crossing behind one opening.
+[Q5.14](#q514-steady-shadows-as-a-doorway-opens) checks whether a fixed shadow changes as the opening grows taller.
 
 ## What was measured
 
@@ -1478,6 +1479,74 @@ The middle halves overlapped in all four cases. Times with links disabled
 also fell, so these runs do not establish a speedup. GPU timings exclude
 the CPU work to match up to 16 projected lamps per view.
 
+## Q5.14 steady shadows as a doorway opens
+
+The moving ends of a slit stayed outside the 6 × 6 crop. The camera, strip
+and wall stayed still. Yet light in the crop varied by **8.43 percentage
+points** of the unobstructed beam as the opening grew taller. Q5.14 reduced
+that range to **0.32 points**. The largest change between consecutive frames
+fell from 1.22 to 0.13 points.
+
+In [Q5.10](#q510-moving-cameras-and-oblique-blockers) the shorter interval
+in shadow texels controlled the grid. As the opening grew taller, fewer
+texels covered the height of a pixel. Switching grids redistributed samples
+across the width of the slit too. Using the wider interval kept those samples
+in place. On a diagonal slit, changing the weight of a row still changed
+how much light the staggered samples picked up along the other axis.
+
+The [surface shader](../engine/shaders/kin_shadows.inc.glsl) now fades in
+each axis's corner weights over the larger of one filter spacing and a third
+of the widest spread. Spread is the extra spacing a 3 × 3 grid would need
+to cover that axis. This keeps the weights stable when the two intervals
+differ greatly.
+
+### Height sweeps
+
+We repeated the 36 spot sequences from Q5.10 and added 75 point sequences
+with opening rolls of 15°, 30°, 60°, 75° and 90°, beam widths of 0.6, 1.3
+and 2.8 pixels, and five strip offsets. Each sequence used 65 heights.
+The table gives the largest brightness range across any sequence and mean
+[pixel error](#a-strip-across-a-corner) against the fixed geometric reference.
+
+| Filter | Spot range | Spot error | Point range | Point error |
+|---|---:|---:|---:|---:|
+| Q5.13 | 8.43 pts | 3.42% | 9.39 pts | 3.27% |
+| Wider interval selects the grid | 3.12 pts | 1.68% | 2.39 pts | 1.44% |
+| Q5.14, including corner weights | 0.32 pts | 1.52% | 0.32 pts | 1.35% |
+
+The [planar test](../tests/render3d_planar_tests.cpp) checks the light in
+the centre throughout the sweep for upright and diagonal slits. Open
+`out/runs/renderer-q514/index.html` locally to inspect all 111 sequences.
+
+In the [earlier pan](#q57-tiny-openings-and-overlapping-beams) the error on
+half-blocked long slits fell from 2.75% to 1.08%. All 810 fully blocked
+crops stayed black. The largest steps in the three Q5.10 spot motions
+were unchanged. Mean error rose slightly for the camera pan (5.35% to
+5.36%) and for the moving camera and strip (3.31% to 3.32%). All 79
+planar captures matched Q5.13.
+
+### GPU cost of sampling across a slit
+
+The [paired test](#gpu-cost-of-the-transition) measured the extra GPU time
+for one link at 960 × 720 with a cached 256² spot map on the RTX 4080 Laptop
+GPU. The first run used 48 groups per shader. We repeated three cases with
+96 groups each, alternating shaders within each scene to reduce the effect
+of clock changes. Values are medians.
+
+| Scene | First run, Q5.13 → Q5.14 | Repeat, Q5.13 → Q5.14 |
+|---|---:|---:|
+| Fixed 2 m opening | 73.66 → 77.36 µs | 74.40 → 74.11 µs |
+| Pan across a 0.8-pixel diamond | 46.64 → 47.80 µs | — |
+| Pan across a slit near the former switch | 54.25 → 50.62 µs | 47.44 → 46.66 µs |
+| Pan across a square near the switch | 50.56 → 53.24 µs | — |
+| Pan across a 2 m tall slit | 47.02 → 60.26 µs | 50.30 → 52.30 µs |
+
+For the tall slit the wider interval calls for 25 shadow comparisons
+where the previous filter used nine. The median rose in both runs, but
+the middle halves overlapped in the repeat. Near the former switch the
+same grid can replace a blend that needed 34 comparisons. Ordinary
+lamps retain their nine comparisons.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -1490,7 +1559,8 @@ the CPU work to match up to 16 projected lamps per view.
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Test whether the two surface grids can agree more closely as a doorway opens.
+5. **Linked portals.** Measure whether fewer samples along the short axis can reduce the cost
+   of tall slits without bringing back brightness drift. Check both dimensions changing together.
    Check slow changes in beam direction near a reversal against a stationary lamp's noise.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 

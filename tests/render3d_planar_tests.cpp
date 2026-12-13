@@ -1085,22 +1085,35 @@ void test_portal_lamps(Gpu& g) {
             previous = light;
         }
 
-        // Raising the top and lowering the bottom of a slit leaves its
-        // centre and the blocker fixed. Changing grids should be gradual.
-        int last = 0;
-        for (int step = 0; step <= 20; ++step) {
-            auto scene = room(spot, lamp);
-            scene.camera.position += Vec3f{.0125f, .01875f, 0};
-            auto slit = entry;
-            slit.size = {.02f, .7f + .008f * step};
-            scene.portals.push_back({slit, exit});
-            assert(scene.draw(g.box, Mat4f::trs({21, 0, -.0031f}, {}, {.001f, 2, .0025f}), {.color = colors::black}));
-            g.frame(scene);
-            const int red = g.at({80, 60}).r;
-            assert(red > 110 && red < 160);
-            if (step)
-                assert(std::abs(red - last) <= 3);
-            last = red;
+        // Only the ends of the slit move, well outside the crop. Even a
+        // gradual grid change can make the stationary shadow drift.
+        for (bool rolled : {false, true}) {
+            f32 initial = 0;
+            int last = 0;
+            for (int step = 0; step <= 20; ++step) {
+                auto scene = room(spot, lamp);
+                scene.camera.position += Vec3f{.0125f, .01875f, 0};
+                auto slit = entry;
+                slit.size = {.02f, .56f + .025f * step};
+                if (rolled) {
+                    slit.rotation = Quatf::axis_angle({0, 0, 1}, 45);
+                    slit.size.y *= std::sqrt(2.f);
+                }
+                scene.portals.push_back({slit, exit});
+                const Vec3f centre{21, 0, rolled ? .0006f : -.0031f};
+                assert(scene.draw(g.box, Mat4f::trs(centre, {}, {.001f, 2, .0025f}), {.color = colors::black}));
+                const f32 light = energy(scene);
+                if (!step)
+                    initial = light;
+                assert(initial > .1f && std::abs(light - initial) < .02f * initial);
+                if (!rolled) {
+                    const int red = g.at({80, 60}).r;
+                    assert(red > 110 && red < 160);
+                    if (step)
+                        assert(std::abs(red - last) <= 3);
+                    last = red;
+                }
+            }
         }
 
         // Follow a dim lamp from the source room through the plane into the receiver.
