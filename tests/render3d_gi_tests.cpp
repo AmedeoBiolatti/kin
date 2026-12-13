@@ -78,9 +78,10 @@ struct UpdateFixture {
         float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings, changing openings
         struct Opening {
             Vec4f area, history;
+            Vec4f channels{1, 1, 1, 0};
         } openings[16]{};
     } params;
-    static_assert(sizeof(Uniforms) == 720);
+    static_assert(sizeof(Uniforms) == 976);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;
@@ -268,6 +269,11 @@ void update_contracts(Window& window) {
         else
             constant({1.75f, 3.5f, 7, 4});
     }
+    // Two nearby beams overlap. Only the red one has been blocked.
+    f.params.openings[1].channels = {1, 0, 0, 0};
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.run();
+    constant({1.36f, 3.5f, 7, 4});
     f.params.misc[2] = 0;
 
     f.params.misc[0] = 0;

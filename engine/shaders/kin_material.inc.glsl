@@ -1312,6 +1312,20 @@ vec2 kin_edge_area(vec2 distance, vec2 a, vec2 b) {
     return mix(tail, 1.0 - tail, greaterThanEqual(distance, vec2(0.0)));
 }
 
+// Signed area swept by one side of the projected pixel inside a rectangle
+// from (0,0) to size. Clip to the row interval, then integrate the clamped
+// x coordinate along y. The part between the two vertical edges is linear.
+float kin_clipped_side(vec2 start, vec2 delta, vec2 size) {
+    if (abs(delta.y) < 1e-7) return 0.0;
+    const vec2 t = clamp((vec2(0.0, size.y) - start.y) / delta.y, 0.0, 1.0);
+    const vec2 x = start.x + delta.x * t;
+    const float left = min(x.x, x.y), right = max(x.x, x.y);
+    const float a = clamp(left, 0.0, size.x), b = clamp(right, 0.0, size.x);
+    const float beyond = max(right - size.x, 0.0);
+    const float average = a + (b - a) * (0.5 * (b - a) + beyond) / max(right - left, 1e-7);
+    return average * abs(t.y - t.x) * delta.y;
+}
+
 // Project a pixel onto the opening along rays to the lamp. When the edge filter
 // is subpixel, integrate the covered interval instead of testing only the centre.
 // Move the shadow lookup onto that interval too, or the map can miss a blocker.
@@ -1325,9 +1339,9 @@ float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 
     const vec3 x = frame.portal[i].x.xyz, y = frame.portal[i].y.xyz;
     const vec3 u = dx - to * (dot(plane.xyz, dx) / along);
     const vec3 v = dy - to * (dot(plane.xyz, dy) / along);
-    const vec2 du = (1.0 - t) * abs(vec2(dot(x, u), dot(y, u)));
-    const vec2 dv = (1.0 - t) * abs(vec2(dot(x, v), dot(y, v)));
-    const vec2 pixel = du + dv;
+    const vec2 du = (1.0 - t) * vec2(dot(x, u), dot(y, u));
+    const vec2 dv = (1.0 - t) * vec2(dot(x, v), dot(y, v));
+    const vec2 pixel = abs(du) + abs(dv);
     const vec2 half_size = vec2(frame.portal[i].direction.w, frame.portal[i].aperture.x);
     const vec4 at = vec4(receiver + t * to, 1.0);
     const vec2 centre = vec2(dot(frame.portal[i].x, at), dot(frame.portal[i].y, at));
@@ -1343,17 +1357,48 @@ float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 
         blend = 1.0 - smoothstep(vec2(0.25), vec2(0.5), width / max(pixel, vec2(1e-9)));
         scale = 1.0 / max(texel, vec2(1e-9));
     }
-    const vec2 a = max(du, dv), b = min(du, dv);
+    const vec2 a = max(abs(du), abs(dv)), b = min(abs(du), abs(dv));
     const vec2 lo = max(-0.5 * pixel, -half_size - centre);
     const vec2 hi = min(0.5 * pixel, half_size - centre);
     const vec2 inside = step(vec2(0.0), margin);
-    const vec2 shift = max(blend, 1.0 - inside) * (lo + hi) * 0.5;
-    shadow = KinShadowFootprint((hi - lo) * scale * blend, shift * scale, 0.5 * pixel * scale, b * scale);
+    vec2 shift = max(blend, 1.0 - inside) * (lo + hi) * 0.5;
+    if (layer >= 0) {
+        // A tiny overlap can be narrower than the fixed shadow kernel. Keep
+        // its outer taps and their bilinear neighbours inside the opening.
+        const vec2 inset = (1.0 + locals.local_b[layer].z) / scale;
+        const vec2 limit = max(half_size - inset, vec2(0.0));
+        shift = mix(shift, clamp(shift, -limit - centre, limit - centre), blend);
+        shadow.span = (hi - lo) * scale * blend;
+        shadow.offset = shift * scale;
+        shadow.radius = 0.5 * pixel * scale;
+        shadow.ramp = b * scale;
+        // The shifted lookup and its taps lie on the receiver plane. Reciprocal
+        // light depth is affine in the map, even on a steeply tilted surface.
+        const vec3 normal = cross(dx, dy);
+        const float facing = dot(normal, -to);
+        if (abs(facing) > 1e-5 * length(normal) * length(to))
+            shadow.gradient = vec2(dot(normal, x), dot(normal, y)) / (facing * (-along * (1.0 - t)) * scale);
+    }
     if (all(greaterThanEqual(margin, 0.5 * pixel))) return 1.0;
     const vec2 fraction = kin_edge_area(margin, a, b) - kin_edge_area(margin - 2.0 * half_size, a, b);
     const vec2 coverage = mix(inside, fraction, blend);
+    float area = coverage.x * coverage.y;
+    // At a corner both cuts act on the same pixel. Integrate their intersection
+    // once, retaining the one-edge result for a degenerate projection.
+    if (all(lessThan(margin, 0.5 * pixel)) && all(greaterThan(blend, vec2(0.0)))) {
+        const vec2 uv = du / pixel, vv = dv / pixel;
+        const float determinant = abs(uv.x * vv.y - uv.y * vv.x);
+        if (determinant > 1e-5) {
+            const vec2 start = -0.5 * (uv + vv) - lo / pixel;
+            const vec2 size = (hi - lo) / pixel;
+            const float swept = kin_clipped_side(start, uv, size) + kin_clipped_side(start + uv, vv, size)
+                              - kin_clipped_side(start + vv, uv, size) - kin_clipped_side(start, vv, size);
+            const float joint = min(abs(swept) / determinant, 1.0);
+            area += blend.x * blend.y * (joint - fraction.x * fraction.y);
+        }
+    }
     receiver += (x * shift.x + y * shift.y) / (1.0 - t);
-    return coverage.x * coverage.y;
+    return clamp(area, 0.0, 1.0);
 }
 
 // A spot light's: a point light's falloff inside a cone (glTF's punctual spot: the square of the linear step of the

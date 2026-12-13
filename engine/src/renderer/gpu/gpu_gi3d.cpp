@@ -149,9 +149,10 @@ struct GiUpdateUniforms {
     struct Opening {
         Vec4f area;                 // centre and reach
         f32 history[max_gi_levels]; // irradiance history cap per level
+        Vec4f channels;             // RGB components that may have changed
     } openings[2 * max_portal_sun_maps];
 };
-static_assert(sizeof(GiUpdateUniforms::Opening) == 32);
+static_assert(sizeof(GiUpdateUniforms::Opening) == 48);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -2552,12 +2553,14 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     }
     // Keep the entire ordinary light budget, then fill spare entries independently of the visible spots.
     const auto first_image = list.size();
-    std::array<bool, max_portal_sun_maps> blocked{};
+    std::array<u32, max_portal_sun_maps> blocked{};
     for (const auto& lamp : portal_lamps(scene, portals, nullptr, false, max_gi_lights - list.size())) {
         list.push_back(lamp.packed());
-        if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && !blocked[lamp.link] &&
-            portal_beam_changed(lamp, portals, g.last_changes))
-            blocked[lamp.link] = true;
+        if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && blocked[lamp.link] != 7 &&
+            portal_beam_changed(lamp, portals, g.last_changes)) {
+            const auto rgb = lamp.image.color;
+            blocked[lamp.link] |= (rgb.r > 0 ? 1u : 0u) | (rgb.g > 0 ? 2u : 0u) | (rgb.b > 0 ? 4u : 0u);
+        }
     }
     const auto lamps = portal_lamp_regions(portals, std::span{list}.subspan(first_image));
     if (fresh) {
@@ -2565,10 +2568,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     } else {
         // A disappearing image leaves no current link to visit. Keep both ends of a
         // move until the old bounce has drained, even if the portal list is now empty.
-        const auto changed = [&](const PortalLampRegion& area) {
+        const auto changed = [&](const PortalLampRegion& area, u32 channels) {
             auto* oldest = &g.lamp_changes.front();
             for (auto& c : g.lamp_changes) {
-                if (c.tick && length_squared(c.centre - area.centre) <= g.cell * g.cell) {
+                if (c.tick && c.channels == channels && length_squared(c.centre - area.centre) <= g.cell * g.cell) {
                     c.reach = std::max(c.reach, area.reach + length(c.centre - area.centre));
                     c.tick = g.ticks;
                     return;
@@ -2576,14 +2579,20 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 if (!c.tick || g.ticks - c.tick > g.ticks - oldest->tick)
                     oldest = &c;
             }
-            *oldest = {area.centre, area.reach, g.ticks};
+            *oldest = {area.centre, area.reach, g.ticks, channels};
         };
+        // A changed lamp or link can also remove a colour. Only restrict the
+        // channels for a geometry edit with the same set of projected lamps.
         for (const auto& old : g.lamps)
             if (old.reach > 0 && !contains_region(lamps, old))
-                changed(old);
+                changed(old, 7);
         for (u32 i = 0; i < portals.count; ++i)
-            if (lamps[i].reach > 0 && (blocked[i] || !contains_region(g.lamps, lamps[i])))
-                changed(lamps[i]);
+            if (lamps[i].reach > 0) {
+                if (!contains_region(g.lamps, lamps[i]))
+                    changed(lamps[i], 7);
+                else if (blocked[i])
+                    changed(lamps[i], blocked[i]);
+            }
     }
     g.lamps = lamps;
     const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GridLight));
@@ -2863,6 +2872,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             if (active) {
                 const Vec3f p = change.centre;
                 opening.area = {p.x, p.y, p.z, change.reach};
+                opening.channels = {f32(change.channels & 1), f32((change.channels >> 1) & 1),
+                                    f32((change.channels >> 2) & 1), 0};
                 ++changing;
             } else {
                 change.tick = 0;

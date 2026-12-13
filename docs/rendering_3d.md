@@ -3550,10 +3550,11 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   On meshes, when that fade covers less than half a pixel, the shader blends in the fraction of
   the pixel that sees the lamp through the opening. It samples the shadow inside the covered part.
   This keeps a narrow beam visible as it passes between pixel centres, even without a shadow map.
-  At a diagonal edge, the filter accounts for the taper of the pixel's corners. If the pixel
-  covers many shadow texels, the shader distributes the same nine shadow samples over the
-  visible part of the opening. It estimates the two axes separately, so coverage near a corner
-  of the opening is approximate. A very thin blocker can still fall between samples.
+  At a diagonal edge, the filter accounts for the taper of the pixel's corners. When two
+  edges cut the same pixel, it measures the intersection of the projected pixel and the
+  opening. If the pixel covers many shadow texels, the shader distributes the same nine
+  shadow samples over the visible intervals. It adjusts the comparison depth at each
+  sample to follow a tilted receiver. A thin blocker can still fall between samples.
 
   Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
   the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,
@@ -3573,15 +3574,19 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
   their own four-crossing limit. Voxel rays still test a sharp opening. When changed geometry
   intersects either segment of a projected lamp's beam, probes near the receiving opening
-  temporarily retain less irradiance history. Slower GI levels give more weight to each new
-  sample. This leaves probe distance history and the ray budget unchanged. Detection uses
+  temporarily retain less irradiance history in the affected lamps' colour channels.
+  Blocking a red beam leaves a nearby blue beam's history weight alone. Beams that share
+  a channel still share its history. Slower GI levels give more weight to each new sample.
+  This leaves probe distance history and the ray budget unchanged. Detection uses
   bounding spheres and the opening edges, so large objects near a beam can still trigger it.
-  Changes to a linked lamp or either opening also shorten history around the old and new entry
-  positions. Each region uses the longest lamp range on that link. The view tracks up to 16 recent
-  regions, replacing the oldest first. Nearby unrelated bounce can respond faster too.
+  Changes to a linked lamp or either opening shorten history in all channels around the old and
+  new entry positions. Each region uses the longest lamp range on that link. The view tracks
+  up to 16 recent regions, replacing the oldest first. Nearby unrelated bounce can respond
+  faster too.
   See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors),
-  [moving lights](rendering_quality.md#q55-moving-portals-and-subpixel-lighting)
-  and [diagonal beams and colour changes](rendering_quality.md#q56-diagonal-beams-and-colour-changes).
+  [moving lights](rendering_quality.md#q55-moving-portals-and-subpixel-lighting),
+  [diagonal beams and colour changes](rendering_quality.md#q56-diagonal-beams-and-colour-changes)
+  and [tiny openings and overlapping beams](rendering_quality.md#q57-tiny-openings-and-overlapping-beams).
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.

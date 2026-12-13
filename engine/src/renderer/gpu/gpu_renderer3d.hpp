@@ -608,6 +608,7 @@ private:
             Vec3f centre{};
             f32 reach = 0;
             u32 tick = 0;
+            u32 channels = 0; // RGB bits of the beams affected by a moving blocker
         };
         std::array<LampChange, 2 * max_portal_sun_maps> lamp_changes{}; // old and new receiving regions
         u32 ticks = 0; // renders that had the GI scene

@@ -155,8 +155,9 @@ struct KinShadowFootprint {
     vec2 offset;
     vec2 radius;
     vec2 ramp;
+    vec2 gradient; // reciprocal depth per texel along the opening axes
 };
-const KinShadowFootprint kin_plain_shadow = KinShadowFootprint(vec2(0), vec2(0), vec2(0), vec2(0));
+const KinShadowFootprint kin_plain_shadow = KinShadowFootprint(vec2(0), vec2(0), vec2(0), vec2(0), vec2(0));
 
 // The share of a local light's shadow map that lets this surface point's light through (a spot's map, or a face of a
 // point light's cube; `layer` is the map's index, locals.local_c its place in the array): nine comparisons in the layer's corner of the array, from a point pushed a little off the surface,
@@ -166,8 +167,12 @@ const KinShadowFootprint kin_plain_shadow = KinShadowFootprint(vec2(0), vec2(0),
 float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShadowFootprint pixel) {
     const vec4 a = locals.local_a[kin_local_light(layer)];
     const vec4 b = locals.local_b[kin_local_light(layer)];
-    const float texel_world = kin_local_clip(layer, world).w * a.y;
-    const vec4 clip = kin_local_clip(layer, world + offset_normal * (b.y * texel_world));
+    const vec4 centre = kin_local_clip(layer, world);
+    const float texel_world = centre.w * a.y;
+    // A sideways normal offset can move a subpixel sample outside the slit.
+    // Keep that sample in the opening and apply its bias in depth only.
+    const bool projected = any(greaterThan(pixel.span, vec2(0.0)));
+    const vec4 clip = projected ? centre : kin_local_clip(layer, world + offset_normal * (b.y * texel_world));
     if (clip.w <= a.z) {
         return -1.0;
     }
@@ -178,8 +183,11 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
     }
     const float n_l = clamp(dot(offset_normal, l), 0.0, 1.0);
     const float slope = min(sqrt(max(1.0 - n_l * n_l, 0.0)) / max(n_l, 0.05), 12.0);
-    const float d = max(clip.w - texel_world * b.x * (1.0 + slope), a.z);
-    const float ref = a.z * (a.w / d - 1.0) / (a.w - a.z);
+    float bias = texel_world * b.x * (1.0 + slope);
+    if (projected) bias += texel_world * b.y * n_l;
+    const float d = max(clip.w - bias, a.z);
+    const vec2 gradient = pixel.gradient * (a.z * a.w / (a.w - a.z));
+    const float ref = a.z * (a.w / d - 1.0) / (a.w - a.z) + dot(gradient, pixel.offset);
     const float texel = locals.local.x;
     // (The map is a square of its layer from c.xy, a.x of its side: the taps are kept inside it.)
     const vec4 c = locals.local_c[layer];
@@ -209,7 +217,7 @@ float local_light_at(int layer, vec3 offset_normal, vec3 l, vec3 world, KinShado
             const vec2 d = pixel.radius - abs(pixel.offset - tap);
             const vec2 density = mix(vec2(1.0), clamp(d * inv_ramp, 0.0, 1.0), greaterThan(spread, vec2(0.0)));
             const float weight = density.x * density.y;
-            lit += weight * texture(uLocalShadow, vec4(q, c.z, ref));
+            lit += weight * texture(uLocalShadow, vec4(q, c.z, ref - dot(gradient, tap)));
             total += weight;
         }
     }

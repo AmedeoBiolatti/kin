@@ -13,6 +13,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.4](#q54-narrow-openings-and-two-doors) checks slit lighting and independent doors across GI levels.
 [Q5.5](#q55-moving-portals-and-subpixel-lighting) follows moving lamps and openings and measures flicker and residual light.
 [Q5.6](#q56-diagonal-beams-and-colour-changes) checks thin blockers during a pan and overlapping lamps in fog.
+[Q5.7](#q57-tiny-openings-and-overlapping-beams) tests tilted walls and a shutter behind one of two portals.
 
 ## What was measured
 
@@ -936,6 +937,88 @@ The middle halves of the paired timings overlapped for both fog cases. All 79 pr
 byte for byte. Open `out/runs/renderer-q56/index.html` locally for the crops, geometric
 reference and colour histories. Bistro has no equivalent scene for a cross-engine comparison.
 
+## Q5.7 tiny openings and overlapping beams
+
+### A small square on a tilted wall
+
+Two edges of the opening can cut the same pixel. Multiplying their separate coverage
+estimates counts the corners incorrectly. Q5.7 measures the intersection of the opening
+and the projected pixel when both edges need filtering. It keeps the cheaper single-edge
+calculation along a straight edge.
+
+On a tilted wall, the shadow lookup also needs the depth of the wall at each sample.
+Comparing every tap against the pixel centre made the wall shadow itself. At 60° only
+54% of the expected light reached the wall through an unobstructed opening. Q5.7 uses
+the slope of reciprocal depth to adjust the existing nine comparisons.
+The table shows relative error against the geometric reference.
+
+| Wall tilt | Clear, Q5.6 → Q5.7 | Half blocked, Q5.6 → Q5.7 |
+|---|---:|---:|
+| 0° | 2.31% → 0.38% | 6.77% → 5.54% |
+| 35° | 45.42% → 0.52% | 49.28% → 5.72% |
+| 60° | 46.72% → 0.76% | 50.92% → 5.76% |
+
+In the [quarter-turn room](../tests/render3d_planar_tests.cpp), the camera moved one
+pixel horizontally and half a pixel vertically over nine positions at 160 × 120. Point
+and spot lamps with 256² maps projected beams of 0.4 × 0.4, 0.8 × 0.8, 1.6 × 0.8 and 2 × 2 pixels
+at 0°, 25° and 45°. The reference clips each wall pixel against the beam planes. For
+half coverage it clips one side at the centre, ignoring the 1 mm blocker thickness.
+We normalised each linear red value in the 8 × 8 crop against the corresponding
+pixel of the fully lit unfolded room. Relative error sums absolute differences and
+divides by total reference light.
+
+For a 0.8 × 80 pixel slit at 60°, the half-blocked error fell from 9.62% to 2.83%.
+When only a sliver of a pixel sees the opening, the shader shifts the lookup inward
+to keep the shadow filter inside the rim. All 810 fully blocked crops, including the
+slits, stayed black. Partial blockers still fell between taps. The largest error in a
+single pixel with half the opening blocked was 0.159 of a fully lit pixel.
+
+### A shutter behind one of two portals
+
+Two spots in separate rooms light the same patch through different openings. After
+64 warm-up frames, a shutter blocks the red spot for 56 frames, then opens for 40.
+With a steady blue spot in the other room, the largest change in mean blue over the
+central 7 × 7 pixels, measured against a run with the shutter open, fell from
+**4.96 to 0.04 levels out of 255** in the diffuse bounce. Direct light and fog had
+zero difference in blue in both versions.
+
+Previously, a moving blocker shortened the irradiance history of all three channels
+near the opening. Q5.7 shortens it only for channels carried by the affected beams.
+The red bounce still fell from 94 to 4 after 24 blocked frames. The test used one
+25 cm GI level, 2,048 probe updates per frame and 128 rays per update. A lamp or
+link change can remove a colour, so those changes still shorten all three histories.
+
+Two red spots still share history. With 90% fog history the red level took 20 frames
+to complete 90% of the drop with two red spots, compared with two frames for red
+and blue. We used the last 24 warm-up and last 12 blocked frames for the two levels.
+
+### Cost of the small opening filter and GI history
+
+The [paired GPU procedure](#cost-with-gi-or-fog-active) measured the extra time for
+all passes when enabling the links at 960 × 720 on the RTX 4080 Laptop GPU. We ran
+the builds in Q5.7, Q5.6, Q5.6, Q5.7 order and took the median over 48 groups per
+build. The direct cases used one cached 256² spot map. The two GI cases used voxel
+shadows and kept GI active in the control.
+
+| Scene | Q5.6 | Q5.7 |
+|---|---:|---:|
+| Spot, fixed 2 m square opening | +86.4 µs | +104.9 µs |
+| Spot, pan across a 0.8 × 0.8 pixel beam at 45° | +55.2 µs | +59.5 µs |
+| Two linked spots, GI, fixed | +62.3 µs | +70.9 µs |
+| Two linked spots, GI, moving shutter | +64.8 µs | +70.9 µs |
+
+The largest increase was on the wide opening, even with the early return for
+resolved edges. A shortcut for a single link saved about 5 µs there but duplicated
+the aperture test and gave no consistent gain during the pan. We kept the shared
+test. The middle halves of the GI timings overlapped. GPU clocks varied across
+runs, so compare the paired builds here separately from earlier sessions.
+
+All 79 planar captures and 2,560 colour history samples from Q5.6 matched exactly.
+Across the 3,264 earlier slit crops, red changed by at most two levels out of 255
+and all fully blocked crops remained black. Open `out/runs/renderer-q57/index.html`
+locally to compare the wall crops, reference and time traces. These are Kin tests.
+Bistro has no equivalent scene for a cross-engine comparison.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -948,8 +1031,8 @@ reference and colour histories. Bistro has no equivalent scene for a cross-engin
 4. **Materials.** Compare the view dependence of thin fabric and foliage under a rotating sun.
    The external port would need to restore the source backlight after loading its baked glTF.
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
-5. **Linked portals.** Check tiny openings where two edges cross a single pixel, sloped receivers
-   and overlapping beams from separate links with a moving blocker in only one room.
+5. **Linked portals.** Check the delayed fog response to a shutter when both lamps contribute
+   to the same channel. Track a thin blocker moving across a corner at grazing angles.
    Direct sunlight and local lamps cross one link. GI probe rays can cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and

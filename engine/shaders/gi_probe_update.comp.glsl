@@ -27,6 +27,7 @@ layout(set = 1, binding = 2, rgba16f) uniform image3D uProbeData;
 struct Opening {
     vec4 area; // xyz: receiving opening, w: lamp reach
     vec4 history; // irradiance history cap per level
+    vec4 channels; // affected RGB components
 };
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
@@ -39,7 +40,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
 shared vec4 found[256];
 shared vec3 ways[256];
 shared uint backs;
-shared float irradiance_history;
+shared vec3 irradiance_history;
 shared float updates; // the probe's updates so far
 shared vec2 moments_inside[196];   // the moments' tile inside its border, after this update
 shared vec4 irradiance_inside[36]; // the irradiance's
@@ -111,7 +112,7 @@ void main() {
     if (local == 0u) {
         backs = 0u;
         updates = imageLoad(uIrradiance, ivec3(probe.xy * 8 + 1, probe.z)).a;
-        irradiance_history = p.misc.x;
+        irradiance_history = vec3(p.misc.x);
         if (p.misc.z > 0.0) {
             const ivec3 first = ivec3(p.probes.level[k].xyz);
             const float spacing = p.probes.level[k].w;
@@ -119,7 +120,8 @@ void main() {
             for (int i = 0; i < int(p.misc.z); ++i) {
                 const vec4 area = p.openings[i].area;
                 if (distance(at, area.xyz) <= area.w + spacing) {
-                    irradiance_history = min(irradiance_history, p.openings[i].history[k]);
+                    const vec3 cap = mix(vec3(1.0), vec3(p.openings[i].history[k]), p.openings[i].channels.rgb);
+                    irradiance_history = min(irradiance_history, cap);
                 }
             }
         }
@@ -175,7 +177,7 @@ void main() {
         const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
         vec4 value = imageLoad(uIrradiance, at);
         if (total > 1e-6) {
-            value = vec4(mix(sum / total, value.rgb, min(keep, irradiance_history)), counted);
+            value = vec4(mix(sum / total, value.rgb, min(irradiance_history, keep)), counted);
             imageStore(uIrradiance, at, value);
         }
         irradiance_inside[i] = value;

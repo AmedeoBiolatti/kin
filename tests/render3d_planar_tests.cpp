@@ -817,7 +817,7 @@ void test_portal_lamps(Gpu& g) {
     SpotLightSource3D image = lamp;
     image.position = portal_point(exit, entry, lamp.position);
     image.direction = portal_rotation(exit, entry).rotate(lamp.direction);
-    const auto room = [&](bool spot, const SpotLightSource3D& light) {
+    const auto room = [&](bool spot, const SpotLightSource3D& light, f32 wall_angle = 0.f) {
         Scene3D scene;
         scene.camera = Camera3D::look_at({0, 0, 1.5f}, {0, 0, 2});
         scene.camera.projection = Projection3D::Orthographic;
@@ -834,7 +834,9 @@ void test_portal_lamps(Gpu& g) {
                                    .radius = light.radius,
                                    .shadow_enabled = light.shadow_enabled,
                                    .shadow_softness = light.shadow_softness});
-        assert(scene.draw(g.box, Mat4f::trs({0, 0, 2.125f}, {}, {9, 7, .25f}), {.color = colors::white}));
+        const auto turn = Quatf::axis_angle({0, 1, 0}, wall_angle);
+        const auto wall = Mat4f::trs(Vec3f{0, 0, 2} + turn.rotate({0, 0, .125f}), turn, {9, 7, .25f});
+        assert(scene.draw(g.box, wall, {.color = colors::white}));
         return scene;
     };
     for (bool spot : {false, true}) {
@@ -1005,6 +1007,33 @@ void test_portal_lamps(Gpu& g) {
             assert(std::abs(coverage() - (area - corner(pan + .4f))) < .025f);
             assert(thin.draw(g.box, Mat4f::trs({21, 0, .0025f}, {}, {.001f, 1, .005f}), {.color = colors::black}));
             assert(std::abs(coverage() - (corner(pan) - corner(pan + .4f))) < .075f);
+        }
+
+        // A 1 cm square casts a 0.4 by 0.4 pixel diamond. Centre it on the row
+        // and pan by a pixel. Normalise against the same wall in the unfolded
+        // room so a steep wall's shading cannot hide spurious self-shadowing.
+        diagonal.size = {.01f, .01f};
+        for (f32 slope : {0.f, 60.f}) {
+            auto source = image;
+            source.shadow_enabled = false;
+            auto reference = room(spot, source, slope);
+            reference.camera.position += Vec3f{.025f, .025f, 0};
+            g.frame(reference);
+            const f32 white = srgb_to_linear(g.at({80, 60}).r / 255.f);
+            assert(white > .1f);
+            for (int step = 0; step <= 4; ++step) {
+                auto tiny = room(spot, lamp, slope);
+                tiny.camera.position = reference.camera.position + Vec3f{.05f * step / 4, 0, 0};
+                tiny.portals.push_back({diagonal, exit});
+                const auto energy = [&] {
+                    g.frame(tiny);
+                    return (srgb_to_linear(g.at({80, 60}).r / 255.f) + srgb_to_linear(g.at({81, 60}).r / 255.f)) /
+                           white;
+                };
+                assert(std::abs(energy() - .16f) < .02f);
+                assert(tiny.draw(g.box, Mat4f::trs({21, 0, 0}, {}, {.001f, .01f, .01f}), {.color = colors::black}));
+                assert(energy() < .005f);
+            }
         }
 
         // Follow a dim lamp from the source room through the plane into the receiver.
@@ -1326,6 +1355,37 @@ void test_portal_lamp_transport(Gpu& g) {
     assert(panel() < 20);
     g.accumulate(view, doors(false, false), 64);
     assert(panel() > .8f * steady);
+
+    // Two entries face the same wall. A shutter in the red room should leave
+    // the blue bounce following the same sequence of probe updates as before.
+    const auto overlap = [&](bool closed) {
+        auto scene = room(false, true, Path::Linked);
+        auto lamp = scene.lights.spots.front();
+        scene.lights.spots.clear();
+        scene.portals.clear();
+        for (int side : {-1, 1}) {
+            auto a = entry, b = exit;
+            a.position.x = .8f * side;
+            a.rotation = Quatf::axis_angle({0, 1, 0}, -22.f * side);
+            a.size.x = 1.3f;
+            b.position.z = 4.f * side;
+            scene.portals.push_back({a, b});
+            lamp.position.z = b.position.z;
+            lamp.color = {side < 0 ? 36.f : 0.f, 0, side > 0 ? 36.f : 0.f};
+            scene.add_spot_light(lamp);
+        }
+        assert(scene.draw(g.box, Mat4f::trs({9, closed ? 0.f : 3.f, -4}, {}, {.125f, 2, 2}), {.color = colors::black}));
+        return scene;
+    };
+    const auto open = overlap(false);
+    g.accumulate(open, 88);
+    const auto control = g.at({80, 60});
+    auto pair = g.r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(pair && control.r > 60 && control.b > 60);
+    g.accumulate(pair, open, 64);
+    g.accumulate(pair, overlap(true), 24);
+    const auto result = g.at({80, 60});
+    assert(result.r < 20 && std::abs(result.b - control.b) < 3);
     std::cout << "planar: local lamps through portals in fog and GI\n";
 }
 
