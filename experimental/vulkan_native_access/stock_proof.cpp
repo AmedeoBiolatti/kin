@@ -293,6 +293,69 @@ void check_reflections(Fixture& f, bool native) {
     }
     std::cout << "PASS native reflections, offscreen hits, misses, resize, SSR fallback and shared GI geometry\n";
 }
+void check_portal_reflections(Fixture& f) {
+    // The mirror looks back past the eye at a red lamp. The opening turns its ray toward a green lamp on +X.
+    auto& scene = f.scene;
+    scene.clear();
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    Material3D lamp;
+    lamp.double_sided = true;
+    lamp.set_emission({1, 0, 0});
+    check(bool(scene.draw(f.receiver, f.face, mirror)) &&
+              bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face, lamp)),
+          "portal mirror and red lamp");
+    const auto side = Mat4f::rotation_y(90) * f.face;
+    lamp.set_emission({0, 1, 0});
+    check(bool(scene.draw(f.blocker, Mat4f::translation({12, 0, 0}) * side, lamp)), "portal green lamp");
+    const auto& stats = f.raster.debug_stats();
+    const auto expect = [&](int channel, const char* label) {
+        const auto pixels = f.picture(view);
+        const auto* rgb = pixels.data() + (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
+        check(stats.ray_reflections_active, stats.ray_reflections_fallback);
+        for (int c = 0; c < 3; ++c)
+            check(c == channel ? rgb[c] > 160 : rgb[c] < 8, label);
+    };
+    const PortalPose3D entry{{0, 0, 7}, Quatf::axis_angle({0, 1, 0}, 180), {2, 2}};
+    const PortalPose3D exit{{10, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}};
+    expect(0, "ordinary reflection");
+    scene.portals = {{entry, exit}};
+    expect(1, "reflection through a rotated offscreen portal");
+    scene.ssr.max_distance = 8.5f;
+    expect(-1, "both segments consume reflection distance");
+    scene.ssr.max_distance = 40;
+    scene.portals[0].entry.position.z = 9;
+    expect(0, "geometry before the opening wins");
+    scene.portals[0].entry = entry;
+    scene.portals[0].entry.rotation = {};
+    expect(0, "back of an opening");
+    scene.portals[0].entry = entry;
+    scene.portals[0].entry.position.x = .5f;
+    scene.portals[0].exit.size.x = .5f;
+    expect(0, "smaller exit limits the aperture");
+    scene.portals = {{entry, {{0, 0, 6}, {}, {2, 2}}}};
+    expect(-1, "a portal cycle cannot leak the lamp behind it");
+    scene.portals.push_back({entry, exit});
+    scene.portals.back().entry.position.z = 6.5f;
+    expect(1, "nearest opening wins regardless of submission order");
+    scene.portals = {{entry, {{0, 0, 10}, {}, {2, 2}}}, {entry, exit}};
+    scene.portals.back().entry.position.z = 11;
+    expect(1, "second opening continues the first crossing");
+    check(stats.ray_reflections_tlas_builds == 1, "moving an aperture keeps the rigid scene");
+    lamp.set_emission({0, 0, 1});
+    check(bool(scene.draw(f.blocker, Mat4f::translation({11, 0, 0}) * side, lamp)), "exit blocker");
+    expect(2, "geometry beyond the exit blocks the green lamp");
+    scene.taa.enabled = scene.ssr.native_glossy = true;
+    f.picture(view);
+    f.picture(view);
+    check(stats.ray_glossy_history, "stable portal retains glossy history");
+    scene.portals.clear();
+    f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "removing a portal resets glossy history");
+    std::cout << "PASS native reflection portal aperture, rotation, occlusion, range, cycle and history\n";
+}
 void check_hybrid_reflections(Fixture& f, bool native) {
     auto& scene = f.scene;
     scene.clear();
@@ -368,6 +431,24 @@ void check_hybrid_reflections(Fixture& f, bool native) {
           "rejection keeps the screen result");
     scene.ssr.native_ray_query = false;
     check(f.picture(control) == fallback, "hybrid fallback matches ordinary SSR");
+    if (native) {
+        scene.ssr.native_ray_query = true;
+        scene.ssr.max_native_bytes = 32ull << 20;
+        Material3D linked;
+        linked.double_sided = true;
+        linked.set_emission({0, 1, 0});
+        // Keep the exit clear of the 24-unit-wide floor, including rays emerging below the opening's centre.
+        check(bool(scene.draw(f.blocker, Mat4f::translation({20, .42f, 1}) * f.face, linked)), "hybrid exit lamp");
+        scene.portals = {{{{0, .3f, 1}, {}, {2, 2}}, {{20, 0, 0}, {}, {2, 2}}}};
+        const auto through = f.picture(view);
+        check(stats.ray_reflections_hybrid && stats.ssr_traces && center(through, 1) > 160 && center(through, 0) < 20,
+              "portal replaces a screen hit behind the opening");
+        scene.portals[0].entry.position = {0, 1.1f, -1};
+        const auto foreground = f.picture(view);
+        check(stats.ray_reflections_hybrid && stats.ssr_traces && center(foreground, 0) > 120 &&
+                  center(foreground, 1) < 60,
+              "screen-only detail in front of the opening survives");
+    }
     std::cout << "PASS hybrid reflections with MSAA, fog, offscreen and screen-only hits, cut and SSR fallback\n";
 }
 void check_stock(Fixture& f, bool native) {
@@ -569,6 +650,7 @@ void check_native_stock(App& app, bool bench) {
         else {
             check_stock(f, true);
             check_reflections(f, true);
+            check_portal_reflections(f);
             check_hybrid_reflections(f, true);
         }
     }

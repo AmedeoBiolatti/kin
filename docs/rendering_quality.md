@@ -55,6 +55,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.29](#q629-when-the-pool-returns-to-view) measures the cost of bringing the pool back into view through the portal.
 [Q6.30](#q630-first-appearance-of-the-pool) measures the first appearance with fresh GI volumes.
 [Q6.31](#q631-sharing-ray-traced-geometry-across-cameras) measures the cost of building the same ray-traced geometry for several cameras.
+[Q6.32](#q632-reflection-rays-through-portals) checks which room a reflected ray sees through an opening.
 
 ## What was measured
 
@@ -4157,6 +4158,56 @@ sharing. The main gain is on first appearance.
 
 The native worktree's `out/runs/renderer-q631/measurements.zip`
 contains the replay scripts, timing logs, captures and test results.
+
+## Q6.32 Reflection rays through portals
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now follows the closest opening in front of a reflected ray. Each
+crossing transforms its position and direction. Up to four crossings
+share the distance budget. Screen-space detail can still appear in
+front of the opening. The linked hit uses the same rigid meshes,
+material maps, emission and direct lighting as other hardware hits.
+The planar camera still supplies the portal picture itself.
+
+### Checking which room the ray sees
+
+In the Vulkan test a mirror sees a red lamp behind the eye. A portal
+between them redirects the reflection to a green lamp at a right angle.
+A blue blocker at the exit hides the green lamp. A shorter range,
+reversed opening, smaller exit, two successive crossings and a cycle
+exercise the path limits. In a separate hybrid test a screen-only
+red box disappears when the opening moves in front of it and returns
+when the opening moves behind it.
+
+The Atrium change is subtle. Look along the bottom of the reflected
+portal at frame 181. Against Q6.31, all 12 SSR-only main views matched
+pixel for pixel. All 12 hybrid main views and 13 of 20 linked pictures
+changed. On average, 191 of 518,400 pixels per hybrid main view changed
+by more than ten levels in any RGB channel. The lamp test provides a
+clearer check of the ray path than the full Atrium image.
+
+### Cost of following the links
+
+The 960×540 replay on the RTX 4080 Laptop GPU alternated crossings
+off, on, on, off in the same build. Only the reflection shader's link
+count changed between modes. The first frame of each 112-frame move
+reset the native arenas via SSR. After four warm-up moves, the final
+96 frames of each complete move gave 576 moving samples per mode.
+There were no image readbacks during timing.
+
+| Time in ms | Off median | On median | Off p95 | On p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.46 | 1.48 | 2.93 | 2.85 |
+| Scene step through present | 7.13 | 7.32 | 14.18 | 13.53 |
+
+The direction of the timing difference varied across the six pairs.
+Median tracked GPU payload was 812.03 MiB in both modes. These results
+cover the Atrium's two links and this camera path. They do not measure
+a scene filled with repeated crossings.
+
+Open `out/runs/renderer-q632/atrium.html` in the native worktree for
+the side-by-side captures. The same directory's `measurements.zip`
+includes the viewer, raw images, replay scripts, timings and test logs.
 
 ## What to improve and how to check it
 

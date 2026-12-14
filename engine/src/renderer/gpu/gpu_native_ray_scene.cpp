@@ -104,7 +104,8 @@ bool lamps_switched_off(std::span<const ProbeMaterial> previous, std::span<const
     return lit;
 }
 
-constexpr u64 probe_material_offset = 512;
+// Probe and reflection dispatches share the same fence-retired input slots.
+constexpr u64 probe_material_offset = (sizeof(NativeRayReflections) + 255) & ~u64(255);
 constexpr u64 probe_query_offset = sizeof(NativeRayProbes);
 static_assert(probe_query_offset + sizeof(NativeGiQueries3D) <= probe_material_offset);
 struct ShadowConstants {
@@ -267,7 +268,8 @@ struct Dispatch {
                                              {d.pool->input->buffer, 0, d.pool->input_bytes},
                                              {d.pool->input->buffer, d.probe_input.offset + probe_material_offset,
                                               std::max<u64>(1, d.snapshot->instances.size()) * sizeof(ProbeMaterial)},
-                                             {d.pool->input->buffer, d.probe_input.offset, sizeof(NativeRayProbes)}};
+                                             {d.pool->input->buffer, d.probe_input.offset,
+                                              reflection ? sizeof(NativeRayReflections) : sizeof(NativeRayProbes)}};
         VkDescriptorImageInfo images[3] = {
             {gpu.sampler, out->first, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             {reflection ? gpu.sampler : gpu.linear_sampler, out->second, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -1242,8 +1244,8 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         d->probe_input = state.pool->probe_inputs[slot];
         native_require(d->probe_input.size != 0, "native reflection inputs unavailable");
         params.batch[3] = u32(state.materials.size());
-        static_assert(sizeof(params) <= sizeof(NativeRayProbes));
-        std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, sizeof(params));
+        const auto bytes = offsetof(NativeRayReflections, portals) + params.portal_count[0] * sizeof(RayPortal);
+        std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, bytes);
         return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error);
     } catch (const std::exception& e) {
         error = e.what();

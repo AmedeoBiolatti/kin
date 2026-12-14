@@ -3881,8 +3881,18 @@ the renderer first looks for a reliable screen-space hit. This keeps
 the visible character, material detail and lighting in the reflection.
 Hardware rays fill gaps using rigid meshes. Eligible opaque material
 graphs supply their cached GI base colour and emission. Skinned meshes
-and portal pictures stay on screen. Hardware rays do not cross a portal.
-The first frame after a cut has only the hardware contribution.
+and planar pictures remain screen-space contributions. The first
+frame after a cut has only the hardware contribution.
+
+Hardware reflections follow the links in `Scene3D::portals`, including
+openings outside the camera view. `PlanarViews3D` supplies these links.
+The first eight valid links participate. A ray can enter up to four
+openings from the front, each limited by the smaller of the two ends.
+All segments share `scene.ssr.max_distance`. A screen hit in front of
+the opening can still win. At or beyond the opening the renderer traces
+from the linked exit, so the reflection can see a different part of
+the room than the portal camera. Keep both openings clear of solid
+geometry. A fifth crossing counts as a miss.
 
 Check `debug_stats().ray_reflections_hybrid` for this path.
 `ray_reflection_instances` counts the rigid instances available to rays.
@@ -3909,9 +3919,9 @@ Call `view.reset_history()` when teleporting the camera,
 including on a portal crossing. Keep a separate view per portal camera.
 Check `debug_stats().ray_glossy_active` for the mode and
 `ray_glossy_history` for whether the previous frame was available.
-Individual pixels may reject it. Switching a material's emission on
-or off resets the reflection history for that view. At 1080p the guide
-and both history buffers add about 71 MiB per active view.
+Individual pixels may reject it. Changing portal links or switching a
+material's emission on or off resets the glossy history for that view.
+At 1080p the guide and both history buffers add about 71 MiB per active view.
 
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
 shares geometry with native GI when active. Otherwise cameras rendering the

@@ -469,6 +469,8 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     // other vertex or alpha programs, including on an eventual SSR fallback.
     taa_hash(ctx.glossy_key, scene.ssr.max_distance);
     taa_hash(ctx.glossy_key, scene.ssr.max_roughness);
+    for (const auto& link : scene.portals)
+        taa_hash(ctx.glossy_key, link);
     for (const auto& draw : scene.draws()) {
         if (!draw.count)
             continue;
@@ -660,6 +662,7 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         const auto down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
         const auto unproject = unproject_coefficients(ctx.main_projection);
         NativeRayReflections params{};
+        params.portal_count[0] = pack_ray_portals(scene, params.portals);
         params.to_world = scene.camera.view().inverse();
         params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
         params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};

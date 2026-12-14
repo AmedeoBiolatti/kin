@@ -1659,8 +1659,8 @@ The option defaults off. It needs a full-size perspective view with a
 single-sample D32F prepass and octahedral RG16F normals. The colour
 pass may use MSAA. TAA uses the same
 normal channels in an RGBA16F texture with velocity. Reconstruction uses
-the current jittered projection. The default mirror mode traces one
-closest hit per covered prepass pixel, including for receivers that
+the current jittered projection. The default mirror mode traces a
+reflected path per covered prepass pixel, including for receivers that
 may later reject it.
 
 The ray scene accepts static stock opaque and base-masked meshes with
@@ -1686,12 +1686,25 @@ no vertex offsets can supply baked base colour and linear emission
 when material descriptors are available. The raster passes keep the
 original scene. Deformation, transparency, portal pictures, local
 lights and indirect lighting can appear in the screen result. The
-ray hit applies only distance fog along the reflected segment. It
-does not follow a portal link. Decals, borrowed GI, an empty rigid
+ray hit applies distance fog along the reflected path.
+Decals, borrowed GI, an empty rigid
 subset or a rejected native allocation keep ordinary SSR.
 `ray_reflections_hybrid` identifies the combined mode.
 `ray_reflection_instances` and `ray_reflection_proxies` count all
 native instances and the subset using baked stand-ins respectively.
+
+Reflection rays use the same eight one-way apertures as voxel probes.
+Each query ends at the nearest front-facing opening or the remaining
+distance limit. A nearer rigid hit wins. On reaching an opening the
+shader transforms the point and direction and queries the same TLAS
+from the exit. It permits four crossings before treating another as
+a miss. Texture footprints, cutout tests, fog and the mirror filter
+use the accumulated distance. Shading and the local sun visibility
+query use the final hit in world space. Secondary sun rays stay in
+that space. Screen hits at or beyond an opening cannot override the
+linked result. Apertures come from the original scene even when the
+hybrid path filters out the portal surface. Link changes invalidate
+glossy history and leave the acceleration structures intact.
 
 The main pass reads two packed half pairs (linear RGB and hit distance)
 and the receiver depth in the existing three-word trace buffer.

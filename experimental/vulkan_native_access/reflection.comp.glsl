@@ -5,6 +5,7 @@
 #endif
 #define KIN_REFLECTIONS
 #define COUNT(field)
+#include "kin_portal_ray.inc.glsl"
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
 layout(std430, set = 0, binding = 1) buffer Reflection {
@@ -20,10 +21,25 @@ layout(std430, set = 0, binding = 6) readonly buffer Params {
     vec4 sun_direction, sun_colour, ambient, ground, tuning;
     mat4 previous;
     vec4 fog;
+    uvec4 portal_count;
+    KinRayPortal portals[8];
 } params;
 #include "kin_depth.inc.glsl"
 #define p params
 float receiver_depth;
+
+int next_portal(vec3 origin, vec3 way, inout float limit) {
+    int nearest = -1;
+    for (uint i = 0u; i < p.portal_count.x; ++i) {
+        float t;
+        if (kin_portal_crossing(p.portals[i], origin, way, limit, t)) {
+            nearest = int(i);
+            limit = t;
+        }
+    }
+    return nearest;
+}
+
 #include "ray_hit.inc.glsl"
 
 // Heitz visible GGX normals. Stretch the view, sample the projected visible
@@ -138,6 +154,12 @@ void main() {
                 vec4 screen = vec4(0);
                 if (p.batch.z != 0u)
                     screen = screen_hit(i, origin - n * p.tuning.y, way, distance);
+                // SSR can keep foreground detail. A picture at or behind a portal belongs to the camera's ray.
+                if (screen.a > 0.0 && p.portal_count.x > 0u) {
+                    float limit = distance + p.tuning.z;
+                    if (next_portal(origin, way, limit) >= 0)
+                        screen = vec4(0);
+                }
                 if (screen.a < .999) {
                     Indirect unused;
                     hit = trace_ray(origin, way, false, unused);

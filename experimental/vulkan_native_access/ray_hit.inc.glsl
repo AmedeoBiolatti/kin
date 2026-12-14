@@ -23,10 +23,10 @@ vec3 vertex(uint first) {
 // Both segments share the same origin and distance convention. If the
 // near query misses, the second query can ignore the proven transparent
 // cutouts. Overlap the ranges so no ordinary surface falls in a seam.
-void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction) {
+void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction, float maximum, float travelled) {
     float split = uintBitsToFloat(p.batch.x);
     for (int pass = 0; pass < 2; ++pass) {
-        float limit = pass == 0 && split > 0.0 ? split : p.tuning.x;
+        float limit = pass == 0 && split > 0.0 ? split : maximum;
         rayQueryInitializeEXT(ray, scene, flags, pass == 0 ? 255 : 1, origin, p.tuning.z, direction, limit);
         while (rayQueryProceedEXT(ray)) {
 #ifdef KIN_PROBE_MAPS
@@ -35,7 +35,7 @@ void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction) {
                         rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
                         rayQueryGetIntersectionBarycentricsEXT(ray, false),
                         mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, false)),
-                        rayQueryGetIntersectionTEXT(ray, false)))
+                        travelled + rayQueryGetIntersectionTEXT(ray, false)))
                 rayQueryConfirmIntersectionEXT(ray);
 #endif
         }
@@ -48,7 +48,7 @@ float sun_visibility(vec3 at, vec3 n, vec3 toward) {
     COUNT(secondary_sun_queries);
     rayQueryEXT ray;
     trace_scene(ray, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                at + n * p.tuning.y, toward);
+                at + n * p.tuning.y, toward, p.tuning.x, 0.0);
     return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
 
@@ -72,22 +72,36 @@ const Indirect dark = Indirect(vec3(0), vec3(0), vec3(0));
 vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
     indirect = dark;
     rayQueryEXT ray;
+    float travelled = 0.0;
     COUNT_PRIMARY();
 #ifdef KIN_REFLECTIONS
-    // Double-sided instances already disable face culling in the TLAS.
-    trace_scene(ray, gl_RayFlagsCullBackFacingTrianglesEXT, origin, way);
-    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec4(0);
+    // Clip the query at the nearest opening. The same TLAS contains both sides of every link.
+    for (int crossing = 0; ; ++crossing) {
+        float limit = p.tuning.x - travelled;
+        int portal = next_portal(origin, way, limit);
+        if (limit >= p.tuning.z) {
+            trace_scene(ray, gl_RayFlagsCullBackFacingTrianglesEXT, origin, way, limit, travelled);
+            if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+                break;
+        }
+        if (portal < 0 || crossing == 4)
+            return vec4(0);
+        mat4 through = p.portals[portal].through;
+        origin = (through * vec4(origin + way * limit, 1.0)).xyz;
+        way = normalize(mat3(through) * way);
+        travelled += limit;
+    }
 #else
     // Probe classification needs negative back-face distances.
-    trace_scene(ray, gl_RayFlagsNoneEXT, origin, way);
+    trace_scene(ray, gl_RayFlagsNoneEXT, origin, way, p.tuning.x, 0.0);
     if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         COUNT_LIGHT(misses);
         indirect.steady = mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5);
         return vec4(indirect.steady, 1e4);
     }
 #endif
-    float distance = rayQueryGetIntersectionTEXT(ray, true);
+    float segment = rayQueryGetIntersectionTEXT(ray, true);
+    float distance = travelled + segment;
     uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true);
     uint primitive = rayQueryGetIntersectionPrimitiveIndexEXT(ray, true);
     if (instance >= p.batch.w) {
@@ -133,7 +147,7 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
             shading = normalize(dot(smooth_n, n) < 0.0 ? -smooth_n : smooth_n);
     }
 #endif
-    vec3 hit = origin + way * distance;
+    vec3 hit = origin + way * segment;
     vec3 toward = normalize(p.sun_direction.xyz);
     float cosine = max(dot(shading, toward), 0);
     vec3 direct = vec3(0);

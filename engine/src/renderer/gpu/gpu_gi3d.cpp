@@ -6,6 +6,7 @@
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
 #include "gpu_lighting3d.hpp"
+#include "gpu_portal_rays3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -140,13 +141,9 @@ struct GiTraceUniforms {
     f32 environment_matrix[16];
     f32 ambient[4];
     f32 ground[4];
-    struct Portal {
-        f32 to_entry[16], through[16];
-        f32 opening[4]; // half width, half height
-    } portals[8];
+    RayPortals portals;
     u32 portal_count[4];
 };
-static_assert(sizeof(GiTraceUniforms::Portal) == 144); // std140's array stride (two mat4s and a vec4)
 
 // gi_probe_update.comp's Params.
 struct GiUpdateUniforms {
@@ -3215,27 +3212,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         const LinearRgb up = lights.ambient, down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
         put4(u.ambient, up.r, up.g, up.b, 0.0f);
         put4(u.ground, down.r, down.g, down.b, 0.0f);
-        for (const PortalLink3D& portal : scene.portals) {
-            if (u.portal_count[0] == std::size(u.portals))
-                break;
-            const f32 width = std::min(portal.entry.size.x, portal.exit.size.x);
-            const f32 height = std::min(portal.entry.size.y, portal.exit.size.y);
-            const auto finite = [](Vec3f p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
-            const Mat4f to_entry =
-                Mat4f::rotation(portal.entry.rotation.conjugate()) * Mat4f::translation(-portal.entry.position);
-            const Mat4f through = Mat4f::translation(portal.exit.position) *
-                                  Mat4f::rotation(portal_rotation(portal.entry, portal.exit)) *
-                                  Mat4f::translation(-portal.entry.position);
-            if (!(width > 0 && height > 0 && std::isfinite(width + height)) || !finite(portal.entry.position) ||
-                !finite(portal.exit.position) ||
-                !std::all_of(std::begin(to_entry.m), std::end(to_entry.m), [](f32 n) { return std::isfinite(n); }) ||
-                !std::all_of(std::begin(through.m), std::end(through.m), [](f32 n) { return std::isfinite(n); }))
-                continue;
-            auto& link = u.portals[u.portal_count[0]++];
-            std::memcpy(link.to_entry, to_entry.m, sizeof(link.to_entry));
-            std::memcpy(link.through, through.m, sizeof(link.through));
-            put4(link.opening, width * 0.5f, height * 0.5f, 0, 0);
-        }
+        u.portal_count[0] = pack_ray_portals(scene, u.portals);
         const SDL_GPUStorageBufferReadWriteBinding out{.buffer = g.rays->handle(), .cycle = true};
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (timestamps)

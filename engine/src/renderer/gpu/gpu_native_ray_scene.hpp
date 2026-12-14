@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_device.hpp"
+#include "gpu_portal_rays3d.hpp"
 
 #include <algorithm>
 #include <kin/render3d/debug_stats3d.hpp>
@@ -74,8 +75,10 @@ struct NativeRayReflections {
     Vec4f sun_direction, sun_colour, ambient, ground, tuning;
     Mat4f previous; // previous picture's world-to-clip matrix, valid when batch.z is set
     Vec4f fog;      // RGB and distance density along the reflected segment
+    std::array<u32, 4> portal_count{};
+    RayPortals portals;
 };
-static_assert(sizeof(NativeRayReflections) == 288);
+static_assert(sizeof(NativeRayReflections) == 304 + sizeof(RayPortals));
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
