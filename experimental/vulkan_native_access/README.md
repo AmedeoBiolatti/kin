@@ -1539,6 +1539,35 @@ done
 Omit `--track` for timing. Include the full view in the comparison.
 The gather interval excludes the extra texture reads during resolve.
 
+### Q6.18 voxel reuse during lamp animation
+
+Use the same materials and benchmark as [Q6.17](#q617-dimming-and-tinting-lamps).
+Keep the draw list stable and use `scene.set_draw_material` to change a
+lamp's strength or linear emission colour. While a tagged lamp uses
+independent emission and stays lit, the voxelizer keeps the uncoloured
+emissive map sample, or white for an unmapped lamp. A numbered emitter
+supplies the current colour times strength. Each draw gets its own slot,
+so even lamps in the same group can diverge. In that case the native
+gather may replace the reference as described above.
+
+The emission and radiance views and `read_gi_scene` use those live
+values. The emitter buffer now holds four floats per entry. RGB scales
+the voxel sample and the fourth component retains the scalar strength
+for exact area lights. At the 2,048-entry limit this uses 32 KiB,
+up from 8 KiB. Draws without a slot still bake their full emission.
+A mapped lamp can differ slightly from the old readback because
+half-precision rounding now precedes the colour multiplication.
+
+A fully dark material loses emissive priority when triangles share
+a voxel. Crossing that boundary still invalidates the affected blocks.
+Merging or splitting draws can change their slots. Entering or leaving
+grouped native GI rebuilds every level together, including on the first
+frame of voxel fallback.
+
+In the `groups-fade` CSV, check the `blocks` column. The initial build
+and camera motion still do work. Expect zero blocks from frame 1280
+through the final hold. Use `groups` as a separate on/off control.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

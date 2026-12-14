@@ -22,7 +22,7 @@ layout(std430, set = 0, binding = 5) readonly buffer AreaEmitters {
     vec4 kin_area_emitters[];
 };
 layout(std430, set = 0, binding = 6) readonly buffer Emitters {
-    float strengths[]; // the GI's emitters' strengths this render
+    vec4 strengths[]; // the GI's emitters' strengths this render
 };
 layout(std430, set = 0, binding = 7) readonly buffer AreaScene {
     vec4 kin_area_scene[]; // the copies' hierarchy, then the copies
@@ -47,7 +47,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
 } params;
 
 float kin_area_strength(uint gi_emitter) {
-    return strengths[gi_emitter - 1u];
+    return strengths[gi_emitter - 1u].w;
 }
 
 #define KIN_AREA_LINES 4

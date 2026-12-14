@@ -901,6 +901,12 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     settings.add(cell);
     settings.add(decode);
     settings.add(gi.area);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Entering or leaving grouped native GI changes what the emission voxels store. Rebuild all
+    // levels together so even the first frame of a voxel fallback has the usual material colours.
+    const bool grouped = g.ray_selected && gi.probes.native_adaptive_history && g.ray_scene->stats().emission_groups;
+    settings.add(grouped);
+#endif
     const std::array<i32, 3> blocks{static_cast<i32>(size[0] / 8), static_cast<i32>(size[1] / 8),
                                     static_cast<i32>(size[2] / 8)};
     const u32 per_level = static_cast<u32>(blocks[0] * blocks[1] * blocks[2]);
@@ -956,6 +962,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         u32 triangles, index_first, base_vertex;
         bool skinned;
         u32 emitter;          // its emitter's number, 0: none (its emission's strength is in its voxels)
+        bool live_tint;       // the emitter supplies the independent colour as well as strength
         const GiProxy* proxy; // a surface material's stand-in (its maps' place), or null
     };
     struct Copy {
@@ -975,7 +982,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
     // A draw's emitter (its material's, `key`), given `strength` this render; 0 when another draw already gave it
     // another strength this render, or there is no number left.
-    const auto emitter_for = [&](u64 key, f32 strength) -> u32 {
+    const auto emitter_for = [&](u64 key, Vec4f strength) -> u32 {
         const auto [it, fresh] = g.emitter_of.try_emplace(key, 0u);
         if (fresh) {
             if (g.emitter_strength.size() >= max_gi_emitters) {
@@ -1019,7 +1026,19 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         material.add(m.emits_light()); // emitter membership, not strength
         material.add(m.double_sided);
         material.add(m.emission_mode);
-        material.add(m.emission_color);
+        bool live_tint = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        live_tint = grouped && m.native_emission_group != Material3D::EmissionGroup::None &&
+                    m.emission_mode == EmissionMode3D::Independent && m.emits_light();
+        if (live_tint) {
+            // Two otherwise identical lamps may animate independently, even within a group.
+            material.add(&draw - scene.draws().data());
+            material.add(m.native_emission_group);
+        }
+#endif
+        if (!live_tint) {
+            material.add(m.emission_color);
+        }
         for (const Texture* texture : {&gi_base_map(m), &gi_emissive_map(m)}) {
             material.add(texture->backend().get());
             if (const auto* gpu = dynamic_cast<const GpuTextureBackend*>(texture->backend().get())) {
@@ -1054,8 +1073,15 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         // takes the strength from the emitters' list each render, so a strength that changes (a lamp dimmed, a game's
         // exposure applied to its emissives) makes nothing again. Without a number to give, its strength stays in its
         // voxels, and a change of it is a change of what they are made of.
-        const u32 emitter = emits ? emitter_for(material.value, strength) : 0u;
+        const auto colour = m.emission_color;
+        const Vec4f gain = live_tint ? Vec4f{colour.r * strength, colour.g * strength, colour.b * strength, strength}
+                                     : Vec4f{strength, strength, strength, strength};
+        const u32 emitter = emits ? emitter_for(material.value, gain) : 0u;
         if (emits && emitter == 0) {
+            if (live_tint) {
+                material.add(colour);
+                live_tint = false;
+            }
             material.add(strength);
         }
         const u32 job = static_cast<u32>(jobs.size());
@@ -1110,7 +1136,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             any_skinned = any_skinned || skinned;
             jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
                             static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
-                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, proxy});
+                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, live_tint,
+                            proxy});
         }
     }
     // A copy as the voxelizer reads it (made only for those voxelized).
@@ -1592,8 +1619,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
     // The emitters' strengths this render, for the GI's light and its view.
     {
-        const u32 bytes = static_cast<u32>(std::max<std::size_t>(g.emitter_strength.size(), 1) * sizeof(f32));
-        ensure_buffer(_gi_emitters, bytes, 256 * sizeof(f32),
+        const u32 bytes = static_cast<u32>(std::max<std::size_t>(g.emitter_strength.size(), 1) * sizeof(Vec4f));
+        ensure_buffer(_gi_emitters, bytes, 256 * sizeof(Vec4f),
                       SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
         if (!g.emitter_strength.empty()) {
             _device->upload_storage_buffer(_gi_emitters->handle(), 0, bytes, g.emitter_strength.data(), /*cycle=*/true);
@@ -1803,9 +1830,10 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 u.material[3] = static_cast<f32>(job.emitter);
                 u.material[1] = m.alpha_cutoff;
                 u.material[2] = m.double_sided ? 1.0f : 0.0f;
-                u.emission[0] = proxy_emits ? 1.0f : m.emission_color.r;
-                u.emission[1] = proxy_emits ? 1.0f : m.emission_color.g;
-                u.emission[2] = proxy_emits ? 1.0f : m.emission_color.b;
+                const bool unit_colour = proxy_emits || job.live_tint;
+                u.emission[0] = unit_colour ? 1.0f : m.emission_color.r;
+                u.emission[1] = unit_colour ? 1.0f : m.emission_color.g;
+                u.emission[2] = unit_colour ? 1.0f : m.emission_color.b;
                 u.emission[3] = proxy_emits || m.emission_mode == EmissionMode3D::Independent ? 1.0f : 0.0f;
                 const SurfaceTraits3D traits = proxy ? m.surface.traits() : SurfaceTraits3D{};
                 u.vertex[0] = u.vertex[1] = u.vertex[2] = traits.vertex_color ? 1.0f : 0.0f;
@@ -2148,7 +2176,8 @@ bool GpuRenderer3D::gi_area(SDL_GPUCommandBuffer* commands, GpuView3D& view, con
                                                        std::size_t{g.area_emitter_count} * area_light_floats_emitter));
     for (std::size_t e = 0; e + area_light_floats_emitter <= shading.size(); e += area_light_floats_emitter) {
         const u32 number = static_cast<u32>(shading[e + 7] + 0.5f);
-        const f32 strength = number > 0 && number <= g.emitter_strength.size() ? g.emitter_strength[number - 1] : 1.0f;
+        const f32 strength =
+            number > 0 && number <= g.emitter_strength.size() ? g.emitter_strength[number - 1].w : 1.0f;
         for (int c = 16; c < 19; ++c) {
             shading[e + c] *= strength;
         }
@@ -3095,11 +3124,13 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
                 // An emitter's voxel: its colour times its emitter's strength (the alpha its number).
                 std::memcpy(&h, emission.data() + from * 8 + 6, sizeof(h));
                 const u32 emitter = static_cast<u32>(std::lround(half_to_float(h)));
-                const f32 strength =
-                    emitter > 0 && emitter <= gi.emitter_strength.size() ? gi.emitter_strength[emitter - 1] : 1.0f;
+                const Vec4f gain = emitter > 0 && emitter <= gi.emitter_strength.size()
+                                       ? gi.emitter_strength[emitter - 1]
+                                       : Vec4f{1, 1, 1, 1};
+                const f32 strength[] = {gain.x, gain.y, gain.z};
                 for (std::size_t c = 0; c < 3; ++c) {
                     std::memcpy(&h, emission.data() + from * 8 + c * 2, sizeof(h));
-                    out.emission[i * 3 + c] = half_to_float(h) * strength;
+                    out.emission[i * 3 + c] = half_to_float(h) * strength[c];
                 }
             }
         }

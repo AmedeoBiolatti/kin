@@ -536,7 +536,8 @@ private:
         // alpha), its strength this render, and the tick it was last given one (two draws alike but for their strength
         // in one render: the second keeps its strength in its voxels instead).
         std::unordered_map<u64, u32> emitter_of;
-        std::vector<f32> emitter_strength;
+        // RGB multiplies the voxel sample. Exact area lights use w with their own triangle colour.
+        std::vector<Vec4f> emitter_strength;
         std::vector<u32> emitter_tick;
         std::array<std::vector<Bounds3D>, max_gi_levels> waiting_changes; // what changed, each level's, not yet made
         std::vector<Bounds3D> last_changes; // what changed in the last render something did, and its tick
@@ -596,7 +597,7 @@ private:
         // (1 to 1024, in the alpha) moves on when the area lights' scene or the GI emitters' strengths change.
         GpuTexture area_cache;
         u32 area_epoch = 1;
-        std::vector<f32> area_strengths;
+        std::vector<Vec4f> area_strengths;
         u64 area_settled_signature = 0;
         std::array<u32, 2> area_settled_at{};
         Bounds3D area_settled_box{};

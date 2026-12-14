@@ -358,6 +358,78 @@ void check_native_adaptive_probes(App& app) {
                  restored[0] > dark[0] && restored[2] > dark[2], "only active lamps contribute");
         for (const auto& rgb : {both, dimmed, blue, red, sky, restored})
             need(rgb[1] > dark[1], "the sky survives each lamp switch");
+        // Identical lamps in one group can diverge. Their separate voxel colours must follow the
+        // actual materials, even when the probe gather has to retire its shared reference.
+        responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        auto lamps = [&](LinearRgb first, LinearRgb second) {
+            glow.set_emission(first, .5f);
+            scene.clear();
+            need(bool(scene.draw(cube, Mat4f::identity(), glow)), "first tinted lamp");
+            // Keep the two draws separate even while their materials match.
+            need(bool(scene.draw(floor, Mat4f::translation({0, -.75f, 0}), {})), "floor between lamp draws");
+            auto other = glow;
+            other.emission_color = second;
+            need(bool(scene.draw(cube, Mat4f::translation({1.25f, 0, 0}), other)), "second tinted lamp");
+        };
+        auto voxels = [&](GiView3D mode, bool native, bool rebuild) {
+            scene.debug.gi_view = mode;
+            need(bool(r3d.render(responsive, scene)), "tinted voxel render");
+            const auto& s = r3d.debug_stats();
+            need(s.ray_gi_active == native && s.gi_built == rebuild && (s.gi_blocks != 0) == rebuild,
+                 "unexpected voxel rebuild or backend for debug view " + std::to_string(int(mode)) +
+                     ", active " + std::to_string(s.ray_gi_active) + ", blocks " + std::to_string(s.gi_blocks));
+            renderer.present();
+            GiScene3D result;
+            need(r3d.read_gi_scene(responsive, result).value_or(false), "tinted voxel readback");
+            return result;
+        };
+        lamps({1, 1, 1}, {1, 1, 1});
+        const auto white = voxels(GiView3D::Emission, true, true);
+        lamps({1, .5f, 0}, {0, .25f, 1});
+        const auto tinted = voxels(GiView3D::Emission, true, false);
+        need(tinted.distance == white.distance && tinted.albedo == white.albedo && tinted.normal == white.normal,
+             "tint preserves voxel geometry and albedo");
+        bool warm = false, cool = false;
+        for (std::size_t i = 0; i < white.emission.size(); i += 3) {
+            if (white.emission[i] == 0)
+                continue;
+            const Vec3f c{tinted.emission[i], tinted.emission[i + 1], tinted.emission[i + 2]};
+            if (c == Vec3f{.5f, .25f, 0})
+                warm = true;
+            else if (c == Vec3f{0, .125f, .5f})
+                cool = true;
+            else
+                need(false, "voxel RGB follows the current material including zero channels");
+        }
+        need(warm && cool, "both lamps have independent voxel gain");
+        const auto emission = capture(renderer, responsive);
+        const auto centre = 4 * (32 * 64 + 32);
+        need(emission[centre] > emission[centre + 1] && emission[centre + 1] > emission[centre + 2],
+             "emission view applies the warm lamp's gain");
+        voxels(GiView3D::Radiance, true, false);
+        const auto radiance = capture(renderer, responsive);
+        need(radiance[centre] > radiance[centre + 1] && radiance[centre + 1] > radiance[centre + 2],
+             "radiance view lights the black lamp with its current emission");
+        scene.lights.fill.color = {.1f, 0, 0}; // unsupported by the native gather
+        const auto fallback = voxels(GiView3D::Emission, false, true);
+        need(fallback.emission == tinted.emission && capture(renderer, responsive) == emission,
+             "the first fallback frame keeps both lamp colours");
+        scene.lights.fill.color = {0, 0, 0};
+        need(voxels(GiView3D::Emission, true, true).emission == tinted.emission,
+             "native re-entry restores the grouped voxel representation");
+        if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device.handle()), "kin.vulkan.rt.maps", false)) {
+            const u8 magenta[] = {255, 0, 255, 255};
+            glow.emissive_texture = renderer.create_texture_from_rgba(magenta, {1, 1});
+            responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+            lamps({1, 1, 1}, {1, 1, 1});
+            voxels(GiView3D::Emission, true, true);
+            lamps({1, .5f, 0}, {0, .25f, 1});
+            const auto mapped = voxels(GiView3D::Emission, true, false);
+            auto expected = tinted.emission;
+            for (std::size_t i = 1; i < expected.size(); i += 3)
+                expected[i] = 0;
+            need(mapped.emission == expected, "animated gain multiplies the stored map sample");
+        }
         glow = {};
         glow.color = colors::black;
         submit();

@@ -1272,6 +1272,10 @@ the plan's G5b results.
   `Material3D::EmissionGroup::A` or `B`. Keep the tags fixed and multiply every lamp in a group by
   the same linear RGB factors relative to its original emission. This covers dimming, tinting and
   switching off. Shading applies the factors on the current render even if a probe skips its update.
+  With grouped native GI active, a numbered, independently emissive draw keeps its voxel map samples
+  through tint changes. The emitter lookup supplies the current RGB gain to voxel lighting, debug views
+  and readback. Keep the draw list stable. Switching fully off or on changes voxel ownership priority
+  and still rebuilds affected blocks. Leaving grouped native GI restores the ordinary voxels on that frame.
   Having any tagged materials adds a further 1,024 bytes per stored probe and 32 bytes per lighting
   slot. Each surface lookup then reads two additional tiles. Switching layouts resets the volume.
   Adaptive history defaults off and works independently of update skipping. Probe age, distance
