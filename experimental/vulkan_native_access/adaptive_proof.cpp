@@ -227,6 +227,43 @@ void check_native_adaptive_probes(App& app) {
                  "adaptive distant cube");
     };
     submit();
+    {
+        // The same ray sequence in two views. Read indirect light alone so that changing
+        // the sun cannot pass this check by changing the direct term on the receiver.
+        auto fixed = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        auto responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        scene.debug.gi_view = GiView3D::Irradiance;
+        auto compare = [&](float sunlight, int frames) {
+            scene.lights.sun.color = {sunlight, sunlight, sunlight};
+            for (int i = 0; i < frames; ++i) {
+                for (auto* v : {&fixed, &responsive}) {
+                    gi.probes.native_adaptive_history = v == &responsive;
+                    need(bool(r3d.render(*v, scene)), "sun history render");
+                    const auto& s = r3d.debug_stats();
+                    need(s.ray_gi_active && s.ray_gi_adaptive_active && s.gi_rays == 512 * 16 &&
+                             s.ray_gi_classification_slots == 512 * 16 && !s.device_waits,
+                         "sun history preserves both native ray budgets");
+                }
+                renderer.present();
+            }
+            const auto a = capture(renderer, fixed), b = capture(renderer, responsive);
+            if (sunlight > 0) {
+                need(a == b, "static sun and small changes preserve normal history");
+            } else {
+                u64 baseline = 0, reduced = 0;
+                for (std::size_t i = 0; i < a.size(); i += 4) {
+                    baseline += a[i];
+                    reduced += b[i];
+                }
+                need(baseline > 0 && reduced < baseline, "less indirect light remains after the sun turns off");
+            }
+        };
+        compare(2.f, 24);
+        compare(1.95f, 1);
+        compare(0.f, 2);
+        gi.probes.native_adaptive_history = false;
+        scene.debug.gi_view = GiView3D::Off;
+    }
     auto view = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
     auto continuous = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
     std::map<u64, NativeGiQueries3D> samples;

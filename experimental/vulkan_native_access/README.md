@@ -1249,6 +1249,46 @@ control for that frame, using the same grid. The control images retain
 the same camera and probe update sequence. Measure timing separately
 without `--track`, with and without the cap.
 
+### Q6.12 adaptive sunlight history
+
+Set `scene.global_illumination.probes.native_adaptive_history` to shorten
+irradiance history after an abrupt change in the sun's linear RGB. It
+defaults off, requires native gathering and works with or without
+`native_adaptive_updates`. The latter controls classification and skipping.
+The history option does not change ray counts, scheduling, visibility
+moments or probe age. Voxel fallback always uses normal history.
+
+The first native render with the option enabled establishes a baseline.
+On later renders, divide the largest absolute channel change by the
+largest channel in either sun colour (denominator at least 0.0001). A
+fraction `d` above 0.1 starts a new response. The old light then counts
+as `max(0.1, 1/d - 1)` samples. Add one sample per full level's worth
+of round-robin slots since that step, excluding slots used to bring in
+new probes. A batch with `n` such prior samples keeps at most `n/(n+1)`
+of its previous irradiance. The normal young-probe and hysteresis limits
+still apply. A 90% step therefore starts at 10% retention and recovers
+to the benchmark's 90% ceiling after nine sweeps of that level.
+
+This is a per-level approximation. All probes in a batch on one level
+share a cap, including at a sweep boundary. All sources of indirect
+light share the same history, so a change in the sun can briefly
+increase variation even on a surface lit by other sources. Changes in
+direction alone, gradual fades below the threshold and changes in
+ambient or emissive light alone do not trigger it.
+
+Compare against the [same street controls](#q611-street-travel-and-lighting-response)
+with the option off. The only extra benchmark argument is `--adaptive-history`
+for `rt`. For example, run the following in a fresh output directory.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt fixed --grid two-level --response step --track
+"$BENCH" --gi-bistro "$CONTENT" rt adaptive --grid two-level --response step --adaptive-history --track
+```
+
+Compare pre-step images byte for byte. Measure the error against the
+matching held-light images throughout each transition. Check variation
+during recovery and late in each hold. Omit `--track` for timing.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

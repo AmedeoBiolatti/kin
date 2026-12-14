@@ -33,6 +33,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     uvec4 batch; // y: the batch's probes, z: rays a probe
     mat4 rotation;
     vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings)
+    vec4 light_history; // per-level cap for irradiance alone, leaving visibility and probe age intact
 #ifdef KIN_GI_ADAPTIVE
     uvec4 adaptive; // state offset (vec4s), wake epoch, force updates, reserved
 #endif
@@ -222,7 +223,7 @@ void main() {
         }
 #endif
         if (total > 1e-6) {
-            value = vec4(mix(sum / total, value.rgb, keep), counted);
+            value = vec4(mix(sum / total, value.rgb, min(keep, p.light_history[k])), counted);
             imageStore(uIrradiance, at, value);
         }
         irradiance_inside[i] = value;

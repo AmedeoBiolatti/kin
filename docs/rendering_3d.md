@@ -1262,6 +1262,11 @@ the plan's G5b results.
   eligible native probe, preserves the configured lighting-ray budget and periodically
   refreshes converged probes. Scene/camera/lighting changes wake the entire volume.
   It defaults off; voxel fallback retains continuous updates.
+  Optional `probes.native_adaptive_history` temporarily reduces irradiance history after a large
+  frame-to-frame change in sun colour or intensity. Each level recovers at its own update rate.
+  It defaults off, needs native gathering and works independently of update skipping.
+  Probe age, distance moments and the ray budget are unchanged. See the
+  [sunlight response benchmark](../experimental/vulkan_native_access/README.md#q612-adaptive-sunlight-history).
   Optional `scene.debug.native_gi_query_counts` diagnostics report asynchronous,
   source-render-attributed primary/secondary query counts; `gi_rays` remains scheduled slots. See the
   [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).

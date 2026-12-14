@@ -146,12 +146,13 @@ struct GiUpdateUniforms {
     u32 batch[4];
     f32 rotation[16];
     f32 misc[4]; // hysteresis, the farthest distance kept (in spacings)
+    std::array<f32, max_gi_levels> light_history;
 };
 struct GiAdaptiveUpdateUniforms {
     GiUpdateUniforms update;
     u32 adaptive[4];
 };
-static_assert(sizeof(GiAdaptiveUpdateUniforms) == 224);
+static_assert(sizeof(GiAdaptiveUpdateUniforms) == 240);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -2688,6 +2689,28 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // more often than the far, coarse ones, whose light changes less across the view (none twice in a batch: they would
     // race for their tiles).
     const u32 rays = std::clamp(settings.rays, 16u, 256u);
+    std::array<f32, max_gi_levels> light_history;
+    light_history.fill(1.f);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    const bool respond = g.ray_selected && settings.native_adaptive_history;
+    const auto sunlight = scene.lights.sun.color;
+    if (fresh || !respond || !g.sun_history_valid) {
+        g.sun_slots.fill(100 * per_level); // already at the maximum supported history (0.99)
+    } else {
+        const auto old = g.previous_sun;
+        const f32 peak = std::max({old.r, old.g, old.b, sunlight.r, sunlight.g, sunlight.b, 1e-4f});
+        const f32 change = std::max({std::abs(sunlight.r - old.r), std::abs(sunlight.g - old.g),
+                                     std::abs(sunlight.b - old.b)});
+        if (change > .1f * peak) {
+            // A 90% step keeps 10% on the first visit. Treat that old light as a fractional
+            // sample and resume the running mean as each level completes its own sweeps.
+            g.sun_prior = std::max(.1f, peak / change - 1.f);
+            g.sun_slots.fill(0);
+        }
+    }
+    g.previous_sun = sunlight;
+    g.sun_history_valid = respond;
+#endif
     const u32 stride = rays + (adaptive ? 16u : 0u);
     const u32 most = std::max(1u, max_gi_rays / stride);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
@@ -2713,6 +2736,13 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             given += share;
             const u32 until = static_cast<u32>(batch.size()) + share;
             u32& next = g.next[k];
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (respond && g.sun_slots[k] < 100 * per_level) {
+                const f32 age = g.sun_prior + f32(g.sun_slots[k] / per_level);
+                light_history[k] = age / (age + 1.f);
+                g.sun_slots[k] += std::min(share, per_level);
+            }
+#endif
             for (u32 tried = 0; batch.size() < until && tried < per_level; ++tried) {
                 const u32 i = next;
                 next = (next + 1) % per_level;
@@ -2863,6 +2893,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.probes = probes_u;
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
+        u.light_history = light_history;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
         put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, 0.0f, 0.0f);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{

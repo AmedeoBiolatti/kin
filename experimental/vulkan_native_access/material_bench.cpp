@@ -118,10 +118,10 @@ bool response_sample(int frame) {
 
 int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
-                           "[--response step|bright|dim] [--track | --fps N]";
+                           "[--response step|bright|dim] [--adaptive-history] [--track | --fps N]";
     require(argc >= 5, usage);
     std::string_view grid, response;
-    bool track = false;
+    bool track = false, adaptive_history = false;
     unsigned fps = 0;
     for (int i = 5; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -131,6 +131,8 @@ int run_material_bench(int argc, char** argv) {
         } else if (arg == "--response" && response.empty() && i + 1 < argc) {
             response = argv[++i];
             require(response == "step" || response == "bright" || response == "dim", usage);
+        } else if (arg == "--adaptive-history" && !adaptive_history) {
+            adaptive_history = true;
         } else if (arg == "--track" && !track && !fps) {
             track = true;
         } else if (arg == "--fps" && !track && !fps && i + 1 < argc) {
@@ -150,6 +152,7 @@ int run_material_bench(int argc, char** argv) {
     const std::filesystem::path root = argv[2];
     const std::string mode = argv[3], prefix = argv[4];
     require(mode == "rt" || mode == "voxel" || mode == "off", "invalid GI mode");
+    require(!adaptive_history || mode == "rt", "--adaptive-history requires rt");
     constexpr int width = 512, height = 320;
     App app;
     auto& window = app.create_window({.title = "Kin material benchmark", .width = width, .height = height, .hidden = true});
@@ -177,6 +180,9 @@ int run_material_bench(int argc, char** argv) {
     gi.probes.rays = 32;
     gi.probes.hysteresis = .9f;
     gi.probes.native_ray_query = mode == "rt";
+    gi.probes.native_adaptive_history = adaptive_history;
+    if (adaptive_history)
+        std::cout << "Bistro adaptive sun history enabled\n";
     gi.probes.max_native_bytes = 1536ull << 20;
     if (gi.enabled)
         std::cout << "Bistro GI grid " << gi.side << " x " << gi.height << " x " << gi.side << " cells of "

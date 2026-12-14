@@ -511,6 +511,10 @@ private:
         bool adaptive_on = false;
         u32 adaptive_epoch = 0, adaptive_offset = 0, adaptive_count = 0;
         u64 adaptive_key = 0;
+        bool sun_history_valid = false;
+        LinearRgb previous_sun{};
+        f32 sun_prior = 0;
+        std::array<u32, max_gi_levels> sun_slots{}; // round-robin slots since the last sun step, per level
 #endif
         GpuTexture distance, albedo, normal, emission, radiance, radiance_back;
         std::shared_ptr<GpuBuffer> owners, seeds;

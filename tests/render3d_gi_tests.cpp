@@ -55,9 +55,10 @@ struct UpdateFixture {
         u32 batch[4]{0, 1, 16, 0};
         Mat4f rotation = Mat4f::identity();
         float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings
+        float light_history[4]{1, 1, 1, 1};
         u32 adaptive[4]{};
     } params;
-    static_assert(sizeof(Uniforms) == 224);
+    static_assert(sizeof(Uniforms) == 240);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;
@@ -137,7 +138,7 @@ struct UpdateFixture {
             params.batch[2] = u32(rays.size());
         SDL_BindGPUComputePipeline(pass, pipeline);
         SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), adaptive ? 1 : 2);
-        SDL_PushGPUComputeUniformData(cmd, 0, &params, adaptive ? sizeof(params) : 208);
+        SDL_PushGPUComputeUniformData(cmd, 0, &params, adaptive ? sizeof(params) : 224);
         SDL_DispatchGPUCompute(pass, 1, 1, 1);
         SDL_EndGPUComputePass(pass);
         complete(device.handle(), cmd);
@@ -255,6 +256,15 @@ void update_contracts(Window& window) {
     f.params.misc[0] = .5f;
     f.run();
     constant({1.375f, 2.75f, 5.5f, 5}); // mature history uses configured hysteresis
+
+    // A light step shortens irradiance history without restarting the age or disturbing visibility.
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.params.light_history[0] = .25f;
+    f.run();
+    constant({1.25f, 2.5f, 5, 4});
+    for (size_t i = 0; i < f.moments.size(); ++i)
+        near(f.moments[i], i % 2 ? .625f : .75f, "light step keeps normal distance history");
+    f.params.light_history[0] = 1;
 
     f.params.misc[0] = 0;
     f.reset();
