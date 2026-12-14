@@ -565,6 +565,36 @@ void check_native_probes(App& app) {
         prepare_lamp(1);
         const auto with_sky = prepare_lamp(0);
         need(with_sky.emission_reference > 0 && with_sky.emission_change == 1, "preserve ambient on lamp changes");
+        using Group = Material3D::EmissionGroup;
+        const auto banks = [&](float a, float b, Group second = Group::B) {
+            material.native_emission_group = Group::A;
+            material.emissive = a;
+            source(2);
+            auto other = material;
+            other.native_emission_group = second;
+            other.emissive = b;
+            need(bool(scene.draw(mesh, Mat4f::translation({0, 0, 4}) * Mat4f::rotation_x(-90), other)), "second bank");
+            need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+            return cache.stats();
+        };
+        const auto both = banks(1, 2);
+        const auto only_b = banks(0, 2);
+        const auto only_a = banks(1, 0);
+        const auto neither = banks(0, 0);
+        const auto again = banks(1, 2);
+        need(both.emission_groups && !both.muted_groups && only_b.muted_groups == 1 && only_a.muted_groups == 2 &&
+                 neither.muted_groups == 3 && !again.muted_groups && again.emission_reference == both.emission_reference,
+             "independent banks share a stable material snapshot under ambient light");
+        need(only_a.probe_revision != only_b.probe_revision && only_a.emission_change == 0 &&
+                 only_b.emission_change == 0 && neither.emission_change == 0 && again.emission_change == 0,
+             "bank switches wake the grid without resetting steady light");
+        banks(0, 2);
+        const auto changed = banks(.5f, 2);
+        need(!changed.muted_groups && changed.emission_reference != both.emission_reference &&
+                 changed.emission_change == .5f, "brightness edit invalidates the hidden bank");
+        banks(1, 2, Group::A);
+        const auto subset = banks(0, 2, Group::A);
+        need(!subset.muted_groups && subset.emission_change == 1, "never mute a partly lit bank");
         scene.lights.ambient = ambient;
         scene.global_illumination.probes.native_adaptive_history = false;
         material = {};

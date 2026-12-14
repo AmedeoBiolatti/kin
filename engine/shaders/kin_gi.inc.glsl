@@ -131,7 +131,9 @@ vec3 kin_gi_atlas(ivec3 stored, vec3 n, float tile, vec3 counts, float levels) {
 bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 grid, vec3 ways[4], int count,
                         out vec3 light[4], out float coverage) {
     const ivec3 counts = ivec3(g.counts.xyz);
-    const bool split = textureSize(uGiIrradiance, 0).x == counts.x * 16;
+    const ivec2 extent = textureSize(uGiIrradiance, 0).xy;
+    const bool split = extent.x == counts.x * 16;
+    const bool groups = extent.y == counts.y * 16;
     const ivec3 base = clamp(ivec3(floor(grid)), ivec3(0), max(counts - 2, ivec3(0)));
     const vec3 alpha = clamp(grid - vec3(base), 0.0, 1.0);
     const float spacing = g.level[k].w;
@@ -189,6 +191,7 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
         // Native bounce feedback reads both histories in one direction, sharing visibility and coordinates.
         vec3 uv = kin_gi_atlas(stored, ways[0], 8.0, g.counts.xyz, g.bias.w);
         if (split) uv.x *= 0.5;
+        if (groups) uv.y *= 0.5;
         vec3 combined = textureLod(uGiIrradiance, uv, 0.0).rgb;
         if (split) {
             vec4 other = textureLod(uGiIrradiance, uv + vec3(0.5, 0, 0), 0.0);
@@ -198,6 +201,17 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
                 if (abs(other.a + g.counts.w) > 0.25) other.rgb = vec3(0);
                 combined += other.rgb;
             }
+            if (groups) {
+                // Remove the banks that were visible when this probe was written. Feed
+                // each bank back independently, even during a switch or a direct swap.
+                for (int j = 0; j < 2; ++j) {
+                    vec4 bank = textureLod(uGiIrradiance, uv + vec3(0.5 * j, 0.5, 0), 0.0);
+                    if (bank.a > 0.0) combined -= bank.rgb;
+                    if (bank.a > 0.0 || abs(bank.a + g.counts.w) < 0.25)
+                        sum[2 + j] += weight * bank.rgb;
+                }
+                combined = max(combined, other.rgb);
+            }
             sum[1] += weight * other.rgb;
         }
         sum[0] += weight * combined;
@@ -206,6 +220,7 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
         for (int j = 0; j < count; ++j) {
             vec3 uv = kin_gi_atlas(stored, ways[j], 8.0, g.counts.xyz, g.bias.w);
             if (split) uv.x *= 0.5;
+            if (groups) uv.y *= 0.5;
             sum[j] += weight * textureLod(uGiIrradiance, uv, 0.0).rgb;
         }
 #endif

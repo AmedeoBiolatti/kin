@@ -1323,7 +1323,7 @@ done
 
 ### Q6.14 separate sunlight history
 
-With `native_adaptive_history` enabled, each native lighting ray supplies
+With `native_adaptive_history` enabled and no [group tags](#q616-independent-lamp-groups), each native lighting ray supplies
 two answers. The first carries combined light and distance. The second
 carries emission, sky light and their diffuse bounces. They share the
 same hit, material evaluation, probe weights and visibility. A sky miss
@@ -1378,7 +1378,7 @@ shows sunlight alone as each probe updates. The second tile keeps the
 estimate for the lamps, including their bounces. When the same group
 returns, probes add that contribution back on their next visit.
 Both switches wake settled probes. A different material snapshot or
-geometry invalidates the hidden estimate. Partial switches, a cold
+geometry invalidates the hidden estimate. Untagged partial switches, a cold
 start with the lamps already off and scenes with ambient light use the
 ordinary emission response.
 
@@ -1412,6 +1412,81 @@ done
 Compare against the held image at the same frame and check that
 `pulse` with steady lamps retains its existing sunlight response.
 Omit `--track` for timing.
+
+### Q6.16 independent lamp groups
+
+Use `native_ray_query` and `native_adaptive_history` with
+`GiEmitters3D::Probes`. Tag the materials before warming the view.
+The two groups may use different strengths, colours and emission maps.
+Untagged materials stay with skylight. For example, assign one material
+to a shop window and the other to a street lamp.
+
+```cpp
+using Group = Material3D::EmissionGroup;
+window_material.native_emission_group = Group::A;
+street_material.native_emission_group = Group::B;
+```
+
+Change `emissive` on every emitting draw in the group using
+`Scene3D::set_draw_material`. Keep the tag when turning it off.
+A switch between the original strength and zero takes effect on each
+probe's next visit. Either group can turn off, both can turn off, or
+the groups can swap in one render. Sun, sky, ground ambient and untagged
+lamps keep contributing. Tags are experimental C++ inputs. They have
+no effect on voxel GI or when adaptive history is disabled.
+
+The renderer recognizes a switch by comparing every instance with
+the previous lit snapshot. It requires the same geometry, ordering,
+material inputs and map identities as [Q6.15](#q615-changing-emission).
+A partial edit within a bank, an incompatible strength or an unrelated
+material edit replaces the snapshot. A cold bank has no prior estimate
+to restore. The ordinary change filter handles these edits. A group
+must have been lit before it can retain its contribution in the dark.
+
+With either tag present, the atlas has four 8×8 tiles per probe. The top
+row holds displayed light and steady non-solar light. The bottom row
+holds A and B including their bounces. Each group's signed alpha records
+the material generation and whether the probe displayed that group on
+its last visit. Feedback and update subtract only the groups previously
+displayed before recovering sunlight. A hidden estimate with a different
+generation is discarded. Surface shading still samples one tile.
+Half precision and saturation can obscure weaker contributions.
+
+The extra row costs 1,024 bytes per stored probe beyond Q6.15. Two extra
+RGB answers in vec4 slots cost 32 bytes per scheduled lighting ray.
+Classification keeps its existing slots and adaptive state follows all
+four answer ranges. Placement clears the whole atlas entry. Changing
+between tagged and untagged layouts starts the volume over.
+
+The Bistro benchmark alternates the 96 emitting draws between A and B
+in submission order. It keeps sunlight and linear ambient RGB
+`(0.04, 0.05, 0.06)` fixed. Starting with both groups on, `groups`
+visits the following states at 128-frame intervals from frame 1280.
+
+| Frame | Active groups | Held control |
+|---:|---|---|
+| 1280 | B | `groups-b` |
+| 1408 | Both | `groups-on` |
+| 1536 | A | `groups-a` |
+| 1664 | Both | `groups-on` |
+| 1792 | B | `groups-b` |
+| 1920 | Neither | `groups-off` |
+| 2048 | A | `groups-a` |
+| 2176 | B | `groups-b` |
+| 2304 | A | `groups-a` |
+| 2432 | Both | `groups-on` |
+
+```sh
+for light in groups groups-on groups-a groups-b groups-off
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "bank-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Compare each switch with the held destination at the same frame.
+Omit `--track` for timing. Check `lamps-pulse` and `pulse` separately
+to cover untagged scenes.
 
 ### Native probe recording
 

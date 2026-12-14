@@ -69,11 +69,12 @@ struct UpdateFixture {
     std::vector<float> irradiance, moments, data;
     bool adaptive;
 
-    explicit UpdateFixture(gpu::GpuDevice& dev, bool scheduled = false, bool split = false)
+    explicit UpdateFixture(gpu::GpuDevice& dev, bool scheduled = false, bool split = false, bool groups = false)
         : device(dev), adaptive(scheduled) {
         constexpr auto use = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
                              SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
-        textures[0] = dev.create_volume(split ? 16 : 8, 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        textures[0] = dev.create_volume(split ? 16 : 8, groups ? 16 : 8, 1,
+                                        SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
         textures[1] = dev.create_volume(16, 16, 1, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, use);
         textures[2] = dev.create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
         const u32 index = 0;
@@ -121,7 +122,7 @@ struct UpdateFixture {
         SDL_ReleaseGPUTransferBuffer(device.handle(), transfer);
     }
     void reset(std::array<u16, 4> history = {}, u16 state = 0x3c00) {
-        seed(0, 8, history);
+        seed(0, textures[0].height(), history);
         seed(1, 16, std::array<u16, 2>{0x3800, 0x3400}); // mean .5, second moment .25
         seed(2, 1, std::array<u16, 4>{0, 0, 0, state});
     }
@@ -374,6 +375,44 @@ void update_contracts(Window& window) {
             need(std::all_of(split.irradiance.begin(), split.irradiance.end(), [](float v) { return v == 0; }),
                  "recovery clears both tiles even without valid lighting");
         }
+    }
+    for (bool scheduled : {false, true}) {
+        UpdateFixture banks(device, scheduled, true, true);
+        const u32 start = scheduled ? 16 : 0;
+        banks.params.batch[3] = start + 16;
+        banks.params.misc[0] = .9f;
+        banks.params.misc[2] = 7;
+        banks.rays.resize(scheduled ? 81 : 64);
+        if (scheduled) {
+            banks.params.adaptive[0] = 80;
+            banks.params.adaptive[1] = 1;
+        }
+        banks.reset();
+        const auto visit = [&](int muted, float a, float b, Vec4f expected) {
+            banks.params.misc[3] = float(muted);
+            auto first = banks.rays.begin() + start;
+            std::fill_n(first, 16, Vec4f{1, 2, 3, 1}); // sunlight plus steady light
+            std::fill_n(first + 16, 16, Vec4f{1, 0, 1, 0});
+            std::fill_n(first + 32, 16, Vec4f{a, 0, 0, 0});
+            std::fill_n(first + 48, 16, Vec4f{0, 0, b, 0});
+            banks.run();
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x) {
+                    near(banks.texel(x, y), expected.x, "red group including borders");
+                    near(banks.texel(x, y, 1), expected.y, "steady sunlight");
+                    near(banks.texel(x, y, 2), expected.z, "blue group including borders");
+                    near(banks.texel(x, y, 3), expected.w, "age survives group changes");
+                    near(banks.texel(8 + x, y), 1, "ambient remains separate");
+                }
+        };
+        visit(0, 4, 8, {5, 2, 11, 1});
+        visit(1, 4, 8, {1, 2, 11, 2});
+        visit(2, 4, 8, {5, 2, 3, 3}); // direct swap
+        visit(3, 4, 8, {1, 2, 3, 4});
+        visit(0, 0, 0, {4.2f, 2, 9.4f, 5}); // missed both lamps on the restoration visit
+        visit(3, 4, 8, {1, 2, 3, 6});
+        banks.params.misc[2] = 8;
+        visit(0, 0, 0, {1, 2, 3, 7}); // replacement cannot restore either old lamp
     }
     {
         UpdateFixture a(device, true);

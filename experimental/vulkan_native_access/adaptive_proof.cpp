@@ -309,6 +309,48 @@ void check_native_adaptive_probes(App& app) {
         lamp(0.f, 24);
         const auto on = lamp(.98f, 2);
         need(on.first < on.second, "indirect emission returns faster after switch-on");
+
+        // The entire volume is visited every frame. Isolate each bank and the sky by colour.
+        using Group = Material3D::EmissionGroup;
+        glow.native_emission_group = Group::A;
+        scene.lights.sun.color = {0, 0, 0};
+        scene.lights.ambient = {0, .2f, 0};
+        const auto groups = [&](float red, float blue, int frames) {
+            glow.set_emission({1, 0, 0}, red);
+            submit();
+            auto other = glow;
+            other.native_emission_group = Group::B;
+            other.set_emission({0, 0, 1}, blue);
+            need(bool(scene.draw(cube, Mat4f::translation({1.25f, 0, 0}), other)), "second lamp");
+            for (int i = 0; i < frames; ++i) {
+                need(bool(r3d.render(responsive, scene)), "grouped adaptive render");
+                const auto& s = r3d.debug_stats();
+                need(s.ray_gi_active && s.ray_gi_adaptive_active && s.gi_rays == 512 * 16 &&
+                         s.ray_gi_classification_slots == 512 * 16 && !s.device_waits, "grouped adaptive budgets");
+                renderer.present();
+            }
+            const auto pixels = capture(renderer, responsive);
+            std::array<u64, 3> rgb{};
+            for (std::size_t i = 0; i < pixels.size(); i += 4)
+                for (u32 j = 0; j < 3; ++j)
+                    rgb[j] += pixels[i + j];
+            return rgb;
+        };
+        const auto both = groups(1, 1, 24);
+        const auto blue = groups(0, 1, 1);
+        const auto red = groups(1, 0, 1);
+        const auto sky = groups(0, 0, 1);
+        const auto restored = groups(1, 1, 1);
+        // The irradiance debug view has a non-black background even when all illumination is zero.
+        scene.lights.ambient = {0, 0, 0};
+        responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        const auto dark = groups(0, 0, 1);
+        need(blue[0] == dark[0] && red[2] == dark[2] && sky[0] == dark[0] && sky[2] == dark[2],
+             "a direct swap removes each muted lamp on the first visit");
+        need(red[0] > dark[0] && blue[2] > dark[2] && both[0] > dark[0] && both[2] > dark[2] &&
+                 restored[0] > dark[0] && restored[2] > dark[2], "only active lamps contribute");
+        for (const auto& rgb : {both, blue, red, sky, restored})
+            need(rgb[1] > dark[1], "the sky survives each lamp switch");
         glow = {};
         glow.color = colors::black;
         submit();

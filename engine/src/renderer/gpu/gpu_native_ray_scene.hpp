@@ -45,7 +45,9 @@ struct NativeRaySceneStats {
     u32 cached_meshes = 0, instances = 0;
     u64 probe_revision = 0; // geometry/material changes detected during adaptive preparation, before submission
     f32 emission_change = 0; // largest relative change to the gathered emission since the previous preparation
-    i32 emission_reference = 1; // negative while gathering a switched-off group, magnitude identifies its history
+    i32 emission_reference = 1; // negative for the untagged blackout, magnitude identifies the material snapshot
+    bool emission_groups = false;
+    u32 muted_groups = 0; // bits 0/1 hide A/B while their indirect light continues to accumulate
 };
 // Must match the camera that produced the unjittered geometry attachments.
 // Distances and normal offset are world units; direction points toward the selected light.

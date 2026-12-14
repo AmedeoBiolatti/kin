@@ -123,17 +123,21 @@ float sun_visibility(vec3 at, vec3 n, vec3 toward) {
 #define COUNT_PRIMARY()
 #define COUNT_LIGHT(field)
 #endif
-// A hit, miss and its bounce all use the same path for both histories.
-vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out vec3 non_solar) {
-    non_solar = vec3(0);
+// Every history shares the same primary hit, visibility and feedback lookup.
+struct Indirect {
+    vec3 steady, a, b;
+};
+const Indirect dark = Indirect(vec3(0), vec3(0), vec3(0));
+vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
+    indirect = dark;
     rayQueryEXT ray;
     // Closest hits include backs: the existing probe classifier needs negative back-face distances.
     COUNT_PRIMARY();
     trace_scene(ray, gl_RayFlagsNoneEXT, origin, way);
     if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         COUNT_LIGHT(misses);
-        non_solar = mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5);
-        return vec4(non_solar, 1e4);
+        indirect.steady = mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5);
+        return vec4(indirect.steady, 1e4);
     }
     float distance = rayQueryGetIntersectionTEXT(ray, true);
     uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true);
@@ -188,19 +192,37 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out vec3 non_solar) {
     if (cosine > 0 && any(greaterThan(p.sun_colour.rgb, vec3(0))))
         direct = p.sun_colour.rgb * cosine * mix(1.0, sun_visibility(hit, n, toward), p.sun_direction.w);
     const bool split = p.sun_colour.w > 0;
-    vec3 bounce = vec3(0), non_solar_bounce = vec3(0);
-    if (p.probes.counts.w > .5 && p.tuning.w > 0) {
-        vec3 light[4];
-        kin_gi_light(p.probes, hit, shading, -way, vec3[4](shading, shading, shading, shading), 2, light);
-        bounce = light[0];
-        non_solar_bounce = light[1];
+    const bool groups = p.ambient.w > 0;
+    vec3 light[4] = vec3[4](vec3(0), vec3(0), vec3(0), vec3(0));
+    if (p.probes.counts.w > .5 && p.tuning.w > 0)
+        kin_gi_light(p.probes, hit, shading, -way, vec3[4](shading, shading, shading, shading), groups ? 4 : 2, light);
+    if (groups) {
+        const vec3 gain = m.albedo_side.rgb * p.tuning.w * p.probes.bias.z;
+        indirect.a = min((m.maps.w == 1u ? m.emission.rgb : vec3(0)) + gain * light[2], vec3(65504));
+        indirect.b = min((m.maps.w == 2u ? m.emission.rgb : vec3(0)) + gain * light[3], vec3(65504));
+        if (m.maps.w != 0u) m.emission.rgb = vec3(0);
     }
-    const vec3 combined = clamp(m.emission.rgb + m.albedo_side.rgb * (direct + bounce * p.tuning.w * p.probes.bias.z),
+    const vec3 combined = clamp(m.emission.rgb + m.albedo_side.rgb * (direct + light[0] * p.tuning.w * p.probes.bias.z),
                                 vec3(0), vec3(65504));
     if (split)
-        non_solar = clamp(m.emission.rgb + m.albedo_side.rgb * (non_solar_bounce * p.tuning.w * p.probes.bias.z),
-                          vec3(0), combined);
+        indirect.steady = clamp(m.emission.rgb + m.albedo_side.rgb * (light[1] * p.tuning.w * p.probes.bias.z),
+                                vec3(0), combined);
     return vec4(combined, distance);
+}
+
+void store_light(uint slot, vec3 value) {
+#ifdef KIN_GI_ADAPTIVE
+    rays[slot] = floatBitsToUint(vec4(value, 0));
+#else
+    rays[slot] = vec4(value, 0);
+#endif
+}
+void store_indirect(uint id, Indirect indirect) {
+    if (p.sun_colour.w > 0) store_light(uint(p.sun_colour.w) + id, indirect.steady);
+    if (p.ambient.w > 0) {
+        store_light(uint(p.ambient.w) + id, indirect.a);
+        store_light(uint(p.ambient.w) + p.batch.y * p.batch.z + id, indirect.b);
+    }
 }
 
 #ifndef KIN_GI_ADAPTIVE
@@ -221,7 +243,7 @@ void main() {
     if (k >= int(p.probes.bias.w) || index >= counts.x * counts.y * counts.z) {
         PROBE_COUNT(invalid_probes);
         rays[id] = vec4(0);
-        if (p.sun_colour.w > 0) rays[uint(p.sun_colour.w) + id] = vec4(0);
+        store_indirect(id, dark);
         return;
     }
     ivec3 st = ivec3(index % counts.x, (index / counts.x) % counts.y, index / (counts.x * counts.y));
@@ -229,7 +251,7 @@ void main() {
     if (data.w == 0.0) {
         PROBE_COUNT(sleeping_probes);
         rays[id] = vec4(0);
-        if (p.sun_colour.w > 0) rays[uint(p.sun_colour.w) + id] = vec4(0);
+        store_indirect(id, dark);
         return;
     }
 #ifdef KIN_PROBE_COUNTS
@@ -244,9 +266,9 @@ void main() {
     ivec3 world = first + kin_gi_wrap(st - first, counts);
     vec3 origin = vec3(world) * p.probes.level[k].w + data.xyz;
     vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
-    vec3 non_solar;
-    rays[id] = trace_ray(origin, way, false, non_solar);
-    if (p.sun_colour.w > 0) rays[uint(p.sun_colour.w) + id] = vec4(non_solar, 0);
+    Indirect indirect;
+    rays[id] = trace_ray(origin, way, false, indirect);
+    store_indirect(id, indirect);
 }
 #else
 // One workgroup classifies a probe before deciding whether to trace lighting rays.
@@ -303,7 +325,7 @@ void main() {
         return;
     }
     if (local < 16u) {
-        vec3 unused;
+        Indirect unused;
         vec4 answer = trace_ray(probe_origin, fibonacci(local, 16u), true, unused);
         rays[base + local] = floatBitsToUint(answer);
         if (answer.w < 0.0) atomicAdd(diagnostic_backs, 1u);
@@ -316,10 +338,9 @@ void main() {
     if (local == 0u) { COUNT(lighting_probes); }
     for (uint r = local; r < n; r += 64u) {
         vec3 way = normalize(mat3(p.rotation) * fibonacci(r, n));
-        vec3 non_solar;
-        rays[base + 16u + r] = floatBitsToUint(trace_ray(probe_origin, way, false, non_solar));
-        if (p.sun_colour.w > 0)
-            rays[uint(p.sun_colour.w) + b * n + r] = floatBitsToUint(vec4(non_solar, 0));
+        Indirect indirect;
+        rays[base + 16u + r] = floatBitsToUint(trace_ray(probe_origin, way, false, indirect));
+        store_indirect(b * n + r, indirect);
     }
 }
 #endif

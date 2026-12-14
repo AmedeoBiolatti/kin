@@ -137,7 +137,8 @@ bool response_sample(int frame) {
 
 int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
-                           "[--response step|bright|dim|pulse|sweep|west|lamps|lamps-pulse|lamps-off] [--baked-emission] "
+                           "[--response step|bright|dim|pulse|sweep|west|lamps|lamps-pulse|lamps-off|"
+                           "groups|groups-on|groups-a|groups-b|groups-off] [--baked-emission] "
                            "[--adaptive-history] [--track | --fps N]";
     require(argc >= 5, usage);
     std::string_view grid, response;
@@ -152,7 +153,9 @@ int run_material_bench(int argc, char** argv) {
             response = argv[++i];
             require(response == "step" || response == "bright" || response == "dim" || response == "pulse" ||
                         response == "sweep" || response == "west" || response == "lamps" ||
-                        response == "lamps-pulse" || response == "lamps-off",
+                        response == "lamps-pulse" || response == "lamps-off" || response == "groups" ||
+                        response == "groups-on" || response == "groups-a" || response == "groups-b" ||
+                        response == "groups-off",
                     usage);
         } else if (arg == "--baked-emission" && !baked_emission) {
             baked_emission = true;
@@ -219,16 +222,26 @@ int run_material_bench(int argc, char** argv) {
     submit(scene, assets, root, baked_emission);
     // Keep geometry and textures fixed, including during a true zero-strength switch.
     std::vector<std::pair<std::size_t, float>> lamps;
-    if (response.starts_with("lamps")) {
+    const bool groups = response.starts_with("groups");
+    if (groups)
+        scene.lights.ambient = {.04f, .05f, .06f};
+    if (groups || response.starts_with("lamps")) {
         for (std::size_t i = 0; i < scene.draws().size(); ++i) {
             const auto& m = scene.draws()[i].material;
-            if (m.emits_light())
-                lamps.emplace_back(i, m.emissive);
+            if (!m.emits_light())
+                continue;
+            if (groups) {
+                auto tagged = m;
+                using Group = Material3D::EmissionGroup;
+                tagged.native_emission_group = lamps.size() % 2 ? Group::B : Group::A;
+                require(bool(scene.set_draw_material(i, tagged)), "assign lamp group");
+            }
+            lamps.emplace_back(i, m.emissive);
         }
         require(!lamps.empty(), "no emitting draws to switch");
         std::cout << "Bistro switching " << lamps.size() << " emitting draws" << std::endl;
     }
-    bool lamps_off = false;
+    unsigned muted = 0;
     auto view = r3d.create_view({width, height}, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
     require(bool(view), "create material benchmark view");
     struct Shot {
@@ -270,13 +283,24 @@ int run_material_bench(int argc, char** argv) {
                 const bool middle = i >= light_hold && i < 2 * light_hold;
                 const bool off = response == "lamps-off" || (middle && (response == "lamps" ||
                     (response == "lamps-pulse" && ((i - light_hold) / transition) % 2 == 0)));
-                if (off != lamps_off) {
-                    for (const auto& [index, strength] : lamps) {
+                // Alternate emitting draws between two banks. The held controls name the bank left on.
+                unsigned next = off || response == "groups-off" ? 3 : response == "groups-a" ? 2 :
+                                response == "groups-b" ? 1 : 0;
+                if (middle && response == "groups") {
+                    constexpr unsigned sequence[] = {1, 0, 2, 0, 1, 3, 2, 1, 2, 0};
+                    next = sequence[(i - light_hold) / transition];
+                }
+                if (next != muted) {
+                    for (std::size_t j = 0; j < lamps.size(); ++j) {
+                        const unsigned bank = 1u << (j % 2);
+                        if (!((next ^ muted) & bank))
+                            continue;
+                        const auto [index, strength] = lamps[j];
                         auto m = scene.draws()[index].material;
-                        m.emissive = off ? 0.f : strength;
+                        m.emissive = (next & bank) ? 0.f : strength;
                         require(bool(scene.set_draw_material(index, m)), "change lamp strength");
                     }
-                    lamps_off = off;
+                    muted = next;
                 }
             } else if (i >= 256 && i < 352) {
                 eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;

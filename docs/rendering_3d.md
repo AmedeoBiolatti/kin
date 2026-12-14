@@ -1267,10 +1267,14 @@ the plan's G5b results.
   Each level recovers at its own update rate. Large material emission edits separately shorten the history
   shared by emission and sky light. When all emitters turn off together with no ambient light, native GI
   keeps estimating their indirect light without displaying it, ready for the same lamps to turn back on.
-  This costs another 512 bytes per stored probe and 16 bytes per lighting slot in the batch. Switching the
-  option on or off resets the native probe volume. It defaults off and works independently of update skipping.
-  Probe age, distance moments and the ray budget are unchanged during light changes. See the
-  [lamp benchmark and reuse conditions](../experimental/vulkan_native_access/README.md#q615-changing-emission).
+  Adaptive history adds 512 bytes per stored probe and 16 bytes per lighting slot in the batch.
+  For independent lamp switches under ambient light, assign `Material3D::native_emission_group` to
+  `Material3D::EmissionGroup::A` or `B`. Keep the tags fixed and switch a whole group between its
+  original strength and zero. Having any tagged materials adds a further 1,024 bytes per stored probe
+  and 32 bytes per lighting slot. Switching layouts resets the native volume. Adaptive history defaults
+  off and works independently of update skipping. Probe age, distance moments and the ray budget stay
+  intact across compatible switches. See the
+  [group benchmark and reuse conditions](../experimental/vulkan_native_access/README.md#q616-independent-lamp-groups).
   Optional `scene.debug.native_gi_query_counts` diagnostics report asynchronous,
   source-render-attributed primary/secondary query counts; `gi_rays` remains scheduled slots. See the
   [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).

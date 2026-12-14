@@ -21,7 +21,7 @@ struct ProbeMaterial {
     Vec4f emission{};
     Vec4f uv{}; // scale, offset
     Vec4f mask{}; // opacity, cutoff, independent emission, unused
-    std::array<u32, 4> maps{}; // one-based base/emission indices, manual colour decode bits, unused
+    std::array<u32, 4> maps{}; // one-based base/emission indices, manual colour decode bits, emission group
 };
 static_assert(sizeof(ProbeMaterial) == 96);
 
@@ -51,21 +51,24 @@ f32 emission_change(const ProbeMaterial& a, const ProbeMaterial& b, std::span<co
     return std::max({std::abs(x.x - y.x), std::abs(x.y - y.y), std::abs(x.z - y.z)}) / std::max(peak, 1e-4f);
 }
 
-// With no sky light, the second tile contains emission alone. When the entire group switches off,
-// keep sampling the same emitters so sparse lamps have a converged estimate on restoration.
-bool lamps_switched_off(std::span<const ProbeMaterial> previous, std::span<const ProbeMaterial> current) {
-    bool lit = false;
+// Reuse a lit snapshot only when each bank is either unchanged or completely dark.
+// Untagged lamps can share a bank only when the non-solar tile contains emission alone.
+u32 switched_off(std::span<const ProbeMaterial> previous, std::span<const ProbeMaterial> current, bool grouped) {
+    u32 muted = 0, lit = 0;
     for (std::size_t i = 0; i < current.size(); ++i) {
         const auto& now = current[i];
-        if (now.emission != Vec4f{})
-            return false;
         auto before = previous[i];
-        lit |= before.emission != Vec4f{};
-        before.emission = {};
+        const u32 bank = !grouped ? 1u : now.maps[3]; // A = 1, B = 2, steady = 0
+        if (now.emission != Vec4f{}) {
+            lit |= bank;
+        } else if (bank && before.emission != Vec4f{}) {
+            muted |= bank;
+            before.emission = {};
+        }
         if (std::memcmp(&before, &now, sizeof(ProbeMaterial)) != 0)
-            return false;
+            return 0;
     }
-    return lit;
+    return (lit & muted) ? 0 : muted;
 }
 
 constexpr u64 probe_material_offset = 512;
@@ -213,7 +216,7 @@ struct Dispatch {
         const auto levels = d.probes.probes[1].w;
         if (out->probe_width != u32(c.x) || out->probe_height != u32(c.y) || out->probe_depth != u32(c.z * levels) ||
             out->ray_bytes < u64(d.probes.batch[1]) *
-                                 (d.probes.batch[2] * (d.probes.sun_colour.w > 0 ? 2 : 1) +
+                                 (d.probes.batch[2] * (d.probes.ambient.w > 0 ? 4 : d.probes.sun_colour.w > 0 ? 2 : 1) +
                                   (d.probes.adaptive[0] ? 16 : 0)) * 16 ||
             out->list_bytes < u64(d.probes.batch[1]) * 4)
             return SDL_SetError("native probe resolved binding size mismatch");
@@ -827,6 +830,8 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             // One mip earlier halves the distance, equivalent to 4x UV area.
             return std::abs(m.uv_scale.x * m.uv_scale.y) * std::exp2(2 * earlier);
         };
+        const bool history = scene.global_illumination.probes.native_adaptive_history;
+        bool grouped = false;
         float min_density = std::numeric_limits<float>::max();
         for (const auto& draw : scene.draws()) {
             if (!draw.count)
@@ -853,7 +858,10 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                 material.uv = {m.uv_scale.x, m.uv_scale.y, m.uv_offset.x, m.uv_offset.y};
                 material.mask = {float(m.color.a) * float(tint.a) / (255.f * 255.f), m.alpha_cutoff,
                                  float(m.emission_mode == EmissionMode3D::Independent), 0};
-                material.maps = {base, emission, decode, 0};
+                const u32 bank = history ? u32(m.native_emission_group) : 0;
+                native_require(bank <= 2, "invalid native emission group");
+                grouped |= bank != 0;
+                material.maps = {base, emission, decode, bank};
                 material.albedo_side = {channel(m.color.r, tint.r), channel(m.color.g, tint.g),
                                         channel(m.color.b, tint.b), m.double_sided ? 1.f : 0.f};
                 material.emission =
@@ -899,7 +907,7 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
         state.pool->warm_probes(probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances, counted);
         state.probe_counted = counted;
         state.probe_adaptive = adaptive;
-        const bool history = scene.global_illumination.probes.native_adaptive_history;
+        state.stats->emission_groups = grouped;
         state.stats->emission_change = 0;
         const auto& old = state.prior_probe_materials;
         const auto& now = state.materials;
@@ -908,11 +916,13 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
         const auto black = [](LinearRgb c) { return c.r == 0 && c.g == 0 && c.b == 0; };
         const auto& ground = scene.lights.ground_ambient;
         const bool emission_only = history && black(scene.lights.ambient) && (!ground.enabled || black(ground.color));
-        const bool muted = emission_only && state.emission_only && same_scene && lamps_switched_off(old, now);
+        const bool reusable = same_scene && (grouped || (emission_only && state.emission_only));
+        const u32 muted = reusable ? switched_off(old, now, grouped) : 0;
         auto& reference = state.stats->emission_reference;
-        if (muted != (reference < 0))
+        if (muted != state.stats->muted_groups)
             ++state.stats->probe_revision; // wake settled probes even when the effective gather stays constant
-        reference = muted ? -std::abs(reference) : std::abs(reference);
+        state.stats->muted_groups = muted;
+        reference = muted && !grouped ? -std::abs(reference) : std::abs(reference);
         state.emission_only = emission_only;
         if (muted) {
             state.materials = old;
@@ -981,7 +991,10 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         const bool split_history = irradiance.width() == u32(counts.x) * 16;
         const u32 lighting = params.batch[1] * params.batch[2];
         const u32 primary = lighting + (state.probe_adaptive ? params.batch[1] * 16 : 0);
-        const u32 answers = primary + (split_history ? lighting : 0);
+        const bool grouped = state.stats->emission_groups;
+        native_require((!grouped || split_history) && irradiance.height() == u32(counts.y) * (grouped ? 16 : 8),
+                       "native GI emission group layout");
+        const u32 answers = primary + (grouped ? 3 : split_history ? 1 : 0) * lighting;
         native_require((split_history || irradiance.width() == u32(counts.x) * 8) && rays.size() >= u64(answers) * 16,
                        "native GI irradiance layout or answer range");
         if (state.probe_adaptive) {
@@ -1010,6 +1023,7 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         d->probes = params;
         // An offset in vec4s, exact in a float under the million-ray cap. Zero selects combined answers only.
         d->probes.sun_colour.w = split_history ? float(primary) : 0.f;
+        d->probes.ambient.w = grouped ? float(primary + lighting) : 0.f;
         d->timestamps = timestamps;
         d->query_log = query_log;
         d->source_render = source_render;

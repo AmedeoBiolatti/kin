@@ -32,7 +32,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
     uvec4 batch; // y: probes, z: lighting rays per probe, w: optional non-solar answer offset in vec4s
     mat4 rotation;
-    vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference
+    vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference, w: muted group bits
     vec4 light_history;    // per-level sunlight cap, leaving visibility and probe age intact
     vec4 emission_history; // independent cap for emission and sky feedback
 #ifdef KIN_GI_ADAPTIVE
@@ -53,6 +53,7 @@ shared vec2 moments_inside[196];   // the moments' tile inside its border, after
 shared vec4 irradiance_inside[36]; // the irradiance's
 
 shared vec4 non_solar_inside[36];
+shared vec4 group_inside[2][36];
 
 vec4 answer(uint index) {
 #ifdef KIN_GI_ADAPTIVE
@@ -138,6 +139,8 @@ void main() {
     const uint n = p.batch.z;
     const bool split = p.batch.w != 0u;
     const ivec3 non_solar_delta = ivec3(counts.x * 8, 0, 0);
+    const bool groups = split && imageSize(uIrradiance).y == counts.y * 16;
+    const ivec3 group_delta = ivec3(0, counts.y * 8, 0);
 #ifdef KIN_GI_ADAPTIVE
     const uint state_at = p.adaptive.x + uint(k * counts.x * counts.y * counts.z + index);
     const uint base = b * (n + 16u);
@@ -220,6 +223,7 @@ void main() {
         const ivec2 t = ivec2(1 + int(i % 6u), 1 + int(i / 6u));
         const vec3 dir = direction_of(t, 8);
         vec3 sum = vec3(0.0), non_solar_sum = vec3(0.0);
+        vec3 group_sum[2] = vec3[2](vec3(0), vec3(0));
         float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
             // A one-sided back hit is invalid lighting, not a black surface. Keep it in moments/classification,
@@ -230,6 +234,13 @@ void main() {
             const float w = max(0.0, dot(dir, ways[r]));
             sum += w * found[r].rgb;
             if (split) non_solar_sum += w * non_solar[r];
+            if (groups) {
+                // All 36 directions read the same two slots. Keep these out of shared
+                // memory so the 256-ray case still fits the 16 KiB workgroup budget.
+                const uint slot = p.batch.w + (p.batch.y + b) * n + r;
+                group_sum[0] += w * answer(slot).rgb;
+                group_sum[1] += w * answer(slot + p.batch.y * n).rgb;
+            }
             total += w;
         }
         const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
@@ -245,6 +256,33 @@ void main() {
         }
         if (total <= 1e-6) atomicOr(unstable, 1u);
 #endif
+        vec3 lamps = vec3(0), old_lamps = vec3(0), lamp_target = vec3(0);
+        if (groups) {
+            for (int j = 0; j < 2; ++j) {
+                const ivec3 pos = at + group_delta + j * non_solar_delta;
+                vec4 bank = imageLoad(uIrradiance, pos);
+#ifdef KIN_GI_ADAPTIVE
+                if (data.w < 0.0) bank = vec4(0);
+#endif
+                if (total > 1e-6) {
+                    const bool hide = (int(p.misc.w) & (1 << j)) != 0;
+                    const bool stale = bank.a < 0.0 && -bank.a != p.misc.z;
+                    const vec3 sample_light = group_sum[j] / total;
+                    if (bank.a > 0.0) old_lamps += bank.rgb;
+#ifdef KIN_GI_ADAPTIVE
+                    if (changed(sample_light, bank.rgb)) atomicOr(unstable, 1u);
+#endif
+                    bank.rgb = mix(sample_light, bank.rgb, stale ? 0.0 : min(keep, p.emission_history[k]));
+                    bank.a = hide ? -p.misc.z : p.misc.z;
+                    if (!hide) {
+                        lamps += bank.rgb;
+                        lamp_target += sample_light;
+                    }
+                }
+                imageStore(uIrradiance, pos, bank);
+                group_inside[j][i] = bank;
+            }
+        }
         if (total > 1e-6) {
             const vec3 target = sum / total;
             const float light_keep = min(keep, p.light_history[k]);
@@ -262,12 +300,12 @@ void main() {
                 const vec3 filtered = mix(other, steady.rgb, other_keep);
                 // The displayed tile excludes any muted estimate. Never subtract it a second
                 // time or let an old, incompatible group contribute when a different lamp returns.
-                if (muted || was_muted || light_keep != other_keep) {
+                if (groups || muted || was_muted || light_keep != other_keep) {
                     const vec3 sun = max(target - other, vec3(0));
-                    const vec3 old_sun = was_muted ? value.rgb : max(value.rgb - steady.rgb, vec3(0));
+                    const vec3 old_sun = was_muted ? value.rgb : max(value.rgb - old_lamps - steady.rgb, vec3(0));
                     const vec3 sunlight = mix(sun, old_sun, light_keep);
-                    combined = muted ? sunlight : min(sunlight + filtered, vec3(65504));
-                    if (muted) visible = sun;
+                    combined = muted ? sunlight : min(sunlight + filtered + lamps, vec3(65504));
+                    visible = muted ? sun : min(target + lamp_target, vec3(65504));
                 }
                 steady = vec4(filtered, muted ? p.misc.z : counted);
                 imageStore(uIrradiance, at + non_solar_delta, steady);
@@ -294,6 +332,10 @@ void main() {
         const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
         imageStore(uIrradiance, at, irradiance_inside[from.y * 6 + from.x]);
         if (split) imageStore(uIrradiance, at + non_solar_delta, non_solar_inside[from.y * 6 + from.x]);
+        if (groups) {
+            for (int j = 0; j < 2; ++j)
+                imageStore(uIrradiance, at + group_delta + j * non_solar_delta, group_inside[j][from.y * 6 + from.x]);
+        }
     }
     if (local == 0u) {
 #ifdef KIN_GI_ADAPTIVE

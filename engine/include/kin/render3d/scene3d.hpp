@@ -307,6 +307,12 @@ struct Material3D {
     // Unity's tiling and offset). A transform the model's glTF gives (KHR_texture_transform) is in its UVs already.
     Vec2f uv_scale{1.0f, 1.0f};
     Vec2f uv_offset{0.0f, 0.0f};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // With native_adaptive_history, keep a separate indirect-light estimate for each switchable
+    // group. Leave the tag in place while setting emissive to zero and restoring it.
+    enum class EmissionGroup : u8 { None, A, B };
+    EmissionGroup native_emission_group = EmissionGroup::None;
+#endif
     bool uv_identity() const { return uv_scale.x == 1 && uv_scale.y == 1 && uv_offset.x == 0 && uv_offset.y == 0; }
 
     void set_emission(LinearRgb color, f32 strength = 1.0f) {
