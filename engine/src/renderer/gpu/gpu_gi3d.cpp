@@ -974,7 +974,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const u64 window_voxels = static_cast<u64>(size[0]) * size[1] * size[2];
     const bool whole = !g.valid || g.key != settings.value;
     try {
-        if (whole && (g.size != size || g.levels != levels || !g.distance)) {
+        if (whole && (g.size != size || g.levels != levels || g.fixed_outer != fixed_outer || !g.distance)) {
             const std::vector<std::pair<u64, Bounds3D>> none;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             // Admission already ran before the shadow passes. Preserve it while recreating the voxel volumes.
@@ -1000,8 +1000,21 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             const SDL_GPUBufferUsageFlags words_usage =
                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
             const u32 bytes = static_cast<u32>(window_voxels * levels * sizeof(u32));
-            g.owners = std::make_shared<GpuBuffer>(_device->create_buffer(words_usage, nullptr, bytes));
-            g.seeds = std::make_shared<GpuBuffer>(_device->create_buffer(words_usage, nullptr, bytes));
+            // The clear pass initializes each dirty block and the first flood reads the view's own
+            // voxels. Only scrolling windows can leave a predicted slab in scratch for a later frame.
+            const bool fixed = fixed_outer && levels == 1;
+            const auto scratch = [&](std::weak_ptr<GpuBuffer>& slot) {
+                if (fixed) {
+                    if (auto held = slot.lock(); held && held->size() == bytes)
+                        return held;
+                }
+                auto buffer = std::make_shared<GpuBuffer>(_device->create_buffer(words_usage, nullptr, bytes));
+                if (fixed)
+                    slot = buffer;
+                return buffer;
+            };
+            g.owners = scratch(_gi_fixed_owners);
+            g.seeds = scratch(_gi_fixed_seeds);
             g.size = size;
             g.levels = levels;
         }
@@ -1452,19 +1465,27 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     // transform grows an area (area_growth); nor are those with more pieces than max_emitters. The kept are those the
     // builder keeps.
     const auto collect_emitting = [&] {
+        // Pairing a mesh's triangles can be quadratic. Reject stand-ins and mapped emission
+        // before that work, even on a view's first render. Independent emission ignores the base map.
+        const auto eligible = [](const Job& j) {
+            const Material3D& m = j.draw->material;
+            return j.emitter && !j.skinned && !j.mesh->gi_triangles.empty() && !j.proxy &&
+                   !gi_emissive_map(m).backend() &&
+                   (m.emission_mode == EmissionMode3D::Independent || !gi_base_map(m).backend());
+        };
         std::unordered_set<u32> possible;
-        std::unordered_map<u32, u32> pieces; // by GI emitter: all its copies' pieces (past max_emitters: never kept)
+        std::unordered_map<u32, u64> pieces; // by GI emitter: all its copies' pieces (past max_emitters: never kept)
         for (const Copy& c : copies) {
             const Job& j = jobs[c.job];
-            if (j.skinned || j.mesh->gi_triangles.empty() || j.emitter == 0) {
+            if (!eligible(j)) {
                 continue;
             }
             auto [made, unknown] = g.area_pieces.try_emplace(j.mesh->serial);
-            if (unknown) {
-                made->second = area_light_pieces(j.mesh->gi_triangles);
-            }
-            pieces[j.emitter] += made->second.count;
-            if (made->second.largest * area_growth(c.instance->transform) >= smallest * smallest) {
+            AreaLightPieces& mesh = made->second;
+            if (unknown || (mesh.lower_bound && mesh.count <= area_settings.max_emitters))
+                mesh = area_light_pieces(j.mesh->gi_triangles, area_settings.max_emitters);
+            pieces[j.emitter] += mesh.count;
+            if (mesh.largest * area_growth(c.instance->transform) >= smallest * smallest) {
                 possible.insert(j.emitter);
             }
         }
@@ -1473,16 +1494,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         for (u32 ci = 0; ci < copies.size() && !possible.empty(); ++ci) {
             const Copy& c = copies[ci];
             const Job& j = jobs[c.job];
-            if (j.skinned || j.mesh->gi_triangles.empty() || j.emitter == 0 || !possible.contains(j.emitter)) {
+            if (!possible.contains(j.emitter) || !eligible(j)) {
                 continue;
             }
             const std::vector<Vec3f>& corners = j.mesh->gi_triangles;
             const Mat4f& t = c.instance->transform;
             const Material3D& m = j.draw->material;
             const bool independent = m.emission_mode == EmissionMode3D::Independent;
-            if (j.proxy || gi_emissive_map(m).backend() || (!independent && gi_base_map(m).backend())) {
-                continue; // (an emissive map's light is the voxels', as a surface's stand-in's)
-            }
             const Color tint = c.instance->tint;
             const Vec3f radiance = independent ? Vec3f{m.emission_color.r, m.emission_color.g, m.emission_color.b}
                                                : Vec3f{srgb_to_linear(m.color.r) * srgb_to_linear(tint.r),

@@ -1267,6 +1267,11 @@ the plan's G5b results.
   In `debug_stats()`, `gi_built` and `gi_blocks` count visible updates. `gi_prepared_blocks` counts coverage work
   done early, and `gi_reused_blocks` counts how many of the visible blocks used that work. `gi_dispatches` includes
   early dispatches.
+  When one fixed window covers the whole area, consecutive views on the same renderer can share the two
+  same-sized scratch buffers used to assign triangle owners and compute distances. They cost eight bytes per
+  voxel together. Each view retains its own voxels, probes and history. Scrolling windows keep private scratch
+  for predicted slabs. A view's `feature_bytes` includes the scratch it uses. Use the renderer's GPU memory
+  counters to count the shared buffers once.
 - **Emitters:** how strongly a material emits is not part of its voxels. An emissive draw's voxels hold its emission at
   a strength of one and the number of its emitter (the draw's material, its strength left out: up to
   `max_gi_emitters`, 2048, numbered afresh with each whole build), and the GI's light multiplies by the emitter's
@@ -1279,7 +1284,9 @@ the plan's G5b results.
   numbered emitter whose material has neither an emissive nor a base-colour map is an area light (two triangles that
   make a parallelogram as one; at most `area_lights.max_emitters`, 64, whole GI emitters in their numbering, those
   past it left with the probes; so are those whose largest piece is under `area_lights.min_size` across, by default
-  half the first level's voxel: a candle's flame, an eye, a firefly). Where the camera sees, on gi_resolve's half-size
+  half the first level's voxel: a candle's flame, an eye, a firefly). Kin can skip pairing a mesh's triangles once
+  the number of nondegenerate triangles exceeds twice the budget. Even perfect pairing would exceed the budget.
+  Increasing the budget reconsiders those meshes. Where the camera sees, on gi_resolve's half-size
   texels, its light is the polygon's exact form factor (clipped to the surface's horizon) times the share of it 4
   lines across it find unshadowed: each line's shadowed stretches exact (an occluder triangle blocks one interval of a
   line: Moller-Trumbore's numerators are affine in the place along the emitter), its light along them by 2 Gauss

@@ -3720,8 +3720,12 @@ void test_gpu_gi_scene_builds() {
         level.floor_colour = Color::rgb(60, 60, 60); // a material
         assert(built(view, scene_of(true, 1.0f, ball + Vec3f{0.0f, 0.0f, 0.5f})) && blocks() < 600);
         level.floor_colour = Color::rgb(200, 100, 50);
-        // Back where it began, in another view: the same voxels, to the byte.
+        // Back where it began, in another view: the same voxels, to the byte. The second fixed
+        // window needs no new per-voxel buffers, only the much smaller draw and light lists.
+        const auto before = renderer.backend_stats().gpu_memory;
         assert(built(other, scene_of(true, 1.5f, ball)));
+        if (before.available)
+            assert(renderer.backend_stats().gpu_memory.buffer_bytes < before.buffer_bytes + first.distance.size() * 4);
         const kin::GiScene3D again = voxels(other);
         assert(again.distance == first.distance && again.albedo == first.albedo && again.normal == first.normal &&
                again.emission == first.emission && again.subcells == first.subcells);
@@ -4496,6 +4500,15 @@ void test_gpu_gi_area_lights() {
                   << " (the fine ball's shadow " << at(fine) << ", its penumbra up to " << penumbra << ")\n";
         assert(lit > 30.0f && shadowed < 0.1f * lit);
         assert(probes_shadowed / probes_lit > shadowed / lit + 0.05f);
+        // A zero budget rejects the panel without pairing it. Raising it to one must revisit the
+        // same mesh and restore the exact shadow in this view.
+        kin::View3D reused = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        auto panel = scene_of({});
+        panel.global_illumination.area_lights.max_emitters = 0;
+        const float indirect = at(settle(renderer, r3d, reused, panel, 32));
+        panel.global_illumination.area_lights.max_emitters = 1;
+        const float exact = at(settle(renderer, r3d, reused, panel, 48));
+        assert(indirect > exact + 0.05f * probes_lit);
         assert(interleaved <= 2.0f && culled <= 2.0f);
         assert(at(fine) < 0.1f * lit && penumbra > 0.3f * lit && coarser <= 0.1f * lit);
         const Pixels none_exact = picture({.emitter = false}),

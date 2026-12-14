@@ -1290,6 +1290,8 @@ private:
     // A build's copies (each draw's in a run: placing, normals, colour, first joint) and their joint matrices, a small
     // buffer bound where a draw has no skin, the lights, the blocks to make (a list, and a bit each); grow.
     std::shared_ptr<GpuBuffer> _gi_copies, _gi_joints, _gi_empty, _gi_lights, _gi_blocks, _gi_dirty;
+    // Fixed windows can reuse scratch across views. Let the last view's release free it.
+    std::weak_ptr<GpuBuffer> _gi_fixed_owners, _gi_fixed_seeds;
     // The emitters' strengths (GpuView3D::Gi::emitters.strength) of the last GI scene made: the GI's light and its view
     // read them.
     std::shared_ptr<GpuBuffer> _gi_emitters;

@@ -53,6 +53,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.27](#q627-adaptive-sampling-for-glossy-reflections) measures how many rays rough surfaces can share without dimming the reflection.
 [Q6.28](#q628-hybrid-reflections-in-the-authored-atrium) tests the original portal scene with its material graphs, lighting, fog and character.
 [Q6.29](#q629-when-the-pool-returns-to-view) measures the cost of bringing the pool back into view through the portal.
+[Q6.30](#q630-first-appearance-of-the-pool) measures the first appearance with fresh GI volumes.
 
 ## What was measured
 
@@ -4042,6 +4043,59 @@ removal or expiry.
 
 The native worktree's `out/runs/renderer-q629/measurements.zip`
 contains the replay harness, timings, checks and matched captures.
+
+## Q6.30 First appearance of the pool
+
+The [Q6.29 cache](#q629-when-the-pool-returns-to-view) helps on
+short absences. A fresh reflection and refraction still built two GI
+volumes in the Atrium replay. Cutting the voxel count from 1,802,240
+to 495,616 per picture left about 47 ms of CPU work in each GI scene
+pass. Switching to probe-only emission removed most of that time.
+
+The exact area-light pass paired triangles on a 2,304-triangle
+emissive mesh. It took 80–177 ms per view in a separate trace and
+found 2,208 pieces. The budget was 64. Since one light can cover at
+most two triangles, Kin can stop at the 129th nondegenerate triangle.
+The mesh still lights the scene through the probes. Exact emitters
+that fit keep their shading, and raising the budget retries the count.
+
+### Fresh pool views
+
+Two 1,808-frame runs replayed the same 960×540 camera move on the
+RTX 4080 Laptop GPU. The benchmark dropped the hidden pair on every
+exit to force a fresh build at frame 69. The rest of the scene and
+the driver were warm. After four warm-up moves each run had six SSR
+and six hybrid appearances. No screenshots were taken during timing.
+
+| Median time in ms | Q6.29 | Q6.30 |
+|---|---:|---:|
+| Linked views on CPU | 115.87 | 14.37 |
+| Whole frame through present | 123.31 | 20.62 |
+| Whole frame with SSR | 123.10 | 15.26 |
+| Whole frame with hybrid reflections | 124.63 | 25.24 |
+| Other frames in motion | 7.29 | 7.62 |
+
+Fresh appearances took 114.57–134.91 ms before and 12.51–43.95 ms
+after. The hybrid path still exceeded 16.67 ms on every fresh build.
+These are separate runs under concurrent load. They measure the cost
+of adding the pool to an active scene. Application startup and shader
+compilation are outside the comparison.
+
+### Memory and image checks
+
+The main view, portal, mirror and both pool pictures use identical
+fixed GI grids. Sharing the two temporary buffers saved 13.75 MiB
+per additional view, 55 MiB across all five. The pool accounts for
+27.5 MiB of that saving. These are tracked GPU resource payloads.
+Each pool picture still had 1,802,240 voxels and 28,160 probes.
+The native reflection path stayed active in both pictures on all
+six hybrid appearances. Normal sessions using `lit_by` already avoid
+allocating independent GI volumes for these views.
+
+With the production cache enabled, all 24 matched RGB captures were
+pixel-identical. The 55 MiB saving persisted while the pool was
+hidden. The native worktree's `out/runs/renderer-q630/measurements.zip`
+contains the replay, traces, tests and captures.
 
 ## What to improve and how to check it
 
