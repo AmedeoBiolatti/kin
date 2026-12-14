@@ -1179,6 +1179,33 @@ slab updates. Compare these same 94 source frames across runs. Keep the
 updates in the ordinary motion window. The clock readings near a frame
 are approximate and several frames can share a reading.
 
+### Q6.10 probe coverage on the Bistro sweep
+
+The street camera puts the far façade near the end of the original probe
+window. Use `--grid` to compare wider coverage at the same ray budget.
+
+| Grid | Cells per level | Cell size | Probe spacing | Horizontal width | Total probes |
+|---|---|---|---|---|---:|
+| `base` (default) | 96 × 64 × 96 | 0.5 m | 2 m | 48 m | 9,216 |
+| `coarse` | 96 × 64 × 96 | 0.75 m | 3 m | 72 m | 9,216 |
+| `wide` | 128 × 64 × 128 | 0.5 m | 2 m | 64 m | 16,384 |
+| `two-level` | 96 × 64 × 96 | 0.5 and 1 m | 2 and 4 m | 48 and 96 m | 18,432 |
+
+Each grid updates 1,024 probes per frame with 32 rays each. The two
+levels share that budget, so a probe can take longer to refresh. The
+setting applies to both `rt` and `voxel`. GI-off runs have no probe grid.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt base --track
+"$BENCH" --gi-bistro "$CONTENT" rt outer --grid two-level --track
+"$BENCH" --gi-bistro "$CONTENT" rt timed --grid two-level --fps 240
+```
+
+Compare the two settled street images in the 56 × 108 rectangle starting
+at (266, 65) from the top left. Check the near wall at (363, 45), 95 × 128,
+and all the paired views too. Measure frame times without `--track` and
+include block updates. Their frame numbers depend on the grid.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

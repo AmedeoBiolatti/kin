@@ -14,6 +14,7 @@
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <unordered_set>
 
@@ -96,18 +97,32 @@ void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root)
 } // namespace
 
 int run_material_bench(int argc, char** argv) {
-    const bool track = argc == 6 && std::string_view(argv[5]) == "--track";
+    constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
+                           "[--track | --fps N]";
+    require(argc >= 5, usage);
+    std::string_view grid;
+    bool track = false;
+    unsigned fps = 0;
+    for (int i = 5; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--grid" && grid.empty() && i + 1 < argc) {
+            grid = argv[++i];
+            require(grid == "base" || grid == "coarse" || grid == "wide" || grid == "two-level", usage);
+        } else if (arg == "--track" && !track && !fps) {
+            track = true;
+        } else if (arg == "--fps" && !track && !fps && i + 1 < argc) {
+            const std::string_view text = argv[++i];
+            const auto end = text.data() + text.size();
+            const auto result = std::from_chars(text.data(), end, fps);
+            require(result.ec == std::errc{} && result.ptr == end && fps > 0, "--fps requires a positive integer");
+        } else {
+            throw std::runtime_error(usage);
+        }
+    }
     std::chrono::nanoseconds interval{};
-    if (argc == 7 && std::string_view(argv[5]) == "--fps") {
-        const std::string_view text = argv[6];
-        unsigned fps = 0;
-        const auto end = text.data() + text.size();
-        const auto result = std::from_chars(text.data(), end, fps);
-        require(result.ec == std::errc{} && result.ptr == end && fps > 0, "--fps requires a positive integer");
+    if (fps) {
         interval = std::chrono::ceil<std::chrono::nanoseconds>(std::chrono::duration<double>(1.0 / fps));
         std::cout << "Bistro frame rate limit " << fps << " fps\n";
-    } else {
-        require(argc == 5 || track, "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--track | --fps N]");
     }
     const std::filesystem::path root = argv[2];
     const std::string mode = argv[3], prefix = argv[4];
@@ -129,10 +144,10 @@ int run_material_bench(int argc, char** argv) {
     auto& gi = scene.global_illumination;
     gi.enabled = mode != "off";
     gi.area = scene.lights.shadow_area;
-    gi.cell = .5f;
-    gi.side = 96;
+    gi.cell = grid == "coarse" ? .75f : .5f;
+    gi.side = grid == "wide" ? 128 : 96;
     gi.height = 64;
-    gi.levels = 1;
+    gi.levels = grid == "two-level" ? 2 : 1;
     gi.emitters = GiEmitters3D::Probes;
     gi.probes.spacing = 4;
     gi.probes.per_render = 1024;
@@ -140,6 +155,9 @@ int run_material_bench(int argc, char** argv) {
     gi.probes.hysteresis = .9f;
     gi.probes.native_ray_query = mode == "rt";
     gi.probes.max_native_bytes = 1536ull << 20;
+    if (gi.enabled)
+        std::cout << "Bistro GI grid " << gi.side << " x " << gi.height << " x " << gi.side << " cells of "
+                  << gi.cell << " m, levels " << gi.levels << '\n';
     scene.debug.gi_sun_map = true;
     scene.debug.native_gpu_timestamps = true;
     submit(scene, assets, root);
@@ -185,7 +203,8 @@ int run_material_bench(int argc, char** argv) {
             const auto& s = r3d.debug_stats();
             require(s.ray_gi_active == gi.probes.native_ray_query && s.ray_gi_fallback.empty(),
                     "unexpected GI selection " + s.ray_gi_fallback);
-            require(!gi.enabled || (s.gi_lit && s.gi_resolved && s.gi_rays == 32768), "probe budget changed");
+            require(!gi.enabled || (s.gi_lit && s.gi_resolved && s.gi_levels == gi.levels && s.gi_rays == 32768),
+                    "GI grid or probe budget changed");
             require(s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() &&
                         !s.native_gpu_timing_skipped && !s.device_waits, "timing or device wait");
             cpu << frame << ',' << ms << ',' << renderer.backend_stats().gpu_memory.payload_bytes() << ','
