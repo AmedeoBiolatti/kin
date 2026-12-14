@@ -45,6 +45,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.19](#q619-a-1080p-walk-with-taa-and-animated-lamps) repeats the comparison with camera motion and TAA at 1920×1080.
 [Q6.20](#q620-voxel-grid-crossings) measures the voxel passes when the moving grid crosses a block boundary.
 [Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) spreads predictable crossings over two frames.
+[Q6.22](#q622-reusing-triangle-selections) measures how much CPU time a second search for the same triangles costs.
 
 ## What was measured
 
@@ -3407,6 +3408,92 @@ The native worktree's `out/runs/renderer-q621/index.html` marks
 preparations and crossings. The adjacent `measurements.zip` contains
 the frame data, image and voxel hashes, selected captures, test logs
 and diagnostic scripts.
+
+## Q6.22 reusing triangle selections
+
+**The moving grid needed 11 geometry searches instead of 22.**
+Selection took 46% less CPU time across a preparation and crossing
+in the repeated test. On the 1080p walk the two full render calls
+together still took about 6.71 ms.
+
+### What the view keeps
+
+[Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) keeps the
+GPU coverage of one predicted slab. The CPU used to find the same
+instances and triangle runs again when the camera crossed. The view
+now keeps the instance indices, ordered jobs and packed work list.
+It checks the window origins, ordered voxel inputs and draw grouping
+before reuse. A change to roughness can split a draw even when every
+voxel input is identical. In that case Kin selects the work again.
+On a hit it still reads the current materials and joint offsets and
+uploads the records, since another view can use the upload buffers
+between frames.
+
+On the [1080p route](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+seven crossings reused triangle runs. The empty slabs at 424 and
+584 each needed one search instead of three. Both crossings still
+cleared the old surfaces and updated distances. The initial step
+at 384 had no prediction and the turn at 622 left one unused.
+The largest selection held 23,096 bytes of CPU vector capacity on
+this route. Measured native GPU storage stayed at 553 MiB.
+
+### Repeated café and street crossings
+
+Both modes in the 512×320 diagnostic prepare GPU coverage on frame
+three of each eight-frame approach and use it on frame five. Every
+round trip switches between searching again and keeping the CPU
+selection. Two of four runs reverse the order. The table gives
+medians over 96 approaches per mode.
+
+| CPU work | Search again | Reuse |
+|---|---:|---:|
+| Selection at preparation, µs | 66.99 | 68.22 |
+| Selection at crossing, µs | 64.66 | 3.38 |
+| Selection on both frames, µs | 132.63 | 71.30 |
+| Full render call at preparation, ms | 2.702 | 2.685 |
+| Full render call at crossing, ms | 2.824 | 2.757 |
+| Both render calls, ms | 5.568 | 5.436 |
+
+Selection includes checking the draw indices and making the current
+instance records. It excludes scene hashing, sorting, uploads and
+dispatch. Combined times sum each pair before taking the median.
+Selection on both frames fell by 45–50% in individual runs. The
+full calls include diagnostic logging and varied more, with one
+run 0.5% slower and three 2–4% faster.
+
+### Two-level walk at 1920×1080
+
+Three uncapped runs per build alternated in pairs, reversing the
+middle pair. Each row gives the median of the three run statistics.
+The first three rows cover the same seven predicted crossings.
+
+| Median time, ms | Q6.21 | Q6.22 |
+|---|---:|---:|
+| CPU render call at preparation | 3.212 | 3.382 |
+| CPU render call at crossing | 3.483 | 3.325 |
+| Both CPU render calls | 6.711 | 6.707 |
+| Empty crossing and two preceding CPU calls | 8.828 | 9.091 |
+| CPU render call across all 480 moving frames | 2.950 | 2.982 |
+| GPU view across all 480 moving frames | 5.275 | 5.143 |
+
+There was **no consistent whole-walk speedup**. The second pair
+shared the RTX 4080 Laptop GPU with other compute work, as did the
+third baseline run. All six runs hit a power limit. The isolated
+selection saving affects only a few frames of the walk.
+
+All 134 animated-lamp captures and 134 steady controls matched
+Q6.21 byte for byte. Each frame retained 32,768 ray slots. All
+eight pairs of raw voxel fields matched before and at the crossing
+in both directions. The scroll regression now compares a split
+draw and an empty wrapped slab against fresh builds. It passed on
+NVIDIA and lavapipe, as did the Vulkan access checks. All 16 stock
+GI tests and four focused GI suites passed on NVIDIA.
+
+See `a84b377a` on `experiment/renderer3d-ray-slab-selection`.
+The native worktree's `out/runs/renderer-q622/index.html` shows
+the CPU time at each frame and the lamp comparison. The adjacent
+`measurements.zip` contains the timings, search traces, image
+and voxel hashes, selected captures, test logs and scripts.
 
 ## What to improve and how to check it
 
