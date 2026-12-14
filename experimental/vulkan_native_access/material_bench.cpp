@@ -30,7 +30,7 @@ const JsonValue::Array& elements(const JsonValue& row, std::string_view key) {
     return v->items();
 }
 
-void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root) {
+void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root, bool baked_emission) {
     auto bytes = read_content_file(root / "level/level.json");
     require(bool(bytes), "missing baked level");
     auto parsed = parse_json(*bytes);
@@ -78,7 +78,8 @@ void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root)
                     ++excluded;
                     continue;
                 }
-                material.emissive *= .02f; // fixed conversion of the baked emission strengths for this sun
+                if (!baked_emission)
+                    material.emissive *= .02f; // daytime conversion of the baked emission strengths
                 require(bool(scene.draw(part.mesh, world * part.transform, material)), "Bistro submission");
                 triangles += part.mesh.triangle_count();
                 ++parts;
@@ -101,6 +102,24 @@ void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root)
 constexpr int street_start = 383;
 constexpr int street_return = street_start + 2 * 240;
 constexpr int light_hold = 1280;
+constexpr int transition = 128;
+
+DirectionalLight3D street_sun(DirectionalLight3D sun, std::string_view response, int frame) {
+    // Five dim/restore cycles in the middle hold, then a long bright recovery.
+    const bool pulse = response == "pulse" && frame >= light_hold && frame < 2 * light_hold &&
+                       ((frame - light_hold) / transition) % 2 == 0;
+    if (pulse || response == "dim" || (response == "step" && frame >= light_hold && frame < 2 * light_hold))
+        sun.color = sun.color * .1f;
+    if (response == "west") {
+        sun.direction.x = -sun.direction.x;
+    } else if (response == "sweep") {
+        // Reach exactly the same endpoint as the held control, then retrace the path.
+        const int steps = std::clamp(frame - light_hold + 1, 0, transition) -
+                          std::clamp(frame - 2 * light_hold + 1, 0, transition);
+        sun.direction.x *= 1.f - 2.f * float(steps) / transition;
+    }
+    return sun;
+}
 
 bool response_sample(int frame) {
     if (frame >= street_start - 3 && frame <= street_return + 3) {
@@ -118,10 +137,11 @@ bool response_sample(int frame) {
 
 int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
-                           "[--response step|bright|dim] [--adaptive-history] [--track | --fps N]";
+                           "[--response step|bright|dim|pulse|sweep|west] [--baked-emission] "
+                           "[--adaptive-history] [--track | --fps N]";
     require(argc >= 5, usage);
     std::string_view grid, response;
-    bool track = false, adaptive_history = false;
+    bool track = false, adaptive_history = false, baked_emission = false;
     unsigned fps = 0;
     for (int i = 5; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -130,7 +150,11 @@ int run_material_bench(int argc, char** argv) {
             require(grid == "base" || grid == "coarse" || grid == "wide" || grid == "two-level", usage);
         } else if (arg == "--response" && response.empty() && i + 1 < argc) {
             response = argv[++i];
-            require(response == "step" || response == "bright" || response == "dim", usage);
+            require(response == "step" || response == "bright" || response == "dim" || response == "pulse" ||
+                        response == "sweep" || response == "west",
+                    usage);
+        } else if (arg == "--baked-emission" && !baked_emission) {
+            baked_emission = true;
         } else if (arg == "--adaptive-history" && !adaptive_history) {
             adaptive_history = true;
         } else if (arg == "--track" && !track && !fps) {
@@ -189,7 +213,9 @@ int run_material_bench(int argc, char** argv) {
                   << gi.cell << " m, levels " << gi.levels << '\n';
     scene.debug.gi_sun_map = true;
     scene.debug.native_gpu_timestamps = true;
-    submit(scene, assets, root);
+    if (baked_emission)
+        std::cout << "Bistro full baked emission\n";
+    submit(scene, assets, root, baked_emission);
     auto view = r3d.create_view({width, height}, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
     require(bool(view), "create material benchmark view");
     struct Shot {
@@ -214,7 +240,7 @@ int run_material_bench(int argc, char** argv) {
         renderer.present();
         require(save_image(image, prefix + "-" + name + ".png"), "write capture");
     };
-    const auto daylight = scene.lights.sun.color;
+    const auto daylight = scene.lights.sun;
     const bool long_run = !response.empty();
     if (long_run)
         std::cout << "Bistro street response " << response << '\n';
@@ -227,8 +253,7 @@ int run_material_bench(int argc, char** argv) {
             Vec3f eye = shot.eye;
             if (long_run) {
                 eye.x += float(std::max(0, std::min(i - street_start, street_return - i))) / 20.f;
-                const bool dim = response == "dim" || (response == "step" && i >= light_hold && i < 2 * light_hold);
-                scene.lights.sun.color = daylight * (dim ? 0.1f : 1.f);
+                scene.lights.sun = street_sun(daylight, response, i);
             } else if (i >= 256 && i < 352) {
                 eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;
             }
