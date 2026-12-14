@@ -18,6 +18,8 @@ static_assert(sizeof(PortalSunLight) == 144);
 
 struct PortalSunPlan {
     std::array<PortalSunLight, max_portal_sun_maps> lights{};
+    // Same validated, ordered links for direct sunlight and local lamps, including at night.
+    std::array<PortalLink3D, max_portal_sun_maps> links{};
     std::array<Mat4f, max_portal_sun_maps> source_projection{};
     std::array<Vec4f, max_portal_sun_maps> source_clip{};
     std::array<f32, max_portal_sun_maps> texel_world{};

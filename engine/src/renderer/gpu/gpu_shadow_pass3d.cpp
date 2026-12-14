@@ -313,7 +313,7 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
     // 0: original complete map; 1: bake unchanged opaque geometry; 2: live remainder.
     const auto record = [&](SDL_GPURenderPass* pass, const LocalView& view, u32 subset, bool saved) {
         bool recorded = true;
-        ShadowUniforms uniforms{commands, view.view_projection, view.clip, view.portal_sun};
+        ShadowUniforms uniforms{commands, view.view_projection, view.clip, ctx.portal_shadow_pass};
         DrawBinder binder{pass};
         for (u32 e = view.entry_first; e < view.entry_first + view.entry_count; ++e) {
             const LocalEntry& entry = _local_entries[e];
@@ -464,7 +464,7 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
             const SDL_Rect scissor{int(view.x), int(view.y), int(view.size), int(view.size)};
             SDL_SetGPUViewport(pass, &square);
             SDL_SetGPUScissor(pass, &scissor);
-            if (view.packed && !restored) {
+            if (view.packed && !restored && !view.append_depth) {
                 SDL_BindGPUGraphicsPipeline(pass, clear);
                 SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
             }
@@ -504,7 +504,7 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
                 ++stats.local_shadow_static_cached;
         }
         complete = record(pass, view, static_ready ? 2u : 0u, view.static_cached && static_ready) && complete;
-        if (view.portal_sun) {
+        if (ctx.portal_shadow_pass) {
             auto* boundary = _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
                                                                    .fragment = _portal_shadow_shader.handle(),
                                                                    .layout = GpuVertexLayout::None,
@@ -518,7 +518,7 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
                     std::array<PortalSunLight, max_portal_sun_maps> portal;
                 } u{view.view_projection.inverse(),
                     view.clip,
-                    {f32(ctx.portal_sun.count), f32(view.size), 0, 0},
+                    {f32(ctx.portal_sun.count), f32(view.size), f32(view.x), f32(view.y)},
                     ctx.portal_sun.lights};
                 SDL_BindGPUGraphicsPipeline(pass, boundary);
                 SDL_PushGPUFragmentUniformData(commands, 0, &u, sizeof(u));
@@ -538,11 +538,11 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
     return finish(complete);
 }
 
-bool GpuRenderer3D::portal_sun_pass(FrameCtx& ctx) {
-    if (!ctx.shadows || ctx.portal_sun.count == 0)
+bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
+    if (ctx.portal_lamp_views.empty() && (!ctx.shadows || !ctx.portal_sun.shadow_count))
         return true;
     auto original = std::move(_local_views);
-    _local_views.clear();
+    _local_views = std::move(ctx.portal_lamp_views);
     for (u32 i = 0; i < ctx.portal_sun.count; ++i) {
         const auto& light = ctx.portal_sun.lights[i];
         if (light.aperture[3] < 0)

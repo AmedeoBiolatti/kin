@@ -1,10 +1,12 @@
 #pragma once
 
+#include "gpu_pass3d.hpp"
 #include "gpu_renderer3d.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace kin::gpu {
 
@@ -24,33 +26,7 @@ struct PassMarker {
     PassMarker& operator=(const PassMarker&) = delete;
 };
 
-inline SDL_GPUSampleCount sample_count(u32 samples) {
-    return samples >= 8   ? SDL_GPU_SAMPLECOUNT_8
-           : samples >= 4 ? SDL_GPU_SAMPLECOUNT_4
-           : samples >= 2 ? SDL_GPU_SAMPLECOUNT_2
-                          : SDL_GPU_SAMPLECOUNT_1;
-}
-
-inline constexpr SDL_GPUTextureFormat pick_format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT; // position, id
-// Ambient occlusion: the pre-pass's world normals (octahedral, two floats), and the result.
-inline constexpr SDL_GPUTextureFormat ao_normal_format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
-inline constexpr SDL_GPUTextureFormat ao_format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM; // full/detail AO
-inline constexpr SDL_GPUTextureFormat contact_format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
-inline constexpr u64 ao_chain_min_pixels =
-    1'500'000; // the linear depth chain pays from about 1080p up (1280 x 720 is 0.92 M, 1920 x 1080 2.07 M)
-inline constexpr u32 ao_chain_levels = 5; // the occlusion's linear depth chain
-inline constexpr SDL_GPUTextureFormat hiz_format =
-    SDL_GPU_TEXTUREFORMAT_R32_FLOAT; // the depth pyramid (Lod3D::occlusion)
 inline constexpr u32 max_lights = 16;
-// The light grid (the light variants'): at most this many point and as many spot lights a frame, each fragment looping
-// over those of its cell only, a tile of grid_tile pixels by one of grid_slices slices of view depth (a slice farther
-// than the last by a constant ratio, from grid_near). The fixed blocks (frame.lights, locals.spots: the plain and
-// custom shaders, the overlay, particles) keep the 16 strongest of each.
-inline constexpr u32 max_grid_lights = 256;
-inline constexpr u32 grid_tile = 64;
-inline constexpr u32 grid_slices = 32;
-inline constexpr f32 grid_near = 0.1f;
-static_assert(2 * max_grid_lights == LightGridLists::max_lights);
 
 // The sky's and the fog's (kin_sky.inc.glsl's KinSky and kin_fog.inc.glsl's KinFog, vec4s all, so no padding to get
 // wrong).
@@ -132,7 +108,7 @@ static_assert(sizeof(CloudApplyUniforms) == 160);
 // mat4s, std140 with no padding to get wrong.
 struct LocalLightUniforms {
     f32 counts[4]; // spot lights, the moon's cascades, the moon's strength, the sun's
-    f32 local[4];  // 1 / the local array's side
+    f32 local[4];  // 1 / the local array's side, number of portal lamps following the ordinary spots
     f32 moon[4];   // a texel of the moon's map (uv)
     f32 moon_matrix[max_shadow_cascades * 16];
     f32 moon_bias[max_shadow_cascades * 4]; // per cascade: depth bias, normal offset
@@ -147,6 +123,12 @@ struct LocalLightUniforms {
     f32 local_b[(max_spot_shadow_maps + max_point_shadow_maps) * 4];
     f32 local_c[max_local_shadow_layers * 4]; // per map: its corner in its layer (uv), its layer
     f32 local_p[max_point_shadow_maps * 4];   // per cube: the light's position, its faces' half angle's tangent
+
+    GridLight portal_lamp(u32 i) const {
+        GridLight g;
+        std::memcpy(&g, spots + 16 * (u32(counts[0]) + i), sizeof(g));
+        return g;
+    }
 };
 // SDL_GPU binds at most 4 KiB of a uniform block (MAX_UBO_SECTION_SIZE).
 static_assert(sizeof(LocalLightUniforms) <= 4096);
@@ -262,6 +244,9 @@ struct GpuRenderer3D::FrameCtx {
     bool geometry_only = false, surface_only = false, public_shadow = false, public_local = false;
     bool portal_shadow_pass = false;
     PortalSunPlan portal_sun;
+    f32 portal_volumetric[max_spot_lights]{}; // scales for the lamp images in lu
+    u64 portal_lamp_keys[max_spot_lights]{};  // source and link for each image, including unshadowed lamps
+    std::vector<LocalView> portal_lamp_views; // clipped receiver/source pairs sharing a perspective map
     SurfaceStage3D surface_stage = SurfaceStage3D::All;
     const GpuTexture* particle_depth = nullptr;
     const GpuTexture* sun_depth = nullptr;

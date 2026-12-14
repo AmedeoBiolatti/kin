@@ -1,6 +1,6 @@
 # Kin 3D renderer refactoring plan
 
-**Status — R0–R7 foundation and R8–R12 [native feature extraction](#native-source-map).**
+**Status — R0–R7 foundation and R8–R15 [native feature extraction](#native-source-map).**
 `Renderer3D::render(view, scene)` remains the default path. The sections below cover
 the delivered work and the remaining migration and release checks.
 
@@ -121,6 +121,14 @@ without that header. Changes to shared frame state still rebuild its direct cons
 | R10 | `gpu_lighting3d.cpp`, `gpu_reflections3d.cpp` | Light selection and grids, GI stage recording, AO and contact shadows, subsurface scattering, environments, captures and screen-space reflections |
 | R11 | `gpu_atmosphere3d.cpp` | Sky lighting, fog integration, cloud tracing, weather and cloud shadows |
 | R12 | `gpu_temporal3d.cpp` | Velocity selection, jitter, matching copies across frames, temporal history and resolve, motion blur and depth of field |
+| R13 | `gpu_particle_draw3d.cpp` | Particle and weather selection, ordering, upload, transparency, motion history and shadow draws |
+| R14 | `gpu_setup3d.cpp`, `gpu_pipelines3d.cpp`, `gpu_warmup3d.cpp` | Device resources, shaders, material inputs, pipeline selection and scene warm-up |
+| R15 | `gpu_view3d.cpp`, `gpu_surface3d.cpp` | View targets and retirement, readbacks, picking, output wrappers and prepared surface rendering |
+
+Shader setup, material pipeline selection and warm-up compile without the frame header.
+When the scene has a bake and lighting is active, warm-up passes the draw and velocity
+choice to the same baked shader selector as the draw loop. It can prepare those variants
+without constructing a temporary frame or statistics block.
 
 Two ordering constraints matter when editing these files. Reflection captures can borrow
 lighting, so the GI stages must check the source view before building a scene or updating
@@ -128,7 +136,7 @@ probes. Temporal setup selects the velocity path before the coordinator determin
 requirements. It allocates targets and jitters the drawing projections afterwards, leaving
 the original projections available for culling and picking.
 
-On the local `dev-3d` build, the coordinator went from 20,062 to 5,232 lines. Ninja
+Through R12 on the local `dev-3d` build, the coordinator went from 20,062 to 5,232 lines. Ninja
 reported one object depending on `gpu_temporal3d.cpp` and ten depending on the shared
 frame header. The coordinator and all eleven extracted sources used the same effective
 `-O2`. These checks establish the rebuild boundaries. Edit times and physical GPU
@@ -140,6 +148,28 @@ counts, dispatches, copies, staged uploads, waits and allocation counts.
 Core and synchronization validation each passed all 21 cases with zero skips and errors.
 Both produced the foundation HDR digest and the same 61 layer-count compatibility
 warnings. Local reports are under `out/runs/renderer-stack/`.
+
+### R13–R15 extraction checks
+
+The coordinator shrank from 5,232 lines at R12 to 583 at R15. The view implementation
+receives the target groups used by a completed frame. The coordinator counts a normals
+target as used by either the prepass or main-pass velocity. The view keeps its idle
+counters, resource ownership and 120-render release policy.
+
+Ninja reported one object for each of the six new implementation files. Twelve objects
+include the shared frame header, including the particle and prepared surface recorders.
+Device setup, pipeline selection, warm-up and view lifetime can change independently of
+that header. All 18 sources in the renderer optimization list used the same effective
+`-O2` in the local Release build. These checks cover dependencies and flags. Clean-build
+cost, edit times and physical GPU performance remain unmeasured for these stages.
+
+On Mesa lavapipe, all 12 warm-up configurations created zero graphics pipelines on
+the first render after warm-up. The particle, weather, shader, baked lighting, view
+retirement and picking checks passed. The paired 720p and 1440p comparisons passed and
+all eight rows of render counters matched R12.
+Core and synchronization validation each passed all 21 cases with no skips or errors.
+Both matched the R12 HDR digest and the same 61 layer-count compatibility warnings.
+Local reports are under `out/runs/renderer-r13-r15/`.
 
 ### Remaining migration
 
