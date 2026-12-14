@@ -94,13 +94,33 @@ void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root)
     std::cout << "parts " << parts << " triangles " << triangles << " masked " << masked << " emission maps "
               << emissive << " unique maps " << maps.size() << " excluded " << excluded << std::endl;
 }
+
+// Travel 12 m along X and back in 5 cm steps. The 48 m and 96 m grids
+// scroll at multiples of 40 steps. Keep frames around those positions to
+// compare each crossing with ordinary camera motion on either side.
+constexpr int street_start = 383;
+constexpr int street_return = street_start + 2 * 240;
+constexpr int light_hold = 1280;
+
+bool response_sample(int frame) {
+    if (frame >= street_start - 3 && frame <= street_return + 3) {
+        const int phase = (frame - street_start + 40) % 40;
+        return phase % 10 == 0 || phase <= 3 || phase >= 37;
+    }
+    // Sample both light transitions densely at first, then every 16 frames.
+    // The final capture below the loop already records the last bright frame.
+    if (frame < light_hold)
+        return false;
+    const int phase = frame % light_hold;
+    return phase < 16 || phase % 16 == 0 || frame == 2 * light_hold - 1;
+}
 } // namespace
 
 int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
-                           "[--track | --fps N]";
+                           "[--response step|bright|dim] [--track | --fps N]";
     require(argc >= 5, usage);
-    std::string_view grid;
+    std::string_view grid, response;
     bool track = false;
     unsigned fps = 0;
     for (int i = 5; i < argc; ++i) {
@@ -108,6 +128,9 @@ int run_material_bench(int argc, char** argv) {
         if (arg == "--grid" && grid.empty() && i + 1 < argc) {
             grid = argv[++i];
             require(grid == "base" || grid == "coarse" || grid == "wide" || grid == "two-level", usage);
+        } else if (arg == "--response" && response.empty() && i + 1 < argc) {
+            response = argv[++i];
+            require(response == "step" || response == "bright" || response == "dim", usage);
         } else if (arg == "--track" && !track && !fps) {
             track = true;
         } else if (arg == "--fps" && !track && !fps && i + 1 < argc) {
@@ -185,13 +208,24 @@ int run_material_bench(int argc, char** argv) {
         renderer.present();
         require(save_image(image, prefix + "-" + name + ".png"), "write capture");
     };
+    const auto daylight = scene.lights.sun.color;
+    const bool long_run = !response.empty();
+    if (long_run)
+        std::cout << "Bistro street response " << response << '\n';
     int frame = 0;
     for (const auto& shot : shots) {
-        const int frames = (gi.enabled || track) ? 384 : 16;
+        if (long_run && shot.name != "street")
+            continue;
+        const int frames = long_run ? 3 * light_hold : (gi.enabled || track) ? 384 : 16;
         for (int i = 0; i < frames; ++i, ++frame) {
             Vec3f eye = shot.eye;
-            if (i >= 256 && i < 352)
+            if (long_run) {
+                eye.x += float(std::max(0, std::min(i - street_start, street_return - i))) / 20.f;
+                const bool dim = response == "dim" || (response == "step" && i >= light_hold && i < 2 * light_hold);
+                scene.lights.sun.color = daylight * (dim ? 0.1f : 1.f);
+            } else if (i >= 256 && i < 352) {
                 eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;
+            }
             scene.camera = Camera3D::look_at(eye, eye + shot.direction, 75);
             scene.camera.z_far = 250;
             // Bound asynchronous GPU execution between submitting this frame
@@ -222,8 +256,9 @@ int run_material_bench(int argc, char** argv) {
             // Pace submissions outside cpu_ms. A slow frame never starts a catch-up burst.
             if (interval.count())
                 std::this_thread::sleep_until(start + interval);
-            // The sweep crosses the same positions at i and 606-i. Keep readbacks out of timing runs.
-            if (track && ((i >= 255 && i <= 351 && i != 303 && (i - 255) % 4 == 0) || i == 375 || i == 379))
+            // The short sweep repeats positions at i and 606-i. Keep readbacks out of timing runs.
+            const bool short_sample = (i >= 255 && i <= 351 && i != 303 && (i - 255) % 4 == 0) || i == 375 || i == 379;
+            if (track && (long_run ? response_sample(i) : short_sample))
                 capture(shot.name + "-" + std::to_string(i));
         }
         capture(shot.name);

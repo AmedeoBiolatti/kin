@@ -1206,6 +1206,49 @@ at (266, 65) from the top left. Check the near wall at (363, 45), 95 × 128,
 and all the paired views too. Measure frame times without `--track` and
 include block updates. Their frame numbers depend on the grid.
 
+### Q6.11 street travel and lighting response
+
+Use `--response step` to run a single 3,840-frame street shot. The
+camera moves 12 m along X and back. After it stops, the sun dims to
+10% and then returns to full strength. `bright` and `dim` hold the sun at
+the respective intensities throughout the same path. Omitting the option
+retains the original three shots. Keep separate output prefixes.
+
+```sh
+for grid in base two-level
+do
+    for light in step bright dim
+    do
+        "$BENCH" --gi-bistro "$CONTENT" rt "$grid-$light" --grid "$grid" --response "$light" --track
+    done
+    "$BENCH" --gi-bistro "$CONTENT" rt "$grid-timed" --grid "$grid" --response step --fps 240
+done
+"$BENCH" --gi-bistro "$CONTENT" off direct --response step --track
+```
+
+| Frames | Step run |
+|---|---|
+| 0–383 | Warm up at the street camera with full sun |
+| 384–623 | Move 5 cm per frame from X = −14 m to −2 m |
+| 624–863 | Return at the same speed |
+| 864–1279 | Hold the starting pose |
+| 1280–2559 | Hold the dim sun |
+| 2560–3839 | Restore full sun |
+
+The frame numbers in both CSVs are zero-based. With `--track`, compare
+frames `i` and `1246 - i` for `i = 383, 393, …, 613`. The benchmark also
+captures three frames on either side of every 2 m of travel. Use the
+`blocks` column to locate updates. The base window scrolls in 4 m
+increments and the second in 8 m increments. Compare each change with
+neighbouring frames and the same camera movement with GI off.
+
+The light changes are sampled at offsets 0–15 and then every 16 frames
+through 1264. Frame 2559 ends the dim hold. The final unsuffixed street
+PNG is frame 3839. Compare each step image with the constant-light
+control for that frame, using the same grid. The control images retain
+the same camera and probe update sequence. Measure timing separately
+without `--track`, with and without the cap.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
