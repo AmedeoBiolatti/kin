@@ -49,6 +49,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.23](#q623-reusing-static-draws-during-lamp-fades) checks the cost of extracting the GI scene on every frame.
 [Q6.24](#q624-cpu-cost-of-native-ray-preparation) profiles CPU draw submission and reduces the cost of native ray preparation.
 [Q6.25](#q625-hardware-ray-traced-reflections) tests offscreen reflections and measures the cost of sharing the native GI scene.
+[Q6.26](#q626-glossy-reflections-through-the-atrium-portal) compares rough and polished surfaces in the portal gallery and measures the cost on Bistro.
 
 ## What was measured
 
@@ -3735,6 +3736,90 @@ See `504fe974` on `experiment/renderer3d-ray-reflections`. The native
 worktree's `out/runs/renderer-ray-reflections/index.html` compares the
 mirror, street and pavement. Its adjacent `measurements.zip` contains
 the captures, frame data, test logs and reproduction instructions.
+
+## Q6.26 Glossy reflections through the Atrium portal
+
+Through the west opening, the blue ring stays sharp in the wall mirror
+while the floor softens reflections of the columns. Raising the mirror
+roughness from its authored 0.045 to 0.11 also softens the ring and
+distant arch. The new mode samples one visible GGX microfacet normal per
+pixel and filters the result across nearby pixels and previous frames.
+Surfaces at or below 0.06 roughness keep a sharp mirror ray.
+
+Enable `scene.ssr.native_glossy` with TAA and the
+[native reflection settings](#q625-hardware-ray-traced-reflections).
+Each portal camera needs a separate view. Call `view.reset_history()`
+on a cut. Without TAA the renderer keeps the deterministic mirror path
+when available.
+
+### What the Atrium test covers
+
+The original gallery ran with its material graphs, lighting, fog,
+character and 4× MSAA. The main view fell back to SSR as expected.
+For the hardware test we used the gallery camera, both linked poses and
+the 58 rigid models with their scene transforms. We used stock materials,
+an opaque pool, sun and ambient light, and omitted the character. The
+destination camera rendered a single-sample 960×540 picture with TAA.
+The parent showed it through the portal using the planar window shader.
+Only the destination view traced rays. Rays stop at the first hit and
+do not travel through further links.
+
+Each 168-frame pass held the camera still, stepped sideways and back,
+cut to the pool on frame 112 and switched off both emissive trims on
+frame 144. The table shows mean absolute RGB change between consecutive
+frames on a 0–255 scale. We used frames 36–47 for the floor and mirror,
+and 136–143 for the pool. Fresh GGX kept TAA and the spatial filter but
+invalidated reflection history each frame.
+
+| Region | Q6.25 mirror | Fresh GGX | Filtered GGX |
+|---|---:|---:|---:|
+| Floor | 0.018 | 0.190 | 0.033 |
+| Wall mirror | 0.096 | 0.115 | 0.095 |
+| Pool | 0.096 | 0.588 | 0.185 |
+
+Temporal filtering reduced frame-to-frame variation by 82.5% on the
+floor and 68.6% on the pool. Both still vary more than the deterministic
+mirror. These figures measure stability with a stationary camera.
+
+The pool exposed a trail when the portal went dark. On the first frame
+after switch-off, the reflected strips retained 92.7% of the colour
+change relative to their final four-frame mean. Resetting that view's
+reflection history when an emitter switches on or off reduced the
+residual to 4.2%. The first fresh frame is noisier. Continuous fades
+keep history and can still lag.
+
+### Cost of glossy reflections on Bistro
+
+| Time in motion, ms | Q6.25 mirror | Glossy | Change |
+|---|---:|---:|---:|
+| GPU view, median | 10.053 | 14.090 | +4.037 |
+| GPU view, 95th percentile | 12.677 | 16.769 | +4.092 |
+| CPU render call, median | 3.180 | 3.160 | −0.020 |
+
+We repeated the [1080p walk](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+on the RTX 4080 Laptop GPU with native GI, 96 animated lamps and TAA.
+Each value is the median of two run statistics over frames 384–863 of
+1,024. The first pair ran mirror then glossy and added 2.87 ms to the
+median GPU time. Reversing the order added 5.20 ms. Clocks and background
+load varied. The glossy runs exceeded 16.67 ms on 8 and 100 of the 480
+moving frames respectively. Both mirror runs stayed below that threshold.
+
+The guide and two histories added 71.2 MiB per 1080p view. All runs
+shared the 553 MiB native GI arena and built the 960 mesh structures and
+one top-level structure once. Final captures matched byte for byte within
+each mode. The mirror capture differed from the archived Q6.25 image at
+87 of 2,073,600 pixels. On glossy cobbles some small lamp highlights
+disappear. Keep this mode opt-in given the cost and remaining noise.
+
+The Vulkan access suite passed on NVIDIA and lavapipe, including the
+new spread, cut, resize, emitter and fallback checks. The four GI suites,
+16 stock GPU GI tests, planar, reflection-probe and GPU TAA checks passed
+on NVIDIA.
+
+See `ded26922` on `experiment/renderer3d-glossy-reflections`. Open the
+native worktree's `out/runs/renderer-q626/index.html` for the interactive
+comparisons. The adjacent `measurements.zip` contains the scene harness,
+captures, scripts, timing data, logs and replay instructions.
 
 ## What to improve and how to check it
 
