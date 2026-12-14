@@ -3816,9 +3816,10 @@ void test_gpu_gi_scene_scrolls() {
         const kin::Mesh3D pillar = r3d.create_mesh(kin::meshes::box({0.3f, 3.0f, 0.3f})).value_or({});
         const kin::Mesh3D ball = r3d.create_mesh(kin::meshes::sphere(0.6f, 32, 16)).value_or({});
         kin::u32 side = 128;
+        float camera_z = 0.0f;
         const auto scene_of = [&](float x) {
             kin::Scene3D scene;
-            scene.camera = kin::Camera3D::look_at({x, 1.5f, 0.0f}, {x + 1.0f, 1.5f, 0.0f}, 60.0f);
+            scene.camera = kin::Camera3D::look_at({x, 1.5f, camera_z}, {x + 1.0f, 1.5f, camera_z}, 60.0f);
             scene.global_illumination = {.enabled = true,
                                          .area = {{-20.0f, -0.5f, -3.0f}, {20.0f, 3.5f, 3.0f}},
                                          .cell = 0.1f,
@@ -3878,6 +3879,16 @@ void test_gpu_gi_scene_scrolls() {
             assert(stats.gi_built && stats.gi_blocks == 8u * 12u);
             (void)same_as_afresh(x);
         }
+
+        // Scroll past the row of pillars at z = -2. The inner level gains
+        // intersecting X and Z slabs, the outer one only a Z slab.
+        camera_z = 2.2f;
+        assert(step(view, 0.0f).gi_built);
+        (void)same_as_afresh(0.0f);
+        camera_z = 3.0f;
+        stats = step(view, 0.6f);
+        assert(stats.gi_built && stats.gi_blocks == (12u + 11u + 12u) * 8u);
+        (void)same_as_afresh(0.6f);
     });
 }
 

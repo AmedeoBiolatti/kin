@@ -182,7 +182,8 @@ constexpr u32 gi_light_turns = 8;
 constexpr std::array<i32, 5> gi_flood_rounds{8, 4, 2, 1, 1};
 
 constexpr u32 gi_threads = 64;                 // the GI compute shaders' workgroup (gi_probe_update's is 16 x 16)
-static_assert(gi_run_triangles == gi_threads); // the voxelizer's workgroup takes a run
+constexpr u32 gi_voxel_lanes = 16; // threads per triangle in kin_gi_voxelize.inc.glsl
+static_assert(gi_run_triangles == gi_threads && gi_threads % gi_voxel_lanes == 0);
 
 SDL_GPUComputePipeline* make_gi_compute(SDL_GPUDevice* device, std::string_view file, u32 samplers,
                                         u32 readonly_buffers, u32 readwrite_textures, u32 readwrite_buffers,
@@ -1843,7 +1844,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 u.first[2] = lj.pair_first;
                 u.first[3] = lj.pairs;
                 SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
-                const std::array<u32, 2> groups = gi_groups(static_cast<u64>(lj.pairs) * gi_run_triangles);
+                const auto groups = gi_groups(static_cast<u64>(lj.pairs) * gi_run_triangles * gi_voxel_lanes);
                 SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
                 ++dispatches;
             }
@@ -1914,7 +1915,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
     SDL_GPUBuffer* source = g.owners->handle();
     SDL_GPUBuffer* target = g.seeds->handle();
-    const auto flood_pass = [&](i32 mode, i32 reach) {
+    const auto flood_pass = [&](i32 mode, i32 reach, i32 margin) {
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_flood"};
         const SDL_GPUStorageTextureReadWriteBinding distance{.texture = g.distance.handle()};
         const SDL_GPUStorageBufferReadWriteBinding to{.buffer = target};
@@ -1929,6 +1930,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         for (GiFloodUniforms& u : flood_list) {
             u.mode[0] = mode;
             u.mode[1] = reach;
+            u.mode[2] = margin;
             SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
             const std::array<u32, 2> groups = gi_groups(static_cast<u64>(u.extent[0]) * u.extent[1] * u.extent[2]);
             SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
@@ -1941,7 +1943,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     if (!flood_list.empty()) {
         bool ok = true;
         for (std::size_t r = 0; r < gi_flood_rounds.size(); ++r) {
-            ok = ok && flood_pass((r == 0 ? 1 : 0) | (r + 1 == gi_flood_rounds.size() ? 2 : 0), gi_flood_rounds[r]);
+            const i32 margin = std::accumulate(gi_flood_rounds.begin() + r + 1, gi_flood_rounds.end(), 0);
+            const i32 mode = (r == 0 ? 1 : 0) | (r + 1 == gi_flood_rounds.size() ? 2 : 0);
+            ok = ok && flood_pass(mode, gi_flood_rounds[r], margin);
         }
         if (!ok) {
             g.valid = false;

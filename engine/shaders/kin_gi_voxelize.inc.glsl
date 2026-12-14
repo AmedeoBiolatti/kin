@@ -8,11 +8,10 @@
 // than a voxel) is taken as double-sided. A triangle touches a voxel when its plane passes through the voxel's box and
 // the box's three axis-aligned projections overlap the triangle's (Schwarz and Seidel's conservative surface
 // voxelization, 2010): every voxel it
-// passes through, so no ray gets between them. A thread an item; a triangle over more than a few columns of voxels
-// (along the axis its normal is nearest) is shared by a team of threads in the workgroup. One level's window at a
-// time, and only the voxels of its blocks of 8 x 8 x 8 marked to be made again (`Work`, a bit a stored block): the
-// rest keep what they have (G5c). A workgroup a run of 64 of a copy's triangles, those listed (`Work` too: the runs
-// that reach the blocks to make).
+// passes through, so no ray gets between them. Each team takes a triangle, striding over its columns of voxels
+// along the axis its normal is nearest. One level's window at a time, and only the voxels of its blocks of 8 x 8 x 8
+// marked to be made again (Work, a bit a stored block): the rest keep what they have (G5c). Work also lists the
+// runs of 64 of a copy's triangles that reach the blocks to make.
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uBase;     // the material's base colour (white without)
@@ -362,49 +361,27 @@ ivec2 column_at(Tri t, uint i) {
     return ivec2(t.lo[t.u] + int(i % across), t.lo[t.v] + int(i / across));
 }
 
-shared uint shared_items[64];
-shared uint shared_count;
-
 void main() {
+    // Four independent triangles per group. Wide triangles share their columns
+    // without queuing a second pass or making the other teams reload them.
+    const uint lanes = 16u; // gi_voxel_lanes in gpu_gi3d.cpp
     const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    if (group >= p.first.w) {
-        return; // the whole workgroup
+    const uint run = group / lanes; // 64 threads per group, 64 triangles per run
+    if (run >= p.first.w) {
+        return;
     }
-    const uint triangle = work[p.first.z + group * 2u + 1u] * 64u + gl_LocalInvocationIndex;
-    const uint id = work[p.first.z + group * 2u] * p.mesh.y + triangle;
-    if (gl_LocalInvocationIndex == 0u) {
-        shared_count = 0u;
+    const uint within = (group % lanes) * (64u / lanes) + gl_LocalInvocationIndex / lanes;
+    const uint triangle = work[p.first.z + run * 2u + 1u] * 64u + within;
+    if (triangle >= p.mesh.y) {
+        return;
     }
-    memoryBarrierShared();
-    barrier();
-    if (triangle < p.mesh.y) {
-        Tri t;
-        Corners k;
-        if (load(id, t, k)) {
-            const uint n = columns(t);
-            if (n <= 8u) {
-                for (uint i = 0u; i < n; ++i) {
-                    column(t, k, column_at(t, i), p.size.w + id);
-                }
-            } else {
-                shared_items[atomicAdd(shared_count, 1u)] = id;
-            }
-        }
-    }
-    memoryBarrierShared();
-    barrier();
-    const uint wide = shared_count;
-    // Keep all 64 threads on a lone wide triangle. With more triangles,
-    // process up to four at once, each team striding over its own columns.
-    const uint lanes = wide <= 1u ? 64u : wide == 2u ? 32u : 16u;
-    for (uint s = gl_LocalInvocationIndex / lanes; s < wide; s += 64u / lanes) {
-        const uint shared_id = shared_items[s];
-        Tri t;
-        Corners k;
-        load(shared_id, t, k);
+    const uint id = work[p.first.z + run * 2u] * p.mesh.y + triangle;
+    Tri t;
+    Corners k;
+    if (load(id, t, k)) {
         const uint n = columns(t);
         for (uint i = gl_LocalInvocationIndex % lanes; i < n; i += lanes) {
-            column(t, k, column_at(t, i), p.size.w + shared_id);
+            column(t, k, column_at(t, i), p.size.w + id);
         }
     }
 }
