@@ -41,6 +41,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.15](#q615-changing-emission) measures lamp switches under steady sunlight.
 [Q6.16](#q616-independent-lamp-groups) switches two groups independently with ambient light.
 [Q6.17](#q617-dimming-and-tinting-lamps) measures continuous fades and colour changes.
+[Q6.18](#q618-voxel-reuse-during-lamp-animation) checks voxel rebuilds and frame times during the same fades.
 
 ## What was measured
 
@@ -3045,6 +3046,84 @@ Open `out/runs/renderer-q617/index.html` in the native worktree to
 compare all 41 samples. The adjacent `measurements.zip` contains
 the measured images, capture hashes, timings, tests and analysis
 scripts. Apply its `benchmark.patch` to `4b664e6d` for the baseline.
+
+## Q6.18 voxel reuse during lamp animation
+
+**The five fades went from 56,674 extra voxel blocks to zero.** All
+319 sampled PNGs matched Q6.17 byte for byte. The change removed the
+periodic cost of voxelization while the lights were changing colour.
+
+Q6.17 already applied the two groups' gains at the surface. Its voxel
+cache still treated a lamp's tint as a change to the material it had
+to rasterize. A tagged draw with independent emission now keeps the
+map sample in the voxel and supplies the current linear RGB times
+strength in the emitter buffer. Separate slots let two lamps start
+identical and then diverge. The emission and radiance debug views
+and CPU readback use the same gains. A fill light forced a switch
+to voxel GI in the proof. The first fallback frame and the return
+to native GI both preserved the two lamps' colours.
+
+The draw list must stay stable. An unnumbered emitter still bakes
+its colour. Fully switching a lamp off changes which triangle gets
+priority in a shared voxel, so that edit still rebuilds blocks.
+Half-precision rounding of mapped emission occurs before applying
+the tint, which can slightly change voxel readback.
+
+### Images and block updates
+
+The [Q6.17 sequence](#q617-dimming-and-tinting-lamps) ran again
+at 512×320 with the same two-level grid, 96 lamps and 32,768 rays
+per frame. Each of the four 3,840-frame runs matched all 319 stored
+Q6.17 image hashes. The table excludes the 2,304 blocks of initial
+construction and 960 from camera scrolling in each run.
+
+| Blocks from frame 1280 through the final hold | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Two groups fading and changing colour | 56,674 | 0 |
+| Two groups switching fully off and on | 1,800 | 1,800 |
+| Untagged lamps switching | 2,320 | 2,320 |
+| Sunlight changing | 0 | 0 |
+
+The wider emitter entries added 3 KiB of reported GPU payload here.
+Each slot now uses 16 bytes, up from four, including in ordinary GI.
+The fourth component keeps the scalar strength for exact area lights.
+Both versions built 960 bottom-level acceleration structures and
+one top-level structure, all before the animation.
+
+### Frame times during the fades
+
+Three interleaved uncapped runs per version used GPU timestamps
+without tracking readbacks. Each number below is the median across
+the three runs of the indicated statistic for frames 1281–2560.
+The two frame subsets use the Q6.17 schedule for both renderers.
+The final deferred rebuild at frame 2562 is included in the block
+total and falls outside this timing interval.
+
+| RTX 4080 Laptop GPU | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Full view, 95th percentile | 10.220 ms | 2.186 ms |
+| Full view, mean | 4.252 ms | 1.714 ms |
+| Full view, median | 1.223 ms | 1.682 ms |
+| Median on 481 frames that rebuilt blocks in Q6.17 | 9.559 ms | 1.677 ms |
+| Median on the other 799 frames | 1.064 ms | 1.684 ms |
+| Median probe gather | 0.196 ms | 0.297 ms |
+| Median graphics clock | 1,920 MHz | 1,110 MHz |
+
+The 95th percentile fell by 79% while the median increased by 38%.
+The runs shared the machine with other jobs and two baseline runs
+reported thermal throttling. The graphics clocks differed substantially,
+so these timings cannot establish a change in steady-state cost.
+
+To isolate the periodic spikes, compare each of 478 isolated rebuild
+frames with the mean of its two immediate neighbours. The first two
+rebuilds were consecutive and the last frame lacked a neighbour in
+the window. The median extra time was 8.485 ms in Q6.17 and −0.005 ms
+in Q6.18. Each of the three Q6.18 runs was within 0.01 ms of zero.
+
+See `ed859c30` on `experiment/renderer3d-ray-voxel-invalidation`.
+Open `out/runs/renderer-q618/index.html` in the native worktree to
+inspect individual frames. The adjacent `measurements.zip` contains
+timings, capture hashes, final images, test logs and analysis scripts.
 
 ## What to improve and how to check it
 
