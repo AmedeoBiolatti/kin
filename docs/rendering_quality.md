@@ -39,6 +39,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.13](#q613-moving-sun-and-repeated-lighting-changes) tests sun motion, repeated switches and full-strength emissive materials.
 [Q6.14](#q614-separate-sunlight-history) measures the effect of keeping emission and sky history stable as sunlight changes.
 [Q6.15](#q615-changing-emission) measures lamp switches under steady sunlight.
+[Q6.16](#q616-independent-lamp-groups) switches two groups independently with ambient light.
 
 ## What was measured
 
@@ -2860,6 +2861,98 @@ benchmark to Q6.14 and `0348f285` implements the response. Open
 `out/runs/renderer-q615/index.html` in the native worktree to compare
 the cycles. The adjacent `measurements.zip` contains the captures,
 measurements, trial patch and reproduction scripts.
+
+## Q6.16 independent lamp groups
+
+On the Bistro street, **all ten switches reached 90% recovery within
+16–32 frames**. Q6.15 reached that threshold once. Both direct swaps
+between the two groups recovered by the first 16-frame sample. Mean
+absolute RGB error fell by 87% across the ten transitions.
+
+### Keeping other lights steady
+
+The [Q6.15](#q615-changing-emission) fast path needed all the lamps
+to go dark together under black ambient light. With a partial switch,
+the filter discarded much of the estimate for the lamps left on.
+Sparse samples of a bright emitter could make the image drift further
+from the destination even after the switch.
+
+Q6.16 lets the caller label two groups before the first switch.
+Set `Material3D::native_emission_group` to `Material3D::EmissionGroup::A`
+or `B` with native adaptive history enabled. The native gather estimates
+each group's direct emission and bounces separately using the same rays.
+Switch every emitter in the group between its original strength and
+zero. The displayed light changes on each probe's next visit. The
+hidden group continues to accumulate while the other group, untagged
+lamps, sky and sun keep contributing.
+
+The tags are optional. A cold lamp has no earlier estimate to restore.
+Changing only part of a tagged group, editing its strength or replacing
+the material snapshot invalidates reuse. Changing between tagged and
+untagged layouts restarts the volume.
+
+### Response under ambient light
+
+The street test splits 96 emitting draws into two groups of 48 in
+alternating submission order. Sunlight stays fixed and ambient RGB is
+`(0.04, 0.05, 0.06)` in linear space. Starting with both groups on,
+the active groups change every 128 frames from frame 1280 through 2432.
+Each version has four matching controls held for the full run.
+
+| Active groups after switch | B | Both | A | Both | B | Neither | A | B | A | Both |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q6.15 frames to 90% | — | — | — | — | — | 32 | — | — | — | — |
+| Q6.16 frames to 90% | 16 | 32 | 32 | 16 | 16 | 32 | 32 | 16 | 16 | 32 |
+
+Use the [strong emission region](#strong-emission) of 20,712 shaded
+pixels and the destination control at the same frame. Sample every 16
+frames from offset 0 to 112. Recovery requires every subsequent sample
+in the interval to stay within 10% of the difference between controls.
+A dash means no such sample. The same recovery times held across all
+35,672 shaded pixels.
+
+| Mean across the ten switches | Q6.15 | Q6.16 |
+|---|---:|---:|
+| Absolute RGB error, 8-bit levels | 7.973 | 1.063 |
+| Error remaining at +32 frames | 144.22% | 0.19% |
+| Error remaining at +112 frames | 86.72% | 0.15% |
+| [Variation](#variation-during-recovery) over offsets 32–112 | 0.720 | 0.537 |
+| Held destination variation | 0.537 | 0.537 |
+
+Across all 319 captures of each held control, the two versions differed
+by at most one 8-bit channel value. The untagged whole-street lamp
+and sunlight cycles matched Q6.15 byte for byte in all 638 captures.
+The controls measure temporal response to lighting changes, with no
+independent reference for physical accuracy.
+
+### Cost of the two groups
+
+Two extra 8×8 RGBA16F tiles for each of 18,432 probes cost 18 MiB.
+Two extra answers for each of 32,768 scheduled lighting slots cost
+1 MiB. Peak reported GPU payload rose from 1,859.52 to 1,878.52 MiB.
+The ray budget and voxel rebuild schedule stayed the same. Each run
+built 960 bottom-level acceleration structures and one top-level
+structure.
+
+| RTX 4080 Laptop GPU | Q6.15 | Q6.16 |
+|---|---:|---:|
+| Gather, offsets 64–127 | 0.246 ms | 0.273 ms |
+| Full view, offsets 64–127 | 1.381 ms | 1.405 ms |
+| Full view, both on after the sequence | 1.441 ms | 1.488 ms |
+| Full view, offsets 0–31 | 1.393 ms | 1.408 ms |
+| Full view 95th percentile, offsets 0–31 | 11.740 ms | 11.650 ms |
+
+Each cell is the median of three interleaved uncapped runs without
+tracking readbacks. The final steady window covers frames 2688–3711.
+The GPU was shared throughout and hit its power limit in one run per
+version. The small differences in whole-view time need an isolated
+measurement before drawing a conclusion about cost.
+
+See `4b664e6d` on `experiment/renderer3d-ray-emission-groups`. Open
+`out/runs/renderer-q616/index.html` in the native worktree to compare
+the captures. The adjacent `measurements.zip` contains the response
+images, all capture hashes, timings, checks and reproduction scripts.
+Apply its `benchmark.patch` to `0348f285` for the Q6.15 baseline.
 
 ## What to improve and how to check it
 
