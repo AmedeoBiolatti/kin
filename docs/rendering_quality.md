@@ -42,6 +42,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.16](#q616-independent-lamp-groups) switches two groups independently with ambient light.
 [Q6.17](#q617-dimming-and-tinting-lamps) measures continuous fades and colour changes.
 [Q6.18](#q618-voxel-reuse-during-lamp-animation) checks voxel rebuilds and frame times during the same fades.
+[Q6.19](#q619-a-1080p-walk-with-taa-and-animated-lamps) repeats the comparison with camera motion and TAA at 1920×1080.
 
 ## What was measured
 
@@ -3124,6 +3125,94 @@ See `ed859c30` on `experiment/renderer3d-ray-voxel-invalidation`.
 Open `out/runs/renderer-q618/index.html` in the native worktree to
 inspect individual frames. The adjacent `measurements.zip` contains
 timings, capture hashes, final images, test logs and analysis scripts.
+
+## Q6.19 a 1080p walk with TAA and animated lamps
+
+**Q6.18 removed 20,370 voxel block updates during the walk.**
+Its 960 remaining updates were the same ten 96-block camera scrolls
+as with steady lighting. All 134 sampled PNGs matched Q6.17 byte
+for byte during the animated run. All 134 steady-lamp controls
+matched too.
+
+### Moving and changing the light together
+
+[Q6.18](#q618-voxel-reuse-during-lamp-animation) measured lamp edits
+while the camera stood still. Here the camera travelled 12 m along
+the Bistro street and back with default temporal anti-aliasing at
+1920×1080. The street had 3,078,481 triangles, four 2048² sun cascades,
+two probe levels and a budget of 32,768 rays per frame. The native
+gather used adaptive history. This was the restricted native GI
+scene with a black sky, opaque and masked surfaces and 96 emitting
+draws.
+
+The view warmed for 384 frames. The camera took 480 steps of 5 cm
+on frames 384–863. Two [Q6.17 fades](#q617-dimming-and-tinting-lamps)
+started with the walk and ended at frame 895. A further 128 frames
+held the original light. The benchmark checked TAA dispatches every
+frame and allowed a history reset only at frame zero. The fading and
+steady captures agreed before the walk and differed at both peaks,
+frames 511 and 767. Comparing the same light across revisions tests
+parity. Measuring ghosting would require an independent reference.
+
+Against the steady-lamp control, mean absolute differences across
+all 8-bit RGB channels were 3.87 levels at frame 511 and 5.28 at
+767. At frame 1023 the difference was 0.0046 levels. Just four of
+2,073,600 pixels differed by more than eight levels in any channel.
+These are differences between lighting conditions within Q6.18.
+
+| Voxel blocks with fading lamps | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Initial construction | 2,304 | 2,304 |
+| Ten frames with grid crossings | 1,721 | 960 |
+| Other moving frames | 19,609 | 0 |
+| Last 32 fade frames after the walk | 1,412 | 0 |
+| Final hold | 194 | 0 |
+| Total | 25,240 | 3,264 |
+
+Peak reported GPU payload rose by 3 KiB to 2,031.21 MiB. Both
+versions built 960 bottom-level acceleration structures and one
+top-level structure before the walk. Neither rebuilt them on the
+move. No moving frame reused the raster sun shadows.
+
+### Cost on the moving camera
+
+Six interleaved uncapped runs omitted tracking readbacks. GPU times
+use source frame numbers. The table gives the median of three runs
+per version for the 480 moving frames. Both columns use identical
+frame sets, including the 175 frames that only Q6.17 rebuilt and
+the 295 that neither version rebuilt.
+
+| RTX 4080 Laptop GPU | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Full view, 95th percentile | 14.821 ms | 6.051 ms |
+| Full view, mean | 7.533 ms | 4.960 ms |
+| Full view, median | 4.108 ms | 4.857 ms |
+| Median on 175 lamp-only rebuild frames | 13.647 ms | 4.845 ms |
+| Median on 295 frames with no rebuild | 3.743 ms | 4.856 ms |
+| Median on ten grid crossings | 9.593 ms | 6.925 ms |
+| Median probe gather | 0.231 ms | 0.298 ms |
+| Median render call on the CPU | 3.433 ms | 2.922 ms |
+| Median graphics clock | 1,455 MHz | 1,050 MHz |
+
+The 95th percentile fell by 59% and the mean by 34%. Q6.17 exceeded
+16.67 ms on four, four and five moving frames. Q6.18 stayed below
+that GPU duration in all three runs. These are GPU view times only.
+
+The median increased by 18%. The laptop ran at lower graphics clocks
+with Q6.18. All six runs hit a power limit during the walk, with no
+sampled thermal slowdown. The results leave steady-state performance
+at matched clocks open. To check for periodic stalls within each run,
+we compared 171 isolated lamp rebuild frames with the average of their
+two neighbours. The median difference fell from 9.741 ms to −0.024 ms.
+The smaller spikes at grid crossings remain.
+
+See `a3609c00` on `experiment/renderer3d-ray-walk-1080p`. The benchmark
+adds `--walk-1080p` for `groups-fade` and `groups-on`. Without it,
+the original 3,840-frame fade matched Q6.18's block schedule and final
+512×320 image. The native worktree's `out/runs/renderer-q619/index.html`
+compares frame times and shows both peak tints beside their controls.
+The adjacent `measurements.zip` contains the benchmark patch for
+`ae4ec108`, timings, capture hashes, selected images and analysis scripts.
 
 ## What to improve and how to check it
 
