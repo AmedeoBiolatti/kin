@@ -258,17 +258,9 @@ void main() {
 #endif
     vec3 filtered = vec3(0.0);
     float filtered_alpha = 0.0, filtered_weight = 0.0;
-    bool transient = false;
-    float lighting_change = 0.0;
     for (int y = -1; y <= 1; ++y) {
         for (int x = -1; x <= 1; ++x) {
             const vec4 c = fetch(p + ivec2(x, y));
-            if (params.jitter.z > 0.5) {
-                const ivec2 pixel = clamp(p + ivec2(x, y), ivec2(0), input_extent() - 1);
-                const vec4 motion = texelFetch(uMotion, pixel, 0);
-                transient = transient || fresh(motion.r) || (motion.r > 1.5 && motion.g > 2.0);
-                lighting_change = max(lighting_change, changed_light(pixel, motion));
-            }
             const vec3 compressed = compress(c.rgb);
 #ifdef KIN_TEMPORAL_UPSCALE
             // Reconstruct points on the history grid, before display filtering for dense history. Measuring
@@ -300,6 +292,20 @@ void main() {
     }
 #endif
     const float coverage = texelFetch(uMotion, p, 0).r;
+    // Keep motion and lighting rejection out of the colour filter. Opaque frames can skip
+    // the whole motion neighbourhood, and a reset needs only the reconstructed colour.
+    bool transient = false;
+    float lighting_change = 0.0;
+    if (params.jitter.z > 0.5) {
+        for (int y = -1; y <= 1; ++y) {
+            for (int x = -1; x <= 1; ++x) {
+                const ivec2 pixel = clamp(p + ivec2(x, y), ivec2(0), input_extent() - 1);
+                const vec4 motion = texelFetch(uMotion, pixel, 0);
+                transient = transient || fresh(motion.r) || (motion.r > 1.5 && motion.g > 2.0);
+                lighting_change = max(lighting_change, changed_light(pixel, motion));
+            }
+        }
+    }
     if (params.jitter.z > .5 && coverage > 7.5) {
         // Reconstruction and Catmull-Rom can carry a shadow change from just
         // beyond the 3x3 colour box. Cover both filters' complete footprint.
@@ -321,7 +327,7 @@ void main() {
                 const float old_coverage = old_motion.r;
                 transient = transient || fresh(old_coverage) ||
                             (old_coverage > 1.5 && old_motion.g > 2.0) ||
-                            (params.jitter.w > .5 && texelFetch(uMotion, p, 0).r < 1.5 && old_coverage > 1.5);
+                            (params.jitter.w > .5 && coverage < 1.5 && old_coverage > 1.5);
             }
         }
         if (transient) {
@@ -433,7 +439,7 @@ void main() {
     // A composite has several depths. Use the foremost contributing layer's
     // reprojection with bounded confidence, rather than disabling temporal AA
     // for every transparent whenever anything moves elsewhere in the scene.
-    if (texelFetch(uMotion, p, 0).r > 1.5 && speed > .1)
+    if (coverage > 1.5 && speed > .1)
         weight = min(weight, 0.6);
     weight *= 1.0 - clamp((mismatch_px - (0.35 + 0.05 * speed)) / 0.4, 0.0, 1.0);
     // A moving picture is read less exactly (every sub-pixel shift blurs it a

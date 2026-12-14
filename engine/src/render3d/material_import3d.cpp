@@ -244,7 +244,35 @@ private:
 };
 
 using material_import::byte;
+using material_import::GraphBuilder;
 using material_import::read_file;
+
+void write_godot_graph(material_import::Context& x, const GraphBuilder& b) {
+    const std::string text = b.write();
+    const auto compiled = compile_material_graph3d(text);
+    if (!compiled.ok())
+        throw std::runtime_error("its graph did not compile in kin (" + compiled.errors.front().node + ": " +
+                                 compiled.errors.front().message + ")");
+    for (const auto& w : compiled.warnings)
+        x.note(w.node + ": " + w.message);
+    x.imported.graph = x.out / (b.name + ".kingraph");
+    if (x.options.write) {
+        std::filesystem::create_directories(x.out);
+        std::ofstream out(x.imported.graph, std::ios::binary);
+        out << text;
+        if (!out)
+            throw std::runtime_error("cannot write " + x.imported.graph.string());
+    }
+    x.imported.asset.base.material.graph = x.imported.graph.lexically_relative(x.content);
+}
+
+// Godot multiplies BACKLIGHT by ALBEDO in the lighting pass. KinSurface takes the resulting colour.
+// The graph's outputs are simultaneous, so use the Albedo input itself when the graph writes it.
+void godot_backlight(GraphBuilder& b, const std::string& tint) {
+    const auto base = b.outputs.find("base_color");
+    const auto albedo = base == b.outputs.end() ? GraphBuilder::quote("surface.base_color") : base->second;
+    b.outputs["backlight"] = b.add("multiply", {{"a", albedo}, {"b", tint}});
+}
 
 // --- Godot's StandardMaterial3D / ORMMaterial3D ---
 
@@ -288,10 +316,8 @@ struct GodotMaterial {
     }
 };
 
-} // namespace
-
-Result3D<ImportedMaterial3D> import_godot_material(const std::filesystem::path& source,
-                                                   const MaterialImportOptions3D& options) {
+Result3D<ImportedMaterial3D> godot_standard(const std::filesystem::path& source, const MaterialImportOptions3D& options,
+                                            bool graphs) {
     Result3D<ImportedMaterial3D> result;
     try {
         const std::string text = read_file(source);
@@ -538,6 +564,31 @@ Result3D<ImportedMaterial3D> import_godot_material(const std::filesystem::path& 
         p.unlit = int(m.number("shading_mode", 1)) == 0;
         p.receives_shadow = !m.flag("disable_receive_shadows");
 
+        if (graphs && !*p.unlit && m.flag("backlight_enabled")) {
+            const auto c = m.color("backlight", {0, 0, 0, 1});
+            const std::array<f32, 4> tint{srgb_to_linear(c[0]), srgb_to_linear(c[1]), srgb_to_linear(c[2]), 0};
+            const auto file = texture_file("backlight_texture");
+            const auto path = file ? x.readable(*file, "backlight_texture") : std::nullopt;
+            if (path || tint[0] > 0 || tint[1] > 0 || tint[2] > 0) {
+                GraphBuilder b;
+                // Assets3D caches graphs by path. Different tints can share one shader in this output folder.
+                b.name = path ? "kin_godot_backlight_map" : "kin_godot_backlight";
+                b.params.push_back({"backlight_tint", "vec3", {}});
+                p.params["backlight_tint"] = {.value = tint, .count = 3};
+                auto light = GraphBuilder::quote("backlight_tint");
+                if (path) {
+                    // Godot adds the map's linear RGB. Keep all five stock maps in their original slots.
+                    b.params.push_back({"backlight_map", "texture", {}, "layers", false, {}, 0});
+                    p.params["backlight_map"].texture = map(*path);
+                    const auto texel = b.add("texture", {{"uv", GraphBuilder::quote("uv")}},
+                                             {{"texture", GraphBuilder::quote("backlight_map")}});
+                    light = b.add("add", {{"a", light}, {"b", b.fit(texel, 3)}});
+                }
+                godot_backlight(b, light);
+                write_godot_graph(x, b);
+            }
+        }
+
         // Subsurface scattering: Godot's is a screen-space blur as wide as its strength times the project's scale
         // (subsurface_scattering_scale, 0.05 by default), skin's falloff in skin mode, grey's else: kin's, all of the
         // diffuse light scattering, its widest radius that width, skin's colours in skin mode. Transmittance: kin's
@@ -584,6 +635,8 @@ Result3D<ImportedMaterial3D> import_godot_material(const std::filesystem::path& 
             "resource_local_to_scene", "render_priority", "uv1_scale", "uv1_offset"};
         for (const auto& key : m.resource.order)
             if (!read.contains(key)) {
+                if (graphs && (key == "backlight_enabled" || key == "backlight" || key == "backlight_texture"))
+                    continue;
                 const auto* v = m.find(key);
                 const bool off = v && ((v->kind == GodotValue::Kind::Bool && !v->boolean) ||
                                        (v->kind == GodotValue::Kind::Number && v->number == 0.0) ||
@@ -605,6 +658,13 @@ Result3D<ImportedMaterial3D> import_godot_material(const std::filesystem::path& 
     return result;
 }
 
+} // namespace
+
+Result3D<ImportedMaterial3D> import_godot_material(const std::filesystem::path& source,
+                                                   const MaterialImportOptions3D& options) {
+    return godot_standard(source, options, false);
+}
+
 } // namespace kin
 
 // --- Tier 2: Godot's visual shaders as kin's material graphs ---
@@ -612,7 +672,6 @@ Result3D<ImportedMaterial3D> import_godot_material(const std::filesystem::path& 
 namespace kin {
 namespace {
 
-using material_import::GraphBuilder;
 namespace fs = std::filesystem;
 
 // A value of Godot's (a number, bool, Vector2/3/4, Quaternion, Color: raw) as a graph value's JSON text.
@@ -1193,7 +1252,7 @@ static Result3D<ImportedMaterial3D> godot_graph_here(const std::filesystem::path
         const fs::path project = fs::absolute(options.project).lexically_normal();
         const GodotFile material(source, project);
         if (material.type == "StandardMaterial3D" || material.type == "ORMMaterial3D")
-            return import_godot_material(source, options);
+            return godot_standard(source, options, true);
         if (material.type != "ShaderMaterial")
             throw std::runtime_error("a " + material.type +
                                      ", not a ShaderMaterial, StandardMaterial3D or ORMMaterial3D");
@@ -1256,7 +1315,10 @@ static Result3D<ImportedMaterial3D> godot_graph_here(const std::filesystem::path
                 static const char* names[] = {"Albedo",          "Alpha", "Metallic",        "Roughness", "Specular",
                                               "Emission",        "AO",    "AO Light Affect", "Normal",    "Normal Map",
                                               "Normal Map Depth"};
-                x.note(std::string(port < 11 ? names[port] : "an output") + ": " + why + ": left out");
+                x.note(std::string(port < 11    ? names[port]
+                                   : port == 18 ? "Backlight"
+                                                : "an output") +
+                       ": " + why + ": left out");
                 return std::nullopt;
             }
             return b.fit(*v, width);
@@ -1267,6 +1329,8 @@ static Result3D<ImportedMaterial3D> godot_graph_here(const std::filesystem::path
         for (const auto& [port, to, width] : mapped)
             if (const auto v = value(port, width))
                 b.outputs[to] = *v;
+        if (const auto backlight = value(18, 3))
+            godot_backlight(b, *backlight);
         if (const auto nm = value(9, 3)) { // Normal Map: the texel as Godot reads it (0 to 1), its depth the strength
             const auto depth = g.outputs.contains(10) ? value(10, 1) : std::optional<std::string>("1");
             b.outputs["normal"] =
@@ -1286,7 +1350,6 @@ static Result3D<ImportedMaterial3D> godot_graph_here(const std::filesystem::path
                                                        {14, "Clearcoat Roughness"},
                                                        {15, "Anisotropy"},
                                                        {16, "Anisotropy Flow"},
-                                                       {18, "Backlight"},
                                                        {20, "Alpha Hash Scale"},
                                                        {21, "Alpha Antialiasing Edge"},
                                                        {22, "Alpha Texture Coordinate"},
@@ -1313,20 +1376,7 @@ static Result3D<ImportedMaterial3D> godot_graph_here(const std::filesystem::path
         for (auto& q : b.params)
             if (q.type == "texture")
                 q.srgb = texture(q).srgb;
-        const std::string text = b.write();
-        const auto compiled = compile_material_graph3d(text);
-        if (!compiled.ok())
-            throw std::runtime_error("its graph did not compile in kin (" + compiled.errors.front().node + ": " +
-                                     compiled.errors.front().message + ")");
-        for (const auto& w : compiled.warnings)
-            x.note(w.node + ": " + w.message);
-        imported.graph = x.out / (b.name + ".kingraph");
-        if (options.write) {
-            fs::create_directories(x.out);
-            std::ofstream out(imported.graph, std::ios::binary);
-            out << text;
-        }
-        p.graph = imported.graph.lexically_relative(x.content);
+        write_godot_graph(x, b);
 
         // Render modes: cull (0 back, 1 front, 2 none), blend (0 mix, 1 add), unshaded; alpha scissor.
         const auto number = [&](const char* key, f64 fallback) {

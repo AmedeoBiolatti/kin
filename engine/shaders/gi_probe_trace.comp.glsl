@@ -69,12 +69,6 @@ vec3 sky(vec3 d) {
     return mix(p.ground.rgb, p.ambient.rgb, d.y * 0.5 + 0.5);
 }
 
-bool inside_scene(vec3 at) {
-    const int last = int(p.scene.size.w) - 1;
-    const vec3 q = at / p.scene.level[last].w - p.scene.level[last].xyz;
-    return all(greaterThanEqual(q, vec3(0.0))) && all(lessThan(q, p.scene.size.xyz));
-}
-
 // The nearest opening entered from its front. A ray outside the rectangle is an ordinary world ray. Transforming
 // the ray, rather than copying a light, preserves occlusion on both sides and carries emission and reflected light.
 int next_portal(vec3 at, vec3 way, out float distance) {
@@ -88,7 +82,7 @@ int next_portal(vec3 at, vec3 way, out float distance) {
         }
         const float t = -o.z / d.z;
         const vec2 q = o.xy + d.xy * t;
-        if (t < distance && all(lessThan(abs(q), p.portals[i].opening.xy)) && inside_scene(at + way * t)) {
+        if (t < distance && all(lessThan(abs(q), p.portals[i].opening.xy)) && kin_gi_inside(p.scene, at + way * t)) {
             nearest = int(i);
             distance = t;
         }
@@ -148,7 +142,7 @@ void main() {
             way = normalize(mat3(p.portals[portal].through) * way);
             at += way * 1e-3;
             travelled += distance;
-            if (!inside_scene(at)) {
+            if (!kin_gi_inside(p.scene, at)) {
                 unresolved = true;
                 break;
             }

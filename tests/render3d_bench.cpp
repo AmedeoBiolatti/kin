@@ -3,7 +3,8 @@
 // renderer reads), `wind` (a ParticleSystem3D of 20,000 live particles in gusts and turbulence). One line a case;
 // `frames` (needs a GPU; not in `all`): whole renders of what several views, scenes, lights and emitters a frame cost,
 // with the counters that say why (uploads, reused plans, memory), which no load on the machine changes.
-// argv[1] picks the mode, default all. Medians of many frames, so a quiet machine matters (docs/rendering_3d.md,
+// argv[1] picks the mode, default all. Use frames [case substring] [720|1440] to choose the view height.
+// Medians of many frames, so a quiet machine matters (docs/rendering_3d.md,
 // "Costs").
 
 #include <algorithm>
@@ -181,29 +182,48 @@ void wind_mode() {
 }
 
 // Renders `scenes` (each into its own view) for a number of frames and prints the medians of the last half's CPU times
-// and the last frame's counters, summed over the views.
+// and the last frame's counters, summed over the views. As in kin_draw_bench, bracket the timed frames with a
+// one-pixel readback so the mean wall time includes completing the work on the GPU.
 struct Frames {
     Renderer2D& renderer;
     Renderer3D r3d{renderer};
     const char* only = nullptr; // run only the cases whose name has this in it
+    Vec2i extent{1280, 720};
 
     template <class Each> void run(const char* name, u32 views, const ViewOptions3D& options, Each&& each) {
         if (only && !std::strstr(name, only))
             return;
         std::vector<View3D> targets;
         for (u32 v = 0; v < views; ++v)
-            targets.push_back(r3d.create_view({1280, 720}, options).value_or({}));
-        std::vector<double> cpu, gpu;
+            targets.push_back(r3d.create_view(extent, options).value_or({}));
+        std::vector<double> cpu, gpu, elapsed;
         u64 direct = 0, instances = 0, hits = 0, features = 0, slots = 0, pipelines = 0, draws = 0, merged = 0,
-            shadow = 0, local_drawn = 0, local_cached = 0, probe_rows = 0;
+            shadow = 0, local_drawn = 0, local_cached = 0, probe_rows = 0, previous = 0, waits = 0;
         u64 sampled = renderer.backend_stats().gpu_frames_sampled;
         const char* count = std::getenv("KIN_BENCH_FRAMES"); // more for a profiler
         const u32 frames = count ? static_cast<u32>(std::max(2, std::atoi(count))) : 60;
+        cpu.reserve(frames - frames / 2);
+        gpu.reserve(frames - frames / 2);
+        elapsed.reserve(frames - frames / 2);
+        std::vector<u8> pixel;
+        Vec2i size{};
+        const auto drain = [&] {
+            if (!renderer.read_rgba({0, 0, 1, 1}, pixel, size)) {
+                std::fprintf(stderr, "%s: frame timing readback failed\n", name);
+                std::exit(1);
+            }
+        };
+        double start = 0;
         for (u32 f = 0; f < frames; ++f) {
+            if (f == frames / 2)
+                drain();
+            const double frame_start = now_ms();
+            if (f == frames / 2)
+                start = frame_start;
             renderer.clear(colors::black);
             double ms = 0;
             direct = instances = hits = features = slots = draws = merged = shadow = local_drawn = local_cached =
-                probe_rows = 0;
+                probe_rows = previous = waits = 0;
             for (u32 v = 0; v < views; ++v) {
                 const bool ok = each(targets[v], v, f);
                 if (!ok)
@@ -212,6 +232,8 @@ struct Frames {
                 ms += s.cpu_ms;
                 direct += s.direct_upload_bytes;
                 instances += s.instance_upload_bytes;
+                previous += s.retained_previous_upload_bytes;
+                waits += s.device_waits;
                 hits += s.draw_plan_hits;
                 features += s.feature_bytes;
                 slots += s.gpu_particle_slots;
@@ -227,34 +249,40 @@ struct Frames {
             renderer.present();
             const auto& b = renderer.backend_stats();
             if (f >= frames / 2) {
+                elapsed.push_back(now_ms() - frame_start);
                 cpu.push_back(ms);
-                if (b.gpu_frames_sampled != sampled)
+                if (b.gpu_frames_sampled != sampled && b.last_gpu_frame_span == 1)
                     gpu.push_back(b.last_gpu_frame_ms);
             }
             sampled = b.gpu_frames_sampled;
         }
+        drain();
+        const double wall = (now_ms() - start) / cpu.size();
+        std::sort(elapsed.begin(), elapsed.end());
+        const auto percentile = [&](u32 p) { return elapsed[(elapsed.size() * p - 1) / 100]; };
         std::printf(
-            "%-28s cpu %7.3f ms  gpu %7.3f ms  records %9llu B  streamed %9llu B  plan hits %llu  draws %5llu (merged "
-            "%5llu, shadow %5llu, local maps drawn %llu cached %llu, probe rows %llu)  targets %6.1f MB  particle "
-            "slots %6llu  first "
-            "frame's pipelines %llu  device %6.1f "
-            "MB\n",
-            name, median(cpu), gpu.empty() ? 0.0 : median(gpu), (unsigned long long)direct,
+            "%-28s cpu %7.3f ms  gpu %7.3f ms  wall %7.3f ms  records %9llu B  streamed %9llu B  plan hits %llu  "
+            "draws %5llu (merged %5llu, shadow %5llu, local maps drawn %llu cached %llu, probe rows %llu)  "
+            "targets %6.1f MB  particle slots %6llu  first frame's pipelines %llu  device %6.1f MB  "
+            "%dp frame p50/p95/p99 %.3f/%.3f/%.3f ms  previous %llu B  waits %llu\n",
+            name, median(cpu), gpu.empty() ? 0.0 : median(gpu), wall, (unsigned long long)direct,
             (unsigned long long)instances, (unsigned long long)hits, (unsigned long long)draws,
             (unsigned long long)merged, (unsigned long long)shadow, (unsigned long long)local_drawn,
             (unsigned long long)local_cached, (unsigned long long)probe_rows, double(features) / 1e6,
             (unsigned long long)slots, (unsigned long long)pipelines,
-            double(renderer.backend_stats().gpu_memory.payload_bytes()) / 1e6);
+            double(renderer.backend_stats().gpu_memory.payload_bytes()) / 1e6, extent.y, percentile(50), percentile(95),
+            percentile(99), (unsigned long long)previous, (unsigned long long)waits);
     }
 };
 
-void frames_mode(const char* only) {
+void frames_mode(const char* only, Vec2i extent) {
     App app;
     auto& window = app.create_window({.title = "bench", .width = 1280, .height = 720, .hidden = true});
     Renderer2D renderer{make_render_backend(window, false, true)};
     renderer.set_gpu_timing_enabled(true);
     Frames f{renderer};
     f.only = only;
+    f.extent = extent;
     if (!f.r3d.available()) {
         std::puts("frames: no GPU");
         return;
@@ -448,7 +476,13 @@ int main(int argc, char** argv) {
         batch_mode();
     if (all || !std::strcmp(mode, "wind"))
         wind_mode();
-    if (!std::strcmp(mode, "frames"))
-        frames_mode(argc > 2 ? argv[2] : nullptr);
+    if (!std::strcmp(mode, "frames")) {
+        if (argc > 3 && std::strcmp(argv[3], "720") && std::strcmp(argv[3], "1440")) {
+            std::fprintf(stderr, "usage: kin_render3d_bench frames [case substring] [720|1440]\n");
+            return 2;
+        }
+        const bool large = argc > 3 && !std::strcmp(argv[3], "1440");
+        frames_mode(argc > 2 ? argv[2] : nullptr, large ? Vec2i{2560, 1440} : Vec2i{1280, 720});
+    }
     return 0;
 }

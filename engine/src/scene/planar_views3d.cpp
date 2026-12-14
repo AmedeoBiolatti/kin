@@ -47,6 +47,11 @@ Vec2f opening(Vec2f size, Vec2f scale) {
     return {std::max(size.x, 0.0f) * scale.x, std::max(size.y, 0.0f) * scale.y};
 }
 
+// The unit plane faces +Y. Mirrors and portals face the entity's +Z.
+Mat4f surface_transform(Vec3f position, Quatf rotation, Vec2f size) {
+    return Mat4f::trs(position, rotation * Quatf::axis_angle({1, 0, 0}, 90), {size.x, 1, size.y});
+}
+
 // Marks a stand-in apart from the next surface's (two equal materials drawn one after another would merge into one
 // draw, whose material set_draw_material could not give each back): the last of the 64 parameters, which no stock
 // material reads.
@@ -153,10 +158,13 @@ struct PlanarViews3D::Data {
     Renderer3D& renderer;
     PlanarSurfaces3D surfaces;
     Mesh3D quad, box;
+    struct Picture {
+        View3D view;
+        Room room{};
+        u64 last_frame = 0;
+    };
     struct Entry {
-        std::deque<View3D>
-            views; // a mirror's one, a portal's a level each (a deque: a level's view stays put as more come)
-        std::deque<Room> room; // each view's
+        std::deque<Picture> views; // a level's view stays put as more come
         ViewOptions3D options;
         u64 frame = 0;
     };
@@ -224,7 +232,6 @@ struct PlanarViews3D::Data {
             e.options.background != options.background || e.options.render_scale != options.render_scale ||
             e.options.temporal_history_scale != options.temporal_history_scale) {
             e.views.clear();
-            e.room.clear();
             e.options = options;
         }
         const auto grown = [&](int want, int most) {
@@ -235,11 +242,9 @@ struct PlanarViews3D::Data {
             auto made = renderer.create_view(size, options);
             if (!made)
                 return nullptr;
-            e.views.push_back(std::move(*made));
-            e.room.push_back({});
+            e.views.push_back({std::move(*made)});
         }
-        View3D& v = e.views[k];
-        Room& room = e.room[k];
+        auto& [v, room, last_frame] = e.views[k];
         const Vec2i have = v.texture().size();
         Vec2i want = size;
         if (this->lit_by ? renderer.can_render_part(v, scene, *this->lit_by) : renderer.can_render_part(v, scene)) {
@@ -261,6 +266,10 @@ struct PlanarViews3D::Data {
         if (have != want && !renderer.resize(v, want))
             return nullptr;
         v.set_render_size(want == size ? Vec2i{} : size);
+        // keep() retains the targets off screen. Only consecutive pictures share temporal history.
+        if (last_frame && frame > last_frame + 1)
+            v.reset_history();
+        last_frame = frame;
         return &v;
     }
     // How much of `view`'s texture its picture fills, from the top-left (planar_view_params' `share`).
@@ -597,10 +606,7 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
         m.settings = &c;
         m.base = base;
         mirror_picture(m, eye, {0, 0, 1, 1}, {m.id});
-        // (A square faces +Y: turned to face the entity's +Z.)
-        m.draw = draw(
-            d.quad, Mat4f::trs(at->position, at->rotation * Quatf::axis_angle({1, 0, 0}, 90), {m.size.x, 1, m.size.y}),
-            m.stand_in, m.id);
+        m.draw = draw(d.quad, surface_transform(at->position, at->rotation, m.size), m.stand_in, m.id);
         mirrors.push_back(std::move(m));
     });
     world.each([&](flecs::entity entity, const Portal3D& c) {
@@ -615,6 +621,14 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
         p.stand_in = {.color = c.stand_in, .unlit = true, .double_sided = true, .casts_shadow = false};
         tag(p.stand_in, index++);
         const u32 depth = std::clamp(c.depth, 1u, 8u);
+        // A follow camera can be through the opening a frame before its traveller. From inside the
+        // short box its flat front has no visible bounds, but the exit still fills the eye's view.
+        constexpr f32 depth_behind = 0.25f, overlap = 0.001f;
+        const Vec3f local = p.pose.rotation.conjugate().rotate(eye.position - p.pose.position);
+        const bool inside = eye.projection == Projection3D::Perspective && local.z <= overlap * 0.5f &&
+                            local.z > -depth_behind && std::abs(local.x) < p.pose.size.x * 0.5f &&
+                            std::abs(local.y) < p.pose.size.y * 0.5f &&
+                            dot(eye.forward(), p.pose.rotation.rotate({0, 0, 1})) < 0;
         if (d.surfaces.window) {
             // Level by level while the level before sees the portal: each cut to where it shows within the window of
             // the level before (a portal seen through itself is smaller each time).
@@ -627,7 +641,9 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
             Camera3D from = eye; // the level before's whole frame (portal_chain made each level from it)
             Rectf within{0, 0, 1, 1};
             while (p.shown < p.chain.size()) {
-                const auto bounds = planar_on_screen(from, aspect, p.pose.position, p.pose.rotation, p.pose.size);
+                const auto bounds = inside && p.shown == 0
+                                        ? std::optional{Rectf{0, 0, 1, 1}}
+                                        : planar_on_screen(from, aspect, p.pose.position, p.pose.rotation, p.pose.size);
                 const auto seen = bounds ? intersect(*bounds, within) : std::nullopt;
                 if (!seen)
                     break;
@@ -656,8 +672,14 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
             effect_params(level, p, k == 0 ? eye.position : p.chain[k - 1].camera.position);
             p.levels.push_back(std::move(level));
         }
-        // A box behind the opening, so that a camera a little way into it still sees through.
-        p.draw = draw(d.box, portal_surface_transform(p.pose, 0.25f), p.stand_in, p.id);
+        // From outside, the sides of a box would extend the picture past the aperture at oblique angles.
+        if (inside) {
+            // Keep the eye strictly inside, even exactly on the plane (projection at w = 0 is undefined).
+            PortalPose3D box = p.pose;
+            box.position += box.rotation.rotate({0, 0, overlap});
+            p.draw = draw(d.box, portal_surface_transform(box, depth_behind + overlap), p.stand_in, p.id);
+        } else
+            p.draw = draw(d.quad, surface_transform(p.pose.position, p.pose.rotation, p.pose.size), p.stand_in, p.id);
         portals.push_back(std::move(p));
     });
     if (!errors.empty())
@@ -678,6 +700,8 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
             if (deepest == portals.end() || deepest->shown <= 1)
                 break;
             --deepest->shown;
+            // This picture was sized above but won't be drawn this frame.
+            deepest->views[deepest->shown]->reset_history();
             ++d.skipped;
         }
     }

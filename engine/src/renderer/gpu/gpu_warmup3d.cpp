@@ -129,8 +129,9 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const bool moon_shadow =
         lights.fill_shadow.enabled && lights.fill_shadow.strength > 0.0f && area_size.x > 0 && area_size.z > 0;
     const bool gi_lit = gi_wanted;
-    const bool lights_on = _lights_available && (baked || !lights.spots.empty() || spot_shadows || point_shadows ||
-                                                 moon_shadow || lights.sun_shadow_strength < 1.0f || gi_lit);
+    const bool lights_on = _lights_available &&
+                           (baked || !lights.spots.empty() || spot_shadows || point_shadows || moon_shadow ||
+                            lights.sun_shadow_strength < 1.0f || (shadows && lights.sun_shadow_angle > 0.0f) || gi_lit);
     if (lights_on && (spot_shadows || point_shadows) && _shadow_shader && _shadow_vertex_shader) {
         u32 side = 0;
         for (const SpotLightSource3D& l : lights.spots) {

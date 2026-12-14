@@ -463,7 +463,7 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
         return false;
     }
     // The first frame has no picture to read: nothing this time (the end of the frame keeps one).
-    if (!view._ssr_seen || !view._ao_depth || !view._ao_normals)
+    if (!view._ssr_seen || !ctx.prepass_ran || !view._ao_depth || !view._ao_normals)
         return false;
     struct Uniforms {
         f32 view[16], projection[16];
@@ -503,7 +503,8 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
 
 void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
     GpuView3D& view = *ctx.view;
-    if (!view._ssr_buffer || !_ssr_pyramid_pipeline)
+    view._ssr_seen = false;
+    if (!view._ssr_buffer || !_ssr_pyramid_pipeline || !ctx.prepass_ran || !view._ao_depth)
         return;
     // The frame's lit picture, linear where there is one: the temporal resolve's, the HDR view's, else the view's own
     // output (sRGB-encoded where the shader encoded it).
@@ -528,6 +529,9 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
     SDL_GPUCommandBuffer* commands = ctx.commands;
     const PassMarker marker{commands, _gpu_markers, "kin3d.ssr_picture"};
     // Level 0 from the picture, each level after from the one before: a pass each (each reads the one before's writes).
+    const Unprojection unproject = unproject_coefficients(ctx.main_projection);
+    const std::array<SDL_GPUTextureSamplerBinding, 2> inputs{
+        {{source, _owner->_sampler_linear}, {view._ao_depth.handle(), _point_sampler}}};
     u32 w = layout.pw, h = layout.ph, first = layout.pyramid_word, before = first, bw = w, bh = h;
     for (u32 level = 0; level < layout.levels; ++level) {
         const SDL_GPUStorageBufferReadWriteBinding output{.buffer = view._ssr_buffer->handle()};
@@ -535,9 +539,8 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
         if (!pass)
             return;
         SDL_BindGPUComputePipeline(pass, _ssr_pyramid_pipeline);
-        const SDL_GPUTextureSamplerBinding picture{source, _owner->_sampler_linear};
-        SDL_BindGPUComputeSamplers(pass, 0, &picture, 1);
-        const f32 params[12] = {static_cast<f32>(w),
+        SDL_BindGPUComputeSamplers(pass, 0, inputs.data(), static_cast<u32>(inputs.size()));
+        const f32 params[16] = {static_cast<f32>(w),
                                 static_cast<f32>(h),
                                 static_cast<f32>(bw),
                                 static_cast<f32>(bh),
@@ -548,7 +551,11 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
                                 share_x,
                                 share_y,
                                 view._options.compress && !view._hdr && !ctx.taa ? 1.0f : 0.0f,
-                                0.0f};
+                                0.0f,
+                                unproject.zw[0],
+                                unproject.zw[1],
+                                unproject.zw[2],
+                                unproject.zw[3]};
         SDL_PushGPUComputeUniformData(commands, 0, params, sizeof(params));
         SDL_DispatchGPUCompute(pass, (w + 7) / 8, (h + 7) / 8, 1);
         SDL_EndGPUComputePass(pass);

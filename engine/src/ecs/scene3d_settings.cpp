@@ -45,6 +45,7 @@ constexpr SettingRange setting_ranges[] = {
     {"local_shadow_resolution", 64, max_local_shadow_resolution,
      [](const SceneEnvironment3D& s) { return f64(s.lights.local_shadow_resolution); }},
     {"sun_shadow_strength", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.lights.sun_shadow_strength); }},
+    {"sun_shadow_angle", 0, 5, [](const SceneEnvironment3D& s) { return f64(s.lights.sun_shadow_angle); }},
     {"shadow_bias", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lights.shadow_bias); }},
     {"shadow_normal_offset", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lights.shadow_normal_offset); }},
     {"fill_shadow_strength", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.lights.fill_shadow.strength); }},
@@ -354,6 +355,7 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("shadow_bias", lights.shadow_bias);
         SETTING("shadow_normal_offset", lights.shadow_normal_offset);
         SETTING("shadow_receiver_plane_bias", lights.shadow_receiver_plane_bias);
+        SETTING("sun_shadow_angle", lights.sun_shadow_angle);
         SETTING("fill_shadow", lights.fill_shadow.enabled);
         SETTING("fill_shadow_strength", lights.fill_shadow.strength);
         SETTING("fill_shadow_cascades", lights.fill_shadow.cascades);
