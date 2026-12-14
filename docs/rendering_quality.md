@@ -47,6 +47,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) spreads predictable crossings over two frames.
 [Q6.22](#q622-reusing-triangle-selections) measures how much CPU time a second search for the same triangles costs.
 [Q6.23](#q623-reusing-static-draws-during-lamp-fades) checks the cost of extracting the GI scene on every frame.
+[Q6.24](#q624-cpu-cost-of-native-ray-preparation) profiles CPU draw submission and reduces the cost of native ray preparation.
 
 ## What was measured
 
@@ -3573,6 +3574,106 @@ The native worktree's `out/runs/renderer-q623/index.html` switches
 between full CPU render times and draw extraction. Its adjacent
 `measurements.zip` contains the frame data, profiles, test logs,
 image hashes, selected captures and replay scripts.
+
+## Q6.24 CPU cost of native ray preparation
+
+On the [1080p Bistro walk](#q619-a-1080p-walk-with-taa-and-animated-lamps),
+Kin spent **28.4% less** CPU time preparing the native ray scene.
+The same 960 mesh acceleration structures and one top-level
+structure served the entire walk. No rebuilds occurred during motion.
+
+### What changed
+
+The renderer used to check every draw twice per frame. It now
+checks the scene before allocating native resources and lets
+`prepare_probes` validate each frame on an existing scene.
+Changing a material or light can still switch that frame to voxel GI
+before the renderer plans sun shadows.
+
+The current draw keeps its mesh alive. Validation and geometry
+collection now borrow the mesh and the cache retains its weak
+reference. Probe materials use the renderer's existing table to
+convert the six colour channels of each material and instance tint
+from sRGB. Standalone calls without a renderer keep the direct
+conversion.
+
+### CPU profile during motion
+
+| CPU time, µs | Q6.23 | Q6.24 |
+|---|---:|---:|
+| Native ray preparation | 430.7 | 308.5 |
+| Scene validation | 75.5 | 35.1 |
+| Geometry preparation | 157.2 | 149.9 |
+| Material packing | 173.8 | 102.2 |
+| Culling and instance upload | 694.1 | 701.4 |
+| Matching instances for TAA | 311.6 | 316.6 |
+| Frame graph recording | 1498.1 | 1462.6 |
+| Main pass | 552.2 | 542.2 |
+| Sun shadow pass | 476.8 | 471.6 |
+| Depth prepass | 226.3 | 223.7 |
+
+The table shows medians across two diagnostic runs per build,
+reversing the run order for the second pair. The rows overlap.
+Native preparation includes validation, geometry and material packing.
+Culling and upload includes matching instances for temporal
+anti-aliasing. Graph recording includes the three draw passes
+shown and other work such as GI. These times measure CPU work.
+GPU timestamps measure device execution separately.
+
+Material packing saved 71.6 µs and validation saved 40.4 µs. The
+main and sun shadow passes took the most CPU time of the individual
+graph passes. Matching instances across frames cost about as much
+as preparing the native ray scene after this change.
+
+### Full render calls and GPU views
+
+| Time, ms | Q6.23 | Q6.24 |
+|---|---:|---:|
+| CPU render call during motion | 2.803 | 2.700 |
+| CPU render call during motion, 95th percentile | 3.322 | 3.232 |
+| CPU render call without a crossing or preparation | 2.797 | 2.693 |
+| CPU render call before motion | 2.424 | 2.309 |
+| CPU render call after motion | 2.439 | 2.314 |
+| GPU view during motion | 4.610 | 4.624 |
+| GPU view during motion, 95th percentile | 5.734 | 5.838 |
+
+We timed six pairs without diagnostic logging or tracking readbacks.
+The first three pairs gave inconsistent changes in the CPU 95th
+percentile, so we added three more and kept all twelve runs. Each
+build went first three times. Each row gives the median of the
+per-run statistic, using the median within a run unless labelled.
+Motion covers frames 384–863. Stationary windows cover 256–383
+and 928–991. The render call excludes the game's lamp edits.
+
+Median CPU render time fell **3.7%**. Five pairs improved by
+1.0–9.9% and one slowed by 3.0%. The CPU 95th percentile fell
+2.7% overall but varied from 26.0% faster to 22.3% slower by pair.
+
+The GPU view took 0.3% longer at the median and 1.8% longer at
+the 95th percentile. We saw no GPU speedup. All twelve runs hit
+a power limit on the RTX 4080 Laptop GPU. Four runs shared it with
+other compute jobs, including three on Q6.24. The impact on frame
+time in a GPU-bound game remains uncertain.
+
+### Validation
+
+Each of the 134 sampled images with animated lamps and 134 with
+steady lamps matched Q6.23 byte for byte with TAA enabled. The
+shadow-cache decisions, ten grid crossings, eight early preparations
+and seven uses of prepared coverage matched. Native allocation
+remained 553 MiB and the ray budget stayed at 32,768 slots per frame.
+
+The live-view regression turned shadow reception off on a material
+and then restored it. Both the voxel fallback and the return to
+native probes matched fresh views. The Vulkan access suite passed
+on NVIDIA and lavapipe. The four GI suites and 16 stock GPU GI tests
+passed on NVIDIA.
+
+See `18d3f346` on `experiment/renderer3d-ray-cpu-profile`.
+The native worktree's `out/runs/renderer-q624/index.html` compares
+individual frames. Its adjacent `measurements.zip` contains the
+data, temporary profiling script, image hashes, selected captures,
+test logs and replay instructions.
 
 ## What to improve and how to check it
 
