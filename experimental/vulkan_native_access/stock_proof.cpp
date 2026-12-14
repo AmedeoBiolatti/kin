@@ -163,6 +163,79 @@ void check_reflections(Fixture& f, bool native) {
         check(stats.ray_reflections_active && !stats.ray_reflections_shared && stats.taa_dispatches &&
                   center(jittered, 0) > 160, "mirror uses jittered depth and velocity prepass normals");
     }
+    f.scene.ssr.native_glossy = true;
+    view.reset_history();
+    const auto sharp = f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history && center(sharp, 0) > 160,
+          "glossy path retains a sharp mirror");
+    // Sample all four corners of a quad on each rotation, including on an odd-sized view.
+    const auto check_patch = [&](const auto& pixels, int minimum) {
+        for (u32 y = view.size().y / 2 - 1; y <= view.size().y / 2 + 1; ++y)
+            for (u32 x = view.size().x / 2 - 1; x <= view.size().x / 2 + 1; ++x)
+                check(pixels[(y * view.size().x + x) * 4] > minimum, "missing reflected light within a quad");
+    };
+    for (int i = 0; i < 4; ++i)
+        check_patch(f.picture(view), 160);
+    // A broad source fills the lobe. Untraced pixels must not count as misses
+    // or the reflection will dim when the ray density drops after the reset.
+    for (const float roughness : {.26f, .4f}) {
+        mirror.roughness = roughness;
+        f.scene.clear();
+        check(bool(f.scene.draw(f.receiver, f.face, mirror)), "glossy receiver");
+        check(bool(f.scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face * Mat4f::scaling({80, 1, 80}), lamp)),
+              "broad reflected source");
+        view.reset_history();
+        const auto first = f.picture(view);
+        check(!stats.ray_glossy_history && center(first, 0) > 160, "cold reflection of a broad source");
+        for (int i = 0; i < 8; ++i) {
+            check_patch(f.picture(view), center(first, 0) - 25);
+            check(stats.ray_glossy_history, "warm reflection of a broad source");
+        }
+    }
+    mirror.roughness = .32f;
+    submit();
+    view.reset_history();
+    for (int i = 0; i < 24; ++i) {
+        const auto blurred = f.picture(view);
+        check(stats.ray_glossy_active && stats.ray_glossy_history == (i > 0),
+              "glossy history after a camera cut");
+        if (i == 23) {
+            // The small light behind the camera should spread into its dark surroundings.
+            const auto red = [&](const auto& pixels, int x) {
+                return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2 + x) * 4];
+            };
+            check(red(blurred, 0) > 10 && red(blurred, 0) + 35 < red(sharp, 0) &&
+                      red(blurred, 12) > red(sharp, 12) + 5, "roughness spreads reflected light");
+        }
+    }
+    lamp.set_emission({0, 0, 0});
+    submit();
+    check(center(f.picture(view), 0) < 8 && stats.ray_glossy_active && !stats.ray_glossy_history,
+          "an offscreen lamp switching off leaves no reflected trail");
+    lamp.set_emission({1, 0, 0});
+    submit();
+    (void)f.picture(view);
+    check(!stats.ray_glossy_history, "lamp switch-on resets the reflection history");
+    check(bool(f.raster.resize(view, {157, 93})), "resize glossy view");
+    (void)f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "resize invalidates glossy history");
+    f.scene.ssr.max_distance = 1;
+    view.reset_history();
+    check(center(f.picture(view), 0) < 8 && !stats.ray_glossy_history, "glossy miss after reset");
+    f.scene.ssr.max_distance = 40;
+    lamp.receives_shadow = false;
+    submit();
+    (void)f.picture(view);
+    check(!stats.ray_glossy_active && stats.ssr_traces == 1, "glossy fallback retains SSR history");
+    lamp.receives_shadow = true;
+    mirror.roughness = 0;
+    submit();
+    (void)f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "no stale history after fallback");
+    f.scene.taa.enabled = false;
+    check(center(f.picture(view), 0) > 160 && !stats.ray_glossy_active && stats.ray_reflections_active,
+          "without TAA keep deterministic mirror rays");
+    std::cout << "PASS visible GGX reflection spread, temporal history, cut, resize and fallback\n";
     if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps", false)) {
         f.scene.taa.enabled = false;
         const u8 texels[] = {0, 0, 255, 255, 0, 0, 255, 0};

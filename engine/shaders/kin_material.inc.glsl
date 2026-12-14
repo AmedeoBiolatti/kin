@@ -352,12 +352,15 @@ vec3 kin_ssr_picture(vec2 uv, float level) {
 vec4 kin_ray_reflection(float depth, float roughness) {
     const ivec2 grid = ivec2(frame.ssr.yz);
     const ivec2 at = clamp(ivec2(gl_FragCoord.xy), ivec2(0), grid - 1);
-    const uint i = uint(at.y * grid.x + at.x) * 3u;
+    const bool glossy = frame.ssr_pyramid.x < 0.0;
+    const uint i = uint(at.y * grid.x + at.x) * (glossy ? 4u : 3u);
     if (depth <= 0.0 || abs(uintBitsToFloat(kin_ssr[i + 2u]) - depth) > 0.002 * depth + 0.001)
         return vec4(0.0);
     const vec4 hit = vec4(unpackHalf2x16(kin_ssr[i]), unpackHalf2x16(kin_ssr[i + 1u]));
     if (hit.w <= 0.0)
         return vec4(0.0);
+    if (glossy)
+        return vec4(hit.rgb / max(hit.w, 1e-5), hit.w * (frame.ssr.x - 2.0));
     const float width = roughness * roughness * hit.w / (depth + hit.w) * frame.ssr_pyramid.y * 0.5 * float(grid.y);
     vec3 colour = hit.rgb;
     if (width > 0.5 && frame.ssr_pyramid.x > 0.5) {

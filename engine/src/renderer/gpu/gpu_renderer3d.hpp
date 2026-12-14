@@ -365,6 +365,12 @@ private:
     std::unique_ptr<NativeRayScene> _ray_scene;
     std::unique_ptr<NativeRayScene> _reflection_scene;
     u64 _reflection_budget = 0;
+    GpuTexture _glossy_material;
+    std::shared_ptr<GpuBuffer> _glossy_current, _glossy_previous;
+    u64 _glossy_serial = 0;
+    Vec2f _glossy_jitter{};
+    Vec3f _glossy_eye{}, _glossy_forward{};
+    u64 _glossy_key = 0;
     GpuTexture _ray_visibility;
     u64 _ray_budget = 0;
     bool _ray_fast_build = false;
@@ -963,6 +969,10 @@ private:
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool trace_ray_reflections(FrameCtx&);
+    bool prepare_glossy(FrameCtx&);
+    bool resolve_glossy(FrameCtx&);
+    GpuShader _glossy_shader;
+    SDL_GPUComputePipeline* _glossy_pipeline = nullptr;
 #endif
     bool ssr_trace(FrameCtx& ctx);
     void ssr_pyramid(FrameCtx& ctx, bool reflection);

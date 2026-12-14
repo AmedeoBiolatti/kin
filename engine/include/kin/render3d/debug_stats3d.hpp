@@ -41,6 +41,7 @@ struct NativeGiQuerySample3D {
 struct RenderDebugStats3D : RenderStats3D {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool ray_reflections_active = false, ray_reflections_shared = false;
+    bool ray_glossy_active = false, ray_glossy_history = false;
     std::string ray_reflections_fallback;
     u64 ray_reflections_blas_builds = 0, ray_reflections_tlas_builds = 0, ray_reflections_native_bytes = 0;
     bool ray_shadow_active = false;

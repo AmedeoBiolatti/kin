@@ -88,7 +88,8 @@ public:
     bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false,
                         bool adaptive = false, GpuRenderer3D* renderer = nullptr);
     bool record_reflections(GpuFrame&, const GpuBuffer&, const GpuTexture& depth, const GpuTexture& normals,
-                            const Scene3D&, GpuRenderer3D&, NativeRayReflections, bool reuse_gi, std::string& error);
+                            const GpuTexture* material, const Scene3D&, GpuRenderer3D&, NativeRayReflections,
+                            bool reuse_gi, std::string& error);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});

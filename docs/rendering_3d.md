@@ -3244,6 +3244,31 @@ applies the receiver's Fresnel response and roughness fade. Planar pictures
 still take precedence. Glossy surfaces read a filtered version of the
 current reflections. The approximation works best on smooth surfaces.
 
+For rough surfaces, request stochastic glossy reflections with their own
+temporal filter. Keep the two reflection switches above enabled.
+
+```cpp
+scene.taa.enabled = true;
+scene.ssr.native_glossy = true;
+```
+
+In this mode, the material's roughness and its metallic-roughness map
+control the distribution of ray directions. Surfaces at or below 0.06
+roughness keep a single sharp mirror hit. The glossy filter uses the
+velocity prepass, so without TAA the renderer keeps the deterministic
+mirror path. With history, the renderer traces fewer rays on rough
+surfaces. In a uniform 2×2 block, roughness below 0.18 keeps four
+samples, 0.18 to below 0.32 uses two and 0.32 or above uses one.
+The positions rotate each frame. Thin details and surface boundaries
+can require extra rays. The first frame after a reset uses full sampling.
+Call `view.reset_history()` when teleporting the camera,
+including on a portal crossing. Keep a separate view per portal camera.
+Check `debug_stats().ray_glossy_active` for the mode and
+`ray_glossy_history` for whether the previous frame was available.
+Individual pixels may reject it. Switching a material's emission on
+or off resets the reflection history for that view. At 1080p the guide
+and both history buffers add about 71 MiB per active view.
+
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
 shares geometry with native GI when active. With no native GI, the view has
 its own budget in `scene.ssr.max_native_bytes` (32 MiB by default). Unsupported
