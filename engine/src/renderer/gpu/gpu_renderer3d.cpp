@@ -5073,6 +5073,7 @@ struct GpuRenderer3D::FrameCtx {
     bool reflection_filtered = false;
     bool glossy = false; // prepass has a second target for the glossy ray guide
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool glossy_history = false;
     u64 glossy_key = 1469598103934665603ull;
 #endif
     bool ssr = false;            // and this frame's trace is there for the main pass
@@ -13165,6 +13166,12 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
                                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
         ensure_buffer(view._glossy_current, w * h * 16, 64, usage);
         ensure_buffer(view._glossy_previous, w * h * 16, 64, usage);
+        // The trace and resolve must agree on the first frame after a cut or light switch.
+        ctx.glossy_history = !ctx.taa_reset && view._glossy_serial &&
+                             view._glossy_serial + 1 == view._gpu_render_serial &&
+                             view._glossy_key == ctx.glossy_key &&
+                             length_squared(view._glossy_eye - scene.camera.position) < 1.f &&
+                             dot(view._glossy_forward, scene.camera.forward()) > .97f;
         return true;
     } catch (const std::exception&) {
         return false; // keep the ordinary native mirror path
@@ -13175,10 +13182,7 @@ bool GpuRenderer3D::resolve_glossy(FrameCtx& ctx) {
     auto& view = *ctx.view;
     const auto& camera = ctx.scene.camera;
     const auto& settings = ctx.scene.ssr;
-    const bool history = !ctx.taa_reset && view._glossy_serial && view._glossy_serial + 1 == view._gpu_render_serial &&
-                         view._glossy_key == ctx.glossy_key &&
-                         length_squared(view._glossy_eye - camera.position) < 1.f &&
-                         dot(view._glossy_forward, camera.forward()) > .97f;
+    const bool history = ctx.glossy_history;
     const auto size = view._size;
     const Vec2f delta{view._glossy_jitter.x - ctx.jitter.x, view._glossy_jitter.y - ctx.jitter.y};
     const Vec4f params[] = {{f32(size.x), f32(size.y), history ? 1.f : 0.f, std::clamp(settings.max_roughness, 0.f, 1.f)},
@@ -13242,6 +13246,7 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
         params.tuning = {settings.max_distance, .002f, .001f, 0};
         if (ctx.glossy) {
             params.sizes.y = f32(view._gpu_render_serial % 4096 + 1);
+            params.batch[1] = ctx.glossy_history;
             params.tuning.w = std::clamp(settings.max_roughness, 0.f, 1.f);
         }
         const bool shared = stats.ray_gi_active && view._gi.ray_scene;

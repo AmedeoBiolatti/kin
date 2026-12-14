@@ -16,7 +16,7 @@ layout(set = 0, binding = 8) uniform sampler2D uGuide;
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     mat4 to_world;
     vec4 unproject_xy, unproject_zw, sizes; // pixel half-angle, sample number (0 for mirror), width, height
-    uvec4 batch;
+    uvec4 batch; // y: valid glossy history, w: material count
     vec4 sun_direction, sun_colour, ambient, ground, tuning;
 } params;
 #include "kin_depth.inc.glsl"
@@ -46,8 +46,33 @@ vec3 glossy_direction(vec3 n, vec3 view, float roughness, ivec2 pixel) {
     return reflect(-view, basis * normalize(stretch * vec3(h.xy, max(h.z, 1e-6))));
 }
 
+// Share only within a surface. The anchor always traces, even at a
+// roughness boundary. A partial quad at the edge may have no anchor.
+bool needs_ray(ivec2 pixel, ivec2 anchor, vec3 guide, float depth) {
+    if (guide.b < .18 || all(equal(pixel, anchor))) return true;
+    if (guide.b < .32 && all(notEqual(pixel, anchor))) return true;
+    if (any(greaterThanEqual(anchor, ivec2(p.sizes.zw)))) return true;
+    vec3 other = texelFetch(uGuide, anchor, 0).rgb;
+    float z = texelFetch(uDepth, anchor, 0).r;
+    if (z <= 0.0 || other.b >= p.tuning.w) return true;
+    return abs(-view_position(anchor, z).z - depth) > .012 * depth ||
+           distance(other.xy, guide.xy) > .015 || abs(other.b - guide.b) > .025;
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 anchor = pixel;
+    if (p.batch.y != 0u) {
+        // A rotating corner per 2x2 quad, plus its diagonal for medium
+        // roughness. Group those two sets in the first 32 lanes of the tile.
+        int lane = int(gl_LocalInvocationIndex);
+        ivec2 quad = ivec2(gl_WorkGroupID.xy) * 8 + ivec2(lane & 3, (lane >> 2) & 3) * 2;
+        int phase = int(p.sizes.y);
+        ivec2 rotation = ivec2(phase ^ (phase >> 1), phase >> 1) & 1;
+        ivec2 corner = ivec2((lane >> 4) ^ (lane >> 5), lane >> 4) & 1;
+        anchor = quad + rotation;
+        pixel = quad + (corner ^ rotation);
+    }
     ivec2 size = ivec2(p.sizes.zw);
     if (any(greaterThanEqual(pixel, size)))
         return;
@@ -64,8 +89,9 @@ void main() {
             n = -n;
         vec3 origin = (p.to_world * vec4(position, 1)).xyz + n * p.tuning.y;
         bool glossy = p.sizes.y > 0.0;
-        float roughness = glossy ? texelFetch(uGuide, pixel, 0).b : 0.0;
-        if (!glossy || roughness < p.tuning.w) {
+        vec3 guide = glossy ? texelFetch(uGuide, pixel, 0).rgb : vec3(0);
+        float roughness = guide.b;
+        if (!glossy || (roughness < p.tuning.w && needs_ray(pixel, anchor, guide, receiver_depth))) {
             vec3 way = roughness <= .06 ? reflect(incoming, n) : glossy_direction(n, -incoming, roughness, pixel);
             float cosine = dot(way, n);
             if (cosine > 0.0) {

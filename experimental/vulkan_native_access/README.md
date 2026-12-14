@@ -1711,10 +1711,21 @@ The rigid velocity prepass writes an extra RGBA8 target containing
 octahedral world normals and the roughness factor times the green
 channel of the metallic-roughness map. This lets the ray pass skip
 rough receivers outside the reflection range. It samples one visible
-GGX microfacet normal per pixel with a spatially rotated sequence,
+GGX microfacet normal per traced pixel with a spatially rotated sequence,
 using squared perceptual roughness for the GGX width. The fourth half
 of each trace holds the outgoing Smith masking weight with a negative
 sign for misses. Samples below the surface have zero weight.
+
+The first frame after a history reset traces every eligible pixel.
+Later frames rotate the sampled corner of each 2×2 block. Receivers
+with roughness below 0.18 still trace every pixel. From 0.18 to below
+0.32 the opposite corner also traces. At 0.32 and above a single
+corner suffices on a uniform surface. Each candidate for skipping
+checks the selected corner's depth, packed normal and roughness.
+An incompatible or absent corner forces a local ray. Skipped pixels
+write their own receiver depth and zero weight, so they contribute
+neither hits nor misses. The resolve and both histories stay full size.
+Sparse sampling can increase noise and lose small highlights.
 
 The resolve filters incident radiance and hit coverage together. It
 uses the local depth, normal and roughness to select neighbours. The
