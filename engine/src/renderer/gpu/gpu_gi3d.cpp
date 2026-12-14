@@ -146,13 +146,13 @@ struct GiUpdateUniforms {
     u32 batch[4];
     f32 rotation[16];
     f32 misc[4]; // hysteresis, the farthest distance kept (in spacings)
-    std::array<f32, max_gi_levels> light_history;
+    std::array<f32, max_gi_levels> light_history, emission_history;
 };
 struct GiAdaptiveUpdateUniforms {
     GiUpdateUniforms update;
     u32 adaptive[4];
 };
-static_assert(sizeof(GiAdaptiveUpdateUniforms) == 240);
+static_assert(sizeof(GiAdaptiveUpdateUniforms) == 256);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -2693,15 +2693,21 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // more often than the far, coarse ones, whose light changes less across the view (none twice in a batch: they would
     // race for their tiles).
     const u32 rays = std::clamp(settings.rays, 16u, 256u);
-    std::array<f32, max_gi_levels> light_history;
+    std::array<f32, max_gi_levels> light_history, emission_history;
     light_history.fill(1.f);
+    emission_history.fill(1.f);
+    f32 emission_reference = 1.f;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     const auto sun = scene.lights.sun;
     const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
     const auto sunlight = sun.color;
+    const auto native = split_history ? g.ray_scene->stats() : NativeRaySceneStats{};
+    emission_reference = f32(native.emission_reference);
     if (fresh || !split_history || !g.sun_history_valid) {
         g.sun_direction_anchor = toward;
-        g.sun_slots.fill(100 * per_level); // already at the maximum supported history (0.99)
+        // Already at the maximum supported history (0.99).
+        g.sun_history.slots.fill(100 * per_level);
+        g.emission_history.slots.fill(100 * per_level);
     } else {
         const auto old = g.previous_sun;
         const f32 peak = std::max({old.r, old.g, old.b, sunlight.r, sunlight.g, sunlight.b, 1e-4f});
@@ -2710,15 +2716,19 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         // Accumulate small turns against an anchor, independent of direction magnitude.
         // After about six degrees, limit the next sweep to half the old light.
         const bool turned = peak > 1e-4f && length_squared(toward - g.sun_direction_anchor) > .01f;
+        const auto respond = [](GpuView3D::Gi::LightHistory& history, f32 d, f32 minimum) {
+            // Smoothstep gives strong changes more weight on the first visit.
+            const f32 fraction = std::max(d * d * (3.f - 2.f * d), minimum);
+            history.prior = 1.f / fraction - 1.f;
+            history.slots.fill(0);
+        };
         if (change > .1f * peak || turned) {
-            // Smoothstep gives strong changes more weight on the first visit and
-            // leaves small fluctuations closer to the configured history.
-            const f32 d = std::min(change / peak, 1.f);
-            const f32 fraction = std::max(d * d * (3.f - 2.f * d), turned ? .5f : 0.f);
-            g.sun_prior = 1.f / fraction - 1.f;
+            respond(g.sun_history, std::min(change / peak, 1.f), turned ? .5f : 0.f);
             g.sun_direction_anchor = toward;
-            g.sun_slots.fill(0);
         }
+        const f32 emission = native.emission_change;
+        if (emission > .1f)
+            respond(g.emission_history, emission, 0.f);
     }
     g.previous_sun = sunlight;
     g.sun_history_valid = split_history;
@@ -2749,13 +2759,19 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             const u32 until = static_cast<u32>(batch.size()) + share;
             u32& next = g.next[k];
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-            if (split_history && g.sun_slots[k] < 100 * per_level) {
-                // Keep the first three visits responsive, then damp sampling noise by
-                // returning to the configured history twice as fast.
-                const u32 sweeps = g.sun_slots[k] / per_level;
-                const f32 age = g.sun_prior + f32(sweeps + (sweeps > 2 ? sweeps - 2 : 0));
-                light_history[k] = age / (age + 1.f);
-                g.sun_slots[k] += std::min(share, per_level);
+            if (split_history) {
+                const auto retain = [&](GpuView3D::Gi::LightHistory& history) {
+                    if (history.slots[k] >= 100 * per_level)
+                        return 1.f;
+                    // Keep the first three visits responsive, then damp sampling noise by
+                    // returning to the configured history twice as fast.
+                    const u32 sweeps = history.slots[k] / per_level;
+                    const f32 age = history.prior + f32(sweeps + (sweeps > 2 ? sweeps - 2 : 0));
+                    history.slots[k] += std::min(share, per_level);
+                    return age / (age + 1.f);
+                };
+                light_history[k] = retain(g.sun_history);
+                emission_history[k] = retain(g.emission_history);
             }
 #endif
             for (u32 tried = 0; batch.size() < until && tried < per_level; ++tried) {
@@ -2823,6 +2839,9 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_trace_native"};
         NativeRayProbes params;
         std::memcpy(params.probes.data(), &probes_u, sizeof(probes_u));
+        // Only native feedback needs the reference number. Zero still means no previous light.
+        if (params.probes[0].w > .5f)
+            params.probes[0].w = std::abs(emission_reference);
         params.batch = {0, u32(batch.size()), rays, 0};
         params.rotation = rotation;
         params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(scene.lights.sun_shadow_strength, 0.f, 1.f)};
@@ -2910,8 +2929,9 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.batch[2] = rays;
         u.batch[3] = non_solar_offset;
         u.light_history = light_history;
+        u.emission_history = emission_history;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
-        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, 0.0f, 0.0f);
+        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, emission_reference, 0.f);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.irradiance.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.moments.handle()},

@@ -465,6 +465,7 @@ void check_native_probes(App& app) {
         const auto across = gather();
         need(across[0].y == 1 && across[1].x == 1, "barycentric UVs cross the middle of the plane");
         material.uv_scale = {0, 0};
+        scene.global_illumination.probes.native_adaptive_history = true;
         material.uv_offset = {1.25f, .5f};
         source(2);
         auto hit = gather()[0];
@@ -505,6 +506,9 @@ void check_native_probes(App& app) {
         source(2);
         hit = gather()[0];
         need(hit.x == 0 && hit.y == 1, "opaque surface samples RGB independently of alpha");
+        need(cache.stats().emission_change == 1, "base-relative emission follows UV edits");
+        gather();
+        need(cache.stats().emission_change == 0, "unchanged emitter does not repeat the transition");
         material.texture_samplers[0] = TextureSampler3D{.mip = MipFilter3D::None};
         material.uv_offset.x = .5f;
         source(2);
@@ -525,6 +529,9 @@ void check_native_probes(App& app) {
         source(2);
         need(gather()[0].w == 1e4f, "cutout primary sees the sky");
         const auto masked = cache.stats();
+        need(renderer.update_texture(material.emissive_texture, {0, 0}, {1, 1}, blue), "emissive texture update");
+        gather();
+        need(cache.stats().emission_change == 1, "texture version triggers emission response");
         material.uv_offset.x = .25f;
         source(2);
         need(std::abs(gather()[0].w - 2 / .9375f) < .001f, "cutout primary sees the plane");
@@ -533,6 +540,33 @@ void check_native_probes(App& app) {
         need(renderer.update_texture(texture, {0, 0}, {1, 1}, hole), "punch hole in current backing");
         need(gather()[0].w == 1e4f && cache.stats().tlas_builds == masked.tlas_builds,
              "updated mask is visible without a TLAS rebuild");
+        need(cache.stats().emission_change == 0, "independent emission ignores base map edits");
+        const auto ambient = scene.lights.ambient;
+        scene.lights.ambient = {0, 0, 0};
+        const auto prepare_lamp = [&](float strength) {
+            material.emissive = strength;
+            source(2);
+            need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+            return cache.stats();
+        };
+        const auto lit_lamp = prepare_lamp(2);
+        const auto muted = prepare_lamp(0);
+        need(muted.emission_reference == -lit_lamp.emission_reference && muted.emission_change == 0 &&
+                 muted.probe_revision != lit_lamp.probe_revision, "switch-off retains transport and wakes the grid");
+        need(prepare_lamp(0).probe_revision == muted.probe_revision, "muted state stays settled");
+        const auto restored = prepare_lamp(2);
+        need(restored.emission_reference == lit_lamp.emission_reference && restored.emission_change == 0 &&
+                 restored.probe_revision != muted.probe_revision, "restore the matching emission history");
+        prepare_lamp(0);
+        const auto replacement = prepare_lamp(1);
+        need(replacement.emission_reference != lit_lamp.emission_reference && replacement.emission_change == .5f,
+             "a different brightness invalidates the muted history");
+        scene.lights.ambient = {.1f, 0, 0};
+        prepare_lamp(1);
+        const auto with_sky = prepare_lamp(0);
+        need(with_sky.emission_reference > 0 && with_sky.emission_change == 1, "preserve ambient on lamp changes");
+        scene.lights.ambient = ambient;
+        scene.global_illumination.probes.native_adaptive_history = false;
         material = {};
         params.sun_direction = {.70710678f, 0, -.70710678f, 1};
         params.sun_colour = {1, 1, 1, 0};

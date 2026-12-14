@@ -1251,8 +1251,8 @@ without `--track`, with and without the cap.
 
 ### Q6.12 adaptive sunlight history
 
-Set `scene.global_illumination.probes.native_adaptive_history` to shorten
-irradiance history after a change in sunlight. It defaults off, requires
+Set `scene.global_illumination.probes.native_adaptive_history` to respond
+to changes in sunlight and [emission](#q615-changing-emission). It defaults off, requires
 native gathering and works with or without `native_adaptive_updates`.
 The latter controls classification and skipping. The history option
 preserves the schedule, ray budget, visibility moments and probe age.
@@ -1294,8 +1294,8 @@ prior samples, the level retains at most `n/(n+1)` of the old light,
 subject to the usual young-probe and hysteresis limits. The cap applies
 to a whole batch on that level. In Q6.13 it also shortened the history of
 steady lamps and signs. [Q6.14](#q614-separate-sunlight-history) limits
-the cap to indirect sunlight. Changes to ambient light or emission alone
-do not trigger it.
+the sunlight cap to indirect sunlight. Changes to ambient light or
+emission alone do not trigger this cap.
 
 The [street benchmark](#q611-street-travel-and-lighting-response) keeps
 the same captures, camera, sample schedule and 3,840 frames. These extra
@@ -1331,7 +1331,8 @@ contributes to both. The sun visibility ray is still issued at most once.
 One-sided back hits contribute no light to either history.
 
 The left half of the RGBA16F irradiance atlas stores combined light.
-The right half stores the second contribution using normal hysteresis.
+The right half stores the second contribution using normal hysteresis
+unless an [emission change](#q615-changing-emission) shortens it.
 During a sunlight response, subtract that contribution from each of
 the new and previous combined values, clamp negative differences to zero,
 then blend the two sunlight estimates using the level cap. Add the normally
@@ -1353,6 +1354,64 @@ and its two held controls with the same build. Check the pre-switch
 captures for equality. Compare error and variation in shaded regions
 where steady emitters contribute, then repeat at the daytime emission
 scale. Include the atlas and answer buffer in GPU payload measurements.
+
+### Q6.15 changing emission
+
+With `native_adaptive_history` enabled, compare each instance's linear
+emission RGB with the previous native material snapshot. Divide the
+largest absolute channel change by the peak channel across both colours
+(with a floor of 0.0001). A change in the sampled emission texture,
+version, sampler or UV transform counts as a full change. A base-relative
+emitter without a separate emission map uses its base map for this check.
+
+When the maximum change exceeds 10%, apply the [same recovery curve](#q613-changing-sunlight-and-mixed-illumination)
+independently to the second tile on each level. The cap affects the
+whole grid, including other emitters and ambient light in that tile.
+The sunlight response has its own counter. Changing ambient light alone
+does not start an emission response.
+
+A switch from lit to completely dark has a faster path. It requires
+black sky and ground ambient, unchanged geometry, material order and
+maps, with only emission factors changing to zero. The gather keeps
+sampling the previous factors using the same rays. The combined tile
+shows sunlight alone as each probe updates. The second tile keeps the
+estimate for the lamps, including their bounces. When the same group
+returns, probes add that contribution back on their next visit.
+Both switches wake settled probes. A different material snapshot or
+geometry invalidates the hidden estimate. Partial switches, a cold
+start with the lamps already off and scenes with ambient light use the
+ordinary emission response.
+
+The second tile's negative alpha marks a hidden estimate and identifies
+its material snapshot. Native feedback adds this estimate back only
+for a matching snapshot. The surface resolve still reads just the
+combined tile. The update stores the probe age in the combined alpha
+as before. This uses the Q6.14 atlas and ray buffers without growing
+either one.
+
+The street benchmark changes all emitting draw strengths with
+`Scene3D::set_draw_material`. Sunlight stays constant. With
+`--baked-emission`, the on state uses the original material strengths.
+The off state sets the strengths to zero, so voxel emitter membership
+also changes. Use `bright` and `lamps-off` as the held controls.
+
+| Response | Zero-based switch frames |
+|---|---|
+| `lamps` | Off at 1280, back on at 2560 |
+| `lamps-pulse` | Off at 1280, then alternate every 128 frames through 2432 |
+| `lamps-off` | Off from the first render |
+
+```sh
+for light in lamps lamps-pulse bright lamps-off
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "emission-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Compare against the held image at the same frame and check that
+`pulse` with steady lamps retains its existing sunlight response.
+Omit `--track` for timing.
 
 ### Native probe recording
 

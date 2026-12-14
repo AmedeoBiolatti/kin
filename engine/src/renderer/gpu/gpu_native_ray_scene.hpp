@@ -44,6 +44,8 @@ struct NativeRaySceneStats {
     u64 blas_creations = 0, tlas_creations = 0, descriptor_sets = 0, slot_reuses = 0;
     u32 cached_meshes = 0, instances = 0;
     u64 probe_revision = 0; // geometry/material changes detected during adaptive preparation, before submission
+    f32 emission_change = 0; // largest relative change to the gathered emission since the previous preparation
+    i32 emission_reference = 1; // negative while gathering a switched-off group, magnitude identifies its history
 };
 // Must match the camera that produced the unjittered geometry attachments.
 // Distances and normal offset are world units; direction points toward the selected light.

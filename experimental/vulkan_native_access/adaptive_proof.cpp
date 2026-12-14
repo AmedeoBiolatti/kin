@@ -270,6 +270,49 @@ void check_native_adaptive_probes(App& app) {
         scene.lights.sun.direction = {.12f, 1, 0};
         compare(1.95f, 1, true); // two small turns together exceed the threshold
         compare(0.f, 2);
+
+        // Independent views start cold. A red emitter switches beside steady green sunlight.
+        fixed = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
+        scene.lights.sun.color = {0, 1, 0};
+        const auto lamp = [&](float strength, int frames) {
+            glow.set_emission({1, 0, 0}, strength);
+            submit();
+            for (int i = 0; i < frames; ++i) {
+                for (auto* v : {&fixed, &responsive}) {
+                    gi.probes.native_adaptive_history = v == &responsive;
+                    need(bool(r3d.render(*v, scene)), "lamp history render");
+                    const auto& s = r3d.debug_stats();
+                    need(s.ray_gi_active && s.ray_gi_adaptive_active && s.gi_rays == 512 * 16 &&
+                             s.ray_gi_classification_slots == 512 * 16 && !s.device_waits,
+                         "lamp history preserves both native ray budgets");
+                }
+                renderer.present();
+            }
+            const auto a = capture(renderer, fixed), b = capture(renderer, responsive);
+            u64 red_a = 0, red_b = 0, green = 0;
+            for (std::size_t i = 0; i < a.size(); i += 4) {
+                red_a += a[i];
+                red_b += b[i];
+                green += a[i + 1];
+                need(a[i + 1] == b[i + 1], "lamp response leaves the sunlight channel intact");
+            }
+            need(green > 0, "sunlit receivers in lamp fixture");
+            return std::pair{red_a, red_b};
+        };
+        const auto steady = lamp(1.f, 24);
+        need(steady.first && steady.first == steady.second, "steady emitter keeps normal history");
+        const auto small = lamp(.98f, 1);
+        need(small.first == small.second, "small emission edits keep normal history");
+        const auto off = lamp(0.f, 2);
+        need(off.first > off.second, "less indirect emission remains after switch-off");
+        lamp(0.f, 24);
+        const auto on = lamp(.98f, 2);
+        need(on.first < on.second, "indirect emission returns faster after switch-on");
+        glow = {};
+        glow.color = colors::black;
+        submit();
+        scene.lights.sun.color = {0, 0, 0};
         scene.lights.sun.direction = initial_direction;
         gi.probes.native_adaptive_history = false;
         scene.debug.gi_view = GiView3D::Off;

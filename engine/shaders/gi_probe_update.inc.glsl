@@ -32,8 +32,9 @@ layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
     uvec4 batch; // y: probes, z: lighting rays per probe, w: optional non-solar answer offset in vec4s
     mat4 rotation;
-    vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings)
-    vec4 light_history; // per-level cap for irradiance alone, leaving visibility and probe age intact
+    vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference
+    vec4 light_history;    // per-level sunlight cap, leaving visibility and probe age intact
+    vec4 emission_history; // independent cap for emission and sky feedback
 #ifdef KIN_GI_ADAPTIVE
     uvec4 adaptive; // state offset (vec4s), wake epoch, force updates, reserved
 #endif
@@ -248,24 +249,32 @@ void main() {
             const vec3 target = sum / total;
             const float light_keep = min(keep, p.light_history[k]);
             vec3 combined = mix(target, value.rgb, light_keep);
-#ifdef KIN_GI_ADAPTIVE
-            if (changed(target, value.rgb)) atomicOr(unstable, 1u);
-#endif
+            vec3 visible = target;
             if (split) {
                 const vec3 other = non_solar_sum / total;
 #ifdef KIN_GI_ADAPTIVE
                 if (changed(other, steady.rgb)) atomicOr(unstable, 1u);
 #endif
-                const vec3 filtered = mix(other, steady.rgb, keep);
-                // Only shorten sunlight history. With equal weights keep the original combined
-                // estimator to avoid introducing subtraction and rounding error on static frames.
-                if (light_keep < keep) {
-                    const vec3 sun = mix(max(target - other, vec3(0)), max(value.rgb - steady.rgb, vec3(0)), light_keep);
-                    combined = min(sun + filtered, vec3(65504));
+                const bool muted = p.misc.z < 0.0;
+                const bool was_muted = steady.a < 0.0;
+                const bool stale = was_muted && -steady.a != abs(p.misc.z);
+                const float other_keep = stale ? 0.0 : min(keep, p.emission_history[k]);
+                const vec3 filtered = mix(other, steady.rgb, other_keep);
+                // The displayed tile excludes any muted estimate. Never subtract it a second
+                // time or let an old, incompatible group contribute when a different lamp returns.
+                if (muted || was_muted || light_keep != other_keep) {
+                    const vec3 sun = max(target - other, vec3(0));
+                    const vec3 old_sun = was_muted ? value.rgb : max(value.rgb - steady.rgb, vec3(0));
+                    const vec3 sunlight = mix(sun, old_sun, light_keep);
+                    combined = muted ? sunlight : min(sunlight + filtered, vec3(65504));
+                    if (muted) visible = sun;
                 }
-                steady = vec4(filtered, counted);
+                steady = vec4(filtered, muted ? p.misc.z : counted);
                 imageStore(uIrradiance, at + non_solar_delta, steady);
             }
+#ifdef KIN_GI_ADAPTIVE
+            if (changed(visible, value.rgb)) atomicOr(unstable, 1u);
+#endif
             value = vec4(combined, counted);
             imageStore(uIrradiance, at, value);
         }

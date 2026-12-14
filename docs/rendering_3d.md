@@ -1264,11 +1264,13 @@ the plan's G5b results.
   It defaults off; voxel fallback retains continuous updates.
   Optional `probes.native_adaptive_history` temporarily shortens the history of indirect sunlight after
   a large frame-to-frame change in sun colour or intensity, or about six degrees of accumulated sun motion.
-  Each level recovers at its own update rate. Emission, sky light and their bounces retain normal history.
+  Each level recovers at its own update rate. Large material emission edits separately shorten the history
+  shared by emission and sky light. When all emitters turn off together with no ambient light, native GI
+  keeps estimating their indirect light without displaying it, ready for the same lamps to turn back on.
   This costs another 512 bytes per stored probe and 16 bytes per lighting slot in the batch. Switching the
   option on or off resets the native probe volume. It defaults off and works independently of update skipping.
   Probe age, distance moments and the ray budget are unchanged during light changes. See the
-  [split history benchmark](../experimental/vulkan_native_access/README.md#q614-separate-sunlight-history).
+  [lamp benchmark and reuse conditions](../experimental/vulkan_native_access/README.md#q615-changing-emission).
   Optional `scene.debug.native_gi_query_counts` diagnostics report asynchronous,
   source-render-attributed primary/secondary query counts; `gi_rays` remains scheduled slots. See the
   [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).

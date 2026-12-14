@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <kin/platform/app.hpp>
@@ -56,9 +57,10 @@ struct UpdateFixture {
         Mat4f rotation = Mat4f::identity();
         float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings
         float light_history[4]{1, 1, 1, 1};
+        float emission_history[4]{1, 1, 1, 1};
         u32 adaptive[4]{};
     } params;
-    static_assert(sizeof(Uniforms) == 240);
+    static_assert(sizeof(Uniforms) == 256);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;
@@ -140,7 +142,7 @@ struct UpdateFixture {
             params.batch[2] = u32(rays.size());
         SDL_BindGPUComputePipeline(pass, pipeline);
         SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), adaptive ? 1 : 2);
-        SDL_PushGPUComputeUniformData(cmd, 0, &params, adaptive ? sizeof(params) : 224);
+        SDL_PushGPUComputeUniformData(cmd, 0, &params, adaptive ? sizeof(params) : offsetof(Uniforms, adaptive));
         SDL_DispatchGPUCompute(pass, 1, 1, 1);
         SDL_EndGPUComputePass(pass);
         complete(device.handle(), cmd);
@@ -328,6 +330,41 @@ void update_contracts(Window& window) {
                     near(split.texel(x, y, c), std::array<float, 4>{6.5f, 3.5f, 5, 2}[c], "split sunlight response");
                     near(split.texel(x + 8, y, c), std::array<float, 4>{3, 3, 2, 2}[c], "ordinary emission history");
                 }
+        // Turning a lamp off takes the new emission immediately. Sunlight keeps 2/3 of (3.5,.5,3).
+        split.params.light_history[0] = 1.f;
+        split.params.emission_history[0] = 0.f;
+        update({2, 2, 6, 1}, {0, 0, 0, 0});
+        for (int c = 0; c < 4; ++c) {
+            near(split.texel(3, 3, c), std::array<float, 4>{3, 1, 4, 3}[c], "lamp switch keeps sun history and age");
+            near(split.texel(11, 3, c), std::array<float, 4>{0, 0, 0, 3}[c], "lamp off");
+        }
+        // Both light sources can change independently on the same visit.
+        split.params.light_history[0] = .25f;
+        split.params.emission_history[0] = .5f;
+        update({9, 7, 10, 1}, {5, 3, 2, 0});
+        for (int c = 0; c < 4; ++c) {
+            near(split.texel(0, 0, c), std::array<float, 4>{6.25f, 4.75f, 8, 4}[c], "simultaneous response");
+            near(split.texel(8, 0, c), std::array<float, 4>{2.5f, 1.5f, 1, 4}[c], "lamp history on border");
+        }
+        // While muted the second tile keeps gathering its group. A matching restoration uses
+        // that estimate exactly once. A different group gets no energy from the hidden lamp.
+        split.params.light_history[0] = split.params.emission_history[0] = 1.f;
+        split.reset();
+        split.params.misc[2] = -7;
+        update({5, 2, 0, 1}, {4, 0, 0, 0});
+        near(split.texel(3, 3), 1, "muted tile displays sunlight");
+        near(split.texel(11, 3), 4, "hidden emitter estimate");
+        split.params.misc[2] = 7;
+        update({1, 2, 0, 1}, {0, 0, 0, 0});
+        near(split.texel(3, 3), 3, "matching lamp restores history even on a missed sample");
+        split.params.misc[2] = -7;
+        update({5, 2, 0, 1}, {4, 0, 0, 0});
+        near(split.texel(3, 3), 1, "return to sunlight alone");
+        split.params.misc[2] = 8;
+        update({1, 2, 6, 1}, {0, 0, 6, 0});
+        near(split.texel(3, 3), 1, "replacement lamp cannot restore hidden red");
+        near(split.texel(3, 3, 2), 6, "replacement lamp starts fresh");
+        near(split.texel(3, 3, 3), 4, "replacement retains probe age");
         const auto previous = split.irradiance;
         update({0, 0, 0, -1}, {50, 50, 50, 0});
         need(split.irradiance == previous, "zero valid weight preserves both tiles and borders");

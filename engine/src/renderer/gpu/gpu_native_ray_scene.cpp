@@ -32,6 +32,42 @@ struct MapIdentity {
         return binding.texture == b.binding.texture && binding.sampler == b.binding.sampler && version == b.version;
     }
 };
+// Compare the radiance actually passed to the gather, including base-relative materials and instance tints.
+// Use the sampled texture identity, since unrelated edits can renumber the descriptor array.
+f32 emission_change(const ProbeMaterial& a, const ProbeMaterial& b, std::span<const MapIdentity> old_maps,
+                    std::span<const MapIdentity> new_maps) {
+    const auto& x = a.emission;
+    const auto& y = b.emission;
+    const f32 peak = std::max({x.x, x.y, x.z, y.x, y.y, y.z});
+    if (peak == 0)
+        return 0;
+    const auto source = [](const ProbeMaterial& m) {
+        return m.maps[1] ? m.maps[1] : (m.mask.z == 0 ? m.maps[0] : 0u);
+    };
+    const u32 before = source(a), after = source(b);
+    if (bool(before) != bool(after) ||
+        (before && (old_maps[before - 1] != new_maps[after - 1] || a.uv != b.uv)))
+        return 1;
+    return std::max({std::abs(x.x - y.x), std::abs(x.y - y.y), std::abs(x.z - y.z)}) / std::max(peak, 1e-4f);
+}
+
+// With no sky light, the second tile contains emission alone. When the entire group switches off,
+// keep sampling the same emitters so sparse lamps have a converged estimate on restoration.
+bool lamps_switched_off(std::span<const ProbeMaterial> previous, std::span<const ProbeMaterial> current) {
+    bool lit = false;
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        const auto& now = current[i];
+        if (now.emission != Vec4f{})
+            return false;
+        auto before = previous[i];
+        lit |= before.emission != Vec4f{};
+        before.emission = {};
+        if (std::memcmp(&before, &now, sizeof(ProbeMaterial)) != 0)
+            return false;
+    }
+    return lit;
+}
+
 constexpr u64 probe_material_offset = 512;
 constexpr u64 probe_query_offset = sizeof(NativeRayProbes);
 static_assert(probe_query_offset + sizeof(NativeGiQueries3D) <= probe_material_offset);
@@ -381,6 +417,7 @@ struct NativeRayScene::State {
     u64 geometry_revision = 0, probed_geometry_revision = 0;
     std::vector<ProbeMaterial> materials;
     std::vector<ProbeMaterial> prior_probe_materials;
+    bool emission_only = false;
     struct Recording {
         std::shared_ptr<Dispatch> dispatch;
         std::shared_ptr<NativeGpuResource> owner;
@@ -456,6 +493,8 @@ void NativeRayScene::clear() {
     state.textures.clear();
     state.map_ids.clear();
     state.prior_map_ids.clear();
+    state.prior_probe_materials.clear();
+    state.emission_only = false;
     for (auto& previous : state.uploaded)
         previous.clear();
     state.pool_owner.reset();
@@ -860,11 +899,37 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
         state.pool->warm_probes(probe_material_offset + sizeof(ProbeMaterial) * state.limits.instances, counted);
         state.probe_counted = counted;
         state.probe_adaptive = adaptive;
-        if (adaptive &&
-            (state.probed_geometry_revision != state.geometry_revision || state.map_ids != state.prior_map_ids ||
-             state.prior_probe_materials.size() != state.materials.size() ||
-             (!state.materials.empty() && std::memcmp(state.prior_probe_materials.data(), state.materials.data(),
-                                                      state.materials.size() * sizeof(ProbeMaterial)) != 0))) {
+        const bool history = scene.global_illumination.probes.native_adaptive_history;
+        state.stats->emission_change = 0;
+        const auto& old = state.prior_probe_materials;
+        const auto& now = state.materials;
+        const bool same_scene = state.probed_geometry_revision == state.geometry_revision &&
+                                state.map_ids == state.prior_map_ids && old.size() == now.size();
+        const auto black = [](LinearRgb c) { return c.r == 0 && c.g == 0 && c.b == 0; };
+        const auto& ground = scene.lights.ground_ambient;
+        const bool emission_only = history && black(scene.lights.ambient) && (!ground.enabled || black(ground.color));
+        const bool muted = emission_only && state.emission_only && same_scene && lamps_switched_off(old, now);
+        auto& reference = state.stats->emission_reference;
+        if (muted != (reference < 0))
+            ++state.stats->probe_revision; // wake settled probes even when the effective gather stays constant
+        reference = muted ? -std::abs(reference) : std::abs(reference);
+        state.emission_only = emission_only;
+        if (muted) {
+            state.materials = old;
+        } else if ((adaptive || history) &&
+                   (!same_scene || (!now.empty() && std::memcmp(old.data(), now.data(),
+                                                                 now.size() * sizeof(ProbeMaterial)) != 0))) {
+            // Invalidate any still-hidden samples before using a different material set. Integers
+            // through 1024 are exact in the half-precision history tile.
+            reference = reference % 1024 + 1;
+            if (history) {
+                const ProbeMaterial dark{};
+                for (std::size_t i = 0; i < std::max(old.size(), now.size()); ++i) {
+                    const f32 delta = emission_change(i < old.size() ? old[i] : dark, i < now.size() ? now[i] : dark,
+                                                      state.prior_map_ids, state.map_ids);
+                    state.stats->emission_change = std::max(state.stats->emission_change, delta);
+                }
+            }
             ++state.stats->probe_revision;
             state.probed_geometry_revision = state.geometry_revision;
             state.prior_probe_materials = state.materials;

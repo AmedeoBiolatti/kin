@@ -188,11 +188,19 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
 #ifdef KIN_GI_SPLIT_FEEDBACK
         // Native bounce feedback reads both histories in one direction, sharing visibility and coordinates.
         vec3 uv = kin_gi_atlas(stored, ways[0], 8.0, g.counts.xyz, g.bias.w);
+        if (split) uv.x *= 0.5;
+        vec3 combined = textureLod(uGiIrradiance, uv, 0.0).rgb;
         if (split) {
-            uv.x *= 0.5;
-            sum[1] += weight * textureLod(uGiIrradiance, uv + vec3(0.5, 0, 0), 0.0).rgb;
+            vec4 other = textureLod(uGiIrradiance, uv + vec3(0.5, 0, 0), 0.0);
+            // Negative alpha is an emitter estimate omitted from the displayed tile. Feed it
+            // back only for the same source group. counts.w carries its ID in native queries.
+            if (other.a < 0.0) {
+                if (abs(other.a + g.counts.w) > 0.25) other.rgb = vec3(0);
+                combined += other.rgb;
+            }
+            sum[1] += weight * other.rgb;
         }
-        sum[0] += weight * textureLod(uGiIrradiance, uv, 0.0).rgb;
+        sum[0] += weight * combined;
 #else
         // Surface resolve reads only combined irradiance, in each requested direction.
         for (int j = 0; j < count; ++j) {

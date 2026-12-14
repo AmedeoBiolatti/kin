@@ -514,8 +514,11 @@ private:
         bool sun_history_valid = false;
         LinearRgb previous_sun{};
         Vec3f sun_direction_anchor{}; // unit direction at the last history change
-        f32 sun_prior = 0;
-        std::array<u32, max_gi_levels> sun_slots{}; // round-robin slots since the last sun step, per level
+        struct LightHistory {
+            f32 prior = 0;
+            std::array<u32, max_gi_levels> slots{}; // round-robin slots since the last change
+        };
+        LightHistory sun_history, emission_history;
 #endif
         GpuTexture distance, albedo, normal, emission, radiance, radiance_back;
         std::shared_ptr<GpuBuffer> owners, seeds;
