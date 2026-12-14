@@ -825,7 +825,26 @@ Status3D PlanarViews3D::render(EcsWorld& world, Scene3D& scene, Vec2i view_size,
         (void)scene.set_draw_material(m.draw, m.real);
     for (const Portal& p : portals)
         (void)scene.set_draw_material(p.draw, p.shown ? p.levels[0] : p.stand_in);
-    std::erase_if(d.entries, [&](const auto& e) { return e.second.frame != d.frame; });
+    // A mirror or pool just outside a portal can reappear with a small turn. Rebuilding both of
+    // a pool's GI volumes then stalls the frame. Retain at most one recently hidden nested entry
+    // (reflection and refraction together), never every combination of surfaces. As with other
+    // idle render targets, release it after 120 renders. view() resets history on a gap.
+    const Data::Entry* spare = nullptr;
+    if (d.surfaces.valid()) {
+        const auto linked = [&](EcsId mirror, EcsId portal, u32 level) {
+            const auto p = std::ranges::find(portals, portal, &Portal::id);
+            return p != portals.end() && level < p->chain.size() &&
+                   std::ranges::find(mirrors, mirror, &Mirror::id) != mirrors.end();
+        };
+        for (const auto& [key, entry] : d.entries) {
+            if (!key.viewer || entry.frame == d.frame || d.frame - entry.frame >= 120 ||
+                (spare && spare->frame >= entry.frame))
+                continue;
+            if (linked(key.surface, key.viewer, key.level) || linked(key.viewer, key.surface, key.level))
+                spare = &entry;
+        }
+    }
+    std::erase_if(d.entries, [&](const auto& e) { return e.second.frame != d.frame && &e.second != spare; });
     std::erase_if(d.disturbances, [&](const auto& e) { return d.frame - e.second.frame > 600; });
     return status3d(errors.empty(), std::move(errors));
 }

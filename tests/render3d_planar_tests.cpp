@@ -775,6 +775,37 @@ void test_mirror_through_portal(Gpu& g, const PlanarSurfaces3D& surfaces) {
             if (x < 0)
                 g.capture(water ? "water-through-portal" : "mirror-through-portal");
         }
+        // The floor is visible only through the portal. Looking away and back should reuse its
+        // targets (including the water's second picture), but removing it should release them.
+        const auto look = [&](bool away) {
+            compose(.4f);
+            if (away)
+                scene.camera = Camera3D::look_at({0, 2, 6}, {0, 2, 9});
+            assert(planar.render(world, scene, extent, {.samples = 1, .background = colors::black}));
+            if (away)
+                assert(planar.views_rendered() == 0);
+        };
+        look(true);
+        const auto hidden = g.r.backend_stats().gpu_memory;
+        look(false);
+        assert(planar.views_rendered() == (water ? 3u : 2u));
+        if (hidden.available)
+            assert(g.r.backend_stats().gpu_memory.allocations == hidden.allocations);
+        g.frame(scene);
+        assert(g.at(scene.camera, {0, -1, -4}).g > 175);
+        look(true);
+        const auto kept = g.r.backend_stats().gpu_memory;
+        if (water) {
+            // A pool that stays out of sight must eventually give back both pictures.
+            for (int i = 1; i < 120; ++i)
+                look(true);
+        } else {
+            floor.remove<Mirror3D>();
+            look(true);
+            floor.set<Mirror3D>(surface);
+        }
+        if (kept.available)
+            assert(g.r.backend_stats().gpu_memory.active_payload_bytes() < kept.active_payload_bytes());
         if (g.r3d.capabilities().temporal_upscaling) {
             // The same planar renderer can switch back to native pictures when TAA is disabled. Reusing a
             // scaled cached view here would fail rendering because reconstruction requires TAA.

@@ -52,6 +52,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.26](#q626-glossy-reflections-through-the-atrium-portal) compares rough and polished surfaces in the portal gallery and measures the cost on Bistro.
 [Q6.27](#q627-adaptive-sampling-for-glossy-reflections) measures how many rays rough surfaces can share without dimming the reflection.
 [Q6.28](#q628-hybrid-reflections-in-the-authored-atrium) tests the original portal scene with its material graphs, lighting, fog and character.
+[Q6.29](#q629-when-the-pool-returns-to-view) measures the cost of bringing the pool back into view through the portal.
 
 ## What was measured
 
@@ -3972,6 +3973,75 @@ warm-up cycle and retains all 12 recurring hitches.
 The native worktree's `out/runs/renderer-q628/index.html` compares
 seven matched frames. The adjacent `measurements.zip` contains the
 replay, timings, checks and captures.
+
+## Q6.29 When the pool returns to view
+
+The two extra views at frame 69 of each Atrium move were the pool's
+reflection and refraction through the west portal. The portal retained
+its own view. Kin discarded the pool's pair as soon as it left the
+opening. On the first measured appearance, creating the two views took
+0.20 ms. Recording their GI scene passes took 125 and 48 ms.
+
+The [Q6.28 replay](#q628-hybrid-reflections-in-the-authored-atrium)
+calls `PlanarViews3D::render` without `lit_by`. Each view builds
+independent GI volumes. Normal `SceneSession3D` rendering passes its
+main view as `lit_by` and avoids those rebuilds. The large hitch was
+specific to the independent lighting path.
+
+The renderer now retains one recently hidden nested entry for up
+to 120 renders while both surfaces and the portal level still exist.
+This covers the 77 hidden frames on the replay. A return resets
+screen history, reuses the targets and updates the existing GI.
+The first appearance still needs new resources. A longer absence or
+another nested surface displacing the entry can incur that cost again.
+
+### Frame time on return
+
+A 3,152-frame replay compared both policies in one process on the
+RTX 4080 Laptop GPU at 960×540 with independent GI. The benchmark
+changed only whether to keep the pool when it disappeared. It took
+no screenshots. After four warm-up moves, each policy had 12 returns
+at frame 69, six with SSR and six with hybrid reflections.
+
+| Time in ms, median (range) | Discard on exit | Retain for a short gap |
+|---|---:|---:|
+| CPU time rendering linked views | 179.37 (98.79–300.53) | 9.54 (3.43–48.80) |
+| Whole frame through present | 188.61 (105.00–313.23) | 19.43 (9.56–72.90) |
+
+Away from that transition, median moving frame times were 12.43
+and 11.98 ms. The machine was under load and returns could still
+miss a 16.67 ms frame budget. In a separate run of the production
+renderer the first appearance took 122.10 ms through present and
+the 12 returns after warm-up took 10.28–127.63 ms.
+
+### Cost while the pool is hidden
+
+| Lighting | Extra active GPU resource payload | Allocations on return, before → after |
+|---|---:|---:|
+| Shared with the main view | 3.57 MiB | 28 → 0 |
+| Independent, SSR | 234.18 MiB | 73 → 13 |
+| Independent, hybrid reflections | 298.18 MiB | 77 → 13–17 |
+
+These are Kin's tracked resources across the linked render calls in
+four matched passes. The payload is a descriptor-based estimate.
+It excludes pooled textures and cannot measure driver residency.
+The independent path still resizes the enclosing portal as it grows.
+In the shared path, the three returns took 3.53–7.70 ms of CPU time
+for all linked views before the change and 1.75–2.49 ms after it.
+
+### Image checks
+
+In four separate capture passes, 21 of 24 frames matched pixel for
+pixel, including every disappearance and the frames immediately
+before, on and after the return. The three differences were confined
+to the pool 16 frames after it returned with independent GI. The
+largest mean absolute RGB difference was 0.010 on a 0–255 scale.
+The largest single-channel difference was 29. The planar regression
+checks target reuse, the reflected image and release on entity
+removal or expiry.
+
+The native worktree's `out/runs/renderer-q629/measurements.zip`
+contains the replay harness, timings, checks and matched captures.
 
 ## What to improve and how to check it
 

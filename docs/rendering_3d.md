@@ -3551,9 +3551,13 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   overlay
   (`Scene3D::show_overlay`: a first-person scene's hands are not in its mirrors). A scene with global illumination
   lights them by the view's (`PlanarViews3D::render`'s `lit_by`; `SceneSession3D` passes its view): what is seen
-  through a portal or in a mirror is lit as it is seen directly, and no picture builds a GI of its own. Views are kept
-  from frame to frame and dropped with their entities. A picture skipped for a frame starts with fresh temporal
-  history when it returns. `PlanarViews3D::views_rendered()` and `views_skipped()` count them. Whatever is
+  through a portal or in a mirror is lit as it is seen directly, and no picture builds a GI of its own. When calling
+  `PlanarViews3D::render` directly, pass the main view as `lit_by` to share GI. Without it, each picture builds and
+  retains its own lighting volumes, which can be expensive even for a small picture.
+  Views are kept from frame to frame and dropped with their entities. To avoid a hitch when a surface reappears,
+  Kin keeps at most one hidden nested view, including both pictures of refracting water.
+  It expires after 120 consecutive renders out of sight. A returning picture resets temporal screen history and
+  can reuse its GI. `PlanarViews3D::views_rendered()` and `views_skipped()` count the pictures. Whatever is
   half-way through a portal is drawn at its exit too (`portal_straddle`, `Scene3D::draw_again`): every copy of the
   scene's draws whose bounds straddle an opening, plain, skinned (a character walking through: its pose as it is) or an
   instance batch's, with its id, whole, and an opaque one again where it is, whole, in the pictures only (`DrawClip3D`).
