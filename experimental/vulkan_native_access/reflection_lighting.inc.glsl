@@ -1,5 +1,37 @@
+// The same equirectangular convention as kin_material. Directions are in the final room's world space.
+vec2 environment_uv(vec3 d) {
+    vec2 turn = p.environment.zw;
+    vec2 xz = vec2(dot(turn, d.xz), dot(turn, vec2(d.z, -d.x)));
+    float longitude = dot(xz, xz) > 0.0 ? atan(xz.y, xz.x) : 0.0;
+    return vec2(0.5 + longitude / (2.0 * PI), 0.5 - asin(clamp(d.y, -1.0, 1.0)) / PI);
+}
+
+vec3 ambient_light(vec3 d) {
+    if (p.environment.y > 0.0)
+        return textureLod(environment_maps[1], environment_uv(d), 0.0).rgb * p.environment.x;
+    return mix(p.ground.rgb, p.ambient.rgb, d.y * .5 + .5);
+}
+
+// Estimate kin_reflection_footprint without screen derivatives. Project the triangle onto the plane
+// perpendicular to the ray, then measure the RMS change of its smooth normal across a pixel.
+float environment_footprint(vec3 ab, vec3 ac, vec3 db, vec3 dc, vec3 normal, vec3 way, float distance) {
+    float norm2 = dot(normal, normal);
+    if (norm2 < 1e-12 || dot(db, db) + dot(dc, dc) == 0.0)
+        return 0.0;
+    // Differentiate the normalized interpolant, including nonuniform instance scale.
+    db -= normal * (dot(normal, db) / norm2);
+    dc -= normal * (dot(normal, dc) / norm2);
+    // u/det and v/det are the gradients of the two barycentric coordinates on that plane.
+    vec3 u = cross(way, ac), v = cross(ab, way);
+    float det = dot(ab, u);
+    float slope2 = dot(db, db) * dot(u, u) + dot(dc, dc) * dot(v, v) + 2.0 * dot(db, dc) * dot(u, v);
+    float width = 2.0 * (receiver_depth + distance) * p.sizes.x;
+    float turn = width * sqrt(max(slope2, 0.0) / max(2.0 * det * det * norm2, 1e-30));
+    return sqrt(min(2.0 * turn, 1.0)); // the reflected direction turns twice as far as the normal
+}
+
 // Single-bounce stock metallic-roughness shading. Use the incident ray in the final room as the view.
-vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye) {
+vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint) {
     vec3 base = m.albedo_side.rgb;
     float metallic = clamp(m.mask.w, 0.0, 1.0);
     float roughness = clamp(m.emission.w, 0.045, 1.0);
@@ -11,18 +43,27 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye)
     Surface s = Surface(shading, to_eye, nv, roughness * roughness, base * (1.0 - metallic), f0, boost,
                         vec3(0), 0.0, 0.0, 0.04, 0.0, vec2(1));
 
-    // Approximate the second bounce with the same probe field and ambient fallback as the diffuse term.
-    vec3 r = mix(reflect(-to_eye, shading), shading, s.alpha);
+    // The GGX mip already accounts for roughness. Only the broader probe lookup bends toward the normal.
+    vec3 mirror = reflect(-to_eye, shading);
+    vec3 r = mix(mirror, shading, s.alpha);
     r = dot(r, r) > 1e-12 ? normalize(r) : shading;
-    vec3 around = mix(p.ground.rgb, p.ambient.rgb, shading.y * .5 + .5);
-    vec3 above = mix(p.ground.rgb, p.ambient.rgb, r.y * .5 + .5);
+    vec3 around = ambient_light(shading);
+    vec3 above = p.environment.y > 0.0
+                     ? textureLod(environment_maps[0], environment_uv(mirror), max(roughness, footprint) * p.environment.y).rgb *
+                           p.environment.x
+                     : ambient_light(r);
     if (p.probes.counts.w > .5) {
         vec3 irradiance[4];
         float coverage;
         if (kin_gi_light(p.probes, hit, shading, to_eye, vec3[4](shading, r, shading, shading),
                          2, irradiance, coverage)) {
             around = mix(around, irradiance[0] * p.probes.bias.z, coverage);
-            above = mix(above, irradiance[1] * p.probes.bias.z, coverage);
+            // Match the raster GI resolve. Keep sharp reflections only where the probes see the sky.
+            vec3 traced = irradiance[1] * p.probes.bias.z;
+            const vec3 luma = vec3(.2126, .7152, .0722);
+            float seen = clamp(dot(traced, luma) / max(dot(ambient_light(r), luma), 1e-6), 0.0, 1.0);
+            float smooth_share = (1.0 - roughness) * (1.0 - roughness);
+            above = mix(above, mix(traced, above * seen, smooth_share), coverage);
         }
     }
     vec3 dielectric = multi ? sky_reflectance(vec3(0.04), ab) : vec3(0.04 * ab.x + ab.y);

@@ -3874,17 +3874,27 @@ The renderer traces one mirror bounce from the prepass normal. It shades hits
 using the current material and emission, the sun, the fill and up to 32
 point and spot lights. The first eligible lights in scene order participate,
 points first, even behind the camera. Enable a lamp's shadow to cast a
-visibility ray toward it within its shadow range. The view's diffuse GI
-probes replace ambient light where they have coverage, including probes
-borrowed through `lit_by`. Shadow rays stay in the room of the final hit.
+visibility ray toward it within its shadow range. Shadow rays stay in
+the room of the final hit.
 
 At the hit, stock materials use the same GGX response as the visible
 surface. The hit's roughness controls the width of its highlight and
 metallic controls its tint. Linear metallic-roughness maps supply
 roughness in green and metallic in blue. Tangent-space normal maps
-use `normal_scale` and the material's UV transform. The renderer
-approximates indirect specular light with GI probes or hemispheric
-ambient light. It traces one reflection bounce.
+use `normal_scale` and the material's UV transform.
+
+Hits use the view's filtered HDR environment or procedural sky, with
+hemispheric ambient light as the fallback. The final ray segment sets
+the view direction after portal crossings. Diffuse light comes from
+irradiance along the hit normal. Polished metal reflects the environment
+along the mirror direction. Roughness and the variation of smooth
+vertex normals across a pixel determine how much to blur it.
+
+Where GI probes have coverage, they provide the diffuse light and
+the rough part of the reflection. The smooth part keeps the environment
+detail, dimmed according to how much light the probes see in that
+direction. A view borrowing probes through `lit_by` uses its own
+environment. The renderer still traces one reflection bounce.
 
 Misses keep the ordinary probe or environment contribution. The main pass
 applies the receiver's Fresnel response and roughness fade. Planar pictures

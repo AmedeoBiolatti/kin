@@ -15,6 +15,7 @@ layout(set = 0, binding = 3) uniform sampler2D uDepth;
 layout(set = 0, binding = 7) uniform sampler2D uNormals;
 layout(set = 0, binding = 8) uniform sampler2D uGuide;
 layout(set = 0, binding = 11) uniform sampler3D atlases[3];
+layout(set = 0, binding = 12) uniform sampler2D environment_maps[2]; // GGX specular, irradiance
 #define uGiIrradiance atlases[0]
 #define uGiMoments atlases[1]
 #define uGiProbes atlases[2]
@@ -35,6 +36,7 @@ layout(std430, set = 0, binding = 6) readonly buffer Params {
     uint portal_count, pyramid_word;
     ivec2 prior_grid;
     vec4 fill_direction, fill_colour; // fill_colour.w: specular multiscattering
+    vec4 environment; // intensity, last specular level (zero for hemisphere), XZ rotation
     KinGiProbes probes;
     Lamp lamps[32];
     KinRayPortal portals[8];

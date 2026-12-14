@@ -140,13 +140,25 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
 #endif
     // Only the geometric normal determines facing and offsets secondary rays.
     vec3 shading = n;
+#ifdef KIN_REFLECTIONS
+    float footprint = 0.0;
+#endif
     if (m.triangles.z != 0xffffffffu) {
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(ray, true);
         uint attr = m.triangles.z + primitive * 15u;
-        vec3 smooth_n = normal_matrix * (vertex(attr + 2u) * (1.0 - bary.x - bary.y) +
-                                        vertex(attr + 7u) * bary.x + vertex(attr + 12u) * bary.y);
+        vec3 na = vertex(attr + 2u), nb = vertex(attr + 7u), nc = vertex(attr + 12u);
+        vec3 smooth_n = normal_matrix * (na * (1.0 - bary.x - bary.y) + nb * bary.x + nc * bary.y);
         if (dot(smooth_n, smooth_n) > 1e-12)
             shading = normalize(dot(smooth_n, n) < 0.0 ? -smooth_n : smooth_n);
+#ifdef KIN_REFLECTIONS
+        if (p.environment.y > 0.0) {
+            mat3 world = mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true));
+            footprint = environment_footprint(world * (vertex(at + 3u) - vertex(at)),
+                                              world * (vertex(at + 6u) - vertex(at)),
+                                              normal_matrix * (nb - na), normal_matrix * (nc - na),
+                                              smooth_n, way, distance);
+        }
+#endif
 #ifdef KIN_PROBE_MAPS
         if (m.maps.x != 0u || m.maps.y != 0u || m.triangles.w != 0u) {
             HitAttributes surface = surface_at(m, primitive, bary, mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)));
@@ -159,7 +171,7 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
     }
     vec3 hit = origin + way * segment;
 #ifdef KIN_REFLECTIONS
-    vec3 light = reflected_lighting(m, hit, n, shading, -way);
+    vec3 light = reflected_lighting(m, hit, n, shading, -way, footprint);
     return vec4(clamp(light, vec3(0), vec3(65504)), distance);
 #else
     vec3 toward = normalize(p.sun_direction.xyz);

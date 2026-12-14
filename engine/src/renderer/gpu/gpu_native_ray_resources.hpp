@@ -282,7 +282,7 @@ public:
         probe_counts = counted;
         probe_maps = maps;
         reflection = reflections;
-        VkDescriptorSetLayoutBinding bindings[12] = {
+        VkDescriptorSetLayoutBinding bindings[13] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -306,7 +306,7 @@ public:
         si.bindingCount = probes ? (counted ? 10 : 9) : 4;
         if (maps) {
             const auto& limits = device_properties.limits;
-            const auto samplers = KIN_VK_PROBE_MAPS + (reflection ? 6u : 3u);
+            const auto samplers = KIN_VK_PROBE_MAPS + 3u + (reflection ? KIN_VK_REFLECTION_TEXTURES : 0u);
             native_require(limits.maxPerStageDescriptorSamplers >= samplers &&
                                limits.maxPerStageDescriptorSampledImages >= samplers &&
                                limits.maxDescriptorSetSamplers >= samplers && limits.maxDescriptorSetSampledImages >= samplers &&
@@ -314,9 +314,12 @@ public:
             bindings[si.bindingCount++] = {10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, KIN_VK_PROBE_MAPS,
                                            VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
-        if (reflection)
+        if (reflection) {
             bindings[si.bindingCount++] = {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3,
                                            VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            bindings[si.bindingCount++] = {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2,
+                                           VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        }
         si.pBindings = bindings;
         native_vkcheck(vkCreateDescriptorSetLayout(context.device, &si, nullptr, &set_layout),
                        "create descriptor layout");
@@ -364,7 +367,8 @@ public:
         if (probe_layout) {
             sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (probe_counts ? 6u : 5u) * sets};
             sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                        ((reflection ? 6u : 3u) + (probe_maps ? KIN_VK_PROBE_MAPS : 0)) * sets};
+                        (3u + (reflection ? KIN_VK_REFLECTION_TEXTURES : 0u) + (probe_maps ? KIN_VK_PROBE_MAPS : 0)) *
+                            sets};
         }
         VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         info.maxSets = sets;

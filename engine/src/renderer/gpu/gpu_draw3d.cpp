@@ -1621,11 +1621,7 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
             std::memcpy(u.prior, (ctx.taa_reset ? ctx.view_projections : view->_taa_prior)[s].m, sizeof(u.prior));
         }
     };
-    const SDL_GPUTextureSamplerBinding environment_bindings[2] = {
-        ctx.environment ? SDL_GPUTextureSamplerBinding{ctx.environment->specular.handle(), _environment_sampler}
-                        : SDL_GPUTextureSamplerBinding{_owner->_white.handle(), _owner->_sampler_linear},
-        ctx.environment ? SDL_GPUTextureSamplerBinding{ctx.environment->irradiance.handle(), _environment_sampler}
-                        : SDL_GPUTextureSamplerBinding{_owner->_white.handle(), _owner->_sampler_linear}};
+    const auto environment_bindings = environment_maps(ctx);
     // The stock light variants read the reflection array there instead (layer 0 the environment's; a white one where
     // there is neither environment nor probe: never read then).
     const SDL_GPUTextureSamplerBinding reflection_binding =

@@ -149,7 +149,7 @@ void kin_vk_retain_fence(SDL_GPUFence* fence) {
 bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUBuffer* rays,
                         SDL_GPUBuffer* list, SDL_GPUTexture* first, SDL_GPUTexture* second,
                         SDL_GPUTexture* moments, bool cycle, const SDL_GPUTextureSamplerBinding* maps,
-                        Uint32 map_count, const SDL_GPUTextureSamplerBinding* gi, KinVkRayRecorder recorder, void* user) {
+                        Uint32 map_count, const SDL_GPUTextureSamplerBinding* lighting, KinVkRayRecorder recorder, void* user) {
     KinVkContext context;
     if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
         return false;
@@ -185,17 +185,18 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
             (reflection && (info->layer_count_or_depth != 1 || info->width != p->width || info->height != p->height)))
             return SDL_SetError("Kin ray bridge invalid sampled input");
     }
-    VkDescriptorImageInfo atlases[3];
-    if (reflection != (gi != NULL))
-        return SDL_SetError("Kin ray bridge missing or unexpected reflection atlases");
-    for (Uint32 i = 0; reflection && i < 3; ++i) {
-        VulkanTextureContainer* t = (VulkanTextureContainer*)gi[i].texture;
-        VulkanSampler* s = (VulkanSampler*)gi[i].sampler;
-        if (!t || !s || t->header.info.type != SDL_GPU_TEXTURETYPE_3D ||
+    VkDescriptorImageInfo light_images[KIN_VK_REFLECTION_TEXTURES];
+    if (reflection != (lighting != NULL))
+        return SDL_SetError("Kin ray bridge missing or unexpected reflection lighting");
+    for (Uint32 i = 0; reflection && i < KIN_VK_REFLECTION_TEXTURES; ++i) {
+        VulkanTextureContainer* t = (VulkanTextureContainer*)lighting[i].texture;
+        VulkanSampler* s = (VulkanSampler*)lighting[i].sampler;
+        const SDL_GPUTextureType type = i < 3 ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D;
+        if (!t || !s || t->header.info.type != type || t->header.info.sample_count != SDL_GPU_SAMPLECOUNT_1 ||
             !(t->header.info.usage & SDL_GPU_TEXTUREUSAGE_SAMPLER))
-            return SDL_SetError("Kin ray bridge invalid reflection atlas");
-        atlases[i] = (VkDescriptorImageInfo){s->sampler, t->activeTexture->fullView,
-                                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            return SDL_SetError("Kin ray bridge invalid reflection lighting texture");
+        light_images[i] = (VkDescriptorImageInfo){s->sampler, t->activeTexture->fullView,
+                                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
     }
     VkDescriptorImageInfo images[KIN_VK_PROBE_MAPS];
     if (map_count > KIN_VK_PROBE_MAPS || (map_count && !maps))
@@ -227,9 +228,9 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
         VULKAN_INTERNAL_TrackTexture(cmd, ((VulkanTextureContainer*)maps[i].texture)->activeTexture);
         VULKAN_INTERNAL_TrackSampler(cmd, (VulkanSampler*)maps[i].sampler);
     }
-    for (Uint32 i = 0; reflection && i < 3; ++i) {
-        VULKAN_INTERNAL_TrackTexture(cmd, ((VulkanTextureContainer*)gi[i].texture)->activeTexture);
-        VULKAN_INTERNAL_TrackSampler(cmd, (VulkanSampler*)gi[i].sampler);
+    for (Uint32 i = 0; reflection && i < KIN_VK_REFLECTION_TEXTURES; ++i) {
+        VULKAN_INTERNAL_TrackTexture(cmd, ((VulkanTextureContainer*)lighting[i].texture)->activeTexture);
+        VULKAN_INTERNAL_TrackSampler(cmd, (VulkanSampler*)lighting[i].sampler);
     }
     const SDL_GPUStorageBufferReadWriteBinding binding = {rays, cycle};
     VULKAN_BeginComputePass(commands, NULL, 0, &binding, 1);
@@ -245,7 +246,7 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
                                      moments ? textures[2]->activeTexture->fullView : VK_NULL_HANDLE,
                                      p->width,
                                      p->height,
-                                     p->layer_count_or_depth, images, map_count, reflection ? atlases : NULL};
+                                     p->layer_count_or_depth, images, map_count, reflection ? light_images : NULL};
     const bool result = recorder(&context, &resolved, user);
     VULKAN_EndComputePass(commands);
     return result;

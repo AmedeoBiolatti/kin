@@ -234,6 +234,14 @@ std::shared_ptr<IEnvironmentBackend3D> GpuRenderer3D::create_environment(Vec2i s
     }
 }
 
+std::array<SDL_GPUTextureSamplerBinding, 2> GpuRenderer3D::environment_maps(const FrameCtx& ctx) const {
+    const SDL_GPUTextureSamplerBinding white{_owner->_white.handle(), _owner->_sampler_linear};
+    if (!ctx.environment)
+        return {white, white};
+    return {{{ctx.environment->specular.handle(), _environment_sampler},
+             {ctx.environment->irradiance.handle(), _environment_sampler}}};
+}
+
 void GpuRenderer3D::filter_environment(SDL_GPUCommandBuffer* commands, GpuEnvironment3D& environment) {
     // One compute pass a level: the picture's own, then each rougher, then the diffuse.
     const auto filter = [&](const GpuTexture& target, u32 level, u32 mode, f32 roughness, u32 samples) {
@@ -729,6 +737,14 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         add_lamps(lights.spots);
         const auto& source = _gi_borrowed ? *_gi_borrowed : view;
         const auto gi = gi_atlases(source, ctx.gi_lit);
+        const auto env = environment_maps(ctx);
+        const std::array lighting{gi[0], gi[1], gi[2], env[0], env[1]};
+        if (ctx.environment) {
+            // Generated skies are already oriented in scene space, as in the main light pass.
+            const auto turn = Mat4f::rotation_y(ctx.sky_env_used ? 0.f : -lights.environment_rotation);
+            params.environment = {lights.environment_intensity, f32(ctx.environment->levels - 1), turn.at(0, 0),
+                                  turn.at(0, 2)};
+        }
         if (ctx.gi_lit) {
             gi_uniforms(source, scene.global_illumination.probes.intensity, true, nullptr, &params.probes[0].x);
             params.emission_scale = source._gi.emission_scale;
@@ -739,7 +755,7 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
             params.batch[1] = ctx.glossy_history;
             params.tuning.w = std::clamp(settings.max_roughness, 0.f, 1.f);
         }
-        // Borrowing probes only affects diffuse lighting. The lender may have different draws or a different budget.
+        // Borrowing probes only affects indirect lighting. The lender may have different draws or a different budget.
         const bool shared = stats.ray_gi_active && view._gi.ray_scene;
         std::optional<Scene3D> rigid;
         u32 proxies = 0;
@@ -767,8 +783,8 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
         const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
         if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
-                                     ctx.glossy ? &view._glossy_material : nullptr, geometry, *this, params, gi, shared,
-                                     reason))
+                                     ctx.glossy ? &view._glossy_material : nullptr, geometry, *this, params, lighting,
+                                     shared, reason))
             return false;
         if (ctx.glossy && !resolve_glossy(ctx)) {
             reason = "glossy reflection resolve unavailable";

@@ -1146,6 +1146,7 @@ private:
     // The reflection array the light variants read at binding 6 (uEnvSpecular): layer 0 the environment's specular
     // copied, the layers after it the probes' chosen this render, each filtered when its capture changed; their records
     // in ctx (push_frame_uniforms). Nothing without an environment or probes.
+    std::array<SDL_GPUTextureSamplerBinding, 2> environment_maps(const FrameCtx& ctx) const;
     void prepare_reflections(FrameCtx& ctx);
     // Screen-space reflections: the trace (after the pre-pass, its compute with the others), and the copy of the
     // frame's lit picture the next frame's trace reads (after the temporal resolve).

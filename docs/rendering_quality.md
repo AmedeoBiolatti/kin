@@ -60,6 +60,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.34](#q634-lighting-at-reflection-hits) checks direct and indirect lighting on the surfaces seen by hardware rays.
 [Q6.35](#q635-materials-at-reflection-hits) compares reflected material finishes on spheres and in the Atrium.
 [Q6.36](#q636-material-graphs-in-reflections) checks graph outputs against stock materials and replays the portals.
+[Q6.37](#q637-environment-lighting-at-reflection-hits) compares reflected metals with a direct raster view under HDR light.
 
 ## What was measured
 
@@ -4432,6 +4433,77 @@ The separate capture runs showed 0.42 MiB more tracked texture data
 after enabling reflections, equivalent to ten additional maps. The
 adjacent `measurements.zip` contains captures, comparison scripts,
 timing tables and focused test logs.
+
+## Q6.37 Environment lighting at reflection hits
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now uses the same filtered environment and procedural sky as the main
+light pass. This restores the shape and colour of light sources on
+polished metal. GI probes attenuate the sky in enclosed spaces. The
+Vulkan test covers rotation, intensity, roughness, diffuse irradiance,
+smooth normals, a rotated portal and a dark borrowed GI field.
+
+### Direct view and mirror
+
+Open `out/runs/renderer-q637/atrium.html` in the native worktree.
+The mirror sees six spheres behind the camera under a 512×256 HDR
+panorama. The warm and cool panels are in the panorama. Direct lights
+are off. **Raster reference** places the camera at the mirror's virtual
+eye, removes the mirror and reverses the image columns to align the
+two views. The comparison measures consistency with Kin's raster
+lighting over six discs of radius 95 pixels, excluding silhouettes.
+
+| Mean absolute RGB error, 0–255 | Q6.36 | Environment only | With curve filtering |
+|---|---:|---:|---:|
+| Polished, roughness 0.09 | 34.61 | 3.14 | 0.48 |
+| Satin, roughness 0.34 | 27.41 | 0.08 | 0.08 |
+| Rough, roughness 0.72 | 20.60 | 0.05 | 0.05 |
+| All 170,070 pixels | 27.54 | 1.09 | 0.20 |
+
+With roughness alone the polished spheres showed sharper panel edges
+than the direct view. The ray shader now estimates the change in smooth
+vertex normals across a pixel from the hit triangle. This sets a minimum
+blur for the environment lookup. The largest remaining channel difference
+inside the discs was 22. The estimate omits normal-map derivatives and
+the receiver's curvature.
+
+### Atrium under procedural sky light
+
+The visible change is small in this room. The 960×540 main view used
+56 stand-ins among 59 ray instances. Across 12 hybrid pictures, 157
+of 6,220,800 pixels changed by more than ten values in any RGB channel.
+On the six linked portal pictures, 18 of 935,424 active pixels crossed
+that threshold. A separate control kept the new bindings and used the
+Q6.36 shader. Comparing against that control identified exactly the same
+157 main-view pixels.
+
+All six initial SSR-only frames matched Q6.36. After the hybrid moves,
+frames 405 and 439 differed at 25 pixels in total on the bottom row,
+by at most 12 values. The control reproduced edge variation, including
+two pool pixels with a difference of 45. The cause remains unresolved.
+
+### Environment lighting cost
+
+The RTX 4080 Laptop GPU replay alternated Q6.36 and Q6.37 shaders in
+one process over 1,808 frames without readbacks. Both used the same
+updated descriptor bindings. Each shader contributed 576 moving
+samples after warmup. All 4,702 linked views requesting hybrid
+reflections used them, including 2,867 partial viewports.
+
+| Time in ms | Q6.36 median | Q6.37 median | Q6.36 p95 | Q6.37 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.63 | 1.68 | 3.00 | 3.00 |
+| Scene step through present | 6.36 | 6.39 | 9.29 | 11.31 |
+| Through present with four linked views | 6.68 | 6.67 | 9.05 | 12.14 |
+
+Five of six paired moves took longer on the GPU with a median paired
+increase of 0.05 ms. A second 1,808-frame run measured a median paired
+increase of 0.02 ms. The higher frame-time p95 did not repeat. It went
+from 11.71 to 11.65 ms on the second run. Both timing runs were separate
+from image capture. Tracked texture and buffer usage stayed at 408.31 MiB.
+The environment textures already existed for raster lighting.
+The adjacent `measurements.zip` contains the interactive viewer, reference
+images, control replay, scripts, timing tables and test logs.
 
 ## What to improve and how to check it
 

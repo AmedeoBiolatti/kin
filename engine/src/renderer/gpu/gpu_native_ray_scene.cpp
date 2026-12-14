@@ -321,8 +321,10 @@ struct Dispatch {
         // The reflection shader uses the same layout without the probe list.
         if (reflection) {
             end = std::remove_if(writes, end, [](const auto& w) { return w.dstBinding == 2; });
-            *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,    nullptr, d.probe_set, 11,     0, 3,
-                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, out->gi, nullptr,     nullptr};
+            *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,    nullptr,       d.probe_set, 11,     0, 3,
+                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, out->lighting, nullptr,     nullptr};
+            *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,    nullptr,           d.probe_set, 12,     0, 2,
+                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, out->lighting + 3, nullptr,     nullptr};
         }
         gpu.vkUpdateDescriptorSets(gpu.context.device, u32(end - writes), writes, 0, nullptr);
         if (!d.reuse_build)
@@ -568,7 +570,7 @@ struct NativeRayScene::State {
     }
     bool record_rays(GpuFrame& frame, Recording& recording, u32 mode, const GpuBuffer& output, const GpuBuffer* list,
                      const GpuTexture& first, const GpuTexture& second, const GpuTexture* moments, bool reuse_build,
-                     std::string& error, std::span<const SDL_GPUTextureSamplerBinding> gi = {}) {
+                     std::string& error, std::span<const SDL_GPUTextureSamplerBinding> lighting = {}) {
         const auto slot = std::size_t(&recording - recordings.data());
         auto d = recording.dispatch;
         const auto& pipeline = probe_pipelines[mode];
@@ -595,7 +597,7 @@ struct NativeRayScene::State {
                 if (!entry.blas->built && !pending_in(frame, entry.blas->pending))
                     d->builds.push_back(entry.blas);
         if (!frame.record_native_rays(output, list, first, second, moments, recording.owner, Dispatch::ray_callback,
-                                      list && !probe_adaptive, maps, gi)) {
+                                      list && !probe_adaptive, maps, lighting)) {
             error = SDL_GetError();
             return false;
         }
@@ -1274,7 +1276,7 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
 bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output, const GpuTexture& depth,
                                         const GpuTexture& normals, const GpuTexture* material, const Scene3D& scene,
                                         GpuRenderer3D& renderer, NativeRayReflections params,
-                                        std::span<const SDL_GPUTextureSamplerBinding, 3> gi, bool reuse_gi,
+                                        std::span<const SDL_GPUTextureSamplerBinding, 5> lighting, bool reuse_gi,
                                         std::string& error) {
     auto& state = *_state;
     error.clear();
@@ -1316,7 +1318,7 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         const auto bytes = offsetof(NativeRayReflections, portals) + params.portal_count * sizeof(RayPortal);
         std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, bytes);
         return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error,
-                                 gi);
+                                 lighting);
     } catch (const std::exception& e) {
         error = e.what();
         return false;

@@ -542,6 +542,120 @@ void check_reflection_materials(Fixture& f) {
     check(stats.ray_glossy_active && !stats.ray_glossy_history, "distant finish change resets glossy history");
     std::cout << "PASS reflected metal, roughness, material maps and glossy history\n";
 }
+void check_reflection_environment(Fixture& f) {
+    // A red patch at -Z, green at +X and blue at -X. Only a polished metal sees the narrow red patch sharply.
+    constexpr Vec2i size{128, 64};
+    std::vector<float> panorama(size.x * size.y * 3);
+    for (int y = 0; y < size.y; ++y) {
+        for (int x = 0; x < size.x; ++x) {
+            auto* rgb = panorama.data() + (y * size.x + x) * 3;
+            if (std::abs(x - 32) < 5 && std::abs(y - 32) < 5)
+                rgb[0] = .8f;
+            if (std::abs(x - 64) < 12)
+                rgb[1] = .8f;
+            if (x < 12 || x >= 116)
+                rgb[2] = .8f;
+        }
+    }
+    auto& scene = f.scene;
+    scene.clear();
+    scene.taa.enabled = false;
+    scene.global_illumination = {};
+    scene.lights = {};
+    auto& lights = scene.lights;
+    lights.sun.color = lights.fill.color = {0, 0, 0};
+    lights.ambient = {1, 0, 1};
+    lights.environment = f.raster.create_environment(size, panorama).value_or({});
+    check(bool(lights.environment), "reflection environment");
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    const auto& stats = f.raster.debug_stats();
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    auto wall = mirror;
+    Mesh3D sample = f.blocker;
+    const auto center = [&](const std::vector<u8>& pixels) {
+        const auto i = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
+        return std::array<int, 3>{pixels[i], pixels[i + 1], pixels[i + 2]};
+    };
+    const auto shoot = [&](bool reflected) {
+        scene.clear();
+        view.reset_history();
+        scene.camera = Camera3D::look_at({0, 0, reflected ? 6.f : -6.f}, {}, 40);
+        scene.ssr.enabled = reflected;
+        if (reflected)
+            check(bool(scene.draw(f.receiver, f.face, mirror)), "environment mirror");
+        check(bool(scene.draw(sample, Mat4f::translation({0, 0, 8}) * f.face, wall)), "environment wall");
+        auto rgb = center(f.picture(view));
+        if (reflected)
+            check(stats.ray_reflections_active && stats.ray_reflections_hybrid && !stats.ssr_traces,
+                  "environment needs an offscreen ray hit: " + stats.ray_reflections_fallback);
+        return rgb;
+    };
+    const auto compare = [&] {
+        const auto direct = shoot(false);
+        const auto reflected = shoot(true);
+        for (int c = 0; c < 3; ++c)
+            check(std::abs(direct[c] - reflected[c]) <= 4, "reflected environment matches direct raster lighting");
+        return reflected;
+    };
+    const auto sharp = compare();
+    check(sharp[0] > 200 && sharp[2] < 8 && !stats.environment_prefilters, "sharp hit uses prefiltered environment");
+    lights.environment_rotation = 90;
+    const auto turned = compare();
+    check(turned[1] > 200 && turned[0] < 8, "environment rotates about Y");
+    lights.environment_intensity = .25f;
+    check(compare()[1] < turned[1] - 60, "environment intensity scales incident light");
+    lights.environment_intensity = 1;
+    lights.environment_rotation = 0;
+    // A polished surface whose normals turn across a pixel needs a wider mip even at zero roughness.
+    auto curved = meshes::plane({1.2f, .8f});
+    for (auto& vertex : curved.vertices)
+        vertex.normal = normalize(Vec3f{1.2f * (vertex.uv.x - .5f), 1, .8f * (vertex.uv.y - .5f)});
+    sample = f.raster.create_mesh(curved).value_or({});
+    check(compare()[0] + 20 < sharp[0], "curved hit filters the pixel footprint");
+    sample = f.blocker;
+    wall.roughness = .9f;
+    check(compare()[0] < sharp[0] - 60, "rough reflection reads a wider GGX mip");
+    wall.metallic = 0;
+    check(compare()[1] > 20, "reflected diffuse receives irradiance");
+
+    // The portal turns the last segment toward +X. The wall there reflects -X, across the panorama seam.
+    wall = mirror;
+    scene.portals = {{{{0, 0, 7}, Quatf::axis_angle({0, 1, 0}, 180), {2, 2}},
+                      {{10, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}}}};
+    check(bool(scene.draw(f.blocker, Mat4f::translation({12, 0, 0}) * Mat4f::rotation_y(90) * f.face, wall)),
+          "exit wall");
+    view.reset_history();
+    const auto exit = center(f.picture(view));
+    check(stats.ray_reflections_active && exit[2] > 200 && exit[0] < 8, "environment follows the final portal ray");
+    scene.portals.clear();
+
+    // A dark GI field borrowed from another view must keep the red sky out of this room.
+    shoot(true);
+    const auto environment = lights.environment;
+    lights.environment = {};
+    lights.ambient = {0, 0, 0};
+    scene.ssr.enabled = false;
+    auto& gi = scene.global_illumination;
+    gi.enabled = true;
+    gi.area = {{-4, -4, -2}, {4, 4, 12}};
+    gi.cell = .5f;
+    gi.levels = 1;
+    gi.side = gi.height = 32;
+    gi.emitters = GiEmitters3D::Probes;
+    gi.probes.rays = 16;
+    auto lender = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+    for (int i = 0; i < 4; ++i)
+        f.picture(lender);
+    scene.ssr.enabled = true;
+    lights.environment = environment;
+    view.reset_history();
+    check(f.raster.render(view, scene, lender) && stats.ray_reflections_active && stats.gi_resolved &&
+              center(f.pixels(view))[0] < 8,
+          "borrowed probe visibility attenuates polished environment light");
+    std::cout << "PASS reflected environment, roughness, intensity, rotation, portal direction and GI visibility\n";
+}
 void check_portal_reflections(Fixture& f) {
     // The mirror looks back past the eye at a red lamp. The opening turns its ray toward a green lamp on +X.
     auto& scene = f.scene;
@@ -939,6 +1053,7 @@ void check_native_stock(App& app, bool bench) {
             check_hybrid_reflections(f, true);
             check_reflection_lighting(f);
             check_reflection_materials(f);
+            check_reflection_environment(f);
         }
     }
     if (!bench) {

@@ -55,7 +55,10 @@ source identity guards. Dependency upgrades require review.
 Only the appended bridge knows SDL's private structures. Its versioned context
 and callback are internal experiment interfaces. ABI 8 accepts the two
 prepass textures and an optional RGBA8 material guide as an alternative
-to the three GI atlases for the storage buffer output.
+to the three GI atlases for the storage buffer output. ABI 10 extends
+the reflection lighting inputs to five sampled textures. The bridge
+validates and tracks the three volumes and two environment maps with
+their samplers through submission.
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -1699,10 +1702,26 @@ Reflection binding 11 holds three sampled volumes from `gi_atlases`.
 They use the active probe field's irradiance, moments and probe data,
 including a lender's field and emission group gains. The hit reads
 the normal direction for diffuse light and a roughness-dependent
-reflection direction for specular light. Both blend by coverage with
-hemispheric ambient. A view without GI binds the normal dummy volumes
-and skips the lookup. This approximation omits a second specular ray,
-projected lamp images, occlusion maps and direct area lighting.
+reflection direction for specular light. A view without GI binds
+dummy volumes and skips the lookup.
+
+Binding 12 holds two 2D textures from the raster light pass, the GGX
+specular mip chain and diffuse irradiance. With no environment the
+shader uses hemispheric ambient light. The view supplies intensity,
+last specular level and the XZ rotation, with identity rotation for
+a procedural sky. Under GI coverage, the ratio of probe luminance to
+open irradiance estimates how much sharp environment light survives.
+The smooth share is `(1 - roughness)²`, as in the main light pass.
+The view keeps its environment even when it borrows another view's GI.
+
+For smooth triangles the shader projects the edges perpendicular to
+the final ray and uses the change in interpolated vertex normal across
+the ray's pixel footprint to set a minimum specular mip. This estimate
+omits normal-map derivatives. Material maps retain their own filtering
+and 128 slots. A mapped reflection pipeline needs 136 sampled images
+and samplers. The approximation omits a second specular ray, local
+reflection probes, projected lamp images, occlusion maps and direct
+area lighting.
 
 MSAA, fog, sky or environment lighting, point, spot or fill lights,
 skinning, morphs, surface shaders and alpha blending select hybrid
