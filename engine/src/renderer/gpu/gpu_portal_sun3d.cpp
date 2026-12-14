@@ -26,10 +26,11 @@ void row(f32* out, Vec3f axis, f32 w) {
 PortalSunPlan portal_sun_plan(const Scene3D& scene, u32 resolution) {
     PortalSunPlan plan;
     const auto& lights = scene.lights;
-    if (!finite(lights.sun.direction) || length_squared(lights.sun.direction) < 1e-12f ||
-        !(lights.sun.color.r + lights.sun.color.g + lights.sun.color.b > 0))
+    const bool lit = finite(lights.sun.direction) && length_squared(lights.sun.direction) >= 1e-12f &&
+                     lights.sun.color.r + lights.sun.color.g + lights.sun.color.b > 0;
+    if (scene.portals.empty() || (!lit && lights.points.empty() && lights.spots.empty()))
         return plan;
-    const Vec3f sun = normalize(lights.sun.direction);
+    const Vec3f sun = lit ? normalize(lights.sun.direction) : Vec3f{};
     const Bounds3D area = lights.shadow_area;
     const Vec3f size = area.size();
     const bool maps = finite(area.min) && finite(area.max) && size.x > 0 && size.y >= 0 && size.z > 0;
@@ -50,7 +51,8 @@ PortalSunPlan portal_sun_plan(const Scene3D& scene, u32 resolution) {
         const Quatf turn = portal_rotation(exit, entry);
         const Mat4f through =
             Mat4f::translation(entry.position) * Mat4f::rotation(turn) * Mat4f::translation(-exit.position);
-        const Vec3f toward = normalize(turn.rotate(sun));
+        plan.links[plan.count] = {entry, exit};
+        const Vec3f toward = lit ? normalize(turn.rotate(sun)) : Vec3f{};
         const Vec3f normal = receiver.rotate({0, 0, 1}), x = receiver.rotate({1, 0, 0}), y = receiver.rotate({0, 1, 0});
         auto& light = plan.lights[plan.count];
         row(light.plane, normal, -dot(normal, entry.position));

@@ -1417,7 +1417,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
     _visible.resize(total);
     // Local-light selection precedes this cull. Only keep bounds when a local/moon view
     // needs them, and only for its caster draws; no second transform/skin-bound pass.
-    const bool portal_bounds = ctx.shadows && ctx.portal_sun.shadow_count != 0;
+    const bool portal_bounds = (ctx.shadows && ctx.portal_sun.shadow_count != 0) || !ctx.portal_lamp_views.empty();
     const bool local_bounds = !_local_views.empty() || portal_bounds;
     u32 scratch = 0;
     if (local_bounds)

@@ -814,7 +814,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         _ssr_pipeline = make_compute(handle, "ssr_trace.comp.spv",
                                      {.samplers = 2, .readwrite_buffers = 1, .readwrite_textures = 0});
         _ssr_pyramid_pipeline = make_compute(handle, "ssr_pyramid.comp.spv",
-                                             {.samplers = 1, .readwrite_buffers = 1, .readwrite_textures = 0});
+                                             {.samplers = 2, .readwrite_buffers = 1, .readwrite_textures = 0});
     }
     // Scene3D::clouds: RGBA8 noise volumes written by compute, the walk's RGBA16F and R32F storage pictures.
     try {

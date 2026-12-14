@@ -58,6 +58,12 @@ ivec3 kin_gi_stored(KinGiScene g, int k, ivec3 local) {
 }
 
 #ifdef KIN_GI_SCENE
+bool kin_gi_inside(KinGiScene g, vec3 at) {
+    const int last = int(g.size.w) - 1;
+    const vec3 q = at / g.level[last].w - g.level[last].xyz;
+    return all(greaterThanEqual(q, vec3(0.0))) && all(lessThan(q, g.size.xyz));
+}
+
 // Walks from `o` along the unit `way` (world) through the GI scene, up to `far` (world): true at the first voxel a
 // surface is in (its stored place `hit`, its level `level`, and `t` where the ray reached it, world). It starts in the
 // finest level whose window holds `o` and goes on in the next one up when it leaves a window. In a level: one voxel at
@@ -98,11 +104,9 @@ bool kin_gi_march(KinGiScene g, vec3 o, vec3 way, float far, int max_steps, out 
             const float d = texelFetch(uGiDistance, at, 0).r;
             if (d == 0.0) {
 #ifdef KIN_GI_SUBCELLS
-                // A one-sided back at the boundary of a conservative cell may be a false surface. Confirm that
-                // hit against the triangle coverage; retain front/two-sided hits and their existing estimator.
-                const vec4 face = texelFetch(uNormal, at, 0);
-                const bool uncertain = face.a <= 0.75 && dot(way, face.xyz * 2.0 - 1.0) > 0.0;
-                const uint mask = uncertain ? uint(round(texelFetch(uGiSubcells, at, 0).r * 255.0)) : 255u;
+                // Check coverage before accepting either side of the voxel's owner. Its normal and
+                // radiance only describe a hit if the ray crosses an occupied part of the voxel.
+                const uint mask = uint(round(texelFetch(uGiSubcells, at, 0).r * 255.0));
                 if (mask != 0u && mask != 255u) {
                     // A touched voxel is a broad-phase hit. Visit the at most four half-size cells crossed inside
                     // it; empty parts do not acquire its owner's normal/radiance. A zero mask retains the coarse

@@ -214,6 +214,7 @@ constexpr u32 gi_run_triangles = 64;
 // The GI's sun map: its side, and its slot in the local shadow cache (after the local lights' and the moon's).
 constexpr u32 gi_sun_map_side = 4096;
 constexpr u32 gi_sun_cache = max_local_shadow_layers + max_shadow_cascades;
+constexpr u32 portal_lamp_cache = gi_sun_cache + 1 + 2 * max_portal_sun_maps;
 
 // A cluster as the GPU cut reads it (cluster_cull.comp's Cluster, std430): 80 bytes.
 struct GpuCluster {
@@ -373,6 +374,14 @@ struct GpuSharedFence {
     ~GpuSharedFence(); // waits for it first: a fence is never released unsignalled
     bool signaled() const;
 };
+// GI tracks the receiving region of each link, including the last frame in which it was still present.
+struct PortalLampRegion {
+    Vec3f centre{};
+    f32 reach = 0;
+    u64 key = 0;
+};
+using PortalLampRegions = std::array<PortalLampRegion, max_portal_sun_maps>;
+
 class GpuView3D final : public IViewBackend3D {
 public:
     Texture texture() const override;
@@ -455,6 +464,16 @@ private:
     // Per column of its cells, the view depth they are lit to (fog_volume_depth.comp: the tile's farthest surface, then
     // its 3 x 3 neighbourhood's), R32F.
     std::array<GpuTexture, 2> _fog_volume_reach;
+    ShadowSlots3D _portal_lamp_slots; // ranks within the spare spot slots of this view
+    // Unlike a GI region, a fog beam can lose just one of several lamps at the same opening.
+    struct FogLamp {
+        u64 key;    // light parameters and link poses
+        u64 source; // PortalLamp::key, stable when the lamp moves or turns
+        GridLight image;
+    };
+    std::array<FogLamp, max_spot_lights> _fog_lamps{};
+    u32 _fog_lamp_count = 0;
+    std::array<std::array<u64, 2>, max_spot_shadow_maps> _fog_lamp_shadows{}; // receiver and source revisions
     u32 _fog_volume_written = 0; // the one of _fog_volume the last render wrote
     bool _fog_volume_valid = false;
     Mat4f _fog_volume_previous{};
@@ -591,6 +610,14 @@ private:
         std::array<std::vector<Bounds3D>, max_gi_levels> waiting_changes; // what changed, each level's, not yet made
         std::vector<Bounds3D> last_changes; // what changed in the last render something did, and its tick
         u32 last_change_tick = 0;
+        PortalLampRegions lamps{};
+        struct LampChange {
+            Vec3f centre{};
+            f32 reach = 0;
+            u32 tick = 0;
+            u32 channels = 0; // RGB bits of the beams affected by a moving blocker
+        };
+        std::array<LampChange, 2 * max_portal_sun_maps> lamp_changes{}; // old and new receiving regions
         u32 ticks = 0; // renders that had the GI scene
         u64 renders = 0;
         GpuTexture irradiance, moments, probe_data;
@@ -966,7 +993,7 @@ private:
     void choose_temporal(FrameCtx& ctx);
     void setup_temporal(FrameCtx& ctx, bool needs_prepass);
     void fit_sun_shadow(FrameCtx& ctx); // the shadow map and its cascades or box
-    bool portal_sun_pass(FrameCtx& ctx);
+    bool portal_shadow_pass(FrameCtx& ctx);
     void cull_and_upload(FrameCtx& ctx); // what is seen, and the instance buffers
     void order_draws(FrameCtx& ctx);
     void choose_point_lights(FrameCtx& ctx);
@@ -1056,8 +1083,7 @@ private:
     // `to_environment`. True when the probes' light is in the picture this render.
     bool gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                    const GpuEnvironment3D* environment, const Mat4f& to_environment, RenderDebugStats3D& stats,
-                   std::span<const PortalSunLight> portals = {}, SDL_GPUTexture* portal_depth = nullptr,
-                   f32 portal_texel = 0);
+                   const PortalSunPlan& portals, SDL_GPUTexture* portal_depth, f32 portal_texel);
     // What the light variants bind for global illumination (samplers 12 and 13: the probes' light on the view, when
     // `resolved`), dummies without; and the probes' three atlases as the compute and the debug view read them.
     std::array<SDL_GPUTextureSamplerBinding, 3> gi_bindings(const GpuView3D& view, bool resolved) const;
@@ -1693,7 +1719,7 @@ private:
     // Forgets every map kept in a square of an array's layer, which is being drawn over (but `drawn`, what draws it).
     void overwrite_local(LocalCache::Array array, u32 layer, u32 x, u32 y, u32 size, const LocalCache* drawn);
     // Separate fingerprints for both clipped phases of each portal sun map, after the GI's sun map.
-    std::array<LocalCache, max_local_shadow_layers + max_shadow_cascades + 1 + 2 * max_portal_sun_maps> _local_cache;
+    std::array<LocalCache, portal_lamp_cache + 2 * max_spot_shadow_maps> _local_cache;
     struct LocalStaticCache {
         std::vector<u8> payload;
         u32 layer = 0, x = 0, y = 0, size = 0;
@@ -1769,6 +1795,7 @@ private:
         u64 frame = 0, tests = 0;
         bool observed = false, valid = false;
         bool rigid = false; // every saved direct row has immutable opaque depth inputs
+        std::optional<u64> fog_casters; // content of those rows, independent of retention and map slots
         struct Row {
             u32 ref, first, count;
         };
