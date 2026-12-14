@@ -681,8 +681,12 @@ const GpuRenderer3D::GiProxy* GpuRenderer3D::gi_proxy(const Material3D& material
 void GpuRenderer3D::bake_gi_proxies(const Scene3D& scene) {
     const u64 frame = _owner->_frame_serial;
     std::erase_if(_gi_proxies, [&](const auto& entry) { return entry.second.used + gi_proxy_idle < frame; });
-    if (!scene.global_illumination.enabled || _gi_off || !_gi_available || !_capabilities.surface_pass ||
-        _gi_proxy_broken) {
+    bool wanted = scene.global_illumination.enabled && !_gi_off;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    wanted |= scene.ssr.enabled && scene.ssr.native_ray_query && !_gi_borrowed &&
+              SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+#endif
+    if (!wanted || !_gi_available || !_capabilities.surface_pass || _gi_proxy_broken) {
         return;
     }
     u32 baked = 0;

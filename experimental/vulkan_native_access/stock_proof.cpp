@@ -8,6 +8,7 @@
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <kin/renderer/shader_compiler.hpp>
 #include <limits>
 
 using namespace kin;
@@ -254,6 +255,83 @@ void check_reflections(Fixture& f, bool native) {
     }
     std::cout << "PASS native reflections, offscreen hits, misses, resize, SSR fallback and shared GI geometry\n";
 }
+void check_hybrid_reflections(Fixture& f, bool native) {
+    auto& scene = f.scene;
+    scene.clear();
+    scene.global_illumination.enabled = scene.taa.enabled = false;
+    scene.ssr = {.enabled = true, .native_ray_query = true, .native_glossy = true};
+    scene.fog = {.enabled = true, .density = .005f, .colour = {0, 0, 0}};
+    scene.lights.points.push_back({.position = {2, 1, 0}, .color = {0, 0, .1f}});
+    auto view = f.raster.create_view({161, 97}, {.samples = 4}).value_or({});
+    check(bool(view), "hybrid MSAA view");
+    const auto& stats = f.raster.debug_stats();
+    const auto center = [&](const auto& pixels, int c) {
+        return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4 + c];
+    };
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    Material3D lamp;
+    lamp.double_sided = true;
+    lamp.set_emission({0, 1, 0});
+    scene.camera = Camera3D::look_at({0, 0, 6}, {}, 40);
+    check(bool(scene.draw(f.receiver, f.face, mirror)) &&
+              bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face, lamp)),
+          "hybrid mirror and lamp");
+    auto cold = f.picture(view);
+    check(!stats.ssr_traces && stats.ray_reflections_hybrid == native && !stats.ray_glossy_active &&
+              (native ? center(cold, 1) > 160 : center(cold, 1) < 10),
+          "first frame offscreen lamp: " + stats.ray_reflections_fallback);
+    auto warm = f.picture(view);
+    check(stats.ssr_traces == 1 && stats.ray_reflections_active == native &&
+              (!native || (center(warm, 1) > 160 && stats.ray_reflection_instances == 2 &&
+                           stats.ray_reflections_tlas_builds == 1)),
+          "offscreen lamp after SSR warms up");
+
+    // The surface overrides the green lamp with blue emission. Its stand-in is needed even with GI off.
+    if (native && shader_compiler_available() &&
+        SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps",
+                               false)) {
+        const auto source = std::filesystem::path{KIN_TEST_MATERIAL_SHADERS} / "surface_gi.surface.glsl";
+        lamp.surface = f.raster.compile_surface_shader(source).value_or({});
+        lamp.shader_params[6] = 1;
+        scene.clear();
+        check(lamp.surface && scene.draw(f.receiver, f.face, mirror) &&
+                  scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face, lamp),
+              "hybrid surface submission");
+        auto blue = f.picture(view);
+        check(stats.ray_reflection_proxies == 1 && stats.ray_reflection_instances == 2 && center(blue, 2) > 160 &&
+                  center(blue, 1) < 10,
+              "offscreen stand-in uses surface emission: " + stats.ray_reflections_fallback);
+    }
+
+    // The box is visible but unlit, so only SSR can reflect it. The floor is the only ray instance.
+    scene.clear();
+    view.reset_history();
+    scene.camera = Camera3D::look_at({0, 1, 4}, {0, 0, 5.f / 3}, 60);
+    auto box = f.raster.create_mesh(meshes::box({1, 1, 1})).value_or({});
+    check(bool(scene.draw(f.receiver, Mat4f::trs({}, {}, {4, 1, 8}), mirror)) &&
+              bool(scene.draw(box, Mat4f::translation({0, .5f, 0}), {.color = Color::rgb(245, 20, 20), .unlit = true})),
+          "screen-only target");
+    check(center(f.picture(view), 0) < 20 && !stats.ssr_traces, "cut discards the previous picture");
+    auto screen = f.picture(view);
+    check(center(screen, 0) > 120 && center(screen, 1) < 60 && stats.ssr_traces == 1 &&
+              stats.ray_reflections_hybrid == native && stats.ray_reflection_instances == u32(native),
+          "SSR keeps the visible unlit box in the hybrid mirror: " + stats.ray_reflections_fallback);
+    // Both branches must read the same previous picture, including its own reflections.
+    auto control = f.raster.create_view(view.size(), {.samples = 4}).value_or({});
+    check(bool(control), "hybrid control view");
+    f.picture(control);
+    check(f.picture(control) == screen, "matched reflection history");
+    scene.ssr.max_native_bytes = 1;
+    auto fallback = f.picture(view);
+    check(center(fallback, 0) > 120 && stats.ssr_traces == 1 && !stats.ray_reflections_active &&
+              !stats.ray_reflections_hybrid && !stats.ray_reflection_instances &&
+              !stats.ray_reflections_fallback.empty(),
+          "rejection keeps the screen result");
+    scene.ssr.native_ray_query = false;
+    check(f.picture(control) == fallback, "hybrid fallback matches ordinary SSR");
+    std::cout << "PASS hybrid reflections with MSAA, fog, offscreen and screen-only hits, cut and SSR fallback\n";
+}
 void check_stock(Fixture& f, bool native) {
     auto view = f.raster.create_view({160, 96}, {.samples = 1}).value_or({});
     check(bool(view), "stock view");
@@ -453,12 +531,14 @@ void check_native_stock(App& app, bool bench) {
         else {
             check_stock(f, true);
             check_reflections(f, true);
+            check_hybrid_reflections(f, true);
         }
     }
     if (!bench) {
         Fixture f(app, false);
         check_stock(f, false);
         check_reflections(f, false);
+        check_hybrid_reflections(f, false);
         std::cout << "PASS stock ray shadows: sun replacement, raster parity fallback, AS reuse, resize, empty scene "
                      "and unavailable device\n";
     }

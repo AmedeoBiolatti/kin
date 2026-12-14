@@ -7,7 +7,7 @@
 #define COUNT(field)
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
-layout(std430, set = 0, binding = 1) writeonly buffer Reflection {
+layout(std430, set = 0, binding = 1) buffer Reflection {
     uint result[];
 };
 layout(set = 0, binding = 3) uniform sampler2D uDepth;
@@ -16,8 +16,10 @@ layout(set = 0, binding = 8) uniform sampler2D uGuide;
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     mat4 to_world;
     vec4 unproject_xy, unproject_zw, sizes; // pixel half-angle, sample number (0 for mirror), width, height
-    uvec4 batch; // y: valid glossy history, w: material count
+    uvec4 batch; // y: valid glossy history, z: SSR trace and previous picture, w: material count
     vec4 sun_direction, sun_colour, ambient, ground, tuning;
+    mat4 previous;
+    vec4 fog;
 } params;
 #include "kin_depth.inc.glsl"
 #define p params
@@ -59,6 +61,43 @@ bool needs_ray(ivec2 pixel, ivec2 anchor, vec3 guide, float depth) {
            distance(other.xy, guide.xy) > .015 || abs(other.b - guide.b) > .025;
 }
 
+// The preceding SSR pass wrote one record per invocation. Read only our own record and the
+// disjoint, read-only picture after all records. The next pass can then reuse that picture's space.
+// Depth-test each tap before interpolating so a disocclusion cannot drag foreground colour along.
+vec4 screen_hit(uint i, vec3 position, vec3 way, out float distance) {
+    distance = 0.0;
+    float share = unpackHalf2x16(result[i + 1u]).x;
+    if (share <= 0.0) return vec4(0);
+    distance = uintBitsToFloat(result[i]);
+    vec4 clip = p.previous * vec4(position + way * distance, 1.0);
+    if (clip.w <= 1e-4) return vec4(0);
+    vec2 uv = clip.xy / clip.w * vec2(.5, -.5) + .5;
+    vec2 edge = min(uv, 1.0 - uv);
+    if (min(edge.x, edge.y) <= 0.0) return vec4(0);
+    ivec2 size = ivec2(p.sizes.zw);
+    uint first = uint(size.x * size.y) * 3u;
+    ivec2 grid = (size + 1) / 2;
+    vec2 at = uv * vec2(grid) - .5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = fract(at);
+    float tolerance = .05 + .03 * clip.w;
+    vec4 sum = vec4(0);
+    for (int k = 0; k < 4; ++k) {
+        ivec2 offset = ivec2(k & 1, k >> 1);
+        ivec2 q = clamp(base + offset, ivec2(0), grid - 1);
+        uint word = first + uint(q.y * grid.x + q.x) * 2u;
+        vec4 tap = vec4(unpackHalf2x16(result[word]), unpackHalf2x16(result[word + 1u]));
+        vec2 weights = mix(1.0 - f, f, vec2(offset));
+        if (tap.w > 0.0)
+            sum += vec4(tap.rgb, 1.0) * weights.x * weights.y *
+                   (1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(tap.w - clip.w)));
+    }
+    // The material applies intensity once to the final result.
+    float confidence = min(share / max(p.tuning.w, 1e-5), 1.0) * smoothstep(0.0, .5, sum.w) *
+                       smoothstep(0.0, .13, min(edge.x, edge.y));
+    return vec4(sum.rgb / max(sum.w, 1e-5), confidence);
+}
+
 void main() {
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
     ivec2 anchor = pixel;
@@ -95,10 +134,26 @@ void main() {
             vec3 way = roughness <= .06 ? reflect(incoming, n) : glossy_direction(n, -incoming, roughness, pixel);
             float cosine = dot(way, n);
             if (cosine > 0.0) {
-                Indirect unused;
-                hit = trace_ray(origin, way, false, unused);
-                if (!(hit.w > 0.0 && hit.w <= p.tuning.x))
-                    hit = vec4(0);
+                float distance = 0.0;
+                vec4 screen = vec4(0);
+                if (p.batch.z != 0u)
+                    screen = screen_hit(i, origin - n * p.tuning.y, way, distance);
+                if (screen.a < .999) {
+                    Indirect unused;
+                    hit = trace_ray(origin, way, false, unused);
+                    if (!(hit.w > 0.0 && hit.w <= p.tuning.x))
+                        hit = vec4(0);
+                    else if (p.fog.w > 0.0) {
+                        float tau = p.fog.w * max(hit.w - p.ambient.w, 0.0);
+                        hit.rgb = mix(hit.rgb, p.fog.rgb, min(1.0 - exp(-tau), p.ground.w));
+                    }
+                }
+                if (screen.a > 0.0) {
+                    if (hit.w > 0.0)
+                        hit = mix(hit, vec4(screen.rgb, distance), screen.a);
+                    else if (screen.a >= .5)
+                        hit = vec4(screen.rgb, distance);
+                }
                 if (glossy) {
                     // Smith G1 for the outgoing direction after visible-normal sampling.
                     // A negative weight is a miss. It still contributes to the denominator.

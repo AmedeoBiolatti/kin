@@ -899,6 +899,9 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             case SDL_GPU_TEXTUREFORMAT_ASTC_4x4_UNORM:
                 decode |= channel == 0 ? 1u : 2u;
                 break;
+            case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
+                native_require(reflections, "native GI unsupported colour map format");
+                break; // a baked surface's linear emission
             case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB:
             case SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM_SRGB:
             case SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM_SRGB:
@@ -1194,6 +1197,11 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
                            output.size() >= u64(depth.width()) * depth.height() * 12 &&
                            output.size() <= state.pipeline.gpu->device_properties.limits.maxStorageBufferRange,
                        "native reflection output extent or storage range");
+        if (params.batch[2]) {
+            const u64 pixels = u64(depth.width()) * depth.height();
+            const u64 prior = u64((depth.width() + 1) / 2) * ((depth.height() + 1) / 2);
+            native_require(output.size() >= pixels * 12 + prior * 8, "native reflection picture missing");
+        }
         auto& recording = state.recording();
         const auto slot = std::size_t(&recording - state.recordings.data());
         native_require(slot < state.pool->probe_inputs.size(), "native reflection recording slots exhausted");

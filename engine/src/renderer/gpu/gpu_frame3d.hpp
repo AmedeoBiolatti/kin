@@ -360,6 +360,7 @@ struct GpuRenderer3D::FrameCtx {
     bool reflection_filtered = false;
     bool glossy = false; // prepass has a second target for the glossy ray guide
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool hybrid_reflections = false;
     bool glossy_history = false;
     u64 glossy_key = 1469598103934665603ull;
 #endif

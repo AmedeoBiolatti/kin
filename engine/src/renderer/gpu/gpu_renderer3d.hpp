@@ -1151,7 +1151,8 @@ private:
     // Screen-space reflections: the trace (after the pre-pass, its compute with the others), and the copy of the
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    bool trace_ray_reflections(FrameCtx&);
+    bool trace_ray_reflections(FrameCtx&, bool screen);
+    void reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies);
     void ensure_glossy_pipeline();
     bool prepare_glossy(FrameCtx&);
     bool resolve_glossy(FrameCtx&);
@@ -1159,6 +1160,7 @@ private:
     SDL_GPUComputePipeline* _glossy_pipeline = nullptr;
 #endif
     bool ssr_trace(FrameCtx& ctx);
+    bool trace_screen_reflections(FrameCtx& ctx);
     void ssr_pyramid(FrameCtx& ctx, bool reflection);
     // A capture can borrow another view's lighting instead of rebuilding its GI scene and probes.
     void record_gi_scene(FrameCtx& ctx);

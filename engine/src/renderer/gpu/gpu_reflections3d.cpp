@@ -459,8 +459,8 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
 bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     auto& view = *ctx.view;
     const auto& scene = ctx.scene;
-    if (!ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !ctx.taa ||
-        !ctx.previous_storage || view._samples != 1 || view.extent() != view._size ||
+    if (ctx.hybrid_reflections || !ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy ||
+        !ctx.taa || !ctx.previous_storage || view._samples != 1 || view.extent() != view._size ||
         _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || scene.fog.enabled || !scene.decals().empty() ||
         _gi_borrowed || ctx.sky_pass || scene.overlay_if_any() ||
         !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
@@ -550,7 +550,61 @@ bool GpuRenderer3D::resolve_glossy(FrameCtx& ctx) {
     return true;
 }
 
-bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
+static constexpr u32 reflection_instance_limit = 2048;
+
+// Keep the full authored scene in the raster passes. The secondary rays can only shade rigid geometry.
+// Use the same colour and emission stand-ins as voxel GI. A portal picture or deformed mesh stays screen-only.
+void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies) {
+    for (const auto& draw : scene.draws()) {
+        const auto& m = draw.material;
+        if (!draw.count || draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
+            draw.clip == DrawClip3D::whole_if_cut || m.wireframe || m.shader || !m.casts_shadow || !m.receives_shadow ||
+            m.unlit || (m.blend != Blend3D::Opaque && m.blend != Blend3D::Mask))
+            continue;
+        const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
+        if (!mesh || mesh->dynamic || mesh->gi_triangles.empty() || !mesh->native_uniform_colour)
+            continue;
+        const auto rows = draw.batch ? draw.batch.instances() : scene.instances();
+        if (draw.first > rows.size() || draw.count > rows.size() - draw.first)
+            throw std::runtime_error("invalid hybrid reflection instance range");
+        Material3D look;
+        if (m.surface) {
+            const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get());
+            if (!surface || surface->offsets() || m.blend != Blend3D::Opaque)
+                continue;
+            const auto* proxy = gi_proxy(m);
+            if (!proxy || mesh->native_vertices.empty())
+                continue;
+            look.double_sided = m.double_sided;
+            look.texture = proxy->base;
+            if (proxy->emission) {
+                look.emissive_texture = proxy->emission;
+                look.set_emission({1, 1, 1});
+            }
+            proxies += draw.count;
+        } else {
+            if (m.graph_maps || (m.blend == Blend3D::Mask && !m.texture) ||
+                ((m.texture || m.emissive_texture) && mesh->native_vertices.empty()))
+                continue;
+            look = m;
+        }
+        if (draw.count > reflection_instance_limit - rigid.instances().size())
+            throw std::runtime_error("native instance budget exhausted");
+        auto copies = rigid.add_instances(draw.mesh, draw.count, look).value_or({});
+        if (copies.size() != draw.count)
+            throw std::runtime_error("invalid hybrid reflection geometry");
+        const bool tint = !m.surface || m.surface.traits().vertex_color;
+        for (u32 i = 0; i < draw.count; ++i) {
+            const auto& row = rows[draw.first + i];
+            copies[i].transform = row.transform;
+            copies[i].tint = tint ? row.tint : colors::white;
+        }
+    }
+    if (rigid.draws().empty())
+        throw std::runtime_error("no rigid geometry available for hybrid reflections");
+}
+
+bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
     auto& view = *ctx.view;
     const auto& scene = ctx.scene;
     const auto& settings = scene.ssr;
@@ -559,10 +613,10 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
     try {
         if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
             throw std::runtime_error("native ray queries were not enabled on this device");
-        if (view._samples != 1 || view.extent() != view._size || _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
-            throw std::runtime_error("ray reflections require a full-size single-sample D32F view");
-        if (scene.fog.enabled || !scene.decals().empty() || _gi_borrowed)
-            throw std::runtime_error("ray reflections do not support fog, decals or borrowed GI");
+        if (view.extent() != view._size || _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+            throw std::runtime_error("ray reflections require a full-size D32F prepass");
+        if (!scene.decals().empty() || _gi_borrowed)
+            throw std::runtime_error("ray reflections do not support decals or borrowed GI");
         if (!(settings.max_distance > .001f && settings.max_distance <= 65504.f) ||
             !std::isfinite(settings.intensity) || !std::isfinite(settings.max_roughness))
             throw std::runtime_error("invalid ray reflection distance, intensity or roughness");
@@ -588,19 +642,38 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
             params.tuning.w = std::clamp(settings.max_roughness, 0.f, 1.f);
         }
         const bool shared = stats.ray_gi_active && view._gi.ray_scene;
+        std::optional<Scene3D> rigid;
+        u32 proxies = 0;
+        if (ctx.hybrid_reflections) {
+            if (!shared)
+                reflection_geometry(scene, rigid.emplace(), proxies);
+            if (screen && view._ssr_prior_grid == Vec2i{(view._size.x + 1) / 2, (view._size.y + 1) / 2}) {
+                params.batch[2] = 1;
+                params.previous = view._ssr_prior;
+                params.tuning.w = std::clamp(settings.intensity, 0.f, 1.f);
+            }
+            if (ctx.fog) {
+                const auto& fog = scene.fog;
+                params.fog = {fog.colour.r, fog.colour.g, fog.colour.b, std::max(fog.density, 0.f)};
+                params.ambient.w = std::max(fog.start, 0.f);
+                params.ground.w = std::clamp(fog.max_opacity, 0.f, 1.f);
+            }
+        }
         if (shared) {
             view._reflection_scene.reset();
         } else if (!view._reflection_scene || view._reflection_budget != settings.max_native_bytes) {
-            view._reflection_scene = std::make_unique<NativeRayScene>(
-                *_device, native_ray_shader("shadow.comp.spv"),
-                NativeRaySceneLimits{.meshes = 2048, .instances = 2048, .bytes = settings.max_native_bytes});
+            view._reflection_scene =
+                std::make_unique<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"),
+                                                 NativeRaySceneLimits{.meshes = reflection_instance_limit,
+                                                                      .instances = reflection_instance_limit,
+                                                                      .bytes = settings.max_native_bytes});
             view._reflection_budget = settings.max_native_bytes;
         }
         auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
         const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
         if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
-                                     ctx.glossy ? &view._glossy_material : nullptr, scene, *this, params, shared,
-                                     reason))
+                                     ctx.glossy ? &view._glossy_material : nullptr, rigid ? *rigid : scene, *this,
+                                     params, shared, reason))
             return false;
         if (ctx.glossy && !resolve_glossy(ctx)) {
             reason = "glossy reflection resolve unavailable";
@@ -609,6 +682,9 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
         const auto native = rays.stats();
         stats.ray_reflections_shared = shared;
         stats.ray_reflections_active = true;
+        stats.ray_reflections_hybrid = ctx.hybrid_reflections;
+        stats.ray_reflection_instances = native.instances;
+        stats.ray_reflection_proxies = proxies;
         stats.ray_reflections_blas_builds = native.blas_builds;
         stats.ray_reflections_tlas_builds = native.tlas_builds;
         stats.ray_reflections_native_bytes = native.native_bytes;
@@ -622,8 +698,6 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
 
 bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     GpuView3D& view = *ctx.view;
-    const Scene3D& scene = ctx.scene;
-    const ScreenSpaceReflections3D& settings = scene.ssr;
     const SsrLayout layout = ssr_layout(view._size, view.extent());
     try {
         ensure_buffer(view._ssr_buffer, layout.words * 4, 64,
@@ -637,16 +711,27 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     if (!ctx.prepass_ran || !view._ao_depth || !view._ao_normals)
         return false;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    // Native hits supply their own colour, even on the first frame. Keep the pyramid warm for fallback.
-    if (settings.native_ray_query && trace_ray_reflections(ctx)) {
-        if (!ctx.glossy)
-            ssr_pyramid(ctx, true);
-        return true;
+    if (ctx.scene.ssr.native_ray_query) {
+        // Both traces use the same three words per pixel. A rejected ray pass leaves a completed SSR
+        // trace untouched. The previous picture is replaced only after the native pass consumes it.
+        const bool screen = ctx.hybrid_reflections && view._ssr_seen && trace_screen_reflections(ctx);
+        if (trace_ray_reflections(ctx, screen)) {
+            if (!ctx.glossy)
+                ssr_pyramid(ctx, true);
+            return true;
+        }
+        if (ctx.hybrid_reflections)
+            return screen;
     }
 #endif
-    // The first frame has no picture to read: nothing this time (the end of the frame keeps one).
-    if (!view._ssr_seen)
-        return false;
+    return view._ssr_seen && trace_screen_reflections(ctx);
+}
+
+bool GpuRenderer3D::trace_screen_reflections(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    const auto& settings = scene.ssr;
+    const SsrLayout layout = ssr_layout(view._size, view.extent());
     struct Uniforms {
         f32 view[16], projection[16];
         f32 unproject_xy[4], unproject_zw[4];
@@ -680,6 +765,7 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
     SDL_DispatchGPUCompute(pass, (layout.w + 7) / 8, (layout.h + 7) / 8, 1);
     SDL_EndGPUComputePass(pass);
+    ctx.stats.ssr_traces = 1;
     return true;
 }
 

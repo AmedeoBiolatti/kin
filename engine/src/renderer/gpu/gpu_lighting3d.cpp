@@ -1531,12 +1531,8 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     ctx.fog_sun = ctx.fog_sun_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_sun(commands, *view, ctx, stats);
     ctx.fog_volume =
         ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
+    stats.ssr_traces = 0;
     ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
-    stats.ssr_traces = ctx.ssr ? 1 : 0;
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    if (stats.ray_reflections_active)
-        stats.ssr_traces = 0;
-#endif
     if (ctx.ssr)
         ctx.lights_variant = true;
 }

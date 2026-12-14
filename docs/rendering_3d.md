@@ -3844,7 +3844,8 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
 
 With `KIN_EXPERIMENTAL_VULKAN_ACCESS` and a device created with native ray queries,
 a polished surface can show objects outside the camera view. Enable this in C++
-on a single-sample perspective view. It works with temporal anti-aliasing.
+on a full-size perspective view. It works with temporal anti-aliasing
+and with an MSAA colour target.
 
 ```cpp
 scene.ssr.enabled = true;
@@ -3853,6 +3854,10 @@ scene.ssr.max_distance = 40.0f;
 scene.ssr.max_roughness = 0.35f;
 ```
 
+Rebuild any cooked material graphs with the current shader includes
+before enabling ray queries. Older light variants can still interpret
+the ray colours as screen-space hit distances.
+
 The renderer traces one mirror bounce from the prepass normal. It shades hits
 using the current material, emission, ambient light and shadowed sunlight.
 Misses keep the ordinary probe or environment contribution. The main pass
@@ -3860,8 +3865,20 @@ applies the receiver's Fresnel response and roughness fade. Planar pictures
 still take precedence. Glossy surfaces read a filtered version of the
 current reflections. The approximation works best on smooth surfaces.
 
-For rough surfaces, request stochastic glossy reflections with their own
-temporal filter. Keep the two reflection switches above enabled.
+With MSAA, fog, local lights or a mix of stock and surface materials,
+the renderer first looks for a reliable screen-space hit. This keeps
+the visible character, material detail and lighting in the reflection.
+Hardware rays fill gaps using rigid meshes. Eligible opaque material
+graphs supply their cached GI base colour and emission. Skinned meshes
+and portal pictures stay on screen. Hardware rays do not cross a portal.
+The first frame after a cut has only the hardware contribution.
+
+Check `debug_stats().ray_reflections_hybrid` for this path.
+`ray_reflection_instances` counts the rigid instances available to rays.
+`ray_reflection_proxies` counts those using a material stand-in.
+Hybrid views always use filtered mirror rays. For a single-sample stock
+scene, request stochastic glossy reflections with their own temporal
+filter. Keep the two reflection switches above enabled.
 
 ```cpp
 scene.taa.enabled = true;

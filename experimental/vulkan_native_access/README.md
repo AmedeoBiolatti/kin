@@ -1655,8 +1655,9 @@ comparison.
 
 Create a [ray-capable renderer](#experimental-stock-renderer-selection)
 and enable [ray reflections](../../docs/rendering_3d.md#experimental-vulkan-ray-reflections).
-The option defaults off. It needs a full-size, single-sample perspective
-view, sampled D32F depth and octahedral RG16F normals. TAA uses the same
+The option defaults off. It needs a full-size perspective view with a
+single-sample D32F prepass and octahedral RG16F normals. The colour
+pass may use MSAA. TAA uses the same
 normal channels in an RGBA16F texture with velocity. Reconstruction uses
 the current jittered projection. The default mirror mode traces one
 closest hit per covered prepass pixel, including for receivers that
@@ -1670,9 +1671,27 @@ tests as GI, with mip selection based on the reflected pixel footprint.
 Hits return diffuse sun and ambient light plus emission. Sun visibility
 uses a second ray over the configured distance. This pass has no
 recursive specular or indirect diffuse evaluation at the hit. It does
-not trace normal-map detail. Sky maps, local or fill lights, skinning,
-transparent or custom surfaces, particles, weather, fog, decals,
-overlays and borrowed GI fall back to ordinary SSR.
+not trace normal-map detail.
+
+MSAA, fog, sky or environment lighting, point, spot or fill lights,
+skinning, morphs, surface shaders and alpha blending select hybrid
+reflections. With a previous picture, the native dispatch reads the
+current SSR trace at the same pixel, reprojects its hit and checks
+the previous picture's depth at each of four taps. Reliable hits
+skip the hardware query. Partial hits blend with ray hits. Both use
+the mirror filter, even when `native_glossy` is requested.
+
+Only the ray scene is reduced. Opaque surfaces with a GI stand-in and
+no vertex offsets can supply baked base colour and linear emission
+when material descriptors are available. The raster passes keep the
+original scene. Deformation, transparency, portal pictures, local
+lights and indirect lighting can appear in the screen result. The
+ray hit applies only distance fog along the reflected segment. It
+does not follow a portal link. Decals, borrowed GI, an empty rigid
+subset or a rejected native allocation keep ordinary SSR.
+`ray_reflections_hybrid` identifies the combined mode.
+`ray_reflection_instances` and `ray_reflection_proxies` count all
+native instances and the subset using baked stand-ins respectively.
 
 The main pass reads two packed half pairs (linear RGB and hit distance)
 and the receiver depth in the existing three-word trace buffer.

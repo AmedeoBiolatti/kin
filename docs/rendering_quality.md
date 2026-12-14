@@ -51,6 +51,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.25](#q625-hardware-ray-traced-reflections) tests offscreen reflections and measures the cost of sharing the native GI scene.
 [Q6.26](#q626-glossy-reflections-through-the-atrium-portal) compares rough and polished surfaces in the portal gallery and measures the cost on Bistro.
 [Q6.27](#q627-adaptive-sampling-for-glossy-reflections) measures how many rays rough surfaces can share without dimming the reflection.
+[Q6.28](#q628-hybrid-reflections-in-the-authored-atrium) tests the original portal scene with its material graphs, lighting, fog and character.
 
 ## What was measured
 
@@ -3889,6 +3890,88 @@ worktree's `out/runs/renderer-q627/index.html` compares the gallery,
 pool and street, including a zoom on the largest difference. The
 adjacent `measurements.zip` contains the captures, raw data, tests,
 scripts and instructions for both timing methods.
+
+## Q6.28 Hybrid reflections in the authored Atrium
+
+The [Q6.26 replay](#q626-glossy-reflections-through-the-atrium-portal)
+needed a simplified scene for hardware reflections. The same opt-in
+now works on the original gallery with its 4× MSAA, fog, three point
+lights, GI and skinned character. The raster passes keep every draw.
+The main view's ray scene held 59 rigid instances. Of these, 56 used
+the existing GI material stand-ins. We rebuilt all eight cooked graphs
+with the current shader includes before comparing images.
+
+The screen trace supplies visible detail from the previous picture.
+Hardware queries cover missing or unreliable hits, including on the
+first frame. They see the rigid scene with sun, ambient light, emission
+and distance fog. They cannot see an offscreen skinned character or
+travel through a portal. Each linked view renders its own reflection.
+Hybrid views use roughness-filtered mirror rays. The adaptive GGX path
+remains available for compatible single-sample stock scenes.
+
+The native pixel checks cover an offscreen lamp, a surface overriding
+the lamp's emission with GI disabled, an unlit box visible only to SSR,
+a camera cut and a rejected native allocation. The fallback comparison
+warms two views with matching histories before comparing all pixels.
+The Vulkan suite passed on the RTX 4080 Laptop GPU and lavapipe.
+All seven GI suites, planar views and reflection probes passed on NVIDIA.
+
+### Looking through the west portal
+
+The gallery kept the view through the opening, the ring in the mirror
+and the checkerboard. Changes were easiest to see on the cyan trim,
+the right column and the mirror surround. At frame 15 the floor inside
+the opening differed from SSR by 1.48 RGB levels on average, the mirror
+region by 6.04 and the adjacent plain wall by zero. These differences
+measure the effect of switching modes. There is no reference render
+for scoring accuracy.
+
+| Frame | Mean absolute RGB difference (0–255) | Pixels with any channel changing by more than 10 |
+|---|---:|---:|
+| 0, no history | 3.13 | 10.62% |
+| 15, stationary | 0.87 | 3.34% |
+| 35, moving | 0.92 | 3.22% |
+| 60, moving | 0.79 | 3.62% |
+| 85, moving | 1.06 | 5.86% |
+| 97, moving | 1.11 | 6.46% |
+
+### Timing the whole scene
+
+At 960×540 we repeated a camera move in blocks of 112 frames, cycling
+through SSR, hybrid, hybrid and SSR. Each block began with 16 still
+frames. After a full warm-up cycle, six moves per mode contributed
+576 frames each. The replay rendered two or four linked views per
+frame. The GPU timer covers the main view. The wall clock covers
+simulation, collection, all views and present, including driver stalls.
+These intervals overlap. Image readback ran in separate processes.
+
+| Milliseconds, median / p95 | SSR | Hybrid |
+|---|---:|---:|
+| Main view on GPU | 1.72 / 3.68 | 1.99 / 5.10 |
+| Whole frame through present | 13.50 / 22.80 | 14.21 / 30.56 |
+| Main render call on CPU | 0.79 / 1.46 | 0.92 / 1.69 |
+
+The main view used a 32 MiB native arena. Five mesh acceleration
+structures stayed cached while the instance structure rebuilt each
+frame. The machine was under load. One hybrid move had a 4.01 ms
+median GPU time while the other five were between 1.95 and 2.00 ms.
+Treat the difference as a workload measurement.
+
+The largest recurring cost was a hitch when linked views increased
+from two to four. It happened on all 12 measured moves in both modes.
+Those frames took 141–353 ms through present, with a median of 259 ms.
+Their median main-view GPU time was 1.68 ms. Profile view preparation
+and resource creation at frame 69 of each block next. The timings
+alone cannot identify the cause.
+
+The earlier short run also stalled for 4.46 s on frame 71. The longer
+run stalled for 4.79 s on frame 344 during warm-up. Both were SSR
+frames. Neither stall repeated on each move. The table excludes the
+warm-up cycle and retains all 12 recurring hitches.
+
+The native worktree's `out/runs/renderer-q628/index.html` compares
+seven matched frames. The adjacent `measurements.zip` contains the
+replay, timings, checks and captures.
 
 ## What to improve and how to check it
 

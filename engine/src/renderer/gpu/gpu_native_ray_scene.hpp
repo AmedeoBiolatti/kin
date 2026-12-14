@@ -72,8 +72,10 @@ struct NativeRayReflections {
     Vec4f unproject_xy, unproject_zw, sizes;
     std::array<u32, 4> batch{};
     Vec4f sun_direction, sun_colour, ambient, ground, tuning;
+    Mat4f previous; // previous picture's world-to-clip matrix, valid when batch.z is set
+    Vec4f fog;      // RGB and distance density along the reflected segment
 };
-static_assert(sizeof(NativeRayReflections) == 208);
+static_assert(sizeof(NativeRayReflections) == 288);
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
