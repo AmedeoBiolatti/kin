@@ -5,6 +5,7 @@
 #include "gpu_area_lights3d.hpp"
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
+#include "gpu_lighting3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
 
@@ -108,14 +109,9 @@ struct GiLightUniforms {
                         // first triangle, 1 when there is one (bits are floats: exact below 2^24)
     f32 portal_sun[4];
     PortalSunLight portal[max_portal_sun_maps];
+    Mat4f through[max_portal_sun_maps]; // receiving side to source side
 };
-struct GiLight {
-    f32 at[4];     // place, reach
-    f32 colour[4]; // linear, the square of the size
-    f32 axis[4];   // a spot's way, the cosine of its outer angle (-2: a point light)
-    f32 cone[4];   // 1 / (cos inner - cos outer)
-};
-static_assert(sizeof(GiLight) == 64);
+static_assert(sizeof(GiLightUniforms) <= 4096);
 constexpr u32 max_gi_lights = 256;
 
 // gi_probe_place.comp's Params.
@@ -149,8 +145,14 @@ struct GiUpdateUniforms {
     GiProbeUniforms probes;
     u32 batch[4];
     f32 rotation[16];
-    f32 misc[4]; // hysteresis, the farthest distance kept (in spacings)
+    f32 misc[4]; // hysteresis, the farthest distance kept (in spacings), changing openings
+    struct Opening {
+        Vec4f area;                 // centre and reach
+        f32 history[max_gi_levels]; // irradiance history cap per level
+        Vec4f channels;             // RGB components that may have changed
+    } openings[2 * max_portal_sun_maps];
 };
+static_assert(sizeof(GiUpdateUniforms::Opening) == 48);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -414,6 +416,36 @@ void gather_boxes(std::vector<Bounds3D>& boxes, std::size_t most) {
 bool overlaps(const Bounds3D& a, const Bounds3D& b) {
     return a.min.x <= b.max.x && b.min.x <= a.max.x && a.min.y <= b.max.y && b.min.y <= a.max.y && a.min.z <= b.max.z &&
            b.min.z <= a.max.z;
+}
+
+// A changed object can shadow a linked lamp on either side of the opening. In each
+// room test its bounding sphere against the four planes from the lamp to the edges.
+bool portal_beam_changed(const PortalLamp& lamp, const PortalSunPlan& plan, std::span<const Bounds3D> changes) {
+    const auto& [entry, exit] = plan.links[lamp.link];
+    const auto& opening = plan.lights[lamp.link];
+    const auto segment = [&](const PortalPose3D& pose, Vec3f light, f32 sign) {
+        const Quatf local = pose.rotation.conjugate();
+        const Vec3f p = local.rotate(light - pose.position);
+        const f32 depth = -sign * p.z;
+        const f32 w = opening.direction[3], h = opening.aperture[0];
+        const f32 nx = std::hypot(depth, std::abs(p.x) + w), ny = std::hypot(depth, std::abs(p.y) + h);
+        for (const Bounds3D& b : changes) {
+            const f32 r = b.radius(), reach = lamp.image.radius + r;
+            if (length_squared(b.center() - light) > reach * reach)
+                continue;
+            const Vec3f q = local.rotate(b.center() - pose.position);
+            const f32 t = sign * (q.z - p.z); // axial distance from lamp toward the receiver
+            if (q.z < -r || t < -r)
+                continue;
+            // Project onto the opening without dividing by t. Expand by the sphere
+            // radius times the longer of each pair of side normals.
+            if (std::abs(depth * q.x + sign * q.z * p.x) <= w * t + r * nx &&
+                std::abs(depth * q.y + sign * q.z * p.y) <= h * t + r * ny)
+                return true;
+        }
+        return false;
+    };
+    return segment(entry, lamp.image.position, 1) || segment(exit, portal_point(entry, exit, lamp.image.position), -1);
 }
 
 // The turn for the rays of update `n`, the same each run: an axis and an angle from a hash of n.
@@ -2297,8 +2329,8 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
 
 bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                               const GpuEnvironment3D* environment, const Mat4f& to_environment,
-                              RenderDebugStats3D& stats, std::span<const PortalSunLight> portals,
-                              SDL_GPUTexture* portal_depth, f32 portal_texel) {
+                              RenderDebugStats3D& stats, const PortalSunPlan& portals, SDL_GPUTexture* portal_depth,
+                              f32 portal_texel) {
     GpuView3D::Gi& g = view._gi;
     const GiProbes3D& settings = scene.global_illumination.probes;
     if (!g.valid || !settings.enabled) {
@@ -2490,14 +2522,14 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // gi_light_turns renders), lit by the sun, the fill, the lamps and the probes (as they were: the bounce of the
     // render before).
     const Lights3D& lights = scene.lights;
-    std::vector<GiLight> list;
+    std::vector<GridLight> list;
     list.reserve(std::min<std::size_t>(lights.points.size() + lights.spots.size(), max_gi_lights));
     for (const PointLightSource3D& l : lights.points) {
         if (list.size() >= max_gi_lights) {
             break;
         }
         const f32 extent = std::max(l.size, 0.01f);
-        GiLight q{};
+        GridLight q{};
         put4(q.at, l.position.x, l.position.y, l.position.z, std::max(l.radius, 1e-3f));
         put4(q.colour, l.color.r, l.color.g, l.color.b, extent * extent);
         put4(q.axis, 0.0f, -1.0f, 0.0f, -2.0f);
@@ -2512,15 +2544,59 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         constexpr f32 to_radians = 3.14159265f / 180.0f;
         const f32 outer = std::min(l.outer_angle, 89.9f), inner = std::clamp(l.inner_angle, 0.0f, outer - 0.1f);
         const f32 cos_outer = std::cos(outer * to_radians), cos_inner = std::cos(inner * to_radians);
-        GiLight q{};
+        GridLight q{};
         put4(q.at, l.position.x, l.position.y, l.position.z, std::max(l.radius, 1e-3f));
         put4(q.colour, l.color.r, l.color.g, l.color.b, extent * extent);
         put4(q.axis, way.x, way.y, way.z, cos_outer);
         put4(q.cone, 1.0f / std::max(cos_inner - cos_outer, 1e-4f), 0.0f, 0.0f, 0.0f);
         list.push_back(q);
     }
-    const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GiLight));
-    ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GiLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+    // Keep the entire ordinary light budget, then fill spare entries independently of the visible spots.
+    const auto first_image = list.size();
+    std::array<u32, max_portal_sun_maps> blocked{};
+    for (const auto& lamp : portal_lamps(scene, portals, nullptr, false, max_gi_lights - list.size())) {
+        list.push_back(lamp.packed());
+        if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && blocked[lamp.link] != 7 &&
+            portal_beam_changed(lamp, portals, g.last_changes)) {
+            const auto rgb = lamp.image.color;
+            blocked[lamp.link] |= (rgb.r > 0 ? 1u : 0u) | (rgb.g > 0 ? 2u : 0u) | (rgb.b > 0 ? 4u : 0u);
+        }
+    }
+    const auto lamps = portal_lamp_regions(portals, std::span{list}.subspan(first_image));
+    if (fresh) {
+        g.lamp_changes = {};
+    } else {
+        // A disappearing image leaves no current link to visit. Keep both ends of a
+        // move until the old bounce has drained, even if the portal list is now empty.
+        const auto changed = [&](const PortalLampRegion& area, u32 channels) {
+            auto* oldest = &g.lamp_changes.front();
+            for (auto& c : g.lamp_changes) {
+                if (c.tick && c.channels == channels && length_squared(c.centre - area.centre) <= g.cell * g.cell) {
+                    c.reach = std::max(c.reach, area.reach + length(c.centre - area.centre));
+                    c.tick = g.ticks;
+                    return;
+                }
+                if (!c.tick || g.ticks - c.tick > g.ticks - oldest->tick)
+                    oldest = &c;
+            }
+            *oldest = {area.centre, area.reach, g.ticks, channels};
+        };
+        // A changed lamp or link can also remove a colour. Only restrict the
+        // channels for a geometry edit with the same set of projected lamps.
+        for (const auto& old : g.lamps)
+            if (old.reach > 0 && !contains_region(lamps, old))
+                changed(old, 7);
+        for (u32 i = 0; i < portals.count; ++i)
+            if (lamps[i].reach > 0) {
+                if (!contains_region(g.lamps, lamps[i]))
+                    changed(lamps[i], 7);
+                else if (blocked[i])
+                    changed(lamps[i], blocked[i]);
+            }
+    }
+    g.lamps = lamps;
+    const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GridLight));
+    ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GridLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
     if (!list.empty()) {
         _device->upload_storage_buffer(_gi_lights->handle(), 0, light_bytes, list.data(), /*cycle=*/true);
     }
@@ -2544,10 +2620,15 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         ensure_buffer(g.light_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(g.light_list->handle(), 0, bytes, lit_blocks.data(), /*cycle=*/true);
         GiLightUniforms u{};
-        u.portal_sun[0] = f32(portals.size());
+        u.portal_sun[0] = f32(portals.count);
         u.portal_sun[1] = portal_texel;
         u.portal_sun[2] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
-        std::copy(portals.begin(), portals.end(), u.portal);
+        std::copy_n(portals.lights.data(), portals.count, u.portal);
+        for (u32 i = 0; i < portals.count; ++i) {
+            const auto& [entry, exit] = portals.links[i];
+            u.through[i] = Mat4f::translation(exit.position) * Mat4f::rotation(portal_rotation(entry, exit)) *
+                           Mat4f::translation(-entry.position);
+        }
         u.scene = scene_u;
         u.count[0] = static_cast<u32>(list.size());
         u.count[1] = static_cast<u32>(lit_blocks.size());
@@ -2642,6 +2723,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     const u32 rays = std::clamp(settings.rays, 16u, 256u);
     const u32 most = std::max(1u, max_gi_rays / rays);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
+    const u32 weights = (1u << levels) - 1;
+    const auto level_share = [&](u32 room, u32 k, u32 given) {
+        return k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+    };
     std::vector<u32> batch;
     batch.reserve(batch_size);
     const std::size_t taken = std::min<std::size_t>(g.pending.size(), batch_size);
@@ -2653,14 +2738,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     g.pending.erase(g.pending.begin(), g.pending.begin() + static_cast<std::ptrdiff_t>(taken));
     {
         const u32 room = static_cast<u32>(batch_size - batch.size());
-        u32 weights = 0;
-        for (u32 k = 0; k < levels; ++k) {
-            weights += 1u << (levels - 1 - k);
-        }
         u32 given = 0;
         for (u32 k = 0; k < levels; ++k) {
             // The last level takes what the others' rounding left.
-            const u32 share = k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+            const u32 share = level_share(room, k, given);
             given += share;
             const u32 until = static_cast<u32>(batch.size()) + share;
             u32& next = g.next[k];
@@ -2761,7 +2842,44 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
-        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, 0.0f, 0.0f);
+        // A slow level may refresh a probe only once in several lighting sweeps.
+        // Aim for four sweeps of faster updates, retaining 0.6^8 (under 2%) over
+        // at least two visits. Each bounce first waits for a probe and a light sweep.
+        u32 changing = 0;
+        for (auto& change : g.lamp_changes) {
+            if (!change.tick)
+                continue;
+            const u32 age = g.ticks - change.tick;
+            auto& opening = u.openings[changing];
+            bool active = false;
+            u32 given = 0;
+            for (u32 k = 0; k < levels; ++k) {
+                const u32 share = level_share(batch_size, k, given);
+                given += share;
+                const u32 period = share ? (per_level + share - 1) / share : per_level;
+                u32 steps = 8;
+                f32 keep = .6f;
+                while (steps > 2 && steps * period > 4 * gi_light_turns) {
+                    steps /= 2;
+                    keep *= keep;
+                }
+                // The door can be in the coarsest voxel window even for a nearby probe.
+                const u32 delay = (4u << (levels - 1)) + gi_light_turns + 2 * (period + gi_light_turns);
+                const bool recent = age < delay + steps * period;
+                opening.history[k] = recent ? keep : 1.f;
+                active |= recent;
+            }
+            if (active) {
+                const Vec3f p = change.centre;
+                opening.area = {p.x, p.y, p.z, change.reach};
+                opening.channels = {f32(change.channels & 1), f32((change.channels >> 1) & 1),
+                                    f32((change.channels >> 2) & 1), 0};
+                ++changing;
+            } else {
+                change.tick = 0;
+            }
+        }
+        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, f32(changing), 0.0f);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.irradiance.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.moments.handle()},

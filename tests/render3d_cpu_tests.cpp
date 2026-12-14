@@ -3,9 +3,12 @@
 // with thousands of edits a frame), and the layout revision's counting of groups gaining or losing bounds.
 // ParticleSystem3D: the wind a system's particles feel is Wind3D::velocity's field, whatever the number of particles.
 
+#include "../engine/src/render3d/frame_recipe3d.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <kin/render3d/mesh_clusters3d.hpp>
@@ -16,11 +19,74 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <vector>
 
 using namespace kin;
 
 namespace {
+
+void test_frame_plans() {
+    detail::FramePlan3D plan;
+    const Vec2i size{160, 120};
+    const detail::FrameConfig3D stock{.size = size, .linear = true, .bloom = true, .shading = size};
+    auto custom = stock;
+    custom.custom_bloom = true;
+    auto third = stock;
+    third.exposure = true;
+    assert(plan.prepare(stock) && !plan.reused);
+    std::weak_ptr<const CompiledResourceGraph> original = plan.current().graph;
+    const auto scratch = plan.current().bloom_scratch_slot;
+    assert(scratch != graph_no_slot);
+    assert(plan.prepare(custom) && !plan.reused && plan.current().bloom_scratch_slot == graph_no_slot);
+    std::weak_ptr<const CompiledResourceGraph> replacement = plan.current().graph;
+    assert(plan.prepare(stock) && plan.reused && plan.compile_ms == 0);
+    assert(plan.current().graph == original.lock() && plan.current().bloom_scratch_slot == scratch);
+    assert(plan.current().operations.size() == plan.current().graph->order.size());
+    assert(plan.prepare(third) && !plan.reused && replacement.expired() && !original.expired());
+    auto resized = stock;
+    resized.size = resized.shading = {129, 97};
+    assert(plan.prepare(resized) && !plan.reused && original.expired());
+    assert(plan.prepare(third) && !plan.reused);
+    assert(plan.prepare(stock, true) && !plan.reused);
+    assert(plan.prepare(third, true) && !plan.reused);
+    assert(plan.prepare(third, true) && plan.reused);
+}
+
+// Isolate CPU plan selection from rendering, GPU work, timing instrumentation and presentation.
+void benchmark_frame_plans() {
+    constexpr u32 iterations = 3000;
+    for (const Vec2i size : {Vec2i{1280, 720}, Vec2i{2560, 1440}}) {
+        const detail::FrameConfig3D hdr{.size = size,
+                                        .linear = true,
+                                        .bloom = true,
+                                        .exposure = true,
+                                        .geometry = true,
+                                        .shading = size,
+                                        .velocity = true,
+                                        .shadow_cache = true};
+        std::array configs{hdr, hdr, hdr};
+        configs[1].ssr = true;
+        configs[2].fog_volume = true;
+        for (u32 period : {1u, 2u, 3u}) {
+            for (const bool reference : {true, false}) {
+                detail::FramePlan3D plan;
+                u32 compiles = 0;
+                for (u32 i = 0; i < period; ++i)
+                    assert(plan.prepare(configs[i], reference));
+                const auto start = std::chrono::steady_clock::now();
+                for (u32 i = 0; i < iterations; ++i) {
+                    assert(plan.prepare(configs[i % period], reference));
+                    compiles += !plan.reused;
+                }
+                const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start);
+                std::cout << size.y << "p period=" << period << " slots=" << (reference ? 1 : 2)
+                          << " compiles=" << compiles << '/' << iterations << " ns/prepare=" << ns.count() / iterations
+                          << '\n';
+            }
+        }
+    }
+}
 
 struct Lcg {
     u32 s = 99;
@@ -831,7 +897,12 @@ void test_draw_again_lightmap() {
     assert(again.lightmap == 5 && again.id == 9 && again.history_id == 11 && again.tint == copy.tint);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--frame-plans") {
+        benchmark_frame_plans();
+        return 0;
+    }
+    test_frame_plans();
     test_draw_again_lightmap();
     test_unbounded_skin_pose();
     test_dof_radius();

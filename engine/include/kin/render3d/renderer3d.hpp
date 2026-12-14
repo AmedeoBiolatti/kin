@@ -245,6 +245,9 @@ public:
                                                       std::span<const DataBuffer> buffers = {});
     // Gives `view` a new size (its texture changes); false when it can't.
     Status3D resize(View3D& view, Vec2i size);
+    // Replace both optional effects together. Failure keeps the previous configuration.
+    // The filter runs before temporal resolve or after the camera effects, before bloom and metering.
+    Status3D set_view_effects(View3D& view, const ViewEffects3D& effects);
     // Whether a render of `scene` into `view` can fill only part of it (View3D::set_render_size): the GPU backend's,
     // for a view that is not HDR and a scene without temporal anti-aliasing, global illumination, the fog's sun shafts,
     // occlusion culling, contact shadows or an overlay; and a view without picking. Otherwise renders fill the whole.

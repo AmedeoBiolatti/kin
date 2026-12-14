@@ -14,9 +14,6 @@
 #include <kin/platform/window.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/texture.hpp>
-#if defined(KIN_EXPERIMENTAL_3D)
-#include "gpu_renderer3d.hpp"
-#endif
 #include "gpu_shader.hpp"
 #include "gpu_texture.hpp"
 
@@ -33,6 +30,8 @@ namespace kin {
 class IGpuParticleBackend3D;
 
 namespace gpu {
+class GpuRenderer3D;
+class GpuPost3D;
 // Wraps a GpuTexture so it lives behind a kin::Texture.
 class GpuTextureBackend : public ITextureBackend {
 public:
@@ -234,6 +233,11 @@ public:
 
 private:
 #if defined(KIN_EXPERIMENTAL_3D)
+    friend class gpu::GpuPost3D;
+    const gpu::GpuTexture* sampled_texture(const Texture& texture) const {
+        const auto* t = dynamic_cast<const gpu::GpuTextureBackend*>(texture.backend().get());
+        return t && t->texture() && t->texture().belongs_to(_device.handle()) ? &t->texture() : nullptr;
+    }
     friend class gpu::GpuRenderer3D; // records views into this frame, with its device and pipelines
 #endif
     // The blend a draw uses: its own (`natural`) under BlendMode::Alpha, else

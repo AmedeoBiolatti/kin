@@ -1,6 +1,7 @@
 // Public graph: opaque/cutout geometry -> depth/normal outline shader -> output.
 #include "outline3d_shader.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <iostream>
@@ -23,17 +24,95 @@ int main(int argc, char** argv) {
             app.create_window({.title = "Kin depth/normal graph", .width = 640, .height = 448, .hidden = test});
         Renderer2D renderer{make_render_backend(window, false, true)};
         Renderer3D r3d{renderer};
+        const bool stock = test || (argc > 1 && std::string_view(argv[1]) == "--stock");
+        if (stock && !r3d.capabilities().camera_filter) {
+            std::cerr << "The stock outline requires a native camera filter and sampled depth and normals\n";
+            return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
+        }
+        const auto bytes = outline3d_shader("outline.frag.spv");
+        auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
+        check(bool(cube), "mesh unavailable");
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({4, 3, 6}, {});
+        // --stock reuses the view's prepass. The standalone graph below owns its attachments.
+        if (stock) {
+            auto view = r3d.create_view({640, 448}, {.samples = 1, .hdr = true}).value_or({});
+            ViewEffects3D effects{.filter = outline3d_shader("ink.frag.spv"), .filter_params = {2, .04f, .8f, 1}};
+            scene.ambient_occlusion.enabled = false;
+            scene.contact_shadows.enabled = false;
+            scene.taa.enabled = false;
+            check(bool(scene.draw(cube, {})), "stock mesh");
+            const auto render = [&] {
+                renderer.clear(colors::black);
+                check(bool(r3d.render(view, scene)), "stock outline render");
+                renderer.draw_texture(view.texture(), {0, 0, 640, 448});
+            };
+            const auto shoot = [&] {
+                render();
+                std::vector<u8> pixels;
+                Vec2i size;
+                check(renderer.read_rgba({0, 0, 640, 448}, pixels, size), "stock readback");
+                renderer.present();
+                return pixels;
+            };
+            const auto original = test ? shoot() : std::vector<u8>{};
+            check(bool(r3d.set_view_effects(view, effects)), "camera filter refused");
+            if (!test) {
+                app.run([](f32) {},
+                        [&](f32) {
+                            render();
+                            renderer.present();
+                        });
+                return 0;
+            }
+            auto sdr = r3d.create_view({160, 120}, {.hdr = false}).value_or({});
+            check(sdr && !r3d.set_view_effects(sdr, effects), "camera filter accepted on an SDR view");
+            auto& debug = r3d.debug_stats();
+            check(shoot() != original && debug.graph_plan, "filter did not draw edges");
+            check(!r3d.set_view_effects(view, {.filter = bytes}), "wrong sampler layout accepted");
+            scene.taa.enabled = true;
+            for (const bool before : {true, false}) {
+                effects.before_temporal = before;
+                check(bool(r3d.set_view_effects(view, effects)) && bool(r3d.warm_up(view, scene)), "filter warm-up");
+                shoot();
+                const auto& passes = debug.graph_plan->source.passes;
+                const auto ink = std::ranges::find(passes, "camera_filter", &GraphPassDesc::name);
+                const auto resolve = std::ranges::find(passes, "temporal_resolve", &GraphPassDesc::name);
+                check(ink != passes.end() && resolve != passes.end() && (ink < resolve) == before &&
+                          debug.taa_dispatches && !debug.taa_main_velocity,
+                      "temporal filter order");
+                shoot();
+                check(debug.graph_reused && !debug.pipelines_made && !debug.device_waits, "filter frame churn");
+            }
+            if (r3d.capabilities().temporal_upscaling) {
+                auto scaled =
+                    r3d.create_view({359, 203}, {.samples = 1, .hdr = true, .render_scale = .5f}).value_or({});
+                for (const bool before : {true, false}) {
+                    effects.before_temporal = before;
+                    check(bool(r3d.set_view_effects(scaled, effects)), "scaled filter refused");
+                    renderer.clear(colors::black);
+                    check(bool(r3d.render(scaled, scene)), "scaled filter render");
+                    renderer.present();
+                    const auto& resources = debug.graph_plan->source.resources;
+                    const auto output = std::ranges::find(resources, "filtered_colour", &GraphResourceDesc::name);
+                    check(output != resources.end() && output->size == (before ? Vec2i{180, 102} : Vec2i{359, 203}),
+                          "filter did not follow temporal resolution");
+                }
+            }
+            check(bool(r3d.resize(view, {359, 203})), "filter resize");
+            shoot();
+            check(bool(r3d.set_view_effects(view, {})), "clear camera filter");
+            scene.taa.enabled = false;
+            check(bool(r3d.resize(view, {640, 448})) && shoot() == original, "stock output changed after removal");
+        }
         const auto features = available_graph_features(renderer);
         if (!r3d.capabilities().geometry_pass || !(features & graph_feature::attachments)) {
             std::cerr << "Outline graph requires standalone geometry and sampled float/depth attachments\n";
             return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
         }
-        const auto bytes = outline3d_shader("outline.frag.spv");
         const auto shader = renderer.create_shader(
             {.spirv = {bytes.data(), static_cast<u32>(bytes.size())}, .num_samplers = 2, .num_uniform_buffers = 1});
         check(bool(shader), "outline shader unavailable");
-        auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
-        check(bool(cube), "mesh unavailable");
         ResourceGraphDesc graph;
         graph.resources = {
             {.name = "depth",
@@ -54,8 +133,6 @@ int main(int argc, char** argv) {
             {.name = "output", .reads = {2}, .writes = {3}, .required_features = graph_feature::raster}};
         ResourceGraphCompiler compiler;
         GraphResources resources;
-        Scene3D scene;
-        scene.camera = Camera3D::look_at({4, 3, 6}, {});
         ShaderParams params;
         params.uniforms[0] = 2;
         params.uniforms[1] = 0.04f;
