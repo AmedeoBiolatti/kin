@@ -1740,7 +1740,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
 
     if (prepare) {
-        g.prepared.emplace().target = origin;
+        g.prepared = GpuView3D::Gi::PreparedSlab{.target = origin};
     }
 
     // Each level's jobs: the copies that reach into one of its cores (a voxel more each way), numbered in draw order,
