@@ -43,6 +43,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.17](#q617-dimming-and-tinting-lamps) measures continuous fades and colour changes.
 [Q6.18](#q618-voxel-reuse-during-lamp-animation) checks voxel rebuilds and frame times during the same fades.
 [Q6.19](#q619-a-1080p-walk-with-taa-and-animated-lamps) repeats the comparison with camera motion and TAA at 1920×1080.
+[Q6.20](#q620-voxel-grid-crossings) measures the voxel passes when the moving grid crosses a block boundary.
 
 ## What was measured
 
@@ -3213,6 +3214,102 @@ the original 3,840-frame fade matched Q6.18's block schedule and final
 compares frame times and shows both peak tints beside their controls.
 The adjacent `measurements.zip` contains the benchmark patch for
 `ae4ec108`, timings, capture hashes, selected images and analysis scripts.
+
+## Q6.20 voxel grid crossings
+
+**The extra time at a crossing fell in all three pairs of runs.
+The full view took longer overall.** This comparison uses fresh
+timings of both builds on a shared RTX 4080 Laptop GPU. Every run
+hit a thermal limit and overlapped other compute work. The
+[Q6.19 walk](#q619-a-1080p-walk-with-taa-and-animated-lamps) ran
+under different conditions.
+
+### Moving through the grid
+
+Both versions rebuilt the same 96 blocks at each of ten crossings
+during the 480 moving frames. All 134 sampled PNGs with animated
+lamps and all 134 steady controls matched byte for byte. The ray
+budget stayed at 32,768 and native storage stayed at 553 MiB.
+
+| 1080p walk, GPU ms | Q6.19 | Q6.20 |
+|---|---:|---:|
+| Extra time at crossings | 6.362 | 6.214 |
+| Full view at crossings | 22.807 | 24.694 |
+| Full view without a rebuild | 16.475 | 18.785 |
+| Full view over all motion | 16.499 | 18.803 |
+| Full view p95 over all motion | 19.856 | 26.243 |
+
+For each crossing, subtract the mean time of the two neighbouring
+frames. The first and last crossings include one stationary neighbour
+each. Median overhead went from 9.31 to 7.46 ms, 6.09 to 5.73 ms and
+6.36 to 6.21 ms in successive pairs. The table takes the median of
+the three run medians or p95s per version. Runs alternated in pairs
+with the order reversed for the middle pair. Capture runs were separate.
+
+Even the 470 moving frames without a rebuild slowed by 14%. Neither
+changed pass runs on those frames. Median GPU clocks differed by
+75 MHz and competing work varied during the walk. These runs leave
+the effect on whole-frame time at matched load open.
+
+### Repeating the crossings
+
+We reused the [Q6.7 diagnostic](#q67-voxel-block-updates)
+at 512×320 with one level. The camera moves 1.6 m back and forth
+in the café and on the street. Every measured frame updates 96
+blocks. Separate runs gave mixed results. The median combined time
+fell from 6.229 to 6.125 ms, but the heavier café crossing rose
+from 7.117 to 8.032 ms. Even the unchanged main shading pass took
+22% longer with Q6.20.
+
+To bring the samples closer together in time, a second diagnostic
+switched between both sets of shaders in the same process. Each
+visit covers both camera positions. In each group of four visits
+the outer two used one version and the middle two used the other.
+Two of four runs reversed that order. The middle 64 of 96 frames
+in each view gave **256 measured frames per version** with no
+acceleration structure builds.
+
+| GPU time, pooled median in ms | Q6.19 | Q6.20 |
+|---|---:|---:|
+| Clear, coverage and materials | 9.805 | 6.063 |
+| Distance field | 0.724 | 0.503 |
+| Combined per frame | 11.716 | 7.858 |
+| Main shading | 2.996 | 3.025 |
+| Full view | 25.550 | 21.399 |
+
+**Combined time fell by 33%** when alternating shaders. It fell
+in all four runs and at both positions in each view, including
+a 14% drop at the heavier café crossing. The combined row sums the
+passes on each frame before taking the median. Under shared GPU
+load, these timings include time lost to other jobs. The repeated
+crossings exaggerate how often this work runs during normal play.
+
+### Shader changes and validation
+
+The old voxelizer assigned one thread per triangle, then queued
+wide triangles in shared memory and loaded them again. Four teams
+of 16 threads now handle four triangles at once. Each team walks
+its triangle's columns in strides of 16. The CPU still culls runs
+of 64 triangles. The ownership, cutout and shading tests are unchanged.
+
+Each step of the distance flood writes a smaller margin. With jumps
+of 8, 4, 2, 1 and 1 voxels, the remaining jumps can carry a seed
+at most 8, 4, 2, 1 and 0 voxels respectively along each axis.
+The first step also wraps just three texture coordinates per axis
+and combines them for the 27 samples.
+
+On the repeated café and street crossings, all four readbacks
+matched Q6.19 byte for byte across albedo, normal, emission and
+distance. The scroll regression also compared intersecting X and Z
+slabs on a 96 × 64 × 96 grid against a fresh build on NVIDIA and
+lavapipe. The native Vulkan checks passed on both. All 16 stock GI
+tests and four focused GI suites passed on NVIDIA.
+
+See `f91b427d` on `experiment/renderer3d-ray-grid-crossings`.
+The native worktree's `out/runs/renderer-q620/index.html` lets you
+inspect each crossing. The adjacent `measurements.zip` contains
+the timings, image and voxel hashes, selected captures, test logs
+and analysis scripts.
 
 ## What to improve and how to check it
 
