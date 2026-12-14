@@ -50,6 +50,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.24](#q624-cpu-cost-of-native-ray-preparation) profiles CPU draw submission and reduces the cost of native ray preparation.
 [Q6.25](#q625-hardware-ray-traced-reflections) tests offscreen reflections and measures the cost of sharing the native GI scene.
 [Q6.26](#q626-glossy-reflections-through-the-atrium-portal) compares rough and polished surfaces in the portal gallery and measures the cost on Bistro.
+[Q6.27](#q627-adaptive-sampling-for-glossy-reflections) measures how many rays rough surfaces can share without dimming the reflection.
 
 ## What was measured
 
@@ -3820,6 +3821,74 @@ See `ded26922` on `experiment/renderer3d-glossy-reflections`. Open the
 native worktree's `out/runs/renderer-q626/index.html` for the interactive
 comparisons. The adjacent `measurements.zip` contains the scene harness,
 captures, scripts, timing data, logs and replay instructions.
+
+## Q6.27 Adaptive sampling for glossy reflections
+
+The [glossy path](#q626-glossy-reflections-through-the-atrium-portal)
+now rotates the sampled positions in each 2×2 block. With valid history,
+a uniform block traces four rays below 0.18 roughness, two on a diagonal
+from 0.18 to below 0.32 and one from 0.32 up to the reflection cutoff.
+Each skipped pixel checks the selected corner's depth, normal and
+roughness. An absent or incompatible corner forces a local sample.
+Sharp mirrors and the first frame after a reset keep full sampling.
+The filter still resolves every pixel. A skipped pixel has zero weight,
+so it cannot dim the image by registering a miss.
+
+### Bistro at 1920×1080
+
+| Whole view, ms | Filtered mirror | Full GGX | Adaptive GGX |
+|---|---:|---:|---:|
+| GPU median | 8.53 | 10.49 | 9.10 |
+| GPU 95th percentile | 10.67 | 13.32 | 10.91 |
+
+We ran the same RTX 4080 Laptop GPU walk with TAA, 96 animated lamps
+and native GI. Each entry gives the median of two per-run statistics
+over frames 384–863 of 1,024. Full and adaptive GGX used identical
+GPU allocations, including 71.2 MiB per view above the mirror path.
+Final captures matched byte for byte within each mode.
+
+The separate walks saved 1.39 ms on the median GPU view time. The
+pairwise savings were 0.07 and 2.71 ms. Median GPU clocks ranged from
+930 to 1,335 MHz and background CPU load varied widely.
+
+To isolate the sampling change, two extra walks alternated the rate
+inside the new shader, keeping history active. Each adjacent pair
+contained one full and one adaptive frame. Reversing the pattern for
+the second walk covered every moving camera position at both rates.
+Adaptive sampling was faster in 479 of 480 pairs. Median savings were
+2.77 and 2.81 ms respectively, or **2.80 ms across all pairs**.
+The alternating shader exists only in the measurement harness.
+
+### Image checks
+
+We replayed the 168-frame Atrium portal test with the same rigid models
+and stock materials. Only the destination view traced rays. The original
+authored gallery still uses SSR. Mean absolute frame-to-frame change on
+the 0–255 RGB scale increased slightly with adaptive sampling.
+
+| Stationary region | Full GGX | Adaptive GGX |
+|---|---:|---:|
+| Floor | 0.033 | 0.039 |
+| Wall mirror | 0.095 | 0.096 |
+| Pool | 0.185 | 0.200 |
+
+The camera cut matched the full-rate capture exactly. After the trim
+switched off, the pool retained 4.9% of the colour change on the first
+frame compared with 4.2% previously. Bistro's final street image
+differed by 0.35 levels on average. Small highlights can change much
+more. At least one channel differed by over ten levels in 0.76% of
+pixels, with a peak of 138 near the awning.
+
+The Vulkan access suite passed on NVIDIA and lavapipe. It checks sharp
+mirror coverage and the brightness of a broad reflection over multiple
+rotations on an odd-sized view. The four GI suites, planar and reflection
+probe checks passed on NVIDIA.
+
+See `7f0e48d3` on `experiment/renderer3d-adaptive-glossy`. The native
+worktree's `out/runs/renderer-q627/index.html` compares the gallery,
+pool and street, including a zoom on the largest difference. The
+adjacent `measurements.zip` contains the captures, raw data, tests,
+scripts and instructions for both timing methods.
 
 ## What to improve and how to check it
 
