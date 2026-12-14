@@ -3818,6 +3818,7 @@ void test_gpu_gi_scene_scrolls() {
         kin::u32 side = 128;
         float camera_z = 0.0f;
         bool extra_pillar = false;
+        bool split_pillars = false;
         const auto scene_of = [&](float x) {
             kin::Scene3D scene;
             scene.camera = kin::Camera3D::look_at({x, 1.5f, camera_z}, {x + 1.0f, 1.5f, camera_z}, 60.0f);
@@ -3836,7 +3837,10 @@ void test_gpu_gi_scene_scrolls() {
             }
             (void)scene.draw(ball, Mat4f::translation({4.1f, 0.9f, 0.4f}), {.color = Color::rgb(200, 60, 60)});
             if (extra_pillar) {
-                (void)scene.draw(pillar, Mat4f::translation({5.1f, 1.5f, 0.0f}), {.color = Color::rgb(30, 200, 50)});
+                const Color green = Color::rgb(30, 200, 50);
+                (void)scene.draw(pillar, Mat4f::translation({5.1f, 1.5f, 0.0f}), {.color = green});
+                (void)scene.draw(pillar, Mat4f::translation({5.1f, 1.5f, 1.0f}),
+                                 {.color = green, .roughness = split_pillars ? 0.5f : 1.0f});
             }
             return scene;
         };
@@ -3919,6 +3923,29 @@ void test_gpu_gi_scene_scrolls() {
         stats = step(view, 0.6f);
         assert(stats.gi_built && stats.gi_blocks == (12u + 11u + 12u) * 8u);
         (void)same_as_afresh(0.6f);
+
+        // Roughness changes the draw grouping without changing voxel inputs. The prepared runs refer
+        // to the merged draw, so the two separate draws need a fresh selection at the crossing.
+        // Start clean so the outer level has no pending edits from the added pillars.
+        camera_z = 0.0f;
+        view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        assert(step(view, 0.25f).gi_built);
+        assert(step(view, 0.31f).gi_prepared_blocks == 96);
+        split_pillars = true;
+        stats = step(view, 0.43f);
+        assert(stats.gi_built && !stats.gi_reused_blocks && stats.gi_triangles > 0);
+        (void)same_as_afresh(0.43f);
+
+        // Beyond the end of the floor the selected slab is empty. No coverage was prepared, but the
+        // crossing must still clear the old surfaces in the wrapped storage and update the distances.
+        assert(step(view, 16.25f).gi_built);
+        for (const float x : {16.31f, 16.37f}) {
+            stats = step(view, x);
+            assert(!stats.gi_built && !stats.gi_prepared_blocks);
+        }
+        stats = step(view, 16.43f);
+        assert(stats.gi_built && stats.gi_blocks == 96 && !stats.gi_reused_blocks && !stats.gi_triangles);
+        (void)same_as_afresh(16.43f);
     });
 }
 

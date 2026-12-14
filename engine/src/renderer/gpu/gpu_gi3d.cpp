@@ -1213,7 +1213,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const auto visible_origin = origin;
     if (!same_copies || std::any_of(g.waiting_changes.begin(), g.waiting_changes.end(),
                                     [](const auto& waiting) { return !waiting.empty(); })) {
-        g.prepared_origin.reset();
+        g.prepared.reset();
     } else if (origin == g.origin && travel_squared > 0.0f && travel_squared <= cell * cell) {
         // On a quiet frame look two steps ahead. Bound speculative work to one slab, even on a diagonal.
         auto ahead = origin;
@@ -1225,12 +1225,18 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 shifts += ahead[k][a] != origin[k][a];
             }
         }
-        if (shifts == 1 && g.prepared_origin != ahead) {
+        if (shifts == 1 && (!g.prepared || g.prepared->target != ahead)) {
             origin = ahead;
         }
     }
     const bool prepare = origin != visible_origin;
-    const bool reuse = !prepare && g.prepared_origin == origin;
+    // The same ordered copies can be grouped into different draws. Cached jobs and copy numbers in the
+    // work list are relative to that grouping, so check the selected copies before using either.
+    const bool reuse_selection =
+        !prepare && g.prepared && g.prepared->target == origin &&
+        std::all_of(g.prepared->selected.begin(), g.prepared->selected.end(),
+                    [&](const auto& entry) { return copies[entry.index].job == entry.job; });
+    const bool reuse = reuse_selection && !g.prepared->work.empty();
 
     // The blocks to make again, each level's: all of them on a whole build, else those its window gained (the camera
     // moved) and those a change reaches into (its box, a voxel more each way). Each as a bit a stored block, a list
@@ -1663,20 +1669,37 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         return true; // nothing it is made of changed, and the windows stayed
     }
 
-    // Any actual work below overwrites scratch, whether or not the camera went where we expected.
-    g.prepared_origin.reset();
+    if (prepare) {
+        g.prepared.emplace().target = origin;
+    }
 
     // Each level's jobs: the copies that reach into one of its cores (a voxel more each way), numbered in draw order,
     // and of each the runs of triangles that do (`pairs`: the copy in the job, the run; a skinned copy's all of them,
     // its runs' boxes being at rest).
-    struct LevelJob {
-        u32 job, copy_first, copies, item_first, pair_first, pairs;
-    };
+    using LevelJob = GpuView3D::Gi::LevelJob;
     std::array<std::vector<LevelJob>, max_gi_levels> level_jobs;
     std::vector<GiCopy> records;
     std::vector<u32> pairs;
     u64 voxelized = 0;
     for (u32 k = 0; k < levels; ++k) {
+        if (cores[k].empty()) {
+            continue;
+        }
+        if (reuse_selection) {
+            // A prediction covers exactly one level. Rebuild only its selected instance records,
+            // using this frame's joint offsets and material bindings.
+            auto& slab = *g.prepared;
+            records.reserve(slab.selected.size());
+            for (const auto& entry : slab.selected) {
+                records.push_back(record_of(copies[entry.index]));
+            }
+            level_jobs[k] = std::move(slab.jobs);
+            voxelized = slab.triangles;
+            if (reuse) {
+                dirty = std::move(slab.work);
+            }
+            continue;
+        }
         const f32 c = cell * static_cast<f32>(1u << k);
         std::vector<Bounds3D> regions;
         for (const GiBlocks& b : cores[k]) {
@@ -1733,6 +1756,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                         voxelized += std::min(gi_run_triangles, j.triangles - r * gi_run_triangles);
                     }
                 }
+                if (prepare) {
+                    g.prepared->selected.push_back({at, job});
+                }
                 records.push_back(record_of(copies[at]));
                 ++lj.copies;
                 items += j.triangles;
@@ -1744,7 +1770,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         }
     }
 
-    if (prepare && pairs.empty()) {
+    if (!prepare) {
+        g.prepared.reset(); // the crossing consumed the selection or a different update overwrote scratch
+    } else if (pairs.empty()) {
         made.clear();
         return true;
     }
@@ -1761,16 +1789,18 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         _device->upload_storage_buffer(_gi_joints->handle(), 0, bytes, joints.data(), /*cycle=*/true);
     }
     {
-        const u32 pairs_first = static_cast<u32>(dirty.size());
-        dirty.insert(dirty.end(), pairs.begin(), pairs.end()); // the runs to voxelize, after the bits
+        if (!reuse_selection) {
+            const u32 pairs_first = static_cast<u32>(dirty.size());
+            dirty.insert(dirty.end(), pairs.begin(), pairs.end()); // the runs to voxelize, after the bits
+            for (auto& list : level_jobs) {
+                for (LevelJob& lj : list) {
+                    lj.pair_first = pairs_first + lj.pair_first * 2; // in words
+                }
+            }
+        }
         const u32 bytes = static_cast<u32>(dirty.size() * sizeof(u32));
         ensure_buffer(_gi_dirty, bytes, 1024, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(_gi_dirty->handle(), 0, bytes, dirty.data(), /*cycle=*/true);
-        for (std::vector<LevelJob>& list : level_jobs) {
-            for (LevelJob& lj : list) {
-                lj.pair_first = pairs_first + lj.pair_first * 2; // in words
-            }
-        }
         const u32 list = static_cast<u32>(made.size() * sizeof(u32));
         ensure_buffer(_gi_blocks, list, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(_gi_blocks->handle(), 0, list, made.data(), /*cycle=*/true);
@@ -1809,11 +1839,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     std::array<GiBlocks, max_gi_levels> voxel_bounds{};
     for (u32 k = 0; k < levels; ++k) {
         std::vector<LevelJob>& list = level_jobs[k];
-        std::stable_sort(list.begin(), list.end(), [&](const LevelJob& a, const LevelJob& b) {
-            const Job &x = jobs[a.job], &y = jobs[b.job];
-            return std::tuple{x.mesh->vertices, x.mesh->indices, x.skinned ? x.mesh->skin : nullptr} <
-                   std::tuple{y.mesh->vertices, y.mesh->indices, y.skinned ? y.mesh->skin : nullptr};
-        });
+        if (!reuse_selection) {
+            std::stable_sort(list.begin(), list.end(), [&](const LevelJob& a, const LevelJob& b) {
+                const Job &x = jobs[a.job], &y = jobs[b.job];
+                return std::tuple{x.mesh->vertices, x.mesh->indices, x.skinned ? x.mesh->skin : nullptr} <
+                       std::tuple{y.mesh->vertices, y.mesh->indices, y.skinned ? y.mesh->skin : nullptr};
+            });
+        }
         GiBlocks& round = voxel_bounds[k];
         for (const GiBlocks& b : cores[k]) {
             round = round.empty() ? b : round_both(round, b);
@@ -1906,7 +1938,14 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             SDL_EndGPUComputePass(pass);
         }
         if (prepare) {
-            g.prepared_origin = origin;
+            g.prepared->work = std::move(dirty);
+            g.prepared->triangles = voxelized;
+            for (auto& list : level_jobs) {
+                if (!list.empty()) {
+                    g.prepared->jobs = std::move(list);
+                    break;
+                }
+            }
             stats.gi_prepared_blocks = static_cast<u32>(made.size());
             stats.gi_dispatches = dispatches;
             made.clear(); // no lighting, probe placement or history invalidation until the real crossing

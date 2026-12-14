@@ -527,7 +527,23 @@ private:
         u32 levels = 0;
         f32 cell = 0.0f;
         std::array<std::array<i32, 3>, max_gi_levels> origin{};
-        std::optional<decltype(origin)> prepared_origin; // owners and face bits for one future slab
+        struct LevelJob {
+            u32 job, copy_first, copies, item_first, pair_first, pairs;
+        };
+        // One predicted slab. Keep indices only: draw pointers, joint offsets and the renderer's upload
+        // buffers belong to the current submission. An empty work list remembers a search with no runs.
+        struct PreparedSlab {
+            decltype(origin) target;
+            struct SelectedCopy {
+                std::size_t index;
+                u32 job;
+            };
+            std::vector<SelectedCopy> selected;
+            std::vector<LevelJob> jobs;
+            std::vector<u32> work; // dirty bits followed by (copy, run) pairs, ready for upload
+            u64 triangles = 0;
+        };
+        std::optional<PreparedSlab> prepared;
         u64 key = 0;
         bool valid = false; // the textures hold a built scene
         std::vector<std::pair<u64, Bounds3D>> copies;

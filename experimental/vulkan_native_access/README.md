@@ -1613,6 +1613,15 @@ scene on two frames. Include the first step and turnaround in the
 whole-walk statistics. The first step has no prior motion to predict
 it, and an approach to a boundary can reverse before crossing it.
 
+### Q6.22 reusing the selection for a predicted slab
+
+Use the same walk and frame counters as Q6.21. The view keeps the
+CPU selection for one predicted slab, including a search that found
+no runs. An empty result has no GPU coverage to count in `prepared`
+or `reused`. At the crossing it still contributes to `blocks`.
+Compare `cpu_ms` at preparation and delivery separately and as a
+pair. The walk includes two empty crossings at frames 424 and 584.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

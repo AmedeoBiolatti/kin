@@ -1181,8 +1181,11 @@ the plan's G5b results.
   On a quiet frame, if the camera moved at most one base cell, the renderer checks whether two more such steps
   would bring in a single slab. It can select that slab's triangle owners and facing bits early in the view's
   existing scratch buffers. The current textures, distances, lighting and probes stay on the actual window.
-  The crossing still writes all the slab's surfaces and floods the distances. Changes to the voxel inputs, pending
-  edits or a different crossing discard the prediction. A turn can leave some coverage work unused.
+  The view also keeps the selected instances and triangle runs for that slab. At the crossing it checks that
+  the selected instances still belong to the same draws and reads their current material and pose data. Even an
+  empty selection saves a second search. The crossing still clears the old surfaces and floods the distances.
+  Changes to the voxel inputs, pending edits or a different crossing discard the prediction. A turn can leave
+  some coverage work unused.
   In `debug_stats()`, `gi_built` and `gi_blocks` count visible updates. `gi_prepared_blocks` counts coverage work
   done early, and `gi_reused_blocks` counts how many of the visible blocks used that work. `gi_dispatches` includes
   early dispatches.
