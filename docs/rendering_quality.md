@@ -57,6 +57,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.31](#q631-sharing-ray-traced-geometry-across-cameras) measures the cost of building the same ray-traced geometry for several cameras.
 [Q6.32](#q632-reflection-rays-through-portals) checks which room a reflected ray sees through an opening.
 [Q6.33](#q633-hardware-reflections-with-borrowed-gi) checks the linked cameras when the main view supplies their diffuse lighting.
+[Q6.34](#q634-lighting-at-reflection-hits) checks direct and indirect lighting on the surfaces seen by hardware rays.
 
 ## What was measured
 
@@ -4257,6 +4258,56 @@ comparison uses only the rendered region of each texture. Open
 the floor through the portal, the mirror and both pool pictures.
 `measurements.zip` beside it contains the captures, scripts, timings
 and GPU test logs.
+
+## Q6.34 Lighting at reflection hits
+
+A mirror can see a wall behind the camera. The light on that wall
+can also be outside the camera's light grid. The [reflection shader](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now checks up to 32 scene lamps at the final hit, including after a
+portal crossing. It also evaluates the fill light and samples diffuse
+GI there. Probe coverage replaces the corresponding share of ambient
+light. A linked camera can use the main camera's field.
+
+The Vulkan mirror test puts a point light and a spot behind the eye.
+It checks the radius and cone, a shadow caster between the point and
+the wall, another beyond the point, and the fill light alone. A second
+setup gives only the lender a green sky. The reflected wall picks up
+green light even with a black borrower sky and goes dark at zero probe
+intensity.
+
+### Atrium hit lighting comparison
+
+On the RTX 4080 Laptop GPU the change was subtle at 960×540. In
+frame 197 the dark tiles near the right wall lose some blue light.
+In frame 181 the floor in the linked portal view gets warmer. Across
+12 hybrid main captures, 1.13% of pixels changed by more than ten
+8-bit values in any RGB channel. All 20 linked pictures changed in
+their active regions. All 12 SSR-only main captures matched Q6.33
+exactly. These differences measure the extent of the change. The
+mirror test checks the lighting against known inputs.
+
+For timing, the same process switched all cameras between the Q6.33
+and Q6.34 shaders in old, new, new, old order. Both shaders used the
+new parameter layout and CPU preparation. The 1,808-frame replay
+used the Q6.33 warm-up and sampling rules, with 576 moving samples
+per shader and no image readbacks.
+
+| Time in ms | Q6.33 median | Q6.34 median | Q6.33 p95 | Q6.34 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.35 | 1.52 | 2.65 | 2.88 |
+| Scene step through present | 6.45 | 6.40 | 10.86 | 10.03 |
+| Through present with four linked views | 6.67 | 6.65 | 10.52 | 9.64 |
+
+Main view GPU time increased in each of six paired moves, with a
+median increase of 0.17 ms. The frame time differences varied in
+sign. All 4,702 linked renders requesting hybrid reflections used
+them, including 2,867 partial pictures. Median tracked GPU payload
+stayed at 407.90 MiB.
+
+Open `out/runs/renderer-q634/atrium.html` in the native worktree to
+compare the main view, mirror, portal and pool. Hold the space bar
+to compare a detail in place. The adjacent `measurements.zip` includes
+captures, timing data, scripts and GPU test logs.
 
 ## What to improve and how to check it
 

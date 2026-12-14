@@ -3870,7 +3870,13 @@ before enabling ray queries. Older light variants can still interpret
 the ray colours as screen-space hit distances.
 
 The renderer traces one mirror bounce from the prepass normal. It shades hits
-using the current material, emission, ambient light and shadowed sunlight.
+using the current material and emission, the sun, the fill and up to 32
+point and spot lights. The first eligible lights in scene order participate,
+points first, even behind the camera. Enable a lamp's shadow to cast a
+visibility ray toward it within its shadow range. The view's diffuse GI
+probes replace ambient light where they have coverage, including probes
+borrowed through `lit_by`. Shadow rays stay in the room of the final hit.
+
 Misses keep the ordinary probe or environment contribution. The main pass
 applies the receiver's Fresnel response and roughness fade. Planar pictures
 still take precedence. Glossy surfaces read a filtered version of the

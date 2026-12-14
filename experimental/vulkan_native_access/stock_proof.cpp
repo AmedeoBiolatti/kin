@@ -302,6 +302,82 @@ void check_reflections(Fixture& f, bool native) {
     }
     std::cout << "PASS native reflections, offscreen hits, misses, resize, SSR fallback and shared GI geometry\n";
 }
+void check_reflection_lighting(Fixture& f) {
+    auto& scene = f.scene;
+    scene.clear();
+    scene.global_illumination = {};
+    scene.fog = {};
+    scene.taa.enabled = false;
+    scene.portals.clear();
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    scene.camera = Camera3D::look_at({0, 0, 6}, {}, 40);
+    scene.lights.sun.color = scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    const auto center = [&](const auto& pixels, int c) {
+        check(stats.ray_reflections_active, stats.ray_reflections_fallback);
+        return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4 + c];
+    };
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    Material3D wall{.color = colors::white, .roughness = 1};
+    mirror.double_sided = wall.double_sided = true;
+    const auto submit = [&](float z) {
+        scene.clear();
+        check(bool(scene.draw(f.receiver, f.face, mirror)) &&
+                  bool(scene.draw(f.blocker, Mat4f::translation({0, 0, z}) * f.face, wall)),
+              "mirror and diffuse wall behind eye");
+    };
+    submit(10);
+    check(center(f.picture(view), 0) < 8, "unlit reflected wall");
+    // Neither the lamp nor its influence sphere reaches the camera frustum.
+    scene.lights.points.push_back({.position = {1, 0, 9}, .color = {4, 0, 0}, .radius = 2.2f, .shadow_enabled = true});
+    const auto shade = [&](float x) {
+        const auto place = Mat4f::translation({x, 0, 10 - x}) * f.face * Mat4f::scaling({.4f, 1, .4f});
+        check(bool(scene.draw(f.blocker, place, wall)), "off-axis shadow caster");
+    };
+    shade(1.5f);
+    check(center(f.picture(view), 0) > 160, "point shadow stops at lamp");
+    shade(.5f);
+    check(center(f.picture(view), 0) < 8, "caster between lamp and reflected wall");
+    scene.lights.points[0].shadow_enabled = false;
+    check(center(f.picture(view), 0) > 160, "unshadowed point light");
+    scene.lights.points[0].radius = 1;
+    check(center(f.picture(view), 0) < 8, "point light outside reach");
+    scene.lights.spots.push_back({.position = {1, 0, 9}, .direction = {-1, 0, 1}, .color = {0, 4, 0}, .radius = 2.2f});
+    check(center(f.picture(view), 1) > 160, "spot inside cone");
+    scene.lights.spots[0].direction = {1, 0, 0};
+    check(center(f.picture(view), 1) < 8, "spot outside cone");
+    scene.lights.fill = {.direction = {0, 0, -1}, .color = {0, 0, 1}};
+    check(center(f.picture(view), 2) > 160, "directional fill on reflected wall");
+    scene.lights.fill.color = {0, 0, 0};
+
+    // Only the lender sees green sky. With a black borrower sky, a green hit must come from the probe field.
+    submit(8);
+    auto lender = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+    auto& gi = scene.global_illumination;
+    gi.enabled = true;
+    gi.area = {{-3, -2, -1}, {3, 2, 9}};
+    gi.cell = .5f;
+    gi.levels = 1;
+    gi.side = gi.height = 32;
+    gi.emitters = GiEmitters3D::Probes;
+    gi.probes.rays = 64;
+    gi.probes.native_ray_query = true;
+    scene.lights.ambient = {0, 1, 0};
+    for (int i = 0; i < 4; ++i)
+        f.picture(lender);
+    check(stats.ray_gi_active && stats.ray_reflections_shared, "lender gathers and reflects");
+    scene.lights.ambient = {0, 0, 0};
+    const auto borrowed = [&] {
+        check(bool(f.raster.render(view, scene, lender)) && stats.gi_resolved && !stats.ray_reflections_shared,
+              "borrow reflected illumination without borrowing geometry");
+        return center(f.pixels(view), 1);
+    };
+    check(borrowed() > 80, "reflected hit reads borrowed GI");
+    gi.probes.intensity = 0;
+    check(borrowed() < 8, "borrower controls probe intensity");
+    std::cout << "PASS reflected point, spot, shadow range, fill and borrowed indirect light\n";
+}
 void check_portal_reflections(Fixture& f) {
     // The mirror looks back past the eye at a red lamp. The opening turns its ray toward a green lamp on +X.
     auto& scene = f.scene;
@@ -697,6 +773,7 @@ void check_native_stock(App& app, bool bench) {
             check_reflections(f, true);
             check_portal_reflections(f);
             check_hybrid_reflections(f, true);
+            check_reflection_lighting(f);
         }
     }
     if (!bench) {

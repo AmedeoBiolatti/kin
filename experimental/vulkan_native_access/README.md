@@ -1668,10 +1668,21 @@ white vertex colours, shadow casting and reception, retained triangles
 and up to 2,048 meshes and instances. Rigid transforms can change.
 Base and emission maps use the same material descriptors and alpha
 tests as GI, with mip selection based on the reflected pixel footprint.
-Hits return diffuse sun and ambient light plus emission. Sun visibility
-uses a second ray over the configured distance. This pass has no
-recursive specular or indirect diffuse evaluation at the hit. It does
-not trace normal-map detail.
+Hits return emission and diffuse light. The sun and shadowed fill use
+visibility rays over the configured distance. Each dispatch packs up
+to 32 eligible scene lamps, points then spots in submission order.
+This list includes offscreen lamps. It uses the grid's size, radius,
+colour and cone parameters. A shadowed lamp within shadow reach gets
+a hard visibility test ending just before the lamp. The raster shadow
+map budget and resolution do not apply to these tests.
+
+Reflection binding 11 holds three sampled volumes from `gi_atlases`.
+They use the active probe field's irradiance, moments and probe data,
+including a lender's field and emission group gains. The hit reads
+one diffuse direction, blends by probe coverage and keeps hemispheric
+ambient outside coverage. A view without GI binds the normal dummy
+volumes and skips the lookup. These hits omit recursive specular,
+normal maps, projected lamp images and direct area lighting.
 
 MSAA, fog, sky or environment lighting, point, spot or fill lights,
 skinning, morphs, surface shaders and alpha blending select hybrid
@@ -1684,8 +1695,8 @@ the mirror filter, even when `native_glossy` is requested.
 Only the ray scene is reduced. Opaque surfaces with a GI stand-in and
 no vertex offsets can supply baked base colour and linear emission
 when material descriptors are available. The raster passes keep the
-original scene. Deformation, transparency, portal pictures, local
-lights and indirect lighting can appear in the screen result. The
+original scene. Deformation, transparency, portal pictures and
+the full material response can appear in the screen result. The
 ray hit applies distance fog along the reflected path.
 Decals, an empty rigid subset or a rejected native allocation keep
 ordinary SSR.
@@ -1699,8 +1710,8 @@ distance limit. A nearer rigid hit wins. On reaching an opening the
 shader transforms the point and direction and queries the same TLAS
 from the exit. It permits four crossings before treating another as
 a miss. Texture footprints, cutout tests, fog and the mirror filter
-use the accumulated distance. Shading and the local sun visibility
-query use the final hit in world space. Secondary sun rays stay in
+use the accumulated distance. Shading, probe lookups and shadow
+queries use the final hit in world space. Shadow rays stay in
 that space. Screen hits at or beyond an opening cannot override the
 linked result. Apertures come from the original scene even when the
 hybrid path filters out the portal surface. Link changes invalidate

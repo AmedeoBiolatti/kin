@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_device.hpp"
+#include "gpu_light_grid3d.hpp"
 #include "gpu_portal_rays3d.hpp"
 
 #include <algorithm>
@@ -77,9 +78,13 @@ struct NativeRayReflections {
     Vec4f fog;      // RGB and distance density along the reflected segment
     u32 portal_count = 0, pyramid_word = 0;
     Vec2i prior_grid{}; // previous picture's actual half-size grid, independent of this render's extent
+    Vec4f fill_direction, fill_colour;
+    std::array<Vec4f, 7> probes{};
+    std::array<Vec4f, 2> emission_scale{};
+    std::array<GridLight, 32> lamps{}; // batch.z entries, including lights outside the camera frustum
     RayPortals portals;
 };
-static_assert(sizeof(NativeRayReflections) == 304 + sizeof(RayPortals));
+static_assert(sizeof(NativeRayReflections) == 480 + 32 * sizeof(GridLight) + sizeof(RayPortals));
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
@@ -97,7 +102,7 @@ public:
                         bool adaptive = false, GpuRenderer3D* renderer = nullptr);
     bool record_reflections(GpuFrame&, const GpuBuffer&, const GpuTexture& depth, const GpuTexture& normals,
                             const GpuTexture* material, const Scene3D&, GpuRenderer3D&, NativeRayReflections,
-                            bool reuse_gi, std::string& error);
+                            std::span<const SDL_GPUTextureSamplerBinding, 3> gi, bool reuse_gi, std::string& error);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});

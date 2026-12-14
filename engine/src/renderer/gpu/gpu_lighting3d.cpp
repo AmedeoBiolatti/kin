@@ -449,6 +449,27 @@ void GpuRenderer3D::blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuVi
     dispatch(view._ao_raw, view._ao_across, view._contact_raw, view._contact_across);
 }
 
+GridLight grid_light(const PointLightSource3D& l, f32 shadow_layer) {
+    GridLight g{};
+    put(g.at, l.position, l.radius);
+    const f32 size = std::max(l.size, 0.01f);
+    put_color(g.colour, l.color, size * size);
+    put(g.axis, {}, -2.0f);
+    put(g.cone, {0.0f, shadow_layer, 0.0f}, 0.0f);
+    return g;
+}
+
+GridLight grid_light(const SpotLightSource3D& l, f32 shadow_layer) {
+    const SpotCone3D cone = spot_cone(l);
+    GridLight g{};
+    put(g.at, l.position, l.radius);
+    const f32 size = std::max(l.size, 0.01f);
+    put_color(g.colour, l.color, size * size);
+    put(g.axis, cone.axis, cone.cos_outer);
+    put(g.cone, {cone.scale, shadow_layer, 0.0f}, 0.0f);
+    return g;
+}
+
 GridLight PortalLamp::packed() const {
     GridLight g;
     put(g.at, image.position, image.radius);
@@ -1093,25 +1114,12 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
         spheres.reserve(list.capacity());
         for (std::size_t j = 0; j < ctx.chosen.size(); ++j) {
             const PointLightSource3D& l = *ctx.chosen[j].second;
-            GridLight g{};
-            put(g.at, l.position, l.radius);
-            const f32 size = std::max(l.size, 0.01f);
-            put_color(g.colour, l.color, size * size);
-            put(g.axis, {}, -2.0f);
-            put(g.cone, {0.0f, ctx.point_layers[j], 0.0f}, 0.0f);
-            list.push_back(g);
+            list.push_back(grid_light(l, ctx.point_layers[j]));
             spheres.push_back({l.position, l.radius});
         }
         for (std::size_t k = 0; k < ctx.spots.size(); ++k) {
             const SpotLightSource3D& l = lights.spots[ctx.spots[k]];
-            const SpotCone3D cone = spot_cone(l);
-            GridLight g{};
-            put(g.at, l.position, l.radius);
-            const f32 size = std::max(l.size, 0.01f);
-            put_color(g.colour, l.color, size * size);
-            put(g.axis, cone.axis, cone.cos_outer);
-            put(g.cone, {cone.scale, ctx.spot_layers[k], 0.0f}, 0.0f);
-            list.push_back(g);
+            list.push_back(grid_light(l, ctx.spot_layers[k]));
             Vec3f c;
             f32 r;
             spot_bounding_sphere(l, c, r);

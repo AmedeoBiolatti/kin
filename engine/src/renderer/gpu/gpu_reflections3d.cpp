@@ -672,6 +672,34 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
         params.ambient = {up.r, up.g, up.b, 0};
         params.ground = {down.r, down.g, down.b, 0};
+        const auto& fill = lights.fill;
+        if (length_squared(fill.direction) > 0 && !(ctx.baked && fill.bake == LightBake3D::Baked)) {
+            const auto dir = normalize(fill.direction);
+            const auto& shadow = lights.fill_shadow;
+            params.fill_direction = {dir.x, dir.y, dir.z, shadow.enabled ? std::clamp(shadow.strength, 0.f, 1.f) : 0.f};
+            params.fill_colour = {fill.color.r, fill.color.g, fill.color.b, 0};
+        }
+        // A hit can be behind the eye or across a link. The camera's light grid and shadow slots don't cover it.
+        auto add_lamps = [&](const auto& lamps) {
+            for (const auto& lamp : lamps) {
+                if (params.batch[2] == params.lamps.size())
+                    break;
+                if (lamp.radius <= 0 || lamp.color.r + lamp.color.g + lamp.color.b <= 0 ||
+                    (ctx.baked && lamp.bake == LightBake3D::Baked))
+                    continue;
+                // The ray shader uses the shadow layer component for the shadow reach instead.
+                const f32 reach = lamp.shadow_enabled ? local_shadow_far(lamp.shadow_distance, lamp.radius) : 0.f;
+                params.lamps[params.batch[2]++] = grid_light(lamp, reach);
+            }
+        };
+        add_lamps(lights.points);
+        add_lamps(lights.spots);
+        const auto& source = _gi_borrowed ? *_gi_borrowed : view;
+        const auto gi = gi_atlases(source, ctx.gi_lit);
+        if (ctx.gi_lit) {
+            gi_uniforms(source, scene.global_illumination.probes.intensity, true, nullptr, &params.probes[0].x);
+            params.emission_scale = source._gi.emission_scale;
+        }
         params.tuning = {settings.max_distance, .002f, .001f, 0};
         if (ctx.glossy) {
             params.sizes.y = f32(view._gpu_render_serial % 4096 + 1);
@@ -706,7 +734,7 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
         const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
         if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
-                                     ctx.glossy ? &view._glossy_material : nullptr, geometry, *this, params, shared,
+                                     ctx.glossy ? &view._glossy_material : nullptr, geometry, *this, params, gi, shared,
                                      reason))
             return false;
         if (ctx.glossy && !resolve_glossy(ctx)) {

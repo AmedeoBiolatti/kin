@@ -6,6 +6,9 @@
 
 namespace kin::gpu {
 
+GridLight grid_light(const PointLightSource3D&, f32 shadow_layer);
+GridLight grid_light(const SpotLightSource3D&, f32 shadow_layer);
+
 // An image of a lamp in the receiving room. Its distance to the receiver is the length of the
 // two real segments together. Even a point needs only one shadow projection through the opening.
 struct PortalLamp {

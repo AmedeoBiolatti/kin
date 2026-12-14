@@ -1418,11 +1418,13 @@ bool GpuFrame::retains_native(const std::shared_ptr<NativeGpuResource>& owner) c
 bool GpuFrame::record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, const GpuTexture& first,
                                   const GpuTexture& second, const GpuTexture* moments,
                                   const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder recorder,
-                                  bool cycle, std::span<const SDL_GPUTextureSamplerBinding> maps) {
+                                  bool cycle, std::span<const SDL_GPUTextureSamplerBinding> maps,
+                                  std::span<const SDL_GPUTextureSamplerBinding> gi) {
     if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
         owner->_device != _device->handle() || !recorder || !rays.belongs_to(_device->handle()) ||
         !first.belongs_to(_device->handle()) || !second.belongs_to(_device->handle()) || (list && !moments) ||
-        (list && !list->belongs_to(_device->handle())) || (moments && !moments->belongs_to(_device->handle())))
+        gi.size() != (list ? 0u : 3u) || (list && !list->belongs_to(_device->handle())) ||
+        (moments && !moments->belongs_to(_device->handle())))
         return SDL_SetError("native ray pass has invalid, foreign or failed-frame bindings");
     const bool added = !retains_native(owner);
     if (added) {
@@ -1446,8 +1448,8 @@ bool GpuFrame::record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, 
     };
     const bool result =
         kin_vk_record_rays(_device->handle(), _command_buffer, rays.handle(), list ? list->handle() : nullptr,
-                           first.handle(), second.handle(), moments ? moments->handle() : nullptr, cycle,
-                           maps.data(), u32(maps.size()), invoke, &call);
+                           first.handle(), second.handle(), moments ? moments->handle() : nullptr, cycle, maps.data(),
+                           u32(maps.size()), list ? nullptr : gi.data(), invoke, &call);
     if (!call.invoked && added)
         _native_owners.pop_back();
     if (call.invoked && !result)

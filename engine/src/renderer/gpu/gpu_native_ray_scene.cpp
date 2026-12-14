@@ -280,7 +280,7 @@ struct Dispatch {
         const bool counted = bool(d.query_log);
         VkDescriptorBufferInfo counter{d.pool->device->buffer, d.probe_counter.offset, sizeof(NativeGiQueries3D)};
         const u32 binding_count = counted ? 10 : 9;
-        VkWriteDescriptorSet writes[11]{};
+        VkWriteDescriptorSet writes[12]{};
         const u32 buffer_at[5] = {1, 2, 4, 5, 6}, image_at[3] = {3, 7, 8};
         for (u32 i = 0; i < binding_count; ++i) {
             writes[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
@@ -319,8 +319,11 @@ struct Dispatch {
         }
         auto* end = writes + binding_count + u32(gpu.probe_maps);
         // The reflection shader uses the same layout without the probe list.
-        if (reflection)
+        if (reflection) {
             end = std::remove_if(writes, end, [](const auto& w) { return w.dstBinding == 2; });
+            *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,    nullptr, d.probe_set, 11,     0, 3,
+                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, out->gi, nullptr,     nullptr};
+        }
         gpu.vkUpdateDescriptorSets(gpu.context.device, u32(end - writes), writes, 0, nullptr);
         if (!d.reuse_build)
             d.build_scene(out->commands);
@@ -522,7 +525,7 @@ struct NativeRayScene::State {
                 shader = native_probe_shader(
                     adaptive ? (counted ? "probe_adaptive_maps_counted.comp.spv" : "probe_adaptive_maps.comp.spv")
                              : (counted ? "probe_maps_counted.comp.spv" : "probe_maps.comp.spv"));
-            gpu->init_pipeline(shader, false, 0, true, counted, mapped);
+            gpu->init_pipeline(shader, false, 0, true, counted, mapped, mode >= reflection_mode);
             gpu->pool = gpu->make_pool(64);
             auto owner =
                 device->own_native(gpu, [](void* p) noexcept { static_cast<NativeRayResources*>(p)->cleanup(); });
@@ -555,8 +558,8 @@ struct NativeRayScene::State {
         return true;
     }
     bool record_rays(GpuFrame& frame, Recording& recording, u32 mode, const GpuBuffer& output, const GpuBuffer* list,
-                     const GpuTexture& first, const GpuTexture& second, const GpuTexture* moments,
-                     bool reuse_build, std::string& error) {
+                     const GpuTexture& first, const GpuTexture& second, const GpuTexture* moments, bool reuse_build,
+                     std::string& error, std::span<const SDL_GPUTextureSamplerBinding> gi = {}) {
         const auto slot = std::size_t(&recording - recordings.data());
         auto d = recording.dispatch;
         const auto& pipeline = probe_pipelines[mode];
@@ -583,7 +586,7 @@ struct NativeRayScene::State {
                 if (!entry.blas->built && !pending_in(frame, entry.blas->pending))
                     d->builds.push_back(entry.blas);
         if (!frame.record_native_rays(output, list, first, second, moments, recording.owner, Dispatch::ray_callback,
-                                      list && !probe_adaptive, maps)) {
+                                      list && !probe_adaptive, maps, gi)) {
             error = SDL_GetError();
             return false;
         }
@@ -1212,9 +1215,10 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
     }
 }
 bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output, const GpuTexture& depth,
-                                         const GpuTexture& normals, const GpuTexture* material,
-                                         const Scene3D& scene, GpuRenderer3D& renderer,
-                                         NativeRayReflections params, bool reuse_gi, std::string& error) {
+                                        const GpuTexture& normals, const GpuTexture* material, const Scene3D& scene,
+                                        GpuRenderer3D& renderer, NativeRayReflections params,
+                                        std::span<const SDL_GPUTextureSamplerBinding, 3> gi, bool reuse_gi,
+                                        std::string& error) {
     auto& state = *_state;
     error.clear();
     try {
@@ -1252,7 +1256,8 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         native_require(params.portal_count <= params.portals.size(), "native reflection portal limit");
         const auto bytes = offsetof(NativeRayReflections, portals) + params.portal_count * sizeof(RayPortal);
         std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, bytes);
-        return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error);
+        return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error,
+                                 gi);
     } catch (const std::exception& e) {
         error = e.what();
         return false;

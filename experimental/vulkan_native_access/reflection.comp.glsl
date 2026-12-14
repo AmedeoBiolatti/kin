@@ -14,15 +14,27 @@ layout(std430, set = 0, binding = 1) buffer Reflection {
 layout(set = 0, binding = 3) uniform sampler2D uDepth;
 layout(set = 0, binding = 7) uniform sampler2D uNormals;
 layout(set = 0, binding = 8) uniform sampler2D uGuide;
+layout(set = 0, binding = 11) uniform sampler3D atlases[3];
+#define uGiIrradiance atlases[0]
+#define uGiMoments atlases[1]
+#define uGiProbes atlases[2]
+#define KIN_GI_PROBES
+#include "kin_gi.inc.glsl"
+struct Lamp {
+    vec4 at, colour, axis, cone;
+};
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     mat4 to_world;
     vec4 unproject_xy, unproject_zw, sizes; // pixel half-angle, sample number (0 for mirror), width, height
-    uvec4 batch; // y: valid glossy history, w: material count
+    uvec4 batch; // y: valid glossy history, z: lamp count, w: material count
     vec4 sun_direction, sun_colour, ambient, ground, tuning;
     mat4 previous;
     vec4 fog;
     uint portal_count, pyramid_word;
     ivec2 prior_grid;
+    vec4 fill_direction, fill_colour;
+    KinGiProbes probes;
+    Lamp lamps[32];
     KinRayPortal portals[8];
 } params;
 #include "kin_depth.inc.glsl"
