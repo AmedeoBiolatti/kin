@@ -338,11 +338,11 @@ public:
     bool record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                        const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
     bool retains_native(const std::shared_ptr<NativeGpuResource>& owner) const;
-    // Probe list and moments together select the atlas inputs. Otherwise use prepass depth and normals.
+    // A probe list selects the three atlases. Without it, use depth, normals and optional glossy material.
     bool record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, const GpuTexture& first,
                             const GpuTexture& second, const GpuTexture* moments,
-                              const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder, bool cycle = true,
-                              std::span<const SDL_GPUTextureSamplerBinding> maps = {});
+                            const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder, bool cycle = true,
+                            std::span<const SDL_GPUTextureSamplerBinding> maps = {});
 #endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }

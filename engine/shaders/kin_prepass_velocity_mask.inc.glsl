@@ -13,10 +13,19 @@ layout(location = 0) out vec4 FragNormalVelocity;
 
 #include "kin_cutout.inc.glsl"
 #include "kin_prepass.inc.glsl"
+#ifdef KIN_GLOSSY_GUIDE
+layout(set = 2, binding = 1) uniform sampler2D uMetalRough;
+layout(location = 1) out vec4 FragGuide;
+#endif
 
 void main() {
     const float motion_footprint = 0.25 * length(fwidth(vCurrent.xy / vCurrent.z));
     vec2 normal = octahedral(kin_prepass_normal());
+#ifdef KIN_GLOSSY_GUIDE
+    vec2 uv = vUV * material.uv.xy + material.uv.zw;
+    float roughness = clamp(texture(uMetalRough, uv).g * material.cutoff.y, .045, 1.0);
+    FragGuide = vec4(normal * .5 + .5, roughness, 1.0);
+#endif
     if (kin_cutout_alpha(vUV, vWorld, vAlpha) < material.cutoff.x) {
         discard;
     }

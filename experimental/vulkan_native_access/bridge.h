@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define KIN_VK_BRIDGE_ABI 7
+#define KIN_VK_BRIDGE_ABI 8
 #define KIN_VK_PROBE_MAPS 128
 typedef struct KinVkContext {
     Uint32 abi;
@@ -37,14 +37,15 @@ typedef struct KinVkRayOutput {
     VkCommandBuffer commands;
     VkBuffer rays, list;
     VkDeviceSize ray_bytes, list_bytes;
-    VkImageView first, second, moments; /* probe atlases or depth and normals, callback-only */
+    VkImageView first, second, moments; /* probe atlases or depth, normals and optional material, callback-only */
     Uint32 width, height, depth;
     const VkDescriptorImageInfo* maps; /* callback-only sampler/image pairs */
     Uint32 map_count;
 } KinVkRayOutput;
 typedef bool (*KinVkRayRecorder)(const KinVkContext*, const KinVkRayOutput*, void*);
 /* Storage output with either three sampled GI atlases and list, or D32F/RG16F prepass
- * inputs (RGBA16F normals with velocity) with list and moments null for reflections. No cycling for reflections.
+ * inputs with list null for reflections. Glossy reflections have RGBA16F normals with velocity
+ * and use moments for an RGBA8 material attachment. No cycling for reflections.
  * Adaptive state shares an uncycled output buffer; SDL tracks its read/write dependencies.
  * Every resolved backing is pinned through submission. */
 bool kin_vk_record_rays(SDL_GPUDevice*, SDL_GPUCommandBuffer*, SDL_GPUBuffer* rays, SDL_GPUBuffer* list,

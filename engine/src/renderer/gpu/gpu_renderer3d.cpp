@@ -1877,6 +1877,10 @@ GpuRenderer3D::~GpuRenderer3D() {
     if (_environment_sampler) {
         SDL_ReleaseGPUSampler(_device->handle(), _environment_sampler);
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (_glossy_pipeline)
+        SDL_ReleaseGPUComputePipeline(_device->handle(), _glossy_pipeline);
+#endif
     for (SDL_GPUComputePipeline* compute : {_filter_pipeline,
                                             _panorama_pipeline,
                                             _ssr_pipeline,
@@ -5067,6 +5071,10 @@ struct GpuRenderer3D::FrameCtx {
     bool fog_sun_wanted = false; // Fog3D::sun_shadows asks for the fog's sunlit share (which needs the pre-pass)
     bool ssr_wanted = false;     // Scene3D::ssr asks for screen-space reflections (which need the pre-pass)
     bool reflection_filtered = false;
+    bool glossy = false; // prepass has a second target for the glossy ray guide
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    u64 glossy_key = 1469598103934665603ull;
+#endif
     bool ssr = false;            // and this frame's trace is there for the main pass
     bool fog_sun = false;        // and it was walked this render (fog_sun): the main pass leaves the sun's out
     FogSunUniforms fog_sun_uniforms{}; // what fog_sun walked with, for fog_sun_apply
@@ -13080,7 +13088,8 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         if (ctx.stats.ray_reflections_active) {
             // The pyramid now contains current hit radiance. Its grid always follows this view.
             f.ssr[0] = 2.0f + std::clamp(ctx.scene.ssr.intensity, 0.f, 1.f);
-            f.ssr_pyramid[0] = ctx.reflection_filtered ? f32(layout.levels) : 0.f;
+            // Negative selects the four-word temporal result in place of the three-word mirror trace.
+            f.ssr_pyramid[0] = ctx.stats.ray_glossy_active ? -1.f : ctx.reflection_filtered ? f32(layout.levels) : 0.f;
             f.ssr_pyramid[1] = ctx.main_projection.at(1, 1);
             f.ssr_pyramid[3] = 0.f;
         }
@@ -13104,6 +13113,101 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
 }
 
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    if (!ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !ctx.taa ||
+        !ctx.previous_storage || view._samples != 1 || view.extent() != view._size ||
+        _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || scene.fog.enabled || !scene.decals().empty() ||
+        _gi_borrowed || ctx.sky_pass || scene.overlay_if_any() ||
+        !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
+        return false;
+    // The guide uses the stock rigid vertex shader. Never substitute it for
+    // other vertex or alpha programs, including on an eventual SSR fallback.
+    taa_hash(ctx.glossy_key, scene.ssr.max_distance);
+    taa_hash(ctx.glossy_key, scene.ssr.max_roughness);
+    for (const auto& draw : scene.draws()) {
+        if (!draw.count)
+            continue;
+        if (draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
+            draw.material.shader || draw.material.surface)
+            return false;
+        // Switching an emitter changes distant hits even when the receiver
+        // is stationary. Continuous fades keep accumulating samples.
+        taa_hash(ctx.glossy_key, draw.material.emits_light());
+        if (draw.material.emits_light()) {
+            taa_hash(ctx.glossy_key, draw.count);
+            taa_hash(ctx.glossy_key, draw.mesh.backend().get());
+            taa_hash(ctx.glossy_key, draw.material.emissive_texture.backend().get());
+        }
+    }
+    try {
+        if (!_glossy_shader)
+            _glossy_shader = GpuShader::from_embedded(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                      "prepass_glossy.frag.spv", 1, 2);
+        if (!_glossy_pipeline)
+            _glossy_pipeline = make_compute(_device->handle(), "glossy_resolve.comp.spv",
+                {.samplers = 2, .readonly_buffers = 2, .readwrite_buffers = 1, .readwrite_textures = 0});
+        if (!_glossy_pipeline || !_glossy_shader)
+            return false;
+        const u32 w = view._size.x, h = view._size.y;
+        // A 16-byte history texel fits the minimum Vulkan storage range up to 4K.
+        if (u64(w) * h * 16 > (128ull << 20))
+            return false;
+        if (!view._glossy_material || view._glossy_material.width() != w || view._glossy_material.height() != h) {
+            view._glossy_serial = 0;
+            view._glossy_current.reset();
+            view._glossy_previous.reset();
+            view._glossy_material = _device->create_target(w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        }
+        constexpr auto usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
+                               SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+        ensure_buffer(view._glossy_current, w * h * 16, 64, usage);
+        ensure_buffer(view._glossy_previous, w * h * 16, 64, usage);
+        return true;
+    } catch (const std::exception&) {
+        return false; // keep the ordinary native mirror path
+    }
+}
+
+bool GpuRenderer3D::resolve_glossy(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& camera = ctx.scene.camera;
+    const auto& settings = ctx.scene.ssr;
+    const bool history = !ctx.taa_reset && view._glossy_serial && view._glossy_serial + 1 == view._gpu_render_serial &&
+                         view._glossy_key == ctx.glossy_key &&
+                         length_squared(view._glossy_eye - camera.position) < 1.f &&
+                         dot(view._glossy_forward, camera.forward()) > .97f;
+    const auto size = view._size;
+    const Vec2f delta{view._glossy_jitter.x - ctx.jitter.x, view._glossy_jitter.y - ctx.jitter.y};
+    const Vec4f params[] = {{f32(size.x), f32(size.y), history ? 1.f : 0.f, std::clamp(settings.max_roughness, 0.f, 1.f)},
+                            {delta.x, delta.y, 0, 0}};
+    const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.glossy_resolve"};
+    const SDL_GPUStorageBufferReadWriteBinding output{.buffer = view._glossy_current->handle()};
+    auto* pass = SDL_BeginGPUComputePass(ctx.commands, nullptr, 0, &output, 1);
+    if (!pass)
+        return false;
+    SDL_BindGPUComputePipeline(pass, _glossy_pipeline);
+    const SDL_GPUTextureSamplerBinding maps[] = {{view._glossy_material.handle(), _point_sampler},
+                                                 {view._ao_normals.handle(), _point_sampler}};
+    SDL_BindGPUComputeSamplers(pass, 0, maps, 2);
+    SDL_GPUBuffer* inputs[] = {view._ssr_buffer->handle(), view._glossy_previous->handle()};
+    SDL_BindGPUComputeStorageBuffers(pass, 0, inputs, 2);
+    SDL_PushGPUComputeUniformData(ctx.commands, 0, params, sizeof(params));
+    SDL_DispatchGPUCompute(pass, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+    SDL_EndGPUComputePass(pass);
+    std::swap(view._glossy_current, view._glossy_previous);
+    view._glossy_serial = view._gpu_render_serial;
+    view._glossy_key = ctx.glossy_key;
+    view._glossy_jitter = ctx.jitter;
+    view._glossy_eye = camera.position;
+    view._glossy_forward = camera.forward();
+    ctx.stats.ray_glossy_active = true;
+    ctx.stats.ray_glossy_history = history;
+    return true;
+}
+
 bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
     auto& view = *ctx.view;
     const auto& scene = ctx.scene;
@@ -13136,6 +13240,10 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
         params.ambient = {up.r, up.g, up.b, 0};
         params.ground = {down.r, down.g, down.b, 0};
         params.tuning = {settings.max_distance, .002f, .001f, 0};
+        if (ctx.glossy) {
+            params.sizes.y = f32(view._gpu_render_serial % 4096 + 1);
+            params.tuning.w = std::clamp(settings.max_roughness, 0.f, 1.f);
+        }
         const bool shared = stats.ray_gi_active && view._gi.ray_scene;
         if (shared) {
             view._reflection_scene.reset();
@@ -13148,8 +13256,12 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
         auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
         const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
         if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
-                                     scene, *this, params, shared, reason))
+                                     ctx.glossy ? &view._glossy_material : nullptr, scene, *this, params, shared, reason))
             return false;
+        if (ctx.glossy && !resolve_glossy(ctx)) {
+            reason = "glossy reflection resolve unavailable";
+            return false;
+        }
         const auto native = rays.stats();
         stats.ray_reflections_shared = shared;
         stats.ray_reflections_active = true;
@@ -13183,7 +13295,8 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // Native hits supply their own colour, even on the first frame. Keep the pyramid warm for fallback.
     if (settings.native_ray_query && trace_ray_reflections(ctx)) {
-        ssr_pyramid(ctx, true);
+        if (!ctx.glossy)
+            ssr_pyramid(ctx, true);
         return true;
     }
 #endif
@@ -14218,8 +14331,23 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         const bool morph = ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
                            (ref.skinned ? bool(_prepass_velocity_morph_skinned_vertex_shader)
                                         : bool(_prepass_velocity_morph_vertex_shader));
-        SDL_GPUGraphicsPipeline* p =
-            velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph);
+        SDL_GPUGraphicsPipeline* p;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.glossy && which == 0) {
+            p = _owner->_pipelines.get(GpuPipelineKey{
+                .vertex = _prepass_velocity_vertex_shader.handle(),
+                .fragment = _glossy_shader.handle(),
+                .blend = GpuBlendMode::Replace,
+                .format = hdr_format,
+                .layout = GpuVertexLayout::MeshVertices,
+                .depth_stencil = depth_format,
+                .depth = GpuDepthTest::TestWrite,
+                .cull = occluder.double_sided ? GpuCull::None : GpuCull::Back,
+                .extra_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                .extra_write = true});
+        } else
+#endif
+            p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph);
         if (!p) {
             continue;
         }
@@ -14241,6 +14369,19 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         if (ref.skinned) {
             binder.bind_skin(ref.mesh);
         }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.glossy && which == 0) {
+            const std::array<SDL_GPUTextureSamplerBinding, 2> maps{
+                texture_binding(occluder.texture, occluder.wrap_u, occluder.wrap_v, occluder.texture_samplers[0]),
+                texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
+                                occluder.texture_samplers[1])};
+            SDL_BindGPUFragmentSamplers(target_pass, 0, maps.data(), u32(maps.size()));
+            const CutoffUniforms guide{{cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, 0, 0},
+                                      {occluder.uv_scale.x, occluder.uv_scale.y,
+                                       occluder.uv_offset.x, occluder.uv_offset.y}};
+            SDL_PushGPUFragmentUniformData(commands, 0, &guide, sizeof(guide));
+        } else
+#endif
         if (cutout) {
             bind_cutout(commands, target_pass, occluder);
         }
@@ -14553,8 +14694,17 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
         const auto depth_format = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
                                                                                       : TextureFormat::Depth24Unorm;
         const auto normal_format = ctx.taa ? TextureFormat::Rgba16Float : TextureFormat::Rg16Float;
+        std::array<SDL_GPUColorTargetInfo, 2> targets{target};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        ctx.glossy = prepare_glossy(ctx);
+        if (ctx.glossy) {
+            targets[1] = target;
+            targets[1].texture = view->_glossy_material.handle();
+        }
+#endif
+        const u32 target_count = ctx.glossy ? 2 : 1;
         auto& recipe = view->_geometry_recipe;
-        if (recipe.resources.empty() || recipe.resources[0].size != view->_size ||
+        if (recipe.resources.size() != target_count + 1 || recipe.resources[0].size != view->_size ||
             recipe.resources[0].format != depth_format || recipe.resources[1].format != normal_format) {
             // These are view-owned, pinned targets, not transient heap aliases.
             // The stock velocity mode packs motion/flags alongside its normal.
@@ -14571,10 +14721,19 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                                  .exported = true,
                                  .persistent = true}};
             recipe.passes = {{.name = "geometry", .writes = {0, 1}, .required_features = graph_feature::attachments}};
+            if (ctx.glossy) {
+                recipe.resources.push_back({.name = "glossy_material",
+                                            .kind = GraphResourceKind::ColorTarget,
+                                            .format = TextureFormat::Rgba8,
+                                            .size = view->_size,
+                                            .exported = true,
+                                            .persistent = true});
+                recipe.passes[0].writes.push_back(2);
+            }
         }
         auto& compiler = view->_geometry_compiler;
         const auto compilations = compiler.stats().compilations;
-        const auto& geometry_plan = compiler.compile(recipe, graph_feature::attachments);
+        const auto& geometry_plan = compiler.compile(recipe, graph_feature::attachments | graph_feature::raster);
         stats.geometry_graph_reused = compilations == compiler.stats().compilations;
         const auto record = [&] {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -14582,7 +14741,7 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                 view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, false);
 #endif
             const PassMarker geometry_marker{commands, _gpu_markers, "kin3d.prepass_geometry"};
-            auto* prepass = SDL_BeginGPURenderPass(commands, &target, 1, &prepass_depth);
+            auto* prepass = SDL_BeginGPURenderPass(commands, targets.data(), target_count, &prepass_depth);
             if (!prepass)
                 return false;
             ctx.velocity_drawn = true;
@@ -14592,13 +14751,14 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             if (ctx.occlusion) {
                 build_depth_pyramid(ctx, view->_ao_depth);
                 cluster_pass_gpu(ctx, 2);
-                SDL_GPUColorTargetInfo keep = target;
-                keep.load_op = SDL_GPU_LOADOP_LOAD;
-                keep.cycle = false;
+                for (auto& keep : targets) {
+                    keep.load_op = SDL_GPU_LOADOP_LOAD;
+                    keep.cycle = false;
+                }
                 SDL_GPUDepthStencilTargetInfo keep_depth = prepass_depth;
                 keep_depth.load_op = SDL_GPU_LOADOP_LOAD;
                 keep_depth.cycle = false;
-                if (SDL_GPURenderPass* rest = SDL_BeginGPURenderPass(commands, &keep, 1, &keep_depth)) {
+                if (SDL_GPURenderPass* rest = SDL_BeginGPURenderPass(commands, targets.data(), target_count, &keep_depth)) {
                     complete = draw_all(rest, /*second=*/true) && complete;
                     SDL_EndGPURenderPass(rest);
                 } else {
@@ -15044,6 +15204,9 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
     // a slot's content changed).
     std::array<SDL_GPUBuffer*, 8> fragment_storage{};
     SDL_GPUBuffer* const ssr_buffer =
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        ctx.stats.ray_glossy_active ? view->_glossy_previous->handle() :
+#endif
         ctx.ssr && view->_ssr_buffer ? view->_ssr_buffer->handle() : (_ssr_dummy ? _ssr_dummy->handle() : nullptr);
     bool material_slot_ready = false;
     u32 current_scene = 0;
@@ -16253,6 +16416,13 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ++view->_gpu_render_serial;
     stats.native_gpu_timing_count = 0;
     stats.ray_reflections_active = stats.ray_reflections_shared = false;
+    stats.ray_glossy_active = stats.ray_glossy_history = false;
+    if (!scene.ssr.enabled || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !scene.taa.enabled) {
+        view->_glossy_material = {};
+        view->_glossy_current.reset();
+        view->_glossy_previous.reset();
+        view->_glossy_serial = 0;
+    }
     stats.ray_reflections_blas_builds = stats.ray_reflections_tlas_builds = stats.ray_reflections_native_bytes = 0;
     stats.ray_reflections_fallback.clear();
     if (!scene.ssr.enabled || !scene.ssr.native_ray_query)

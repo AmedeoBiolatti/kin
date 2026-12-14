@@ -592,6 +592,7 @@ struct ScreenSpaceReflections3D {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // With SSR enabled, prefer one native mirror ray per covered pixel. Unsupported views keep SSR.
     bool native_ray_query = false;
+    bool native_glossy = false; // GGX samples and reflection history with TAA, mirror rays otherwise
     u64 max_native_bytes = 32ull * 1024 * 1024; // standalone scene only, native GI shares its own arena
 #endif
 };

@@ -154,7 +154,7 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
     if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
         return false;
     const bool reflection = !list;
-    if (!commands || !rays || rays == list || !first || !second || !recorder || (list == NULL) != (moments == NULL))
+    if (!commands || !rays || rays == list || !first || !second || !recorder || (list && !moments))
         return SDL_SetError("Kin ray bridge missing/aliased binding");
     VulkanCommandBuffer* cmd = (VulkanCommandBuffer*)commands;
     if (cmd->kinSubmitted || cmd->swapchainRequested || cmd->kinPass != 0 || cmd->common.device != device ||
@@ -170,17 +170,18 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
     VulkanTextureContainer* textures[3] = {(VulkanTextureContainer*)first, (VulkanTextureContainer*)second,
                                            (VulkanTextureContainer*)moments};
     const SDL_GPUTextureCreateInfo* p = &textures[0]->header.info;
-    const Uint32 count = reflection ? 2 : 3;
+    const Uint32 count = moments ? 3 : 2;
     for (Uint32 i = 0; i < count; ++i) {
         const SDL_GPUTextureCreateInfo* info = &textures[i]->header.info;
         const SDL_GPUTextureFormat format = reflection
-            ? (i == 0 ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT)
+            ? (i == 0 ? SDL_GPU_TEXTUREFORMAT_D32_FLOAT :
+               i == 2 ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT)
             : (i == 2 ? SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT : SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT);
         // TAA packs velocity after the same two octahedral normal channels.
         const bool velocity = reflection && i == 1 && info->format == SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
         if (info->type != (reflection ? SDL_GPU_TEXTURETYPE_2D : SDL_GPU_TEXTURETYPE_3D) || info->num_levels != 1 ||
             info->sample_count != SDL_GPU_SAMPLECOUNT_1 || !(info->usage & SDL_GPU_TEXTUREUSAGE_SAMPLER) ||
-            (info->format != format && !velocity) ||
+            (info->format != format && !velocity) || (reflection && moments && i == 1 && !velocity) ||
             (reflection && (info->layer_count_or_depth != 1 || info->width != p->width || info->height != p->height)))
             return SDL_SetError("Kin ray bridge invalid sampled input");
     }
