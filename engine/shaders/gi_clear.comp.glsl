@@ -16,7 +16,8 @@ layout(std430, set = 1, binding = 4) writeonly buffer Sides {
     uint sides[];
 };
 layout(std140, set = 2, binding = 0) uniform Params {
-    uvec4 size; // xyz: voxels a window; w: blocks in the list
+    uvec4 size;  // xyz: voxels a window; w: blocks in the list
+    uvec4 clear; // x: coverage scratch, y: visible surfaces
 } p;
 
 void main() {
@@ -30,9 +31,13 @@ void main() {
                         ivec3(v & 7u, (v >> 3u) & 7u, v >> 6u);
     const ivec3 stored = ivec3(voxel.xy, voxel.z + int(block >> 24u) * int(p.size.z));
     const uint at = uint(stored.x) + p.size.x * (uint(stored.y) + p.size.y * uint(stored.z));
-    owners[at] = 0xffffffffu;
-    sides[at] = 0u;
-    imageStore(uAlbedo, stored, vec4(0.0));
-    imageStore(uNormal, stored, vec4(0.0));
-    imageStore(uEmission, stored, vec4(0.0));
+    if (p.clear.x != 0u) {
+        owners[at] = 0xffffffffu;
+        sides[at] = 0u;
+    }
+    if (p.clear.y != 0u) {
+        imageStore(uAlbedo, stored, vec4(0.0));
+        imageStore(uNormal, stored, vec4(0.0));
+        imageStore(uEmission, stored, vec4(0.0));
+    }
 }

@@ -909,6 +909,66 @@ jittered receivers, broader caster support, cross-vendor hardware coverage and w
 quality signoff remain open before V1 acceptance. Details and retained local validation evidence are in the
 [experiment README](../experimental/vulkan_native_access/README.md) and `out/runs/vulkan-native-shadow-20261111/`.
 
+#### Stock selection and whole-frame cost follow-up
+
+The experimental build now exposes explicit native device creation and `Lights3D::ray_query_shadow` selection.
+Supported stock frames reuse view-owned BLAS/TLAS caches, skip the raster sun map/contact march, share the ordinary
+geometry prepass with AO and feed the existing screen-space sun visibility binding. Unsupported geometry/receivers,
+settings, budgets and unavailable features select raster before fitting/culling; debug stats retain the reason.
+Late native/receiver recording failures fail the render. No public graph/material interface is added.
+
+The stock fixture checks sun-only composition, receive-shadow flags, camera reuse, resize, AO, empty scenes and
+unsubmitted builds, and compares known fallback cases byte-for-byte with explicit raster output. The existing proof
+executable also measures first-render and warmed CPU-plus-GPU completion latency at 720p/1440p for 400 retained cubes
+and a floor, against cached and uncached raster maps. Frames are serialized with `wait_idle()`, with no timed readback;
+this is neither GPU timestamps nor pipelined throughput. See the [protocol and evidence](../experimental/vulkan_native_access/README.md#whole-frame-measurement)
+and `out/runs/vulkan-stock-shadow-20261111/`. On the RTX 4080 Laptop GPU, two warmed runs measured RT median
+completion latency of 0.302–0.341 ms at 720p and 0.943–0.950 ms at 1440p; cached raster measured 0.205–0.206 ms and
+0.568–0.577 ms respectively. RT held at two BLAS/one TLAS builds and 206,720 native buffer bytes. This fixture shows
+no RT performance win. Both SDL modes passed hardware core/synchronization and software synchronization validation,
+and eight focused existing checks. Broader caster/receiver coverage, cross-vendor hardware and quality/performance
+acceptance remain open; a synthetic hard-shadow timing comparison alone does not close V1.
+
+#### Blockfield real-game follow-up
+
+The actual Blockfield flight/edit/streaming route now has a controlled `--shadow-mode raster|rt` profile. Both modes
+use the same PBR sun/sky, one sample, no fog/TAA/local lights, distance three and optional native device features.
+RT fails on fallback. The existing scene runtime forwards a guarded device opt-in before mesh creation, including
+server startup. Two alternating repeats at 720p/1440p compare 900 measured frames after 180 warm-up frames.
+
+All eight runs matched world, edits, streaming, camera and main visibility. Each RT run stayed active for 1,080
+frames, with 29 edits, 56 evictions, 149 BLAS and 156 TLAS builds; 792 camera-only reuse checks passed. Native peak
+buffer usage stayed at or below 5.57 MiB. Input smoke tests and bounded game core/synchronization validation passed.
+RT's 1440p median interval improved, but means and tails worsened at both resolutions: p95 was 3.63–3.73 ms versus
+1.96–2.03 ms at 720p and 4.07–4.14 ms versus 1.90–2.02 ms at 1440p. CPU submission spikes coincide with source/AS
+replacement, making native allocation/scratch/snapshot reuse the next investigation. These are actual game frame
+intervals, not GPU timestamps or the serialized stock microbenchmark protocol. See the
+[real-case method, results and captures](../experimental/vulkan_native_access/README.md#blockfield-real-game-case)
+and `out/runs/vulkan-blockfield-20261111/`. Broader feature/quality acceptance remains open.
+
+The fixed-pool follow-up now reserves 32 MiB in two native allocations and reuses fence-retired AS/descriptor slots.
+All eight new RT routes (including profiled repeats) had zero native memory allocation/free calls and zero new AS
+or descriptor objects in their 900-frame measured windows, with edits/streaming still active. Hardware/software
+synchronization validation and unchanged-world pixel checks passed. The memory reservation replaces the previous
+5.57 MiB peak; capacity growth in other workloads is counted separately. See the
+[fixed-pool evidence and scope](../experimental/vulkan_native_access/README.md#fixed-pool-follow-up).
+
+Opt-in native timestamps now attribute GPU intervals to their source renders using a fixed query pool and the
+existing fence/cancellation owners, with no per-frame idle/query wait. Eight timed paired routes returned 897/900
+measured source frames each (three unobserved after the final poll), with build attribution and zero allocation churn intact.
+At 1440p the RT prepass median was .086–.094 ms, ray dispatch .318–.335 ms, combined AS work on rebuild frames
+.462–.463 ms, and main terrain/sky shading 1.982–2.044 ms. Main shading dominates overall; AS builds remain the
+rebuild-frame spike. A terrain BLAS fast-build/fast-trace A/B is the next RT experiment. These GPU boundary intervals
+include scheduling/barriers and can perturb overlap; untimed controls and all timing limits are in the
+[source-attributed results](../experimental/vulkan_native_access/README.md#source-attributed-gpu-timestamps).
+
+The BLAS preference A/B is complete: four alternating trace/build pairs at each resolution preserved world/pixels,
+source build attribution and zero warmed allocations. Fast-build reduced median BLAS construction time by 11–21%,
+but increased median ray time in every pair (8–11% at 720p, 2–13% at 1440p). Combined build+ray mean cost was higher
+in three of four pairs at each resolution, with substantial scheduling/clock noise. Fast-trace remains the default;
+the build preference is opt-in for further workloads. See the
+[policy comparison and limits](../experimental/vulkan_native_access/README.md#blas-build-preference-comparison).
+
 ### V1: a bounded ray-query shadow experiment
 
 Start with static opaque triangle meshes and one directional light. Build one bottom-level acceleration structure

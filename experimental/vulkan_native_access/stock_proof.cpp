@@ -1,0 +1,465 @@
+#include "gpu_renderer2d_backend.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <iomanip>
+#include <iostream>
+#include <kin/platform/app.hpp>
+#include <kin/render3d/renderer3d.hpp>
+#include <kin/renderer/renderer2d.hpp>
+#include <limits>
+
+using namespace kin;
+using namespace kin::gpu;
+namespace {
+void check(bool value, const std::string& message) {
+    if (!value)
+        throw std::runtime_error(message + ": " + SDL_GetError());
+}
+struct Fixture {
+    Window& window;
+    std::unique_ptr<IRenderer2DBackend> initial;
+    GpuRenderer2DBackend* gpu;
+    Renderer2D renderer;
+    Renderer3D raster;
+    Mesh3D receiver, blocker;
+    Scene3D scene;
+    Material3D material;
+    const Mat4f face = Mat4f::rotation_x(90);
+    Fixture(App& app, bool native)
+        : window(app.create_window({.title = "stock ray shadows", .width = 160, .height = 96, .hidden = true})),
+          initial(make_render_backend(window, false, true, native)),
+          gpu(dynamic_cast<GpuRenderer2DBackend*>(initial.get())), renderer(std::move(initial)), raster(renderer) {
+        check(gpu, "stock proof GPU renderer");
+        receiver = raster.create_mesh(meshes::plane({6, 3})).value_or({});
+        blocker = raster.create_mesh(meshes::plane({1.2f, .8f})).value_or({});
+        check(receiver && blocker, "stock meshes");
+        scene.camera = Camera3D::look_at({0, 0, 6}, {}, 40);
+        scene.camera.z_far = 30;
+        scene.lights.sun = {.direction = {2, 0, 1}, .color = {.7f, 0, 0}};
+        scene.lights.fill = {.direction = {0, 0, 1}, .color = {0, .2f, 0}};
+        scene.lights.ambient = {.05f, .05f, .05f};
+        scene.lights.shadow_area = {{-4, -3, -1}, {6, 3, 4}};
+        scene.lights.shadow_resolution = 256;
+        scene.lights.ray_query_shadow.enabled = true;
+        material.double_sided = true;
+        material.roughness = 1;
+        material.set_emission({0, 0, .12f});
+        populate();
+    }
+    void populate(Blend3D blend = Blend3D::Opaque) {
+        scene.clear();
+        check(bool(scene.draw(receiver, face, material)), "stock receiver submission");
+        auto caster = material;
+        caster.blend = blend;
+        check(bool(scene.draw(blocker, Mat4f::translation({4, .6f, 2}) * face, caster)), "stock caster submission");
+    }
+    std::vector<u8> picture(View3D& view) {
+        check(bool(raster.render(view, scene)), "stock render");
+        auto target = renderer.create_render_target(view.size());
+        std::vector<u8> pixels;
+        {
+            auto scope = renderer.scoped_render_target(target);
+            renderer.clear(colors::black);
+            renderer.draw_texture(view.texture(), {0, 0, float(view.size().x), float(view.size().y)});
+            Vec2i actual;
+            check(renderer.read_rgba({0, 0, float(view.size().x), float(view.size().y)}, pixels, actual) &&
+                      actual == view.size(),
+                  "stock pixels");
+        }
+        renderer.present();
+        return pixels;
+    }
+};
+void check_reflections(Fixture& f, bool native) {
+    // The camera looks straight at a polished wall. The lamp is entirely behind the eye.
+    f.scene.lights.ray_query_shadow.enabled = false;
+    f.scene.camera = Camera3D::look_at({0, 0, 6}, {}, 40);
+    f.scene.taa.enabled = false;
+    f.scene.lights.sun.color = f.scene.lights.fill.color = f.scene.lights.ambient = {0, 0, 0};
+    f.scene.ssr.enabled = true;
+    auto view = f.raster.create_view({160, 96}, {.samples = 1}).value_or({});
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    Material3D lamp;
+    lamp.double_sided = true;
+    lamp.native_emission_group = Material3D::EmissionGroup::A;
+    lamp.set_emission({1, 0, 0});
+    const auto submit = [&](float x = 0) {
+        f.scene.clear();
+        check(bool(f.scene.draw(f.receiver, f.face, mirror)), "mirror receiver");
+        check(bool(f.scene.draw(f.blocker, Mat4f::translation({x, 0, 8}) * f.face, lamp)), "offscreen lamp");
+    };
+    const auto center = [&](const auto& pixels, int c) {
+        return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4 + c];
+    };
+    submit();
+    const auto ordinary = f.picture(view);
+    check(center(ordinary, 0) < 8, "SSR cannot see behind the eye");
+    f.scene.ssr.native_ray_query = true;
+    const auto reflected = f.picture(view);
+    const auto& stats = f.raster.debug_stats();
+    if (!native) {
+        check(!stats.ray_reflections_active && !stats.ray_reflections_fallback.empty() && stats.ssr_traces == 1 &&
+                  reflected == ordinary, "unavailable device keeps SSR");
+        return;
+    }
+    check(stats.ray_reflections_active && !stats.ray_reflections_shared && stats.ssr_traces == 0,
+          "native reflections selected: " + stats.ray_reflections_fallback);
+    check(center(reflected, 0) > 160 && center(reflected, 1) < 8, "mirror sees offscreen emission");
+    lamp.set_emission({0, 1, 0});
+    submit();
+    auto green = f.picture(view);
+    check(center(green, 1) > 160 && center(green, 0) < 8 && stats.ray_reflections_blas_builds == 2 &&
+              stats.ray_reflections_tlas_builds == 1, "current emission without rebuilding geometry");
+    f.scene.ssr.max_distance = 4;
+    check(center(f.picture(view), 1) < 8 && stats.ray_reflections_active, "distance-limited miss");
+    f.scene.ssr.max_distance = 40;
+    submit(3);
+    check(center(f.picture(view), 1) < 8, "moved lamp leaves the center");
+    submit();
+    check(bool(f.raster.resize(view, {161, 97})), "resize mirror view");
+    check(center(f.picture(view), 1) > 160 && stats.ray_reflections_active, "first frame after odd-sized resize");
+    lamp.receives_shadow = false;
+    submit();
+    const auto fallback = f.picture(view);
+    check(!stats.ray_reflections_active && stats.ssr_traces == 1 && !stats.ray_reflections_fallback.empty(),
+          "unsupported material uses warm SSR");
+    f.scene.ssr.native_ray_query = false;
+    check(f.picture(view) == fallback, "ordinary SSR matches fallback");
+    lamp.receives_shadow = true;
+    submit();
+    f.scene.ssr.native_ray_query = true;
+    f.scene.ssr.max_native_bytes = 1;
+    check(f.picture(view) == fallback && !stats.ray_reflections_active && !stats.ray_reflections_fallback.empty(),
+          "exhausted native budget keeps SSR");
+
+    // A native gather and reflection dispatch can consume the same build before the frame is submitted.
+    auto& gi = f.scene.global_illumination;
+    gi.enabled = true;
+    gi.area = {{-3, -2, -1}, {3, 2, 9}};
+    gi.cell = .5f;
+    gi.levels = 1;
+    gi.side = gi.height = 32;
+    gi.emitters = GiEmitters3D::Probes;
+    gi.probes.rays = 16;
+    gi.probes.per_render = 128;
+    gi.probes.native_ray_query = gi.probes.native_adaptive_history = true;
+    check(center(f.picture(view), 1) > 160 && stats.ray_reflections_shared && stats.ray_gi_active,
+          "native GI and reflections share a first build: " + stats.ray_reflections_fallback);
+    lamp.emissive = 0;
+    submit();
+    check(center(f.picture(view), 1) < 8 && stats.ray_reflections_shared && stats.ray_gi_tlas_builds == 1 &&
+              stats.ray_reflections_native_bytes == stats.ray_gi_native_bytes,
+          "mirror reflects the current lamp while GI keeps a reference");
+    gi.enabled = false;
+    f.scene.ssr.max_native_bytes = 32ull << 20;
+    f.scene.taa.enabled = true;
+    lamp.set_emission({1, 0, 0});
+    submit();
+    for (int i = 0; i < 3; ++i) {
+        const auto jittered = f.picture(view);
+        check(stats.ray_reflections_active && !stats.ray_reflections_shared && stats.taa_dispatches &&
+                  center(jittered, 0) > 160, "mirror uses jittered depth and velocity prepass normals");
+    }
+    f.scene.ssr.native_glossy = true;
+    view.reset_history();
+    const auto sharp = f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history && center(sharp, 0) > 160,
+          "glossy path retains a sharp mirror");
+    // Sample all four corners of a quad on each rotation, including on an odd-sized view.
+    const auto check_patch = [&](const auto& pixels, int minimum) {
+        for (u32 y = view.size().y / 2 - 1; y <= view.size().y / 2 + 1; ++y)
+            for (u32 x = view.size().x / 2 - 1; x <= view.size().x / 2 + 1; ++x)
+                check(pixels[(y * view.size().x + x) * 4] > minimum, "missing reflected light within a quad");
+    };
+    for (int i = 0; i < 4; ++i)
+        check_patch(f.picture(view), 160);
+    // A broad source fills the lobe. Untraced pixels must not count as misses
+    // or the reflection will dim when the ray density drops after the reset.
+    for (const float roughness : {.26f, .4f}) {
+        mirror.roughness = roughness;
+        f.scene.clear();
+        check(bool(f.scene.draw(f.receiver, f.face, mirror)), "glossy receiver");
+        check(bool(f.scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face * Mat4f::scaling({80, 1, 80}), lamp)),
+              "broad reflected source");
+        view.reset_history();
+        const auto first = f.picture(view);
+        check(!stats.ray_glossy_history && center(first, 0) > 160, "cold reflection of a broad source");
+        for (int i = 0; i < 8; ++i) {
+            check_patch(f.picture(view), center(first, 0) - 25);
+            check(stats.ray_glossy_history, "warm reflection of a broad source");
+        }
+    }
+    mirror.roughness = .32f;
+    submit();
+    view.reset_history();
+    for (int i = 0; i < 24; ++i) {
+        const auto blurred = f.picture(view);
+        check(stats.ray_glossy_active && stats.ray_glossy_history == (i > 0),
+              "glossy history after a camera cut");
+        if (i == 23) {
+            // The small light behind the camera should spread into its dark surroundings.
+            const auto red = [&](const auto& pixels, int x) {
+                return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2 + x) * 4];
+            };
+            check(red(blurred, 0) > 10 && red(blurred, 0) + 35 < red(sharp, 0) &&
+                      red(blurred, 12) > red(sharp, 12) + 5, "roughness spreads reflected light");
+        }
+    }
+    lamp.set_emission({0, 0, 0});
+    submit();
+    check(center(f.picture(view), 0) < 8 && stats.ray_glossy_active && !stats.ray_glossy_history,
+          "an offscreen lamp switching off leaves no reflected trail");
+    lamp.set_emission({1, 0, 0});
+    submit();
+    (void)f.picture(view);
+    check(!stats.ray_glossy_history, "lamp switch-on resets the reflection history");
+    check(bool(f.raster.resize(view, {157, 93})), "resize glossy view");
+    (void)f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "resize invalidates glossy history");
+    f.scene.ssr.max_distance = 1;
+    view.reset_history();
+    check(center(f.picture(view), 0) < 8 && !stats.ray_glossy_history, "glossy miss after reset");
+    f.scene.ssr.max_distance = 40;
+    lamp.receives_shadow = false;
+    submit();
+    (void)f.picture(view);
+    check(!stats.ray_glossy_active && stats.ssr_traces == 1, "glossy fallback retains SSR history");
+    lamp.receives_shadow = true;
+    mirror.roughness = 0;
+    submit();
+    (void)f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "no stale history after fallback");
+    f.scene.taa.enabled = false;
+    check(center(f.picture(view), 0) > 160 && !stats.ray_glossy_active && stats.ray_reflections_active,
+          "without TAA keep deterministic mirror rays");
+    std::cout << "PASS visible GGX reflection spread, temporal history, cut, resize and fallback\n";
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps", false)) {
+        f.scene.taa.enabled = false;
+        const u8 texels[] = {0, 0, 255, 255, 0, 0, 255, 0};
+        auto tex = f.renderer.create_texture_from_rgba(texels, {2, 1});
+        f.renderer.set_scale_mode(tex, ScaleMode::Nearest);
+        lamp = {.emissive = 1, .texture = tex};
+        lamp.double_sided = true;
+        lamp.blend = Blend3D::Mask;
+        lamp.uv_scale = {0, 0};
+        lamp.uv_offset = {.25f, .5f};
+        submit();
+        check(center(f.picture(view), 2) > 160 && stats.ray_reflections_active, "mapped offscreen reflection");
+        lamp.uv_offset.x = .75f;
+        submit();
+        check(center(f.picture(view), 2) < 8 && stats.ray_reflections_active, "transparent cutout rejects mirror hit");
+    }
+    std::cout << "PASS native reflections, offscreen hits, misses, resize, SSR fallback and shared GI geometry\n";
+}
+void check_stock(Fixture& f, bool native) {
+    auto view = f.raster.create_view({160, 96}, {.samples = 1}).value_or({});
+    check(bool(view), "stock view");
+    if (!native) {
+        f.picture(view);
+        check(!f.raster.debug_stats().ray_shadow_active &&
+                  f.raster.debug_stats().ray_shadow_fallback.find("device") != std::string::npos,
+              "baseline device uses raster fallback");
+        f.scene.lights.ray_query_shadow.enabled = false;
+        auto reference = f.picture(view);
+        f.scene.lights.ray_query_shadow.enabled = true;
+        check(reference == f.picture(view), "unavailable RT fallback matches baseline pixels");
+        return;
+    }
+    auto shadowed = f.picture(view);
+    check(f.raster.debug_stats().ray_shadow_active && f.raster.stats().shadow_draws == 0 &&
+              f.raster.debug_stats().contact_dispatches == 0,
+          "stock RT replaces maps/contact march");
+    f.scene.lights.ray_query_shadow.max_distance = 1;
+    auto lit = f.picture(view);
+    const auto at = [&](Vec3f p) {
+        auto projected = f.scene.camera.project(p, {0, 0, 160, 96});
+        check(bool(projected), "stock receiver projection");
+        return (int(projected->pos.y) * 160 + int(projected->pos.x)) * 4;
+    };
+    const auto shadow = at({0, .6f, 0}), clear = at({1.5f, .6f, 0});
+    check(shadowed[shadow] + 20 < lit[shadow], "stock off-camera caster shadows receiver");
+    for (int c = 1; c < 3; ++c)
+        check(std::abs(int(shadowed[shadow + c]) - lit[shadow + c]) <= 2,
+              "stock shadow preserves other light/emission");
+    for (int c = 0; c < 3; ++c)
+        check(std::abs(int(shadowed[clear + c]) - lit[clear + c]) <= 2, "stock lit pixel unchanged");
+    f.scene.lights.ray_query_shadow.max_distance = 100;
+    f.material.receives_shadow = false;
+    f.populate();
+    check(f.picture(view) == lit, "stock receives_shadow=false preserves unshadowed pixels");
+    f.material.receives_shadow = true;
+    f.populate();
+    f.picture(view);
+    auto before = f.raster.debug_stats();
+    f.scene.camera.position.x += .2f;
+    f.picture(view);
+    auto after = f.raster.debug_stats();
+    check(after.ray_shadow_blas_builds == before.ray_shadow_blas_builds &&
+              after.ray_shadow_tlas_builds == before.ray_shadow_tlas_builds && after.ray_shadow_blas_builds == 2,
+          "stock camera motion reuses submitted AS");
+    check(bool(f.raster.resize(view, {137, 91})), "stock RT resize");
+    f.picture(view);
+    check(f.raster.debug_stats().ray_shadow_active, "stock RT after resize");
+    f.scene.ambient_occlusion.enabled = true;
+    f.picture(view);
+    check(f.raster.debug_stats().ray_shadow_active && f.raster.debug_stats().ao_dispatches > 0,
+          "stock AO and RT share geometry safely");
+    f.scene.ambient_occlusion.enabled = false;
+    const auto trace_pixels = f.picture(view);
+    f.scene.lights.ray_query_shadow.blas_fast_build = true;
+    check(f.picture(view) == trace_pixels && f.raster.debug_stats().ray_shadow_active &&
+              f.raster.debug_stats().ray_shadow_blas_fast_build,
+          "stock BLAS preference switch recreates cache and preserves visibility");
+    f.scene.lights.ray_query_shadow.blas_fast_build = false;
+    check(f.picture(view) == trace_pixels && !f.raster.debug_stats().ray_shadow_blas_fast_build,
+          "stock BLAS preference switches back to fast-trace");
+    // Known unsupported conditions are selected before the map/caster preparation, with exact baseline pixels.
+    const auto fallback = [&](const char* reason) {
+        view.reset_history();
+        f.scene.lights.ray_query_shadow.enabled = false;
+        auto baseline = f.picture(view);
+        view.reset_history();
+        f.scene.lights.ray_query_shadow.enabled = true;
+        auto fallback = f.picture(view);
+        check(!f.raster.debug_stats().ray_shadow_active && !f.raster.debug_stats().ray_shadow_fallback.empty(), reason);
+        check(baseline == fallback, std::string(reason) + " matches raster pixels");
+        check(f.raster.stats().shadow_draws > 0 || f.raster.stats().shadow_cached, "fallback records/reuses sun map");
+    };
+    f.scene.lights.ray_query_shadow.max_native_bytes = 1;
+    fallback("native allocation budget fallback");
+    f.scene.lights.ray_query_shadow.max_native_bytes = 32ull * 1024 * 1024;
+    f.scene.lights.ray_query_shadow.max_distance = -1;
+    fallback("invalid ray distance fallback");
+    f.scene.lights.ray_query_shadow.max_distance = 100;
+    f.populate(Blend3D::Mask);
+    fallback("cutout caster fallback");
+    f.populate(Blend3D::Alpha);
+    fallback("transparent receiver/caster fallback");
+    f.populate();
+    f.scene.taa.enabled = true;
+    f.scene.debug.freeze_jitter = true;
+    fallback("jittered receiver fallback");
+    f.scene.taa.enabled = false;
+    auto msaa = f.raster.create_view({160, 96}, {.samples = 4}).value_or({});
+    f.picture(msaa);
+    if (msaa.samples() > 1)
+        check(!f.raster.debug_stats().ray_shadow_active, "multisample receiver fallback");
+    // Two recordings before first submission cannot share an unsubmitted AS build; second takes raster fallback.
+    auto queued = f.raster.create_view({160, 96}, {.samples = 1}).value_or({});
+    check(bool(f.raster.render(queued, f.scene)) && f.raster.debug_stats().ray_shadow_active, "first queued stock RT");
+    check(bool(f.raster.render(queued, f.scene)) && !f.raster.debug_stats().ray_shadow_active &&
+              f.raster.debug_stats().ray_shadow_fallback.find("unsubmitted") != std::string::npos,
+          "unsubmitted cache takes raster fallback");
+    f.renderer.present();
+    f.scene.clear();
+    f.picture(view);
+    check(f.raster.debug_stats().ray_shadow_active, "empty scene clears RT receivers and traces empty TLAS");
+    f.scene.lights.ray_query_shadow.enabled = false;
+    f.picture(view);
+    check(!f.raster.debug_stats().ray_shadow_active && f.raster.debug_stats().ray_shadow_fallback.empty(),
+          "explicit raster selection clears RT status");
+}
+double percentile(std::vector<double> data, double p) {
+    std::sort(data.begin(), data.end());
+    return data[std::min(data.size() - 1, std::size_t(p * (data.size() - 1)))];
+}
+void benchmark(Fixture& f) {
+    check(!f.raster.capabilities().software, "hardware required for stock performance measurements");
+    f.scene.clear();
+    auto floor = f.raster.create_mesh(meshes::plane({40, 40})).value_or({});
+    auto cube = f.raster.create_mesh(meshes::box({.8f, 1, .8f})).value_or({});
+    check(floor && cube, "benchmark meshes");
+    f.scene.camera = Camera3D::look_at({15, 12, 18}, {0, 0, 0}, 55);
+    f.scene.camera.z_far = 100;
+    f.scene.lights.sun = {.direction = {-.5f, 1, .3f}, .color = {1, 1, 1}};
+    f.scene.lights.fill.color = {};
+    f.scene.lights.ambient = {.1f, .1f, .1f};
+    f.scene.lights.shadow_area = {{-18, -1, -18}, {18, 5, 18}};
+    f.scene.lights.shadow_resolution = 2048;
+    f.scene.lights.ray_query_shadow.max_distance = 100;
+    Material3D opaque;
+    check(bool(f.scene.draw(floor, Mat4f::translation({0, -.05f, 0}), opaque)), "benchmark floor");
+    std::vector<MeshInstance3D> copies(400);
+    for (int z = 0; z < 20; ++z)
+        for (int x = 0; x < 20; ++x)
+            copies[z * 20 + x].transform = Mat4f::translation({(x - 9.5f) * 1.3f, .5f, (z - 9.5f) * 1.3f});
+    auto batch = InstanceBatch3D::create(cube, copies).value_or({});
+    check(bool(batch) && bool(f.scene.draw_instanced(batch, opaque)), "benchmark retained cubes");
+    std::cout << "BENCH_CSV,width,height,mode,first_ms,p50_ms,p95_ms,cpu_p50_ms,native_bytes,native_peak_bytes,feature_"
+                 "bytes,blas_builds,tlas_builds\n";
+    for (const Vec2i size : {Vec2i{1280, 720}, Vec2i{2560, 1440}}) {
+        f.window.set_size(size);
+        check(f.window.sync() && f.window.pixel_size() == size, "benchmark window resize");
+        for (const std::string mode : {"raster_uncached", "raster_cached", "ray_query"}) {
+            f.scene.lights.cache_shadows = mode == "raster_cached";
+            f.scene.lights.ray_query_shadow.enabled = mode == "ray_query";
+            auto view = f.raster.create_view(size, {.samples = 1}).value_or({});
+            check(bool(view), "benchmark view");
+            auto frame = [&] {
+                const auto begin = std::chrono::steady_clock::now();
+                f.renderer.clear(colors::black);
+                check(bool(f.raster.render(view, f.scene)), "benchmark stock frame");
+                f.renderer.draw_texture(view.texture(), {0, 0, float(size.x), float(size.y)});
+                f.renderer.present();
+                f.gpu->native_device().wait_idle();
+                if (mode == "ray_query")
+                    check(f.raster.debug_stats().ray_shadow_active,
+                          "benchmark RT selected: " + f.raster.debug_stats().ray_shadow_fallback);
+                if (mode == "raster_uncached")
+                    check(f.raster.stats().shadow_draws > 0, "uncached map rendered");
+                return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+            };
+            const auto first = frame();
+            const auto warm_start = std::chrono::steady_clock::now();
+            unsigned warm_frames = 0;
+            do {
+                (void)frame();
+                ++warm_frames;
+            } while (warm_frames < 12 ||
+                     std::chrono::steady_clock::now() - warm_start < std::chrono::milliseconds(500));
+            const auto builds = f.raster.debug_stats();
+            std::vector<double> elapsed, cpu;
+            for (int i = 0; i < 240; ++i) {
+                elapsed.push_back(frame());
+                cpu.push_back(f.raster.stats().cpu_ms);
+            }
+            for (std::size_t i = 0; i < elapsed.size(); ++i)
+                std::cout << std::fixed << std::setprecision(4) << "BENCH_SAMPLE," << size.x << ',' << size.y << ','
+                          << mode << ',' << i << ',' << elapsed[i] << ',' << cpu[i] << '\n';
+            const auto& stats = f.raster.debug_stats();
+            if (mode == "raster_cached")
+                check(stats.shadow_cached, "cached raster comparison reused map");
+            check(mode != "ray_query" || (stats.ray_shadow_blas_builds == builds.ray_shadow_blas_builds &&
+                                          stats.ray_shadow_tlas_builds == builds.ray_shadow_tlas_builds),
+                  "steady benchmark AS builds");
+            std::cout << std::fixed << std::setprecision(4) << "BENCH_CSV," << size.x << ',' << size.y << ',' << mode
+                      << ',' << first << ',' << percentile(elapsed, .5) << ',' << percentile(elapsed, .95) << ','
+                      << percentile(cpu, .5) << ',' << stats.ray_shadow_native_bytes << ','
+                      << stats.ray_shadow_peak_native_bytes << ',' << stats.feature_bytes << ','
+                      << stats.ray_shadow_blas_builds << ',' << stats.ray_shadow_tlas_builds << '\n'
+                      << std::flush;
+        }
+    }
+}
+} // namespace
+void check_native_stock(App& app, bool bench) {
+    {
+        Fixture f(app, true);
+        if (bench)
+            benchmark(f);
+        else {
+            check_stock(f, true);
+            check_reflections(f, true);
+        }
+    }
+    if (!bench) {
+        Fixture f(app, false);
+        check_stock(f, false);
+        check_reflections(f, false);
+        std::cout << "PASS stock ray shadows: sun replacement, raster parity fallback, AS reuse, resize, empty scene "
+                     "and unavailable device\n";
+    }
+}

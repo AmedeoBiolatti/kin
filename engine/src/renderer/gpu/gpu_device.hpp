@@ -22,7 +22,10 @@
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 struct KinVkContext;
 struct KinVkOutput;
+struct KinVkTimestamp;
+struct KinVkRayOutput;
 using NativeGpuRecorder = bool (*)(const KinVkContext*, const KinVkOutput*, void*);
+using NativeRayRecorder = bool (*)(const KinVkContext*, const KinVkRayOutput*, void*);
 #endif
 
 namespace kin {
@@ -331,8 +334,15 @@ public:
     SDL_GPUFence* submit_with_fence();
     void upload_buffer(GpuBuffer& buffer, const void* data, u32 size);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool record_timestamp(const std::shared_ptr<NativeGpuResource>& owner, const KinVkTimestamp&);
     bool record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                        const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
+    bool retains_native(const std::shared_ptr<NativeGpuResource>& owner) const;
+    // A probe list selects the three atlases. Without it, use depth, normals and optional glossy material.
+    bool record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, const GpuTexture& first,
+                            const GpuTexture& second, const GpuTexture* moments,
+                            const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder, bool cycle = true,
+                            std::span<const SDL_GPUTextureSamplerBinding> maps = {});
 #endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }

@@ -2036,8 +2036,14 @@ int run_scene_server(const ServerConfig& config, SceneManager& scenes) {
         .borderless = config.window.borderless,
     });
 
-    // Software unless KIN_RENDER_BACKEND=gpu asks for the backend the game ships on.
-    Renderer2D renderer{make_render_backend(window, false, false)};
+    // Software by default; a renderer override or native feature request can opt into GPU.
+    Renderer2D renderer{make_render_backend(window, false,
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        config.window.native_ray_query, config.window.native_ray_query
+#else
+        false
+#endif
+    )};
     if (config.window.color_space != ColorSpace::Gamma || config.window.hdr) {
         renderer.set_color_space(config.window.color_space, config.window.hdr);
     }

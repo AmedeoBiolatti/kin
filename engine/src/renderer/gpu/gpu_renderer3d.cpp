@@ -8,6 +8,10 @@
 #include "gpu_shadow_mesh.hpp"
 #include "gpu_shadow_reach.hpp"
 #include "gpu_sphere_cull4.hpp"
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "native_ray_shader.hpp"
+#include "gpu_vulkan_timing.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -19,6 +23,7 @@
 #include <cstring>
 #include <functional>
 #include <kin/core/jobs.hpp>
+#include <kin/core/profile.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/render3d/frame_graph3d.hpp>
 #include <kin/render3d/shadow_cascades3d.hpp>
@@ -1872,6 +1877,10 @@ GpuRenderer3D::~GpuRenderer3D() {
     if (_environment_sampler) {
         SDL_ReleaseGPUSampler(_device->handle(), _environment_sampler);
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (_glossy_pipeline)
+        SDL_ReleaseGPUComputePipeline(_device->handle(), _glossy_pipeline);
+#endif
     for (SDL_GPUComputePipeline* compute : {_filter_pipeline,
                                             _panorama_pipeline,
                                             _ssr_pipeline,
@@ -2865,15 +2874,27 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
         }
         bool retain_triangles = _capabilities.global_illumination;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        mesh->native_uniform_colour = std::all_of(data.vertices.begin(), data.vertices.end(),
+                                                  [](const auto& vertex) { return vertex.color == colors::white; });
         retain_triangles = retain_triangles || (!source.skinned() && !source.morphed() &&
             SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false));
 #endif
         if (retain_triangles) {
             const std::size_t triangles = level0_count / 3;
             mesh->gi_triangles.reserve(triangles * 3);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            const bool mapped = !mesh->dynamic && !source.skinned() && !source.morphed() &&
+                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+            if (mapped)
+                mesh->native_vertices.reserve(triangles * 3);
+#endif
             for (std::size_t i = 0; i < triangles * 3; ++i) {
                 const std::size_t v = data.indices.empty() ? i : data.indices[i];
                 mesh->gi_triangles.push_back(v < vertex_count ? data.vertices[v].position : Vec3f{});
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                if (mapped && v < vertex_count)
+                    mesh->native_vertices.push_back({data.vertices[v].uv, data.vertices[v].normal});
+#endif
             }
         }
         if (mesh->dynamic && _morph_pipeline) {
@@ -3744,6 +3765,9 @@ bool GpuRenderer3D::resize_view(IViewBackend3D& base, Vec2i size) {
 // write whole targets (the temporal resolve's history, the HDR output and bloom, GI's screen probes, the fog's sun
 // shafts, the occlusion pyramid, picking, the contact shadows, the overlay's velocity).
 bool GpuRenderer3D::renders_part(const IViewBackend3D& base, const Scene3D& scene, const IViewBackend3D* lit_by) const {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (scene.lights.ray_query_shadow.enabled) return false;
+#endif
     const auto* view = dynamic_cast<const GpuView3D*>(&base);
     if (!view || view->_hdr || view->_options.pick)
         return false;
@@ -4328,8 +4352,15 @@ bool GpuRenderer3D::meter_exposure(SDL_GPUCommandBuffer* commands, GpuView3D& vi
     return true;
 }
 
+const GpuTextureBackend* GpuRenderer3D::gpu_texture(const Texture& texture) {
+    const auto* backend = texture.backend().get();
+    return backend && backend->kind() == ITextureBackend::Kind::Gpu
+               ? static_cast<const GpuTextureBackend*>(backend)
+               : nullptr;
+}
+
 const GpuTextureBackend* GpuRenderer3D::post_texture(const Texture& texture, bool attachment) const {
-    const auto* gpu = dynamic_cast<const GpuTextureBackend*>(texture.backend().get());
+    const auto* gpu = gpu_texture(texture);
     const auto usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (attachment ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
     return gpu && gpu->texture() && gpu->texture().belongs_to(_device->handle()) && !texture.array_layers() &&
                    gpu->texture().format() == hdr_format && (gpu->texture().usage() & usage) == usage
@@ -4420,6 +4451,9 @@ u64 texture_bytes(const GpuTexture& t) {
 
 u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     u64 bytes = 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bytes += texture_bytes(view._ray_visibility);
+#endif
     for (const GpuTexture* t :
          {&view._ao_chain, &view._ao_depth, &view._ao_normals, &view._ao_raw, &view._ao_across, &view._ao_upsampled,
           &view._contact_raw, &view._contact_across, &view._fog_sun, &view._taa_depth, &view._taa_in, &view._taa_sharp,
@@ -4448,9 +4482,12 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     const u64 voxels = static_cast<u64>(gi.size[0]) * gi.size[1] * gi.size[2] * gi.levels;
     bytes += gi.distance ? voxels * (2 + 4 + 4 + 8) : 0u;
     bytes += gi.radiance ? voxels * 16 : 0u;
-    bytes += gi.irradiance ? static_cast<u64>(gi.probe_counts[0]) * gi.probe_counts[1] * gi.probe_counts[2] *
-                                 gi.probe_levels * (64 * 8 + 256 * 4 + 8)
-                           : 0u;
+    if (gi.irradiance) {
+        const u64 layers = static_cast<u64>(gi.probe_counts[2]) * gi.probe_levels;
+        // The native sunlight response keeps a second irradiance tile per probe.
+        bytes += layers * gi.irradiance.width() * gi.irradiance.height() * 8;
+        bytes += layers * gi.probe_counts[0] * gi.probe_counts[1] * (256 * 4 + 8);
+    }
     bytes += gi.light ? static_cast<u64>(gi.light.width()) * gi.light.height() * 16 : 0u;
     bytes += gi.last_light ? static_cast<u64>(gi.last_light.width()) * gi.last_light.height() * 16 : 0u;
     bytes += gi.coverage ? static_cast<u64>(gi.coverage.width()) * gi.coverage.height() * 2 : 0u;
@@ -4944,6 +4981,9 @@ struct GpuRenderer3D::FrameCtx {
     u64 input_signature = 0;
     const Scene3D& scene;
     RenderDebugStats3D& stats;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    std::shared_ptr<NativeGpuTimestamp> gpu_timestamps;
+#endif
 
     // The camera, and the overlay's (null without one).
     f32 aspect = 1.0f;
@@ -4952,6 +4992,7 @@ struct GpuRenderer3D::FrameCtx {
     std::array<Mat4f, 2> drawn{};            // with the temporal anti-aliasing's jitter
     std::array<GpuFrustum, 2> frustums{};
     std::array<GpuFrustum, 2> whole_frustums{}; // without the clip plane: for draws it does not cut (DrawClip3D)
+    bool ray_shadow = false;
     bool sun_shines = false;
     bool decals = false; // Scene3D::decals to draw (they need the pre-pass)
     bool contact_wanted =
@@ -5029,6 +5070,12 @@ struct GpuRenderer3D::FrameCtx {
     bool prepass_ran = false;    // the depth and normal pre-pass began this render
     bool fog_sun_wanted = false; // Fog3D::sun_shadows asks for the fog's sunlit share (which needs the pre-pass)
     bool ssr_wanted = false;     // Scene3D::ssr asks for screen-space reflections (which need the pre-pass)
+    bool reflection_filtered = false;
+    bool glossy = false; // prepass has a second target for the glossy ray guide
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool glossy_history = false;
+    u64 glossy_key = 1469598103934665603ull;
+#endif
     bool ssr = false;            // and this frame's trace is there for the main pass
     bool fog_sun = false;        // and it was walked this render (fog_sun): the main pass leaves the sun's out
     FogSunUniforms fog_sun_uniforms{}; // what fog_sun walked with, for fog_sun_apply
@@ -6610,10 +6657,7 @@ void GpuRenderer3D::resume_2d() {
 
 SDL_GPUTextureSamplerBinding GpuRenderer3D::texture_binding(const Texture& texture, Wrap3D wrap_u, Wrap3D wrap_v,
                                                             std::optional<TextureSampler3D> sampler) {
-    const ITextureBackend* backend = texture.backend().get();
-    const auto* gpu = backend && backend->kind() == ITextureBackend::Kind::Gpu
-                          ? static_cast<const GpuTextureBackend*>(backend)
-                          : nullptr;
+    const auto* gpu = gpu_texture(texture);
     return gpu && gpu->texture() && gpu->texture().handle() != _drawn_picture
                ? SDL_GPUTextureSamplerBinding{gpu->texture().handle(), sampler_for(*gpu, wrap_u, wrap_v, sampler)}
                : SDL_GPUTextureSamplerBinding{_owner->_white.handle(), _owner->_sampler_linear};
@@ -6675,6 +6719,103 @@ bool scene_has_soft_particles(const Scene3D& scene) {
 }
 
 } // namespace
+
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    const auto& options = scene.lights.ray_query_shadow;
+    auto& stats = ctx.stats;
+    stats.ray_shadow_active = false;
+    stats.ray_shadow_blas_fast_build = false;
+    stats.ray_shadow_fallback.clear();
+    stats.ray_shadow_blas_builds = stats.ray_shadow_tlas_builds = 0;
+    stats.ray_shadow_native_bytes = stats.ray_shadow_peak_native_bytes = 0;
+    stats.ray_shadow_buffer_allocations = stats.ray_shadow_buffer_frees = 0;
+    stats.ray_shadow_blas_creations = stats.ray_shadow_tlas_creations = 0;
+    stats.ray_shadow_descriptor_sets = stats.ray_shadow_slot_reuses = 0;
+    if (!options.enabled) {
+        if (view._ray_scene)
+            view._ray_scene->clear();
+        view._ray_visibility = {};
+        return;
+    }
+    auto& reason = stats.ray_shadow_fallback;
+    try {
+        const auto require = [](bool value, const char* why) {
+            if (!value)
+                throw std::runtime_error(why);
+        };
+        require(SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false),
+                "native ray queries were not enabled on this device");
+        require(!scene.taa.enabled && view._samples == 1 && view.extent() == view._size,
+                "ray shadows require a full-size single-sample unjittered view");
+        require(_ao_available && _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+                "ray shadows require sampled D32F depth and RG16F normals");
+        const auto area = scene.lights.shadow_area.size();
+        require(ctx.sun_shines && scene.lights.sun_shadow_strength > 0 && area.x > 0 && area.y >= 0 && area.z > 0,
+                "sun shadows are inactive or the shadow area is empty");
+        require(!scene.global_illumination.enabled && !_gi_borrowed && !scene.fog.enabled && scene.decals().empty(),
+                "ray shadows do not yet support GI, fog or decals");
+        const auto* overlay = scene.overlay_if_any();
+        require(!overlay || (overlay->draws().empty() && overlay->particle_draws().empty() && !overlay->weather.active()),
+                "ray shadows do not yet support overlay receivers");
+        require(scene.particle_draws().empty() && !scene.weather.active(),
+                "ray shadows do not yet support particle receivers");
+        for (const auto& draw : scene.draws())
+            require(!draw.count ||
+                        (draw.material.blend == Blend3D::Opaque && !draw.material.shader && !draw.material.surface),
+                    "ray shadows require stock opaque receivers");
+        const NativeRayShadow shadow{.camera = scene.camera,
+                                     .toward_light = scene.lights.sun.direction,
+                                     .max_distance = options.max_distance,
+                                     .normal_offset = options.normal_offset,
+                                     .min_distance = options.min_distance};
+        if (!NativeRayScene::validate_shadow(view._size, shadow, reason))
+            throw std::runtime_error(reason);
+        if (!view._ray_scene || view._ray_budget != options.max_native_bytes ||
+            view._ray_fast_build != options.blas_fast_build) {
+            view._ray_scene.reset();
+            view._ray_scene = std::make_unique<NativeRayScene>(
+                *_device, native_ray_shader("shadow.comp.spv"),
+                NativeRaySceneLimits{.bytes = options.max_native_bytes, .blas_fast_build = options.blas_fast_build});
+            view._ray_budget = options.max_native_bytes;
+            view._ray_fast_build = options.blas_fast_build;
+        }
+        if (!view._ray_scene->prepare(scene, reason))
+            throw std::runtime_error(reason);
+        if (!view._ray_scene->recordable(reason))
+            throw std::runtime_error(reason);
+        require(ensure_ao_targets(view, scene.ambient_occlusion.half_resolution, scene.ambient_occlusion.enabled, false,
+                                  false),
+                "ray shadow receiver attachments could not be allocated");
+        if (!view._ray_visibility || view._ray_visibility.width() != unsigned(view._size.x) ||
+            view._ray_visibility.height() != unsigned(view._size.y))
+            view._ray_visibility =
+                _device->create_target(view._size.x, view._size.y, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                                       SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        ctx.ray_shadow = true;
+        ctx.contact_wanted = false; // the full RT visibility replaces the short screen-space march
+        const auto native = view._ray_scene->stats();
+        stats.ray_shadow_blas_fast_build = native.blas_fast_build;
+        stats.ray_shadow_blas_builds = native.blas_builds;
+        stats.ray_shadow_tlas_builds = native.tlas_builds;
+        stats.ray_shadow_native_bytes = native.native_bytes;
+        stats.ray_shadow_peak_native_bytes = native.peak_native_bytes;
+        stats.ray_shadow_buffer_allocations = native.buffer_allocations;
+        stats.ray_shadow_buffer_frees = native.buffer_frees;
+        stats.ray_shadow_blas_creations = native.blas_creations;
+        stats.ray_shadow_tlas_creations = native.tlas_creations;
+        stats.ray_shadow_descriptor_sets = native.descriptor_sets;
+        stats.ray_shadow_slot_reuses = native.slot_reuses;
+    } catch (const std::exception& e) {
+        reason = e.what();
+        if (view._ray_scene)
+            view._ray_scene->clear();
+        view._ray_visibility = {};
+    }
+}
+#endif
 
 void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     _cutout_time = ctx.scene.time;
@@ -6829,6 +6970,7 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
 }
 
 void GpuRenderer3D::fit_sun_shadow(FrameCtx& ctx) {
+    if (ctx.ray_shadow) return; // selected before culling; no raster sun map or caster draws
     const Scene3D& scene = ctx.scene;
     // The sun's shadow: an orthographic view along its light over the area.
     const Lights3D& lights = scene.lights;
@@ -7374,9 +7516,13 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     _gi_sun_on = false;
     const GlobalIllumination3D& gi = scene.global_illumination;
     const Bounds3D& gi_area = gi.area;
-    if (maps_possible && scene.debug.gi_sun_map && gi.enabled && gi.probes.enabled && _gi_available && ctx.sun_shines &&
-        lights.sun_shadow_strength > 0.0f && length_squared(lights.sun.direction) > 0.0f && gi_area.size().x > 0 &&
-        gi_area.size().y > 0 && gi_area.size().z > 0 && ensure_gi_sun_map()) {
+    bool voxel_lighting = true;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    voxel_lighting = !ctx.view->_gi.ray_selected || scene.debug.gi_view == GiView3D::Radiance;
+#endif
+    if (voxel_lighting && maps_possible && scene.debug.gi_sun_map && gi.enabled && gi.probes.enabled && _gi_available &&
+        ctx.sun_shines && lights.sun_shadow_strength > 0.0f && length_squared(lights.sun.direction) > 0.0f &&
+        gi_area.size().x > 0 && gi_area.size().y > 0 && gi_area.size().z > 0 && ensure_gi_sun_map()) {
         const Vec3f to_sun = normalize(lights.sun.direction);
         const SunBox3D box = fit_sun_box(gi_area, to_sun);
         const Mat4f vp =
@@ -12939,6 +13085,16 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         f.ssr_pyramid[2] = static_cast<f32>(layout.pyramid_word);
         f.ssr_pyramid[3] = static_cast<f32>(view->_ssr_prior_grid.x + 4096 * view->_ssr_prior_grid.y);
         std::memcpy(f.ssr_previous, view->_ssr_prior.m, sizeof(f.ssr_previous));
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.stats.ray_reflections_active) {
+            // The pyramid now contains current hit radiance. Its grid always follows this view.
+            f.ssr[0] = 2.0f + std::clamp(ctx.scene.ssr.intensity, 0.f, 1.f);
+            // Negative selects the four-word temporal result in place of the three-word mirror trace.
+            f.ssr_pyramid[0] = ctx.stats.ray_glossy_active ? -1.f : ctx.reflection_filtered ? f32(layout.levels) : 0.f;
+            f.ssr_pyramid[1] = ctx.main_projection.at(1, 1);
+            f.ssr_pyramid[3] = 0.f;
+        }
+#endif
     }
     // The reflection probes too (prepare_reflections).
     if (s == 0 && ctx.probe_count > 0) {
@@ -12957,6 +13113,174 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     SDL_PushGPUFragmentUniformData(ctx.commands, slot, &f, sizeof(f));
 }
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    if (!ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !ctx.taa ||
+        !ctx.previous_storage || view._samples != 1 || view.extent() != view._size ||
+        _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || scene.fog.enabled || !scene.decals().empty() ||
+        _gi_borrowed || ctx.sky_pass || scene.overlay_if_any() ||
+        !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
+        return false;
+    // The guide uses the stock rigid vertex shader. Never substitute it for
+    // other vertex or alpha programs, including on an eventual SSR fallback.
+    taa_hash(ctx.glossy_key, scene.ssr.max_distance);
+    taa_hash(ctx.glossy_key, scene.ssr.max_roughness);
+    for (const auto& draw : scene.draws()) {
+        if (!draw.count)
+            continue;
+        if (draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
+            draw.material.shader || draw.material.surface)
+            return false;
+        // Switching an emitter changes distant hits even when the receiver
+        // is stationary. Continuous fades keep accumulating samples.
+        taa_hash(ctx.glossy_key, draw.material.emits_light());
+        if (draw.material.emits_light()) {
+            taa_hash(ctx.glossy_key, draw.count);
+            taa_hash(ctx.glossy_key, draw.mesh.backend().get());
+            taa_hash(ctx.glossy_key, draw.material.emissive_texture.backend().get());
+        }
+    }
+    try {
+        if (!_glossy_shader)
+            _glossy_shader = GpuShader::from_embedded(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                      "prepass_glossy.frag.spv", 1, 2);
+        if (!_glossy_pipeline)
+            _glossy_pipeline = make_compute(_device->handle(), "glossy_resolve.comp.spv",
+                {.samplers = 2, .readonly_buffers = 2, .readwrite_buffers = 1, .readwrite_textures = 0});
+        if (!_glossy_pipeline || !_glossy_shader)
+            return false;
+        const u32 w = view._size.x, h = view._size.y;
+        // A 16-byte history texel fits the minimum Vulkan storage range up to 4K.
+        if (u64(w) * h * 16 > (128ull << 20))
+            return false;
+        if (!view._glossy_material || view._glossy_material.width() != w || view._glossy_material.height() != h) {
+            view._glossy_serial = 0;
+            view._glossy_current.reset();
+            view._glossy_previous.reset();
+            view._glossy_material = _device->create_target(w, h, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+        }
+        constexpr auto usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
+                               SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ;
+        ensure_buffer(view._glossy_current, w * h * 16, 64, usage);
+        ensure_buffer(view._glossy_previous, w * h * 16, 64, usage);
+        // The trace and resolve must agree on the first frame after a cut or light switch.
+        ctx.glossy_history = !ctx.taa_reset && view._glossy_serial &&
+                             view._glossy_serial + 1 == view._gpu_render_serial &&
+                             view._glossy_key == ctx.glossy_key &&
+                             length_squared(view._glossy_eye - scene.camera.position) < 1.f &&
+                             dot(view._glossy_forward, scene.camera.forward()) > .97f;
+        return true;
+    } catch (const std::exception&) {
+        return false; // keep the ordinary native mirror path
+    }
+}
+
+bool GpuRenderer3D::resolve_glossy(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& camera = ctx.scene.camera;
+    const auto& settings = ctx.scene.ssr;
+    const bool history = ctx.glossy_history;
+    const auto size = view._size;
+    const Vec2f delta{view._glossy_jitter.x - ctx.jitter.x, view._glossy_jitter.y - ctx.jitter.y};
+    const Vec4f params[] = {{f32(size.x), f32(size.y), history ? 1.f : 0.f, std::clamp(settings.max_roughness, 0.f, 1.f)},
+                            {delta.x, delta.y, 0, 0}};
+    const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.glossy_resolve"};
+    const SDL_GPUStorageBufferReadWriteBinding output{.buffer = view._glossy_current->handle()};
+    auto* pass = SDL_BeginGPUComputePass(ctx.commands, nullptr, 0, &output, 1);
+    if (!pass)
+        return false;
+    SDL_BindGPUComputePipeline(pass, _glossy_pipeline);
+    const SDL_GPUTextureSamplerBinding maps[] = {{view._glossy_material.handle(), _point_sampler},
+                                                 {view._ao_normals.handle(), _point_sampler}};
+    SDL_BindGPUComputeSamplers(pass, 0, maps, 2);
+    SDL_GPUBuffer* inputs[] = {view._ssr_buffer->handle(), view._glossy_previous->handle()};
+    SDL_BindGPUComputeStorageBuffers(pass, 0, inputs, 2);
+    SDL_PushGPUComputeUniformData(ctx.commands, 0, params, sizeof(params));
+    SDL_DispatchGPUCompute(pass, (size.x + 7) / 8, (size.y + 7) / 8, 1);
+    SDL_EndGPUComputePass(pass);
+    std::swap(view._glossy_current, view._glossy_previous);
+    view._glossy_serial = view._gpu_render_serial;
+    view._glossy_key = ctx.glossy_key;
+    view._glossy_jitter = ctx.jitter;
+    view._glossy_eye = camera.position;
+    view._glossy_forward = camera.forward();
+    ctx.stats.ray_glossy_active = true;
+    ctx.stats.ray_glossy_history = history;
+    return true;
+}
+
+bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    const auto& settings = scene.ssr;
+    auto& stats = ctx.stats;
+    auto& reason = stats.ray_reflections_fallback;
+    try {
+        if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
+            throw std::runtime_error("native ray queries were not enabled on this device");
+        if (view._samples != 1 || view.extent() != view._size || _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+            throw std::runtime_error("ray reflections require a full-size single-sample D32F view");
+        if (scene.fog.enabled || !scene.decals().empty() || _gi_borrowed)
+            throw std::runtime_error("ray reflections do not support fog, decals or borrowed GI");
+        if (!(settings.max_distance > .001f && settings.max_distance <= 65504.f) ||
+            !std::isfinite(settings.intensity) || !std::isfinite(settings.max_roughness))
+            throw std::runtime_error("invalid ray reflection distance, intensity or roughness");
+        const auto& lights = scene.lights;
+        const auto& sun = lights.sun;
+        const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
+        const auto up = lights.ambient;
+        const auto down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
+        const auto unproject = unproject_coefficients(ctx.main_projection);
+        NativeRayReflections params{};
+        params.to_world = scene.camera.view().inverse();
+        params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
+        params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};
+        params.sizes = {1.f / (ctx.main_projection.at(1, 1) * view._size.y), 0, f32(view._size.x), f32(view._size.y)};
+        params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
+        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
+        params.ambient = {up.r, up.g, up.b, 0};
+        params.ground = {down.r, down.g, down.b, 0};
+        params.tuning = {settings.max_distance, .002f, .001f, 0};
+        if (ctx.glossy) {
+            params.sizes.y = f32(view._gpu_render_serial % 4096 + 1);
+            params.batch[1] = ctx.glossy_history;
+            params.tuning.w = std::clamp(settings.max_roughness, 0.f, 1.f);
+        }
+        const bool shared = stats.ray_gi_active && view._gi.ray_scene;
+        if (shared) {
+            view._reflection_scene.reset();
+        } else if (!view._reflection_scene || view._reflection_budget != settings.max_native_bytes) {
+            view._reflection_scene = std::make_unique<NativeRayScene>(
+                *_device, native_ray_shader("shadow.comp.spv"),
+                NativeRaySceneLimits{.meshes = 2048, .instances = 2048, .bytes = settings.max_native_bytes});
+            view._reflection_budget = settings.max_native_bytes;
+        }
+        auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
+        const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
+        if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
+                                     ctx.glossy ? &view._glossy_material : nullptr, scene, *this, params, shared, reason))
+            return false;
+        if (ctx.glossy && !resolve_glossy(ctx)) {
+            reason = "glossy reflection resolve unavailable";
+            return false;
+        }
+        const auto native = rays.stats();
+        stats.ray_reflections_shared = shared;
+        stats.ray_reflections_active = true;
+        stats.ray_reflections_blas_builds = native.blas_builds;
+        stats.ray_reflections_tlas_builds = native.tlas_builds;
+        stats.ray_reflections_native_bytes = native.native_bytes;
+        return true;
+    } catch (const std::exception& e) {
+        reason = e.what();
+        return false;
+    }
+}
+#endif
+
 bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     GpuView3D& view = *ctx.view;
     const Scene3D& scene = ctx.scene;
@@ -12971,8 +13295,18 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
                        (LogFields{{.name = "reason", .value = e.what()}}));
         return false;
     }
+    if (!view._ao_depth || !view._ao_normals)
+        return false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Native hits supply their own colour, even on the first frame. Keep the pyramid warm for fallback.
+    if (settings.native_ray_query && trace_ray_reflections(ctx)) {
+        if (!ctx.glossy)
+            ssr_pyramid(ctx, true);
+        return true;
+    }
+#endif
     // The first frame has no picture to read: nothing this time (the end of the frame keeps one).
-    if (!view._ssr_seen || !view._ao_depth || !view._ao_normals)
+    if (!view._ssr_seen)
         return false;
     struct Uniforms {
         f32 view[16], projection[16];
@@ -13010,7 +13344,7 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     return true;
 }
 
-void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
+void GpuRenderer3D::ssr_pyramid(FrameCtx& ctx, bool reflection) {
     GpuView3D& view = *ctx.view;
     if (!view._ssr_buffer || !_ssr_pyramid_pipeline)
         return;
@@ -13018,7 +13352,11 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
     // output (sRGB-encoded where the shader encoded it).
     SDL_GPUTexture* source = nullptr;
     bool encoded = false;
-    if (ctx.taa && ctx.shown)
+    if (reflection) {
+        // The prepass reads the trace words in place. Keep a valid sampler bound for the picture variant.
+        source = view._ao_normals.handle();
+        view._ssr_seen = false; // only the completed post-resolve pyramid can become next frame's SSR history
+    } else if (ctx.taa && ctx.shown)
         source = ctx.shown->handle();
     else if (view._hdr && view._scene)
         source = view._scene.handle();
@@ -13035,9 +13373,13 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
     const f32 share_x = static_cast<f32>(view.extent().x) / static_cast<f32>(std::max(view._size.x, 1)),
               share_y = static_cast<f32>(view.extent().y) / static_cast<f32>(std::max(view._size.y, 1));
     SDL_GPUCommandBuffer* commands = ctx.commands;
-    const PassMarker marker{commands, _gpu_markers, "kin3d.ssr_picture"};
+    const PassMarker marker{commands, _gpu_markers, reflection ? "kin3d.reflection_filter" : "kin3d.ssr_picture"};
     // Level 0 from the picture, each level after from the one before: a pass each (each reads the one before's writes).
     u32 w = layout.pw, h = layout.ph, first = layout.pyramid_word, before = first, bw = w, bh = h;
+    if (reflection) {
+        bw = layout.w;
+        bh = layout.h;
+    }
     for (u32 level = 0; level < layout.levels; ++level) {
         const SDL_GPUStorageBufferReadWriteBinding output{.buffer = view._ssr_buffer->handle()};
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, &output, 1);
@@ -13057,7 +13399,7 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
                                 share_x,
                                 share_y,
                                 view._options.compress && !view._hdr && !ctx.taa ? 1.0f : 0.0f,
-                                0.0f};
+                                reflection ? 1.f : 0.f};
         SDL_PushGPUComputeUniformData(commands, 0, params, sizeof(params));
         SDL_DispatchGPUCompute(pass, (w + 7) / 8, (h + 7) / 8, 1);
         SDL_EndGPUComputePass(pass);
@@ -13067,6 +13409,10 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
         first += w * h * 2;
         w = std::max(1u, w / 2);
         h = std::max(1u, h / 2);
+    }
+    if (reflection) {
+        ctx.reflection_filtered = true;
+        return;
     }
     view._ssr_prior = ctx.view_projections[0];
     view._ssr_prior_y = ctx.scene.camera.projection_matrix(ctx.aspect).at(1, 1);
@@ -13522,6 +13868,7 @@ void GpuRenderer3D::begin_commands(FrameCtx& ctx) {
 }
 
 bool GpuRenderer3D::shadow_pass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.sun_shadow");
     RenderDebugStats3D& stats = ctx.stats;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     SDL_GPUBuffer* storage = ctx.storage;
@@ -13989,8 +14336,23 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         const bool morph = ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
                            (ref.skinned ? bool(_prepass_velocity_morph_skinned_vertex_shader)
                                         : bool(_prepass_velocity_morph_vertex_shader));
-        SDL_GPUGraphicsPipeline* p =
-            velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph);
+        SDL_GPUGraphicsPipeline* p;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.glossy && which == 0) {
+            p = _owner->_pipelines.get(GpuPipelineKey{
+                .vertex = _prepass_velocity_vertex_shader.handle(),
+                .fragment = _glossy_shader.handle(),
+                .blend = GpuBlendMode::Replace,
+                .format = hdr_format,
+                .layout = GpuVertexLayout::MeshVertices,
+                .depth_stencil = depth_format,
+                .depth = GpuDepthTest::TestWrite,
+                .cull = occluder.double_sided ? GpuCull::None : GpuCull::Back,
+                .extra_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                .extra_write = true});
+        } else
+#endif
+            p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph);
         if (!p) {
             continue;
         }
@@ -14012,6 +14374,19 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         if (ref.skinned) {
             binder.bind_skin(ref.mesh);
         }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.glossy && which == 0) {
+            const std::array<SDL_GPUTextureSamplerBinding, 2> maps{
+                texture_binding(occluder.texture, occluder.wrap_u, occluder.wrap_v, occluder.texture_samplers[0]),
+                texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
+                                occluder.texture_samplers[1])};
+            SDL_BindGPUFragmentSamplers(target_pass, 0, maps.data(), u32(maps.size()));
+            const CutoffUniforms guide{{cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, 0, 0},
+                                      {occluder.uv_scale.x, occluder.uv_scale.y,
+                                       occluder.uv_offset.x, occluder.uv_offset.y}};
+            SDL_PushGPUFragmentUniformData(commands, 0, &guide, sizeof(guide));
+        } else
+#endif
         if (cutout) {
             bind_cutout(commands, target_pass, occluder);
         }
@@ -14264,6 +14639,7 @@ bool GpuRenderer3D::draw_geometry(FrameCtx& ctx, SDL_GPURenderPass* prepass, SDL
 }
 
 void GpuRenderer3D::prepass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.prepass");
     GpuView3D* view = ctx.view;
     const Scene3D& scene = ctx.scene;
     RenderDebugStats3D& stats = ctx.stats;
@@ -14302,8 +14678,8 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                      [](const DrawRef& ref) { return ref.draw->material.shader.backend() != nullptr; });
     if (!ctx.main_velocity &&
         (ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit || ctx.fog_sun_wanted ||
-         ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted) &&
-        _ao_available && (storage || ctx.taa || stats.retained_instances) &&
+         ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.ray_shadow) &&
+        _ao_available && (storage || ctx.taa || stats.retained_instances || ctx.ray_shadow) &&
         ensure_ao_targets(*view, ao.half_resolution, ao.enabled, want_contact, ctx.taa)) {
         SDL_GPUColorTargetInfo target{};
         target.texture = view->_ao_normals.handle();
@@ -14323,8 +14699,17 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
         const auto depth_format = _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float
                                                                                       : TextureFormat::Depth24Unorm;
         const auto normal_format = ctx.taa ? TextureFormat::Rgba16Float : TextureFormat::Rg16Float;
+        std::array<SDL_GPUColorTargetInfo, 2> targets{target};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        ctx.glossy = prepare_glossy(ctx);
+        if (ctx.glossy) {
+            targets[1] = target;
+            targets[1].texture = view->_glossy_material.handle();
+        }
+#endif
+        const u32 target_count = ctx.glossy ? 2 : 1;
         auto& recipe = view->_geometry_recipe;
-        if (recipe.resources.empty() || recipe.resources[0].size != view->_size ||
+        if (recipe.resources.size() != target_count + 1 || recipe.resources[0].size != view->_size ||
             recipe.resources[0].format != depth_format || recipe.resources[1].format != normal_format) {
             // These are view-owned, pinned targets, not transient heap aliases.
             // The stock velocity mode packs motion/flags alongside its normal.
@@ -14341,14 +14726,27 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                                  .exported = true,
                                  .persistent = true}};
             recipe.passes = {{.name = "geometry", .writes = {0, 1}, .required_features = graph_feature::attachments}};
+            if (ctx.glossy) {
+                recipe.resources.push_back({.name = "glossy_material",
+                                            .kind = GraphResourceKind::ColorTarget,
+                                            .format = TextureFormat::Rgba8,
+                                            .size = view->_size,
+                                            .exported = true,
+                                            .persistent = true});
+                recipe.passes[0].writes.push_back(2);
+            }
         }
         auto& compiler = view->_geometry_compiler;
         const auto compilations = compiler.stats().compilations;
-        const auto& geometry_plan = compiler.compile(recipe, graph_feature::attachments);
+        const auto& geometry_plan = compiler.compile(recipe, graph_feature::attachments | graph_feature::raster);
         stats.geometry_graph_reused = compilations == compiler.stats().compilations;
         const auto record = [&] {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.gpu_timestamps)
+                view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, false);
+#endif
             const PassMarker geometry_marker{commands, _gpu_markers, "kin3d.prepass_geometry"};
-            auto* prepass = SDL_BeginGPURenderPass(commands, &target, 1, &prepass_depth);
+            auto* prepass = SDL_BeginGPURenderPass(commands, targets.data(), target_count, &prepass_depth);
             if (!prepass)
                 return false;
             ctx.velocity_drawn = true;
@@ -14358,13 +14756,14 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             if (ctx.occlusion) {
                 build_depth_pyramid(ctx, view->_ao_depth);
                 cluster_pass_gpu(ctx, 2);
-                SDL_GPUColorTargetInfo keep = target;
-                keep.load_op = SDL_GPU_LOADOP_LOAD;
-                keep.cycle = false;
+                for (auto& keep : targets) {
+                    keep.load_op = SDL_GPU_LOADOP_LOAD;
+                    keep.cycle = false;
+                }
                 SDL_GPUDepthStencilTargetInfo keep_depth = prepass_depth;
                 keep_depth.load_op = SDL_GPU_LOADOP_LOAD;
                 keep_depth.cycle = false;
-                if (SDL_GPURenderPass* rest = SDL_BeginGPURenderPass(commands, &keep, 1, &keep_depth)) {
+                if (SDL_GPURenderPass* rest = SDL_BeginGPURenderPass(commands, targets.data(), target_count, &keep_depth)) {
                     complete = draw_all(rest, /*second=*/true) && complete;
                     SDL_EndGPURenderPass(rest);
                 } else {
@@ -14374,6 +14773,10 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             if (!ctx.taa) {
                 ctx.main_projection = scene.camera.projection_matrix(ctx.aspect);
             }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.gpu_timestamps)
+                view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, true);
+#endif
             return complete;
         };
         const std::array<std::function<bool()>, 1> operations{[&] { return record(); }};
@@ -14397,6 +14800,18 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             }
             ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
             ctx.contacted = want_contact && stats.contact_dispatches > 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.ray_shadow) {
+                const auto& options = scene.lights.ray_query_shadow;
+                const NativeRayShadow shadow{.camera = scene.camera, .toward_light = lights.sun.direction,
+                    .max_distance = options.max_distance, .normal_offset = options.normal_offset,
+                    .min_distance = options.min_distance};
+                const PassMarker ray_marker{commands, _gpu_markers, "kin3d.ray_query_sun"};
+                ctx.contacted = view->_ray_scene->record(*_owner->_frame, view->_ray_visibility, view->_ao_depth,
+                    view->_ao_normals, stats.ray_shadow_fallback, shadow, ctx.gpu_timestamps);
+                stats.ray_shadow_active = ctx.contacted;
+            }
+#endif
             ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
                                                        ctx.taa && !ctx.taa_reset, stats);
             // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
@@ -14409,6 +14824,10 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                 ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
             ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
             stats.ssr_traces = ctx.ssr ? 1 : 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (stats.ray_reflections_active)
+                stats.ssr_traces = 0;
+#endif
             if (ctx.ssr)
                 ctx.lights_variant = true;
         }
@@ -14602,6 +15021,7 @@ void GpuRenderer3D::draw_decals(FrameCtx& ctx, SDL_GPURenderPass* pass,
 }
 
 bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.main");
     GpuView3D* view = ctx.view;
     RenderDebugStats3D& stats = ctx.stats;
     SDL_GPUCommandBuffer* commands = ctx.commands;
@@ -14753,7 +15173,13 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                      : _owner->_white.handle(),
         _owner->_sampler_linear};
     const SDL_GPUTextureSamplerBinding contact_binding{
-        ctx.contacted ? view->_contact_raw.handle() : _owner->_white.handle(), _owner->_sampler_linear};
+        ctx.contacted ?
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            (ctx.ray_shadow ? view->_ray_visibility.handle() : view->_contact_raw.handle())
+#else
+            view->_contact_raw.handle()
+#endif
+            : _owner->_white.handle(), _owner->_sampler_linear};
     const SDL_GPUTextureSamplerBinding shadow_binding{ctx.shadows ? ctx.sun_depth->handle() : _no_shadow.handle(),
                                                       _compare_sampler};
     // The light variants' two more maps: the local array and the moon's (the dummy where there is none; never read
@@ -14783,6 +15209,9 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
     // a slot's content changed).
     std::array<SDL_GPUBuffer*, 8> fragment_storage{};
     SDL_GPUBuffer* const ssr_buffer =
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        ctx.stats.ray_glossy_active ? view->_glossy_previous->handle() :
+#endif
         ctx.ssr && view->_ssr_buffer ? view->_ssr_buffer->handle() : (_ssr_dummy ? _ssr_dummy->handle() : nullptr);
     bool material_slot_ready = false;
     u32 current_scene = 0;
@@ -15975,6 +16404,7 @@ bool GpuRenderer3D::render(IViewBackend3D& base, const Scene3D& scene, RenderDeb
 }
 bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, RenderDebugStats3D& stats,
                                  GpuPreparedScene3D* prepared) {
+    KIN_PROFILE_SCOPE("render3d.scene");
     struct CountWaits { // on every way out
         RenderDebugStats3D& stats;
         const GpuDevice& device;
@@ -15987,6 +16417,50 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         !_fragment_shader) {
         return false;
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    ++view->_gpu_render_serial;
+    stats.native_gpu_timing_count = 0;
+    stats.ray_reflections_active = stats.ray_reflections_shared = false;
+    stats.ray_glossy_active = stats.ray_glossy_history = false;
+    if (!scene.ssr.enabled || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !scene.taa.enabled) {
+        view->_glossy_material = {};
+        view->_glossy_current.reset();
+        view->_glossy_previous.reset();
+        view->_glossy_serial = 0;
+    }
+    stats.ray_reflections_blas_builds = stats.ray_reflections_tlas_builds = stats.ray_reflections_native_bytes = 0;
+    stats.ray_reflections_fallback.clear();
+    if (!scene.ssr.enabled || !scene.ssr.native_ray_query)
+        view->_reflection_scene.reset();
+    else
+        stats.ray_reflections_fallback = "reflection prepass unavailable";
+    stats.ray_gi_active = false;
+    stats.ray_gi_counting_active = false;
+    stats.ray_gi_adaptive_active = false;
+    stats.ray_gi_wake_epoch = stats.ray_gi_classification_slots = 0;
+    stats.ray_gi_query_count = 0;
+    stats.ray_gi_query_dropped = 0;
+    if (view->_gi_query_log) {
+        // Nonblocking. Dispatch owners can also publish after their scene cache has been replaced.
+        _device->retire_native();
+        if (view->_gi.ray_scene)
+            view->_gi.ray_scene->collect_probe_queries();
+        stats.ray_gi_query_count = view->_gi_query_log->take(stats.ray_gi_queries);
+        stats.ray_gi_query_dropped = view->_gi_query_log->dropped;
+    }
+    stats.ray_gi_fallback.clear();
+    stats.ray_gi_blas_builds = stats.ray_gi_tlas_builds = stats.ray_gi_native_bytes = 0;
+    stats.ray_gi_allocations = stats.ray_gi_frees = stats.ray_gi_as_creations = stats.ray_gi_descriptor_sets = 0;
+    if ((!scene.global_illumination.enabled || !scene.global_illumination.probes.enabled ||
+         !scene.global_illumination.probes.native_ray_query) &&
+        view->_gi.ray_scene) {
+        view->_gi.probes_valid = false;
+        view->_gi.ray_selected = false;
+        view->_gi.ray_scene.reset();
+    }
+    stats.native_gpu_timing_supported = false;
+    stats.native_gpu_timing_error.clear();
+#endif
     // Only a completed render that resolved GI can supply the next render's lighting history. This also covers
     // failed geometry/main passes and successful renders with GI disabled, before TAA advances its own history.
     struct GiHistoryFrame {
@@ -16023,6 +16497,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     if (prepared && !preparation_live(prepared->frame))
         return false;
     setup_frame(ctx);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    select_ray_shadow(ctx);
+    select_ray_gi(*view, scene, stats);
+#endif
     if (!scene.decals().empty()) {
         ctx.decals = _capabilities.decals && _ao_available;
         if (!ctx.decals)
@@ -16043,6 +16521,18 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ctx.sun_shadow_cached = ctx.shadows && shadow_unchanged(ctx);
     upload_particle_casts(ctx);
     begin_commands(ctx);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (scene.debug.native_gpu_timestamps) {
+        try {
+            if (!view->_gpu_timer)
+                view->_gpu_timer = std::make_shared<NativeGpuTimer>(*_device);
+            view->_gpu_timer->collect(stats);
+            ctx.gpu_timestamps = view->_gpu_timer->begin(*_owner->_frame, view->_gpu_render_serial);
+        } catch (const std::exception& e) {
+            stats.native_gpu_timing_error = e.what();
+        }
+    }
+#endif
     const ResourceGraphDesc& recipe = stock_frame_graph3d(); // also what tools show
     auto& compiler = view->_graph_compiler;
     const auto before = compiler.stats().compilations;
@@ -16072,7 +16562,16 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                  const Mat4f to_environment =
                      Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -scene.lights.environment_rotation);
                  ctx.gi_lit =
-                     _lights_available && gi_probes(ctx.commands, *view, scene, ctx.environment, to_environment, stats);
+                     _lights_available && gi_probes(ctx.commands, *view, scene, ctx.environment, to_environment, stats
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                                    ,
+                                                    ctx.gpu_timestamps
+#endif
+                                          );
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                 if (view->_gi.ray_selected && !stats.ray_gi_fallback.empty())
+                     return false;
+#endif
                  ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
              }
              return true;
@@ -16084,6 +16583,13 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
          },
          [&] {
              prepass(ctx);
+             if (ctx.ray_shadow && !ctx.contacted) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                 if (stats.ray_shadow_fallback.empty())
+                     stats.ray_shadow_fallback = "ray shadow receiver or native recording failed";
+#endif
+                 return false;
+             }
              stats.taa_main_velocity = ctx.main_velocity;
              return true;
          },
@@ -16107,7 +16613,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
          [&] {
              resolve_history(ctx);
              if (ctx.ssr_wanted)
-                 ssr_keep_picture(ctx); // (the next frame's reflections read it)
+                 ssr_pyramid(ctx, false); // (the next frame's reflections read it)
              return true;
          },
          [&] {
@@ -16132,7 +16638,22 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
         const u32 pass = scene.debug.graph_reference ? i : plan.order[i];
         const PassMarker marker{ctx.commands, _gpu_markers, markers[pass]};
         const auto pass_start = std::chrono::steady_clock::now();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        NativeGpuPhase3D timed_phase = NativeGpuPhase3D::Count;
+        if (pass == 4 && ctx.shadows && !ctx.sun_shadow_cached)
+            timed_phase = NativeGpuPhase3D::Sun;
+        else if (pass == 8)
+            timed_phase = NativeGpuPhase3D::Main;
+        else if (pass == 12 && (ctx.taa || view->_hdr))
+            timed_phase = NativeGpuPhase3D::Output;
+        if (ctx.gpu_timestamps && timed_phase != NativeGpuPhase3D::Count)
+            view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, timed_phase, false);
+#endif
         const bool recorded = operations[pass]();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.gpu_timestamps && timed_phase != NativeGpuPhase3D::Count)
+            view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, timed_phase, true);
+#endif
         stats.graph_pass_ms[pass] =
             std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - pass_start).count();
         if (!recorded) {
@@ -16142,6 +16663,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     }
     stats.graph_record_ms =
         std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - record_start).count();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (ctx.gpu_timestamps)
+        view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::View, true);
+#endif
     age_targets(ctx);
     stats.pipelines_made = static_cast<u32>(_owner->_pipelines.size() - pipelines_before);
     view->_resolved->bump_version();

@@ -45,7 +45,11 @@ struct CompressedImage;
 // Fixed profiles reject conflicting overrides. GPU-only headless apps require
 // a real video driver (their window can remain hidden).
 std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsync = false,
-                                                        bool allow_gpu = true);
+                                                        bool allow_gpu = true
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                                     , bool native_ray_query = false
+#endif
+);
 
 class PooledTarget; // defined below; a render target checked out of the pool
 

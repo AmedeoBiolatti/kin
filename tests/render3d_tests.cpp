@@ -3625,6 +3625,70 @@ void test_gpu_gi_submission_order() {
         assert(!step(view, off));
         assert(step(view, scene_of(false, green)));
         equal_fields(first, read(view));
+
+        // Keep the commands in one scene. Removing the first draw from GI shifts the cached ranges of
+        // both following draws. Reuse those ranges again before putting the first draw back.
+        auto retained = scene_of(false, green);
+        const auto check_edit = [&] {
+            const auto before = read(view);
+            bool updated = false;
+            for (int i = 0; i < 4 && !updated; ++i) {
+                updated = step(view, retained);
+            }
+            assert(updated && !step(view, retained));
+            const auto after = read(view);
+            assert(before.albedo != after.albedo);
+            auto reference = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            assert(step(reference, retained));
+            equal_fields(after, read(reference));
+        };
+        assert(!step(view, retained));
+        assert(!step(view, retained));
+        const auto original = retained.draws()[0].material;
+        assert(retained.set_draw_material(0, {.unlit = true}));
+        check_edit();
+        assert(retained.set_draw_material(0, original));
+        check_edit();
+        equal_fields(first, read(view));
+
+        // Append to an existing draw, then rebuild the command list with a partially culled range.
+        const auto last = retained.draws().back().material;
+        assert(retained.draw(box, Mat4f::translation({2, 0.5f, 2}), last));
+        assert(retained.draws().back().count == 2);
+        check_edit();
+        retained.clear();
+        assert(retained.draw(box, Mat4f::translation({20, 0.5f, 0})));
+        assert(retained.draw(box, Mat4f::translation({0, 0.5f, 0})));
+        check_edit();
+
+        // Texture, pose and shared batch edits do not change the draw revisions.
+        retained.clear();
+        GiLevel level{r3d, renderer};
+        level.draw(retained);
+        auto batch = kin::InstanceBatch3D::create(box, {{Mat4f::translation({2, 0.6f, 2})}}).value_or({});
+        assert(retained.draw_instanced(batch));
+        check_edit();
+        const auto revision = retained.draw_revision();
+        const kin::u8 opaque[8] = {255, 0, 0, 255, 255, 0, 0, 255};
+        renderer.update_texture(level.halves_texture, {0, 0}, {2, 1}, opaque);
+        check_edit();
+        const std::array<Mat4f, 1> pose{Mat4f::translation({0, 0.5f, 0})};
+        assert(retained.update_joint_matrices(0, pose));
+        check_edit();
+        const kin::MeshInstance3D moved{Mat4f::translation({3, 0.6f, 2})};
+        assert(batch.update(0, {&moved, 1}));
+        check_edit();
+        assert(retained.draw_revision() == revision);
+
+        // A caller can keep writing to an exposed span even after notifying the scene once.
+        retained.clear();
+        auto span = retained.add_instances(box, 1).value_or({});
+        assert(span.size() == 1);
+        span[0].transform = Mat4f::translation({0, 0.5f, 0});
+        retained.modified_instances();
+        check_edit();
+        span[0].tint = red;
+        check_edit();
     });
 }
 
@@ -3815,13 +3879,18 @@ void test_gpu_gi_scene_scrolls() {
         const kin::Mesh3D plane = r3d.create_mesh(kin::meshes::plane({1.0f, 1.0f})).value_or({});
         const kin::Mesh3D pillar = r3d.create_mesh(kin::meshes::box({0.3f, 3.0f, 0.3f})).value_or({});
         const kin::Mesh3D ball = r3d.create_mesh(kin::meshes::sphere(0.6f, 32, 16)).value_or({});
+        kin::u32 side = 128;
+        float camera_z = 0.0f;
+        bool extra_pillar = false;
+        bool split_pillars = false;
         const auto scene_of = [&](float x) {
             kin::Scene3D scene;
-            scene.camera = kin::Camera3D::look_at({x, 1.5f, 0.0f}, {x + 1.0f, 1.5f, 0.0f}, 60.0f);
+            scene.camera = kin::Camera3D::look_at({x, 1.5f, camera_z}, {x + 1.0f, 1.5f, camera_z}, 60.0f);
             scene.global_illumination = {.enabled = true,
                                          .area = {{-20.0f, -0.5f, -3.0f}, {20.0f, 3.5f, 3.0f}},
                                          .cell = 0.1f,
                                          .levels = 2,
+                                         .side = side,
                                          .probes = {.enabled = false}};
             (void)scene.draw(plane, Mat4f::scaling({40.0f, 1.0f, 6.0f}), {.color = Color::rgb(180, 160, 140)});
             for (int i = -9; i <= 9; ++i) {
@@ -3831,6 +3900,12 @@ void test_gpu_gi_scene_scrolls() {
                 }
             }
             (void)scene.draw(ball, Mat4f::translation({4.1f, 0.9f, 0.4f}), {.color = Color::rgb(200, 60, 60)});
+            if (extra_pillar) {
+                const Color green = Color::rgb(30, 200, 50);
+                (void)scene.draw(pillar, Mat4f::translation({5.1f, 1.5f, 0.0f}), {.color = green});
+                (void)scene.draw(pillar, Mat4f::translation({5.1f, 1.5f, 1.0f}),
+                                 {.color = green, .roughness = split_pillars ? 0.5f : 1.0f});
+            }
             return scene;
         };
         kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
@@ -3866,6 +3941,75 @@ void test_gpu_gi_scene_scrolls() {
         std::cerr << "gi scene scrolls: a jump made " << stats.gi_blocks << " blocks\n";
         assert(stats.gi_built && stats.gi_blocks == 16u * 8u * 16u + 10u * 8u * 16u);
         (void)same_as_afresh(19.0f);
+
+        // A single slab of a non-power-of-two window. Cross the boundary in
+        // both directions, including the wrap from negative world coordinates.
+        side = 96;
+        assert(step(view, 0.0f).gi_built);
+        for (const float x : {-0.6f, 0.0f}) {
+            stats = step(view, x);
+            assert(stats.gi_built && stats.gi_blocks == 8u * 12u);
+            (void)same_as_afresh(x);
+        }
+
+        // A short stride toward the 0.4 boundary prepares coverage once. The old slab is still visible,
+        // including the pillar that occupies the same storage as part of the future slab.
+        assert(!step(view, 0.25f).gi_built);
+        stats = step(view, 0.31f);
+        assert(!stats.gi_built && !stats.gi_blocks && stats.gi_prepared_blocks == 96);
+        (void)same_as_afresh(0.31f);
+        stats = step(view, 0.37f);
+        assert(!stats.gi_built && !stats.gi_prepared_blocks);
+        stats = step(view, 0.43f);
+        assert(stats.gi_built && stats.gi_blocks == 96 && stats.gi_reused_blocks == 96);
+        (void)same_as_afresh(0.43f);
+
+        // A reversal predicts the opposite slab. Jump past the next positive boundary instead.
+        assert(step(view, 0.41f).gi_prepared_blocks == 96);
+        stats = step(view, 1.3f);
+        assert(stats.gi_built && !stats.gi_reused_blocks);
+        (void)same_as_afresh(1.3f);
+
+        // A new draw in the predicted slab invalidates the previously selected owners.
+        assert(step(view, 0.25f).gi_built);
+        assert(step(view, 0.31f).gi_prepared_blocks == 96);
+        extra_pillar = true;
+        stats = step(view, 0.43f);
+        assert(stats.gi_built && !stats.gi_reused_blocks);
+        (void)same_as_afresh(0.43f);
+
+        // Scroll past the row of pillars at z = -2. The inner level gains
+        // intersecting X and Z slabs, the outer one only a Z slab.
+        camera_z = 2.2f;
+        assert(step(view, 0.0f).gi_built);
+        (void)same_as_afresh(0.0f);
+        camera_z = 3.0f;
+        stats = step(view, 0.6f);
+        assert(stats.gi_built && stats.gi_blocks == (12u + 11u + 12u) * 8u);
+        (void)same_as_afresh(0.6f);
+
+        // Roughness changes the draw grouping without changing voxel inputs. The prepared runs refer
+        // to the merged draw, so the two separate draws need a fresh selection at the crossing.
+        // Start clean so the outer level has no pending edits from the added pillars.
+        camera_z = 0.0f;
+        view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        assert(step(view, 0.25f).gi_built);
+        assert(step(view, 0.31f).gi_prepared_blocks == 96);
+        split_pillars = true;
+        stats = step(view, 0.43f);
+        assert(stats.gi_built && !stats.gi_reused_blocks && stats.gi_triangles > 0);
+        (void)same_as_afresh(0.43f);
+
+        // Beyond the end of the floor the selected slab is empty. No coverage was prepared, but the
+        // crossing must still clear the old surfaces in the wrapped storage and update the distances.
+        assert(step(view, 16.25f).gi_built);
+        for (const float x : {16.31f, 16.37f}) {
+            stats = step(view, x);
+            assert(!stats.gi_built && !stats.gi_prepared_blocks);
+        }
+        stats = step(view, 16.43f);
+        assert(stats.gi_built && stats.gi_blocks == 96 && !stats.gi_reused_blocks && !stats.gi_triangles);
+        (void)same_as_afresh(16.43f);
     });
 }
 

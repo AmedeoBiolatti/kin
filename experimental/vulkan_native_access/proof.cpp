@@ -21,8 +21,12 @@
 #include <vector>
 
 #ifdef KIN_EXPERIMENTAL_3D
-void check_native_scene(kin::App&);
+void check_native_scene(kin::App&, bool fast_build = false);
 void check_native_shadow(kin::App&);
+void check_native_stock(kin::App&, bool);
+void check_native_probes(kin::App&);
+void check_native_adaptive_probes(kin::App&);
+int run_probe_room(kin::App&, int, char**);
 #endif
 using namespace kin;
 using namespace kin::gpu;
@@ -176,7 +180,35 @@ void check_image(GpuDevice& device, const GpuTexture& texture, unsigned size, bo
     require(miss > 0 && (!receiver || hit > 0), "receiver/background and normal coverage");
 }
 
+void check_memory_types() {
+    using Mapping = NativeRayResources::Mapping;
+    constexpr VkMemoryPropertyFlags local = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    VkPhysicalDeviceMemoryProperties memory{};
+    memory.memoryHeapCount = 2;
+    memory.memoryHeaps[0].size = memory.memoryHeaps[1].size = 4096;
+    memory.memoryTypeCount = 4;
+    memory.memoryTypes[0] = {local, 0};
+    memory.memoryTypes[1] = {host, 1};
+    memory.memoryTypes[2] = {local | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, 0}; // noncoherent
+    memory.memoryTypes[3] = {local | host, 0};
+    VkMemoryRequirements needs{2048, 256, 0xf};
+    const auto pick = [&](Mapping mapping) { return NativeRayResources::memory_types(memory, needs, mapping); };
+    require(pick(Mapping::None).first == 0 && pick(Mapping::Host).first == 1, "AS storage and upload memory");
+    auto types = pick(Mapping::PreferLocal);
+    require(types.first == 3 && types.retry == 1, "coherent local probe data with system memory retry");
+    needs.memoryTypeBits = 0x7;
+    types = pick(Mapping::PreferLocal);
+    require(types.first == 1 && types.retry == VK_MAX_MEMORY_TYPES, "unavailable local mapping");
+    needs.memoryTypeBits = 0xf;
+    memory.memoryHeaps[0].size = 1024;
+    require(pick(Mapping::PreferLocal).first == 1, "undersized local heap");
+    needs.memoryTypeBits = 0xd;
+    require(pick(Mapping::PreferLocal).first == VK_MAX_MEMORY_TYPES, "no compatible mapping");
+}
+
 int run(bool required, App& app) {
+    check_memory_types();
     auto& window = app.create_window({.title = "Kin native Vulkan proof", .width = 96, .height = 96, .hidden = true});
     // Optional initialization failure is injected through an unsupported extension, not a fake capability bit.
     auto* fallback = kin_vk_create_device(true, true, "VK_KIN_nonexistent_test_extension");
@@ -416,13 +448,25 @@ int main(int argc, char** argv) {
     }
     try {
         App app{{.mode = AppMode::Windowed}};
+#ifdef KIN_EXPERIMENTAL_3D
+        if (argc > 1 && std::string_view(argv[1]) == "--gi-room")
+            return run_probe_room(app, argc, argv);
+        if (argc > 1 && std::string_view(argv[1]) == "--benchmark-stock") {
+            check_native_stock(app, true);
+            return 0;
+        }
+#endif
         const int result = run(required, app);
         if (result == 0)
             check_device_teardown(app);
 #ifdef KIN_EXPERIMENTAL_3D
         if (result == 0) {
             check_native_scene(app);
+            check_native_scene(app, true);
             check_native_shadow(app);
+            check_native_probes(app);
+            check_native_adaptive_probes(app);
+            check_native_stock(app, false);
         }
 #endif
         return result;
