@@ -41,16 +41,20 @@ float squared(ivec3 a, ivec3 b) {
     const vec3 d = vec3(a - b);
     return dot(d, d);
 }
-// The voxel's own seed: itself where a surface is in it.
-uint seed_at(ivec3 stored, ivec3 local) {
-    return texelFetch(uGiAlbedo, stored, 0).a > 0.0 ? pack(local) : none;
-}
-
-uint index_of(ivec3 local, out ivec3 stored) {
+// Only the persistent textures wrap. The first round seeds every voxel of
+// each disjoint flood box, so scratch buffers can use window coordinates.
+ivec3 stored_at(ivec3 local) {
     const ivec3 size = ivec3(p.size.xyz);
     const ivec3 st = kin_gi_wrap(local + p.window.xyz, size);
-    stored = ivec3(st.xy, st.z + int(p.size.w) * size.z);
-    return uint(stored.x) + p.size.x * (uint(stored.y) + p.size.y * uint(stored.z));
+    return ivec3(st.xy, st.z + int(p.size.w) * size.z);
+}
+
+uint seed_at(ivec3 local) {
+    return texelFetch(uGiAlbedo, stored_at(local), 0).a > 0.0 ? pack(local) : none;
+}
+
+uint index_of(ivec3 local) {
+    return uint(local.x) + p.size.x * (uint(local.y) + p.size.y * (uint(local.z) + p.size.w * p.size.z));
 }
 
 void main() {
@@ -61,10 +65,15 @@ void main() {
     }
     const ivec3 local =
         p.box.xyz + ivec3(int(i) % extent.x, (int(i) / extent.x) % extent.y, int(i) / (extent.x * extent.y));
-    ivec3 stored;
-    const uint at = index_of(local, stored);
+    const bool last = (p.mode.x & 2) != 0;
+    // No next round reads the margin or needs another copy of the seeds.
+    if (last && (any(lessThan(local, p.write.xyz)) ||
+                 any(greaterThanEqual(local, p.write.xyz + p.write_extent.xyz)))) {
+        return;
+    }
+    const uint at = index_of(local);
     const bool first = (p.mode.x & 1) != 0;
-    uint best = first ? seed_at(stored, local) : source[at];
+    uint best = first ? seed_at(local) : source[at];
     float best_d = best != none ? squared(local, unpack(best)) : 1e30;
     const int reach = p.mode.y;
     for (int z = -1; z <= 1; ++z) {
@@ -74,9 +83,7 @@ void main() {
                 if ((x | y | z) == 0 || any(lessThan(q, p.box.xyz)) || any(greaterThanEqual(q, p.box.xyz + extent))) {
                     continue;
                 }
-                ivec3 there;
-                const uint qi = index_of(q, there);
-                const uint s = first ? seed_at(there, q) : source[qi];
+                const uint s = first ? seed_at(q) : source[index_of(q)];
                 if (s == none) {
                     continue;
                 }
@@ -88,9 +95,9 @@ void main() {
             }
         }
     }
-    target[at] = best;
-    if ((p.mode.x & 2) != 0 && all(greaterThanEqual(local, p.write.xyz)) &&
-        all(lessThan(local, p.write.xyz + p.write_extent.xyz))) {
-        imageStore(uDistance, stored, vec4(min(best != none ? sqrt(best_d) : most, most)));
+    if (last) {
+        imageStore(uDistance, stored_at(local), vec4(min(best != none ? sqrt(best_d) : most, most)));
+    } else {
+        target[at] = best;
     }
 }

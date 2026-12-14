@@ -3815,6 +3815,7 @@ void test_gpu_gi_scene_scrolls() {
         const kin::Mesh3D plane = r3d.create_mesh(kin::meshes::plane({1.0f, 1.0f})).value_or({});
         const kin::Mesh3D pillar = r3d.create_mesh(kin::meshes::box({0.3f, 3.0f, 0.3f})).value_or({});
         const kin::Mesh3D ball = r3d.create_mesh(kin::meshes::sphere(0.6f, 32, 16)).value_or({});
+        kin::u32 side = 128;
         const auto scene_of = [&](float x) {
             kin::Scene3D scene;
             scene.camera = kin::Camera3D::look_at({x, 1.5f, 0.0f}, {x + 1.0f, 1.5f, 0.0f}, 60.0f);
@@ -3822,6 +3823,7 @@ void test_gpu_gi_scene_scrolls() {
                                          .area = {{-20.0f, -0.5f, -3.0f}, {20.0f, 3.5f, 3.0f}},
                                          .cell = 0.1f,
                                          .levels = 2,
+                                         .side = side,
                                          .probes = {.enabled = false}};
             (void)scene.draw(plane, Mat4f::scaling({40.0f, 1.0f, 6.0f}), {.color = Color::rgb(180, 160, 140)});
             for (int i = -9; i <= 9; ++i) {
@@ -3866,6 +3868,16 @@ void test_gpu_gi_scene_scrolls() {
         std::cerr << "gi scene scrolls: a jump made " << stats.gi_blocks << " blocks\n";
         assert(stats.gi_built && stats.gi_blocks == 16u * 8u * 16u + 10u * 8u * 16u);
         (void)same_as_afresh(19.0f);
+
+        // A single slab of a non-power-of-two window. Cross the boundary in
+        // both directions, including the wrap from negative world coordinates.
+        side = 96;
+        assert(step(view, 0.0f).gi_built);
+        for (const float x : {-0.6f, 0.0f}) {
+            stats = step(view, x);
+            assert(stats.gi_built && stats.gi_blocks == 8u * 12u);
+            (void)same_as_afresh(x);
+        }
     });
 }
 

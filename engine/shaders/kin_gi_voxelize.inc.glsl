@@ -9,7 +9,7 @@
 // the box's three axis-aligned projections overlap the triangle's (Schwarz and Seidel's conservative surface
 // voxelization, 2010): every voxel it
 // passes through, so no ray gets between them. A thread an item; a triangle over more than a few columns of voxels
-// (along the axis its normal is nearest) is shared by its workgroup's threads, a column each. One level's window at a
+// (along the axis its normal is nearest) is shared by a team of threads in the workgroup. One level's window at a
 // time, and only the voxels of its blocks of 8 x 8 x 8 marked to be made again (`Work`, a bit a stored block): the
 // rest keep what they have (G5c). A workgroup a run of 64 of a copy's triangles, those listed (`Work` too: the runs
 // that reach the blocks to make).
@@ -153,6 +153,7 @@ bool load(uint id, out Tri t, out Corners k) {
     }
     t.lo = max(ivec3(floor(lo)), from);
     t.hi = min(ivec3(floor(hi)), to);
+#ifndef KIN_GI_ATTRIBUTES
     const vec3 critical = vec3(greaterThan(t.n, vec3(0.0)));
     t.d1 = dot(t.n, critical - t.v0);
     t.d2 = dot(t.n, (vec3(1.0) - critical) - t.v0);
@@ -166,6 +167,7 @@ bool load(uint id, out Tri t, out Corners k) {
         t.nzx[i] = vec2(-e[i].x, e[i].z) * sy;
         t.dzx[i] = -dot(t.nzx[i], from.zx) + max(0.0, t.nzx[i].x) + max(0.0, t.nzx[i].y);
     }
+#endif
     const vec3 a = abs(t.n);
     t.w = a.x >= a.y && a.x >= a.z ? 0 : a.y >= a.z ? 1 : 2;
     t.u = (t.w + 1) % 3;
@@ -173,7 +175,12 @@ bool load(uint id, out Tri t, out Corners k) {
     return true;
 }
 
-bool touches(Tri t, ivec3 voxel) {
+bool needs_visit(Tri t, ivec3 voxel) {
+#ifdef KIN_GI_ATTRIBUTES
+    // visit() checks this dirty voxel's unique owner. Only a triangle that
+    // already passed the overlap and alpha tests can own it.
+    return true;
+#else
     const vec3 q = vec3(voxel);
     const float np = dot(t.n, q);
     if ((np + t.d1) * (np + t.d2) > 0.0) {
@@ -186,6 +193,7 @@ bool touches(Tri t, ivec3 voxel) {
         }
     }
     return true;
+#endif
 }
 
 // The barycentric weights of the triangle's point nearest `q` (Ericson, Real-Time Collision Detection, 5.1.5).
@@ -331,13 +339,13 @@ void column(Tri t, Corners k, ivec2 c, uint item) {
         voxel[t.w] = w;
         if (p.low.w != 0) {
             // A dense box needs neither the dirty-mask lookup nor wrapping rejected triangle/voxel pairs.
-            if (touches(t, voxel)) {
+            if (needs_visit(t, voxel)) {
                 visit(t, k, voxel, kin_gi_wrap(voxel, ivec3(p.size.xyz)), item);
             }
         } else {
             // A moving window's bounding box may cover several thin slabs. Reject the kept blocks before SAT.
             const ivec3 st = kin_gi_wrap(voxel, ivec3(p.size.xyz));
-            if (dirty_at(st) && touches(t, voxel)) {
+            if (dirty_at(st) && needs_visit(t, voxel)) {
                 visit(t, k, voxel, st, item);
             }
         }
@@ -386,13 +394,16 @@ void main() {
     memoryBarrierShared();
     barrier();
     const uint wide = shared_count;
-    for (uint s = 0u; s < wide; ++s) {
+    // Keep all 64 threads on a lone wide triangle. With more triangles,
+    // process up to four at once, each team striding over its own columns.
+    const uint lanes = wide <= 1u ? 64u : wide == 2u ? 32u : 16u;
+    for (uint s = gl_LocalInvocationIndex / lanes; s < wide; s += 64u / lanes) {
         const uint shared_id = shared_items[s];
         Tri t;
         Corners k;
         load(shared_id, t, k);
         const uint n = columns(t);
-        for (uint i = gl_LocalInvocationIndex; i < n; i += 64u) {
+        for (uint i = gl_LocalInvocationIndex % lanes; i < n; i += lanes) {
             column(t, k, column_at(t, i), p.size.w + shared_id);
         }
     }

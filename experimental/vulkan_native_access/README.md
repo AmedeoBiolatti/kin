@@ -1122,6 +1122,30 @@ of the reporting render call to locate nearby telemetry. These times
 bound the work only approximately. Keep using the source frame for
 camera windows and GPU durations.
 
+### Q6.7 voxel block updates
+
+Hardware and voxel probe gathering both use the distance field for probe
+placement. When a window gains a slab, the voxelizer now distributes the
+wide triangles of each 64-triangle run across up to four teams. A single
+wide triangle retains the full workgroup. The material pass checks the
+owner selected by the coverage pass, which already tested triangle overlap
+and cutout alpha. Keep the dirty-block check in both passes. Entries
+outside the updated blocks can hold unrelated scratch data.
+
+The jump flood seeds every voxel of each disjoint flood box before reading
+any temporary seeds. Only the persistent textures need toroidal addressing.
+Scratch addresses use window coordinates and a level offset. The final
+round writes distances only inside the write box and produces no seeds.
+The five rounds, search radius, tie breaking and placement rules are unchanged.
+
+Use both Q6.2 gathering modes. In each moving window, join the CPU CSV's
+`blocks` column to the GPU CSV by source frame. For these cameras, frames
+287, 320, 640 and 735 each rebuild 96 blocks. Compare their view times
+separately as well as keeping them in the usual motion percentiles.
+In `kin_render3d_tests test_gpu_gi_scene_scrolls`, moving one slab in
+each direction must reproduce a fresh build byte for byte, including
+distances and material data in a 96 × 64 × 96 window.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
