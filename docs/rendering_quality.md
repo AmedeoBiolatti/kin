@@ -48,6 +48,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.22](#q622-reusing-triangle-selections) measures how much CPU time a second search for the same triangles costs.
 [Q6.23](#q623-reusing-static-draws-during-lamp-fades) checks the cost of extracting the GI scene on every frame.
 [Q6.24](#q624-cpu-cost-of-native-ray-preparation) profiles CPU draw submission and reduces the cost of native ray preparation.
+[Q6.25](#q625-hardware-ray-traced-reflections) tests offscreen reflections and measures the cost of sharing the native GI scene.
 
 ## What was measured
 
@@ -3674,6 +3675,66 @@ The native worktree's `out/runs/renderer-q624/index.html` compares
 individual frames. Its adjacent `measurements.zip` contains the
 data, temporary profiling script, image hashes, selected captures,
 test logs and replay instructions.
+
+## Q6.25 Hardware ray-traced reflections
+
+A polished wall can now reflect a sculpture that stands entirely behind
+the camera. In the 1280×720 mirror test, [screen-space reflections](#q3-reflections)
+(SSR) leave the environment visible there. Vulkan ray queries show the
+lit rings, columns and tiled floor. A separate automated test checks a
+lamp on the first frame after a resize. It also moves the lamp out of
+the reflection, changes its colour, switches it off and checks both
+texels of a masked material.
+
+Enable `scene.ssr.enabled` and `scene.ssr.native_ray_query` in a native
+Vulkan build with ray queries enabled on the device. The path is opt-in.
+It traces one mirror bounce from the depth and normal prepass. A hit
+receives emission, ambient light and shadowed sunlight. A miss leaves
+probes or the environment visible. Explicit planar reflections still
+take precedence. Unsupported scenes, including those with local lights
+or transparent surfaces, keep SSR where available.
+
+### Cost on the Bistro walk
+
+| Time in motion, ms | SSR | Ray queries | Change |
+|---|---:|---:|---:|
+| GPU view, median | 8.070 | 8.461 | +0.391 |
+| GPU view, 95th percentile | 10.107 | 10.903 | +0.796 |
+| CPU render call, median | 2.922 | 2.898 | −0.024 |
+
+We ran the [1080p walk](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+on the RTX 4080 Laptop GPU with TAA, 96 animated lamps and native GI
+in both modes. Each row gives the median of the two per-run statistics
+over frames 384–863 of 1,024. Ray queries went first in one pair and
+second in the other. The median GPU cost of the whole view rose by
+0.55 ms and 0.24 ms respectively. GPU clocks and background load
+varied between runs. The CPU changes went in opposite directions.
+
+Both modes built 960 mesh acceleration structures and one top-level
+structure once per walk. Reflections reused the GI scene, including
+on the initial frame. The native arena peaked at 553 MiB in both
+modes. These times exclude the initial build and do not estimate the
+cost of adding a ray scene to a game without native GI.
+
+### Image quality and checks
+
+The two final captures within each mode matched byte for byte. The
+first filter duplicated bright lamps into clusters on the cobbles.
+The new filter reads a pyramid of reflected colours and weights
+samples by receiver depth. It removed those clusters, though small
+highlights can stay too sharp near misses. The hit shader omits
+indirect diffuse light and further reflections. It uses the prepass
+normal for the ray direction, so normal maps can lose detail.
+
+The Vulkan access suite passed on NVIDIA and lavapipe, including
+resize, TAA, device and memory fallback, and sharing with GI. The
+four GI suites, 16 stock GPU GI tests, planar and reflection-probe
+tests passed on NVIDIA.
+
+See `504fe974` on `experiment/renderer3d-ray-reflections`. The native
+worktree's `out/runs/renderer-ray-reflections/index.html` compares the
+mirror, street and pavement. Its adjacent `measurements.zip` contains
+the captures, frame data, test logs and reproduction instructions.
 
 ## What to improve and how to check it
 
