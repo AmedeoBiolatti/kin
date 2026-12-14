@@ -215,7 +215,9 @@ lights, and draws.
 
 The GPU renderer reuses the mesh draw/piece/task layout for persistent commands and structurally identical resubmissions.
 `draw_identity()` and `draw_revision()` identify that command set: mesh submissions and `clear()` change its revision;
-moving a scene gives the destination a fresh identity and invalidates the source. After clear/resubmission into the same
+moving a scene gives the destination a fresh identity and invalidates the source. Within that identity, `Draw::revision`
+records the last submission, extension or material replacement of that draw. Pose changes, texture updates, shared
+batch edits and writes through an exposed instance span have their own rules. After clear/resubmission into the same
 scene/storage, exact weak-owner/mesh/batch/range/group checks can reuse the layout despite a changed revision. Changed
 mesh identity, ranges, skin layout, group layout or scene identity rebuild it. Material and instance content are read
 afresh; no content hash is used to establish correctness. Camera, light and particle changes do
@@ -1178,6 +1180,10 @@ the plan's G5b results.
   changed is made in the first level at once after a render in which nothing changed there, else (something that
   keeps moving: an animated character, a falling prop) every fourth render; in level k every 4 x 2^k renders, the
   levels in different renders (the light it bounces is low and slow, the probes' kept over many renders).
+  A view keeps the hashes and bounds of the previous submission in draw order. For an unchanged static draw
+  whose copies all reach the area, it can reuse that range even if another draw changed. It checks both maps'
+  versions and scale modes each time. Emitters, surface shaders, render targets, dynamic meshes, skinned copies,
+  shared batches and scenes with exposed instance spans still use the full check.
   On a quiet frame, if the camera moved at most one base cell, the renderer checks whether two more such steps
   would bring in a single slab. It can select that slab's triangle owners and facing bits early in the view's
   existing scratch buffers. The current textures, distances, lighting and probes stay on the actual window.

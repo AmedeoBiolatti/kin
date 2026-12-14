@@ -547,7 +547,16 @@ private:
         u64 key = 0;
         bool valid = false; // the textures hold a built scene
         std::vector<std::pair<u64, Bounds3D>> copies;
-        std::vector<u64> copy_order; // last submission order; unchanged geometry needs no sort/diff
+        std::vector<std::pair<u64, Bounds3D>> copy_order; // same copies in submission order, before the sort
+        // A direct draw whose copies all reached the GI area can reuse its range in copy_order.
+        struct StaticDraw {
+            u64 revision = 0;
+            std::size_t first = 0;
+            std::array<u64, 2> versions{};
+            std::array<ScaleMode, 2> scales{};
+        };
+        u64 draw_scene = 0;
+        std::vector<StaticDraw> static_draws;
         std::vector<u32> made;
         std::vector<std::array<i32, 7>> rewritten;
         // The emitters (an emissive draw's material, its strength left out): each one's number (from 1, in the voxels'

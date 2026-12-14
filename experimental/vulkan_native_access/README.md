@@ -1622,6 +1622,16 @@ or `reused`. At the crossing it still contributes to `blocks`.
 Compare `cpu_ms` at preparation and delivery separately and as a
 pair. The walk includes two empty crossings at frames 424 and 584.
 
+### Q6.23 extracting the GI scene during lamp fades
+
+Use the [1080p walk](#q619-fading-lamps-on-a-1080p-walk) with
+`groups-fade`. The draw revision of the scene changes with every
+lamp edit. The static draws keep their own revisions. Check the
+CPU render time in `cpu_ms` over moving frames 384–863 and on
+stationary frames 256–383 and 928–991. Compare the same frames
+with tracking disabled for both builds. For the image check use
+`--track` on both `groups-fade` and `groups-on`.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

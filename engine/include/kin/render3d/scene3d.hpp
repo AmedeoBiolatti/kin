@@ -1016,6 +1016,9 @@ public:
         u32 group_first = 0, group_count = 0; // into instance_groups(); ungrouped gaps use per-copy culling
         InstanceBatch3D batch{};              // if set, first/count refer to batch.instances(), not instances()
         DrawClip3D clip = DrawClip3D::camera; // draw_instanced(..., clip)
+        // Within draw_identity(), the draw_revision() at submission, extension or material replacement.
+        // Poses, edits through exposed instance spans, batch contents and texture updates are independent.
+        u64 revision = 0;
     };
     using InstanceGroup = InstanceGroup3D;
     // A batch of particles (draw_particles): its look and sprites [first, first + count) of particle_sprites().

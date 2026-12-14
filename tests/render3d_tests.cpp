@@ -3625,6 +3625,70 @@ void test_gpu_gi_submission_order() {
         assert(!step(view, off));
         assert(step(view, scene_of(false, green)));
         equal_fields(first, read(view));
+
+        // Keep the commands in one scene. Removing the first draw from GI shifts the cached ranges of
+        // both following draws. Reuse those ranges again before putting the first draw back.
+        auto retained = scene_of(false, green);
+        const auto check_edit = [&] {
+            const auto before = read(view);
+            bool updated = false;
+            for (int i = 0; i < 4 && !updated; ++i) {
+                updated = step(view, retained);
+            }
+            assert(updated && !step(view, retained));
+            const auto after = read(view);
+            assert(before.albedo != after.albedo);
+            auto reference = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            assert(step(reference, retained));
+            equal_fields(after, read(reference));
+        };
+        assert(!step(view, retained));
+        assert(!step(view, retained));
+        const auto original = retained.draws()[0].material;
+        assert(retained.set_draw_material(0, {.unlit = true}));
+        check_edit();
+        assert(retained.set_draw_material(0, original));
+        check_edit();
+        equal_fields(first, read(view));
+
+        // Append to an existing draw, then rebuild the command list with a partially culled range.
+        const auto last = retained.draws().back().material;
+        assert(retained.draw(box, Mat4f::translation({2, 0.5f, 2}), last));
+        assert(retained.draws().back().count == 2);
+        check_edit();
+        retained.clear();
+        assert(retained.draw(box, Mat4f::translation({20, 0.5f, 0})));
+        assert(retained.draw(box, Mat4f::translation({0, 0.5f, 0})));
+        check_edit();
+
+        // Texture, pose and shared batch edits do not change the draw revisions.
+        retained.clear();
+        GiLevel level{r3d, renderer};
+        level.draw(retained);
+        auto batch = kin::InstanceBatch3D::create(box, {{Mat4f::translation({2, 0.6f, 2})}}).value_or({});
+        assert(retained.draw_instanced(batch));
+        check_edit();
+        const auto revision = retained.draw_revision();
+        const kin::u8 opaque[8] = {255, 0, 0, 255, 255, 0, 0, 255};
+        renderer.update_texture(level.halves_texture, {0, 0}, {2, 1}, opaque);
+        check_edit();
+        const std::array<Mat4f, 1> pose{Mat4f::translation({0, 0.5f, 0})};
+        assert(retained.update_joint_matrices(0, pose));
+        check_edit();
+        const kin::MeshInstance3D moved{Mat4f::translation({3, 0.6f, 2})};
+        assert(batch.update(0, {&moved, 1}));
+        check_edit();
+        assert(retained.draw_revision() == revision);
+
+        // A caller can keep writing to an exposed span even after notifying the scene once.
+        retained.clear();
+        auto span = retained.add_instances(box, 1).value_or({});
+        assert(span.size() == 1);
+        span[0].transform = Mat4f::translation({0, 0.5f, 0});
+        retained.modified_instances();
+        check_edit();
+        span[0].tint = red;
+        check_edit();
     });
 }
 

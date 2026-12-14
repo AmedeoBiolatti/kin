@@ -981,6 +981,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     };
     std::vector<Job> jobs;
     std::vector<Copy> copies;
+    jobs.reserve(scene.draws().size());
+    copies.reserve(g.copy_order.size());
+    if (whole || g.draw_scene != scene.draw_identity()) {
+        g.static_draws.clear();
+        g.draw_scene = scene.draw_identity();
+    }
+    g.static_draws.resize(scene.instances_exposed() ? 0 : scene.draws().size());
     // The emitters: numbered afresh with a whole build (every voxel is made again), else kept.
     if (whole) {
         g.emitter_of.clear();
@@ -1025,6 +1032,39 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         const bool skinned = draw.skinned && mesh->skin && !joints.empty();
         const MeshInstance3D* instances =
             draw.batch ? draw.batch.instances().data() : scene.instances().data() + draw.first;
+        const u32 job = static_cast<u32>(jobs.size());
+        const auto add_job = [&](u32 emitter, bool live_tint, const GiProxy* proxy) {
+            jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
+                            static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
+                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, live_tint,
+                            proxy});
+        };
+
+        // Direct copies are immutable until their draw changes. An edit to another draw (e.g. a lamp
+        // fading) leaves them alone. Read mutable texture state even when the draw itself is unchanged.
+        const std::size_t first_copy = copies.size();
+        if (!g.static_draws.empty() && !draw.batch && !draw.skinned && !mesh->dynamic && !m.surface.backend() &&
+            !m.emits_light()) {
+            auto& saved = g.static_draws[&draw - scene.draws().data()];
+            const auto* base = gpu_texture(m.texture);
+            const auto* emission = gpu_texture(m.emissive_texture);
+            const auto stable = [](const GpuTextureBackend* texture) { return !texture || !texture->premultiplied(); };
+            if (stable(base) && stable(emission)) {
+                const std::array<u64, 2> versions{base ? base->version() : 0, emission ? emission->version() : 0};
+                const std::array<ScaleMode, 2> scales{base ? base->scale_mode() : ScaleMode{},
+                                                       emission ? emission->scale_mode() : ScaleMode{}};
+                if (saved.revision == draw.revision && saved.versions == versions && saved.scales == scales) {
+                    for (u32 i = 0; i < draw.count; ++i) {
+                        const auto& [hash, box] = g.copy_order[saved.first + i];
+                        copies.push_back({job, &instances[i], 0, box, hash});
+                    }
+                    saved.first = first_copy; // earlier draws may have entered or left the area
+                    add_job(0, false, nullptr);
+                    continue;
+                }
+                saved = {draw.revision, first_copy, versions, scales};
+            }
+        }
         GiKey material;
         material.add(mesh->serial);
         material.add(m.color);
@@ -1091,9 +1131,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             }
             material.add(strength);
         }
-        const u32 job = static_cast<u32>(jobs.size());
         const Bounds3D rest = draw.mesh.bounds();
-        bool used = false;
         for (u32 i = 0; i < draw.count; ++i) {
             const MeshInstance3D& copy = instances[i];
             const Mat4f& t = copy.transform;
@@ -1137,14 +1175,14 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             }
             c.hash = key.value;
             copies.push_back(c);
-            used = true;
         }
-        if (used) {
+        if (!g.static_draws.empty() && copies.size() - first_copy != draw.count) {
+            // A partial range would need a separate mapping back to the original instance indices.
+            g.static_draws[&draw - scene.draws().data()].revision = 0;
+        }
+        if (copies.size() != first_copy) {
             any_skinned = any_skinned || skinned;
-            jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
-                            static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
-                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, live_tint,
-                            proxy});
+            add_job(emitter, live_tint, proxy);
         }
     }
     // A copy as the voxelizer reads it (made only for those voxelized).
@@ -1181,15 +1219,15 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     // What changed: the copies that came or went (a copy that moved or changed is one of each), by their hashes.
     const bool same_copies = !whole && copies.size() == g.copy_order.size() &&
                              std::equal(copies.begin(), copies.end(), g.copy_order.begin(),
-                                        [](const Copy& c, u64 previous) { return c.hash == previous; });
+                                        [](const Copy& c, const auto& previous) { return c.hash == previous.first; });
     std::vector<std::pair<u64, Bounds3D>> now;
     std::vector<Bounds3D> changed;
     if (!same_copies) {
         now.reserve(copies.size());
-        g.copy_order.reserve(copies.size());
         for (const Copy& c : copies) {
             now.emplace_back(c.hash, c.box);
         }
+        g.copy_order = now;
         std::sort(now.begin(), now.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         if (!whole) {
             std::size_t i = 0, j = 0;
@@ -1365,8 +1403,6 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     g.key = settings.value;
     if (!same_copies) {
         g.copies = std::move(now);
-        g.copy_order.resize(copies.size());
-        std::transform(copies.begin(), copies.end(), g.copy_order.begin(), [](const Copy& c) { return c.hash; });
     }
     // Area lights (emitters Exact): the copies' triangles and emitters, made again when the copies change; nothing
     // without a copy that can be one (an emitter the GI numbers, without emissive or base-colour maps), so that such a
