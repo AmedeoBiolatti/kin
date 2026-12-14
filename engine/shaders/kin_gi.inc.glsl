@@ -131,6 +131,7 @@ vec3 kin_gi_atlas(ivec3 stored, vec3 n, float tile, vec3 counts, float levels) {
 bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 grid, vec3 ways[4], int count,
                         out vec3 light[4], out float coverage) {
     const ivec3 counts = ivec3(g.counts.xyz);
+    const bool split = textureSize(uGiIrradiance, 0).x == counts.x * 16;
     const ivec3 base = clamp(ivec3(floor(grid)), ivec3(0), max(counts - 2, ivec3(0)));
     const vec3 alpha = clamp(grid - vec3(base), 0.0, 1.0);
     const float spacing = g.level[k].w;
@@ -184,9 +185,22 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
 #ifdef KIN_GI_RESOLVE_VISIBILITY
         unoccluded_total += base_crushed * share;
 #endif
-        for (int j = 0; j < count; ++j) {
-            sum[j] += weight * textureLod(uGiIrradiance, kin_gi_atlas(stored, ways[j], 8.0, g.counts.xyz, g.bias.w), 0.0).rgb;
+#ifdef KIN_GI_SPLIT_FEEDBACK
+        // Native bounce feedback reads both histories in one direction, sharing visibility and coordinates.
+        vec3 uv = kin_gi_atlas(stored, ways[0], 8.0, g.counts.xyz, g.bias.w);
+        if (split) {
+            uv.x *= 0.5;
+            sum[1] += weight * textureLod(uGiIrradiance, uv + vec3(0.5, 0, 0), 0.0).rgb;
         }
+        sum[0] += weight * textureLod(uGiIrradiance, uv, 0.0).rgb;
+#else
+        // Surface resolve reads only combined irradiance, in each requested direction.
+        for (int j = 0; j < count; ++j) {
+            vec3 uv = kin_gi_atlas(stored, ways[j], 8.0, g.counts.xyz, g.bias.w);
+            if (split) uv.x *= 0.5;
+            sum[j] += weight * textureLod(uGiIrradiance, uv, 0.0).rgb;
+        }
+#endif
         total += weight;
     }
     for (int j = 0; j < 4; ++j) {

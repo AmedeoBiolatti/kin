@@ -176,7 +176,9 @@ struct Dispatch {
         const auto& c = d.probes.probes[0];
         const auto levels = d.probes.probes[1].w;
         if (out->probe_width != u32(c.x) || out->probe_height != u32(c.y) || out->probe_depth != u32(c.z * levels) ||
-            out->ray_bytes < u64(d.probes.batch[1]) * (d.probes.batch[2] + (d.probes.adaptive[0] ? 16 : 0)) * 16 ||
+            out->ray_bytes < u64(d.probes.batch[1]) *
+                                 (d.probes.batch[2] * (d.probes.sun_colour.w > 0 ? 2 : 1) +
+                                  (d.probes.adaptive[0] ? 16 : 0)) * 16 ||
             out->list_bytes < u64(d.probes.batch[1]) * 4)
             return SDL_SetError("native probe resolved binding size mismatch");
         VkWriteDescriptorSetAccelerationStructureKHR as{
@@ -896,7 +898,6 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         native_require(
             params.batch[1] && params.batch[1] <= (1u << 16) && params.batch[2] >= 16 && params.batch[2] <= 256 &&
                 u64(params.batch[1]) * (params.batch[2] + (state.probe_adaptive ? 16 : 0)) <= (1u << 20) &&
-                rays.size() >= u64(params.batch[1]) * (params.batch[2] + (state.probe_adaptive ? 16 : 0)) * 16 &&
                 list.size() >= u64(params.batch[1]) * 4,
             "native GI batch binding budget");
         for (const auto& v : params.probes)
@@ -912,10 +913,16 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
                            std::isfinite(params.tuning.z) && std::isfinite(params.tuning.w) && params.tuning.y >= 0 &&
                            params.tuning.w >= 0 && params.tuning.w <= 1,
                        "native GI invalid layout/distances");
+        const bool split_history = irradiance.width() == u32(counts.x) * 16;
+        const u32 lighting = params.batch[1] * params.batch[2];
+        const u32 primary = lighting + (state.probe_adaptive ? params.batch[1] * 16 : 0);
+        const u32 answers = primary + (split_history ? lighting : 0);
+        native_require((split_history || irradiance.width() == u32(counts.x) * 8) && rays.size() >= u64(answers) * 16,
+                       "native GI irradiance layout or answer range");
         if (state.probe_adaptive) {
             const u64 probes_count = u64(counts.x * counts.y * counts.z) * u32(params.probes[1].w);
             native_require(params.adaptive[1] && params.adaptive[2] <= 1 && params.adaptive[3] == 0 &&
-                               params.adaptive[0] >= u64(params.batch[1]) * (params.batch[2] + 16) &&
+                               params.adaptive[0] >= answers &&
                                (u64(params.adaptive[0]) + probes_count) * 16 <= rays.size(),
                            "native GI adaptive state range/epoch");
         }
@@ -936,6 +943,8 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         d->probe_input = state.pool->probe_inputs[slot];
         native_require(d->probe_input.size != 0, "native GI input slots unavailable");
         d->probes = params;
+        // An offset in vec4s, exact in a float under the million-ray cap. Zero selects combined answers only.
+        d->probes.sun_colour.w = split_history ? float(primary) : 0.f;
         d->timestamps = timestamps;
         d->query_log = query_log;
         d->source_render = source_render;

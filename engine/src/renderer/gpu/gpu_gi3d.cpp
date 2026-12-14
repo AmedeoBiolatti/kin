@@ -171,7 +171,7 @@ static_assert(sizeof(GiResolveUniforms) == 352);
 
 // Renders a copy stays unchanged before it joins the area lights' settled hierarchy (GpuView3D::Gi::area_seen).
 constexpr u32 area_settle = 8;
-// The most rays a batch casts (16 bytes each in the rays' buffer).
+// The most rays a batch casts (16 bytes per answer, plus 16 per split lighting answer).
 constexpr u32 max_gi_rays = 1u << 20;
 // The lit scene's turn: each render lights its blocks made again and an eighth of the rest.
 constexpr u32 gi_light_turns = 8;
@@ -2336,9 +2336,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
 ) {
     GpuView3D::Gi& g = view._gi;
     const GiProbes3D& settings = scene.global_illumination.probes;
-    bool adaptive = false;
+    bool adaptive = false, split_history = false;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     adaptive = g.ray_selected && settings.native_adaptive_updates;
+    split_history = g.ray_selected && settings.native_adaptive_history;
 #endif
     if (!g.valid || !settings.enabled) {
         g.lit = false;
@@ -2367,8 +2368,11 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             probe_origin[k][a] = g.origin[k][a] / static_cast<i32>(spacing);
         }
     }
+    // Keep combined light on the left and non-solar feedback on the right. Switching
+    // layouts requires fresh probes, including the first voxel frame after fallback.
+    const u32 irradiance_width = counts[0] * (split_history ? 16u : 8u);
     const bool fresh = !g.probes_valid || !g.irradiance || g.probe_counts != counts || g.spacing != spacing ||
-                       g.irradiance.width() != counts[0] * 8 || g.radiance.width() != size[0] ||
+                       g.irradiance.width() != irradiance_width || g.radiance.width() != size[0] ||
                        g.radiance.height() != size[1] || g.probe_levels != levels;
     try {
         if (fresh) {
@@ -2376,7 +2380,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                                                    SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
                                                    SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
             const u32 layers = counts[2] * levels;
-            g.irradiance = _device->create_volume(counts[0] * 8, counts[1] * 8, layers,
+            g.irradiance = _device->create_volume(irradiance_width, counts[1] * 8, layers,
                                                   SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
             g.moments = _device->create_volume(counts[0] * 16, counts[1] * 16, layers,
                                                SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, usage);
@@ -2692,11 +2696,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     std::array<f32, max_gi_levels> light_history;
     light_history.fill(1.f);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    const bool respond = g.ray_selected && settings.native_adaptive_history;
     const auto sun = scene.lights.sun;
     const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
     const auto sunlight = sun.color;
-    if (fresh || !respond || !g.sun_history_valid) {
+    if (fresh || !split_history || !g.sun_history_valid) {
         g.sun_direction_anchor = toward;
         g.sun_slots.fill(100 * per_level); // already at the maximum supported history (0.99)
     } else {
@@ -2718,7 +2721,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         }
     }
     g.previous_sun = sunlight;
-    g.sun_history_valid = respond;
+    g.sun_history_valid = split_history;
 #endif
     const u32 stride = rays + (adaptive ? 16u : 0u);
     const u32 most = std::max(1u, max_gi_rays / stride);
@@ -2746,7 +2749,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             const u32 until = static_cast<u32>(batch.size()) + share;
             u32& next = g.next[k];
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-            if (respond && g.sun_slots[k] < 100 * per_level) {
+            if (split_history && g.sun_slots[k] < 100 * per_level) {
                 // Keep the first three visits responsive, then damp sampling noise by
                 // returning to the configured history twice as fast.
                 const u32 sweeps = g.sun_slots[k] / per_level;
@@ -2774,7 +2777,9 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         ensure_buffer(g.batch_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(g.batch_list->handle(), 0, bytes, batch.data(), /*cycle=*/true);
     }
-    const u32 state_offset = (adaptive ? batch_size : u32(batch.size())) * stride;
+    // The second answer is computed by the same lighting ray. Classification rays have no second answer.
+    const u32 non_solar_offset = split_history ? u32(batch.size()) * stride : 0;
+    const u32 state_offset = (adaptive ? batch_size : u32(batch.size())) * (stride + (split_history ? rays : 0));
     ensure_buffer(g.rays, (state_offset + (adaptive ? total : 0u)) * 16u, 4096,
                   SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -2903,6 +2908,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.probes = probes_u;
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
+        u.batch[3] = non_solar_offset;
         u.light_history = light_history;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
         put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, 0.0f, 0.0f);

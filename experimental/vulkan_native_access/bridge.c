@@ -191,7 +191,9 @@ bool kin_vk_record_probes(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands,
     for (Uint32 i = 1; i < 3; ++i) {
         const SDL_GPUTextureCreateInfo* a = &textures[i]->header.info;
         const Uint32 tile = i == 1 ? 8 : 16;
-        if ((SDL_GPUTexture*)textures[i] == probes || irradiance == moments || a->width != p->width * tile ||
+        // Irradiance can hold a second 8x8 tile per probe for non-solar feedback.
+        const bool valid_width = a->width == p->width * tile || (i == 1 && a->width == p->width * 16);
+        if ((SDL_GPUTexture*)textures[i] == probes || irradiance == moments || !valid_width ||
             a->height != p->height * tile || a->layer_count_or_depth != p->layer_count_or_depth)
             return SDL_SetError("Kin probe bridge atlas extent mismatch");
     }

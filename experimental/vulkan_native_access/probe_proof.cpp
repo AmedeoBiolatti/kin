@@ -291,6 +291,37 @@ void check_native_probes(App& app) {
     need(std::abs(bounced[3].x - srgb_to_linear(128.f / 255) * .25f) < .0002f &&
              std::abs(bounced[3].y - .25f) < .0002f && bounced[3].z == 0,
          "analytic previous-probe bounce feedback");
+    {
+        // A distinct second feedback tile separates emission and sky bounces from sunlight.
+        auto wide = device.create_volume(32, 16, 2, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        std::vector<u16> tiles(32 * 16 * 2 * 4);
+        for (u32 i = 0; i < tiles.size(); ++i)
+            tiles[i] = i % 4 == 3 ? 0x3c00 : ((i / 4) % 32 < 16 ? 0x3400 : 0x3000);
+        upload(device, wide, 32, 16, 2, tiles);
+        auto dual = device.create_buffer(
+            SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 512);
+        material.set_emission({0, .5f, 0});
+        params.sun_colour.y = 1;
+        source(2);
+        need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+        auto frame = device.begin_frame();
+        need(!cache.record_probes(frame, rays, list, probes, wide, moments, params, error),
+             "split gather refuses a single answer buffer");
+        need(cache.record_probes(frame, dual, list, probes, wide, moments, params, error), error);
+        frame.submit();
+        std::vector<u8> bytes;
+        need(device.read_buffer(dual.handle(), 0, 512, bytes), "split ray readback");
+        std::array<Vec4f, 32> answers;
+        std::memcpy(answers.data(), bytes.data(), 512);
+        need(std::abs(answers[3].y - 1.75f) < .0002f && std::abs(answers[19].y - .625f) < .0002f &&
+                 answers[3].w == bounced[3].w,
+             "combined and non-solar answers include emission and distinct previous bounces");
+        need(answers[15].w == 1e4f && std::abs(answers[15].y - .1f) < .0001f && answers[31].y == answers[15].y,
+             "sky miss contributes to both answers");
+        material.set_emission({0, 0, 0});
+        params.sun_colour.y = 0;
+        source(2);
+    }
     params.probes[1].z = .5f;
     const auto reduced = gather();
     need(std::abs(reduced[3].x - bounced[3].x * .5f) < .0002f && std::abs(reduced[3].y - bounced[3].y * .5f) < .0002f,

@@ -88,7 +88,10 @@ void main() {
     if (reset) {
         traced = false;
         for (int t = 0; t < 64; ++t) {
-            imageStore(uIrradiance, ivec3(stored.xy * 8 + ivec2(t % 8, t / 8), stored.z), vec4(0.0));
+            const ivec3 at = ivec3(stored.xy * 8 + ivec2(t % 8, t / 8), stored.z);
+            imageStore(uIrradiance, at, vec4(0.0));
+            if (imageSize(uIrradiance).x == counts.x * 16)
+                imageStore(uIrradiance, at + ivec3(counts.x * 8, 0, 0), vec4(0.0));
         }
         for (int t = 0; t < 256; ++t) {
             imageStore(uMoments, ivec3(stored.xy * 16 + ivec2(t % 16, t / 16), stored.z), vec4(0.0));

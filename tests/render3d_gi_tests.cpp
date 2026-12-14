@@ -67,10 +67,11 @@ struct UpdateFixture {
     std::vector<float> irradiance, moments, data;
     bool adaptive;
 
-    explicit UpdateFixture(gpu::GpuDevice& dev, bool scheduled = false) : device(dev), adaptive(scheduled) {
+    explicit UpdateFixture(gpu::GpuDevice& dev, bool scheduled = false, bool split = false)
+        : device(dev), adaptive(scheduled) {
         constexpr auto use = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
                              SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
-        textures[0] = dev.create_volume(8, 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        textures[0] = dev.create_volume(split ? 16 : 8, 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
         textures[1] = dev.create_volume(16, 16, 1, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, use);
         textures[2] = dev.create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
         const u32 index = 0;
@@ -94,7 +95,8 @@ struct UpdateFixture {
     }
     ~UpdateFixture() { SDL_ReleaseGPUComputePipeline(device.handle(), pipeline); }
     void seed(int texture, int side, std::span<const u16> value) {
-        std::vector<u16> pixels(side * side * value.size());
+        const u32 width = textures[texture].width();
+        std::vector<u16> pixels(width * side * value.size());
         for (size_t i = 0; i < pixels.size(); i += value.size())
             std::copy(value.begin(), value.end(), pixels.begin() + i);
         SDL_GPUTransferBufferCreateInfo info{.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
@@ -110,7 +112,7 @@ struct UpdateFixture {
         auto* copy = SDL_BeginGPUCopyPass(cmd);
         need(copy, "update seed copy unavailable");
         SDL_GPUTextureTransferInfo source{.transfer_buffer = transfer};
-        SDL_GPUTextureRegion target{.texture = textures[texture].handle(), .w = u32(side), .h = u32(side), .d = 1};
+        SDL_GPUTextureRegion target{.texture = textures[texture].handle(), .w = width, .h = u32(side), .d = 1};
         SDL_UploadToGPUTexture(copy, &source, &target, false);
         SDL_EndGPUCopyPass(copy);
         complete(device.handle(), cmd);
@@ -134,7 +136,7 @@ struct UpdateFixture {
         auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, adaptive ? &state : nullptr, adaptive ? 1 : 0);
         need(pass, "update pass unavailable");
         const std::array<SDL_GPUBuffer*, 2> buffers{adaptive ? list.handle() : answers.handle(), list.handle()};
-        if (!adaptive)
+        if (!adaptive && !params.batch[3])
             params.batch[2] = u32(rays.size());
         SDL_BindGPUComputePipeline(pass, pipeline);
         SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), adaptive ? 1 : 2);
@@ -161,7 +163,7 @@ struct UpdateFixture {
             }
         }
     }
-    float texel(int x, int y, int c = 0) const { return irradiance[(y * 8 + x) * 4 + c]; }
+    float texel(int x, int y, int c = 0) const { return irradiance[(y * textures[0].width() + x) * 4 + c]; }
 };
 
 void update_contracts(Window& window) {
@@ -300,6 +302,42 @@ void update_contracts(Window& window) {
     f.reset();
     f.run();
     need(f.moments == expected_moments, "back distances and clamped misses must preserve moment tiles/borders");
+    for (bool scheduled : {false, true}) {
+        UpdateFixture split(device, scheduled, true);
+        const u32 start = scheduled ? 16 : 0;
+        split.params.batch[3] = start + 16;
+        split.rays.resize(scheduled ? 49 : 32);
+        if (scheduled) {
+            split.params.adaptive[0] = 48;
+            split.params.adaptive[1] = 1;
+        }
+        const auto update = [&](Vec4f all, Vec4f other) {
+            std::fill_n(split.rays.begin() + start, 16, all);
+            std::fill_n(split.rays.begin() + start + 16, 16, other);
+            split.run();
+        };
+        split.reset();
+        split.params.misc[0] = .9f;
+        split.params.light_history[0] = .25f;
+        update({10, 6, 2, 1}, {2, 4, 2, 0});
+        update({6, 2, 6, 1}, {4, 2, 2, 0});
+        // Sun keeps 1/4 of (8,2,0), other sources keep 1/2 of (2,4,2) on the second visit.
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x)
+                for (int c = 0; c < 4; ++c) {
+                    near(split.texel(x, y, c), std::array<float, 4>{6.5f, 3.5f, 5, 2}[c], "split sunlight response");
+                    near(split.texel(x + 8, y, c), std::array<float, 4>{3, 3, 2, 2}[c], "ordinary emission history");
+                }
+        const auto previous = split.irradiance;
+        update({0, 0, 0, -1}, {50, 50, 50, 0});
+        need(split.irradiance == previous, "zero valid weight preserves both tiles and borders");
+        if (scheduled) {
+            split.seed(2, 1, std::array<u16, 4>{0, 0, 0, 0xbc00});
+            update({0, 0, 0, -1}, {50, 50, 50, 0});
+            need(std::all_of(split.irradiance.begin(), split.irradiance.end(), [](float v) { return v == 0; }),
+                 "recovery clears both tiles even without valid lighting");
+        }
+    }
     {
         UpdateFixture a(device, true);
         a.params.batch[2] = 16;

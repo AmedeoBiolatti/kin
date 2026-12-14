@@ -1292,9 +1292,10 @@ level of round-robin slots, then two per level after the first two
 sweeps. New-probe priority slots do not advance the count. With `n`
 prior samples, the level retains at most `n/(n+1)` of the old light,
 subject to the usual young-probe and hysteresis limits. The cap applies
-to a whole batch on that level. All contributions share the same history.
-Keep this option off when strong steady emission dominates. Ambient and
-emissive changes alone do not trigger it.
+to a whole batch on that level. In Q6.13 it also shortened the history of
+steady lamps and signs. [Q6.14](#q614-separate-sunlight-history) limits
+the cap to indirect sunlight. Changes to ambient light or emission alone
+do not trigger it.
 
 The [street benchmark](#q611-street-travel-and-lighting-response) keeps
 the same captures, camera, sample schedule and 3,840 frames. These extra
@@ -1319,6 +1320,39 @@ do
         --baked-emission --adaptive-history --track
 done
 ```
+
+### Q6.14 separate sunlight history
+
+With `native_adaptive_history` enabled, each native lighting ray supplies
+two answers. The first carries combined light and distance. The second
+carries emission, sky light and their diffuse bounces. They share the
+same hit, material evaluation, probe weights and visibility. A sky miss
+contributes to both. The sun visibility ray is still issued at most once.
+One-sided back hits contribute no light to either history.
+
+The left half of the RGBA16F irradiance atlas stores combined light.
+The right half stores the second contribution using normal hysteresis.
+During a sunlight response, subtract that contribution from each of
+the new and previous combined values, clamp negative differences to zero,
+then blend the two sunlight estimates using the level cap. Add the normally
+filtered contribution back. When the weights agree, blend combined light
+directly. The surface resolve always reads the combined tile. Feedback
+reads both tiles in the same direction. Saturation and half precision
+can hide weak sunlight beside very strong emission.
+
+The second tile adds 512 bytes per stored probe. The second answer
+array follows all primary answers in the same buffer and adds 16 bytes
+per lighting slot. Classification rays have no second answer. With
+adaptive updates, persistent state follows both arrays and convergence
+requires both histories to settle. Placement and recovery reset both.
+Switching atlas widths, including on voxel fallback, starts fresh probes.
+The default and voxel paths keep a single tile.
+
+Use the [mixed benchmark](#q613-changing-sunlight-and-mixed-illumination)
+and its two held controls with the same build. Check the pre-switch
+captures for equality. Compare error and variation in shaded regions
+where steady emitters contribute, then repeat at the daytime emission
+scale. Include the atlas and answer buffer in GPU payload measurements.
 
 ### Native probe recording
 

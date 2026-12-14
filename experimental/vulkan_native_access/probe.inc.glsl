@@ -37,6 +37,7 @@ layout(std430, set = 0, binding = 5) readonly buffer Materials {
 layout(set = 0, binding = 7) uniform sampler3D uGiIrradiance;
 layout(set = 0, binding = 8) uniform sampler3D uGiMoments;
 #define KIN_GI_PROBES
+#define KIN_GI_SPLIT_FEEDBACK
 #include "kin_gi.inc.glsl"
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     KinGiProbes probes;
@@ -122,69 +123,29 @@ float sun_visibility(vec3 at, vec3 n, vec3 toward) {
 #define COUNT_PRIMARY()
 #define COUNT_LIGHT(field)
 #endif
-#ifdef KIN_GI_ADAPTIVE
-#define OUTPUT(value) return value
-vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic) {
-#else
-#define OUTPUT(value) rays[id] = value; return
-void main() {
-    uint id = gl_GlobalInvocationID.x;
-    if (id >= p.batch.y * p.batch.z)
-        return;
-    uint b = id / p.batch.z, r = id % p.batch.z;
-#ifdef KIN_PROBE_COUNTS
-    if (r == 0u) {
-        COUNT(scheduled_probes);
-        atomicAdd(q.scheduled_slots, p.batch.z);
-    }
-#endif
-    uint entry = list[b];
-    int k = int(entry >> 24u), index = int(entry & 0x7fffffu);
-    ivec3 counts = ivec3(p.probes.counts.xyz);
-    if (k >= int(p.probes.bias.w) || index >= counts.x * counts.y * counts.z) {
-        PROBE_COUNT(invalid_probes);
-        rays[id] = vec4(0);
-        return;
-    }
-    ivec3 st = ivec3(index % counts.x, (index / counts.x) % counts.y, index / (counts.x * counts.y));
-    vec4 data = texelFetch(uGiProbes, ivec3(st.xy, st.z + k * counts.z), 0);
-    if (data.w == 0.0) {
-        PROBE_COUNT(sleeping_probes);
-        rays[id] = vec4(0);
-        return;
-    }
-#ifdef KIN_PROBE_COUNTS
-    if (data.w < 0.0) {
-        PROBE_COUNT(inside_probes);
-    } else {
-        PROBE_COUNT(active_probes);
-    }
-#endif
-    PROBE_COUNT(lighting_probes);
-    ivec3 first = ivec3(p.probes.level[k].xyz);
-    ivec3 world = first + kin_gi_wrap(st - first, counts);
-    vec3 origin = vec3(world) * p.probes.level[k].w + data.xyz;
-    vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
-#endif
+// A hit, miss and its bounce all use the same path for both histories.
+vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out vec3 non_solar) {
+    non_solar = vec3(0);
     rayQueryEXT ray;
     // Closest hits include backs: the existing probe classifier needs negative back-face distances.
     COUNT_PRIMARY();
     trace_scene(ray, gl_RayFlagsNoneEXT, origin, way);
     if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         COUNT_LIGHT(misses);
-        OUTPUT(vec4(mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5), 1e4));
+        non_solar = mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5);
+        return vec4(non_solar, 1e4);
     }
     float distance = rayQueryGetIntersectionTEXT(ray, true);
     uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true);
     uint primitive = rayQueryGetIntersectionPrimitiveIndexEXT(ray, true);
     if (instance >= p.batch.w) {
         COUNT(invalid_hits);
-        OUTPUT(vec4(0, 0, 0, 1e4));
+        return vec4(0, 0, 0, 1e4);
     }
     Material m = materials[instance];
     if (primitive >= m.triangles.y) {
         COUNT(invalid_hits);
-        OUTPUT(vec4(0, 0, 0, 1e4));
+        return vec4(0, 0, 0, 1e4);
     }
     uint at = m.triangles.x + primitive * 9;
     vec3 object_normal = cross(vertex(at + 3) - vertex(at), vertex(at + 6) - vertex(at));
@@ -193,7 +154,7 @@ void main() {
     if (dot(way, n) > 0) {
         COUNT_LIGHT(back_hits);
         if (m.albedo_side.w < .5) {
-            OUTPUT(vec4(0, 0, 0, -distance));
+            return vec4(0, 0, 0, -distance);
         }
         COUNT_LIGHT(double_sided_back_hits);
         n = -n;
@@ -226,16 +187,68 @@ void main() {
     vec3 direct = vec3(0);
     if (cosine > 0 && any(greaterThan(p.sun_colour.rgb, vec3(0))))
         direct = p.sun_colour.rgb * cosine * mix(1.0, sun_visibility(hit, n, toward), p.sun_direction.w);
-    vec3 bounce = vec3(0);
-    if (p.probes.counts.w > .5 && p.tuning.w > 0)
-        kin_gi_irradiance(p.probes, hit, shading, -way, bounce);
-    OUTPUT(vec4(clamp(m.emission.rgb + m.albedo_side.rgb * (direct + bounce * p.tuning.w * p.probes.bias.z),
-                          vec3(0), vec3(65504)),
-                    distance));
+    const bool split = p.sun_colour.w > 0;
+    vec3 bounce = vec3(0), non_solar_bounce = vec3(0);
+    if (p.probes.counts.w > .5 && p.tuning.w > 0) {
+        vec3 light[4];
+        kin_gi_light(p.probes, hit, shading, -way, vec3[4](shading, shading, shading, shading), 2, light);
+        bounce = light[0];
+        non_solar_bounce = light[1];
+    }
+    const vec3 combined = clamp(m.emission.rgb + m.albedo_side.rgb * (direct + bounce * p.tuning.w * p.probes.bias.z),
+                                vec3(0), vec3(65504));
+    if (split)
+        non_solar = clamp(m.emission.rgb + m.albedo_side.rgb * (non_solar_bounce * p.tuning.w * p.probes.bias.z),
+                          vec3(0), combined);
+    return vec4(combined, distance);
 }
 
-#undef OUTPUT
-#ifdef KIN_GI_ADAPTIVE
+#ifndef KIN_GI_ADAPTIVE
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= p.batch.y * p.batch.z)
+        return;
+    uint b = id / p.batch.z, r = id % p.batch.z;
+#ifdef KIN_PROBE_COUNTS
+    if (r == 0u) {
+        COUNT(scheduled_probes);
+        atomicAdd(q.scheduled_slots, p.batch.z);
+    }
+#endif
+    uint entry = list[b];
+    int k = int(entry >> 24u), index = int(entry & 0x7fffffu);
+    ivec3 counts = ivec3(p.probes.counts.xyz);
+    if (k >= int(p.probes.bias.w) || index >= counts.x * counts.y * counts.z) {
+        PROBE_COUNT(invalid_probes);
+        rays[id] = vec4(0);
+        if (p.sun_colour.w > 0) rays[uint(p.sun_colour.w) + id] = vec4(0);
+        return;
+    }
+    ivec3 st = ivec3(index % counts.x, (index / counts.x) % counts.y, index / (counts.x * counts.y));
+    vec4 data = texelFetch(uGiProbes, ivec3(st.xy, st.z + k * counts.z), 0);
+    if (data.w == 0.0) {
+        PROBE_COUNT(sleeping_probes);
+        rays[id] = vec4(0);
+        if (p.sun_colour.w > 0) rays[uint(p.sun_colour.w) + id] = vec4(0);
+        return;
+    }
+#ifdef KIN_PROBE_COUNTS
+    if (data.w < 0.0) {
+        PROBE_COUNT(inside_probes);
+    } else {
+        PROBE_COUNT(active_probes);
+    }
+#endif
+    PROBE_COUNT(lighting_probes);
+    ivec3 first = ivec3(p.probes.level[k].xyz);
+    ivec3 world = first + kin_gi_wrap(st - first, counts);
+    vec3 origin = vec3(world) * p.probes.level[k].w + data.xyz;
+    vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
+    vec3 non_solar;
+    rays[id] = trace_ray(origin, way, false, non_solar);
+    if (p.sun_colour.w > 0) rays[uint(p.sun_colour.w) + id] = vec4(non_solar, 0);
+}
+#else
 // One workgroup classifies a probe before deciding whether to trace lighting rays.
 shared uint mode, diagnostic_backs;
 shared vec3 probe_origin;
@@ -290,7 +303,8 @@ void main() {
         return;
     }
     if (local < 16u) {
-        vec4 answer = trace_ray(probe_origin, fibonacci(local, 16u), true);
+        vec3 unused;
+        vec4 answer = trace_ray(probe_origin, fibonacci(local, 16u), true, unused);
         rays[base + local] = floatBitsToUint(answer);
         if (answer.w < 0.0) atomicAdd(diagnostic_backs, 1u);
     }
@@ -302,7 +316,10 @@ void main() {
     if (local == 0u) { COUNT(lighting_probes); }
     for (uint r = local; r < n; r += 64u) {
         vec3 way = normalize(mat3(p.rotation) * fibonacci(r, n));
-        rays[base + 16u + r] = floatBitsToUint(trace_ray(probe_origin, way, false));
+        vec3 non_solar;
+        rays[base + 16u + r] = floatBitsToUint(trace_ray(probe_origin, way, false, non_solar));
+        if (p.sun_colour.w > 0)
+            rays[uint(p.sun_colour.w) + b * n + r] = floatBitsToUint(vec4(non_solar, 0));
     }
 }
 #endif

@@ -4478,9 +4478,12 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     const u64 voxels = static_cast<u64>(gi.size[0]) * gi.size[1] * gi.size[2] * gi.levels;
     bytes += gi.distance ? voxels * (2 + 4 + 4 + 8) : 0u;
     bytes += gi.radiance ? voxels * 16 : 0u;
-    bytes += gi.irradiance ? static_cast<u64>(gi.probe_counts[0]) * gi.probe_counts[1] * gi.probe_counts[2] *
-                                 gi.probe_levels * (64 * 8 + 256 * 4 + 8)
-                           : 0u;
+    if (gi.irradiance) {
+        const u64 layers = static_cast<u64>(gi.probe_counts[2]) * gi.probe_levels;
+        // The native sunlight response keeps a second irradiance tile per probe.
+        bytes += layers * gi.irradiance.width() * gi.irradiance.height() * 8;
+        bytes += layers * gi.probe_counts[0] * gi.probe_counts[1] * (256 * 4 + 8);
+    }
     bytes += gi.light ? static_cast<u64>(gi.light.width()) * gi.light.height() * 16 : 0u;
     bytes += gi.last_light ? static_cast<u64>(gi.last_light.width()) * gi.last_light.height() * 16 : 0u;
     bytes += gi.coverage ? static_cast<u64>(gi.coverage.width()) * gi.coverage.height() * 2 : 0u;
