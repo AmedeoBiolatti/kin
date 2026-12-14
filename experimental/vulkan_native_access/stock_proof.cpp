@@ -168,6 +168,30 @@ void check_reflections(Fixture& f, bool native) {
     const auto sharp = f.picture(view);
     check(stats.ray_glossy_active && !stats.ray_glossy_history && center(sharp, 0) > 160,
           "glossy path retains a sharp mirror");
+    // Sample all four corners of a quad on each rotation, including on an odd-sized view.
+    const auto check_patch = [&](const auto& pixels, int minimum) {
+        for (u32 y = view.size().y / 2 - 1; y <= view.size().y / 2 + 1; ++y)
+            for (u32 x = view.size().x / 2 - 1; x <= view.size().x / 2 + 1; ++x)
+                check(pixels[(y * view.size().x + x) * 4] > minimum, "missing reflected light within a quad");
+    };
+    for (int i = 0; i < 4; ++i)
+        check_patch(f.picture(view), 160);
+    // A broad source fills the lobe. Untraced pixels must not count as misses
+    // or the reflection will dim when the ray density drops after the reset.
+    for (const float roughness : {.26f, .4f}) {
+        mirror.roughness = roughness;
+        f.scene.clear();
+        check(bool(f.scene.draw(f.receiver, f.face, mirror)), "glossy receiver");
+        check(bool(f.scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face * Mat4f::scaling({80, 1, 80}), lamp)),
+              "broad reflected source");
+        view.reset_history();
+        const auto first = f.picture(view);
+        check(!stats.ray_glossy_history && center(first, 0) > 160, "cold reflection of a broad source");
+        for (int i = 0; i < 8; ++i) {
+            check_patch(f.picture(view), center(first, 0) - 25);
+            check(stats.ray_glossy_history, "warm reflection of a broad source");
+        }
+    }
     mirror.roughness = .32f;
     submit();
     view.reset_history();

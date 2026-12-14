@@ -1200,7 +1200,7 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         auto d = recording.dispatch;
         d->probe_input = state.pool->probe_inputs[slot];
         native_require(d->probe_input.size != 0, "native reflection inputs unavailable");
-        params.batch = {0, 0, 0, u32(state.materials.size())};
+        params.batch[3] = u32(state.materials.size());
         static_assert(sizeof(params) <= sizeof(NativeRayProbes));
         std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, sizeof(params));
         return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_gi, error);

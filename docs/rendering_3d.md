@@ -3256,7 +3256,12 @@ In this mode, the material's roughness and its metallic-roughness map
 control the distribution of ray directions. Surfaces at or below 0.06
 roughness keep a single sharp mirror hit. The glossy filter uses the
 velocity prepass, so without TAA the renderer keeps the deterministic
-mirror path. Call `view.reset_history()` when teleporting the camera,
+mirror path. With history, the renderer traces fewer rays on rough
+surfaces. In a uniform 2×2 block, roughness below 0.18 keeps four
+samples, 0.18 to below 0.32 uses two and 0.32 or above uses one.
+The positions rotate each frame. Thin details and surface boundaries
+can require extra rays. The first frame after a reset uses full sampling.
+Call `view.reset_history()` when teleporting the camera,
 including on a portal crossing. Keep a separate view per portal camera.
 Check `debug_stats().ray_glossy_active` for the mode and
 `ray_glossy_history` for whether the previous frame was available.
