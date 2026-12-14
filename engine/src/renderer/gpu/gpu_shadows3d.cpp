@@ -387,6 +387,7 @@ void GpuRenderer3D::clear_local_gather(LocalGatherCache& cache) {
     std::vector<u8>().swap(cache.sort_order);
     std::vector<u16>().swap(cache.sort_counts);
     cache.program = {};
+    cache.fog_casters.reset();
     cache.valid = false;
 }
 
@@ -479,8 +480,8 @@ void GpuRenderer3D::overwrite_local(LocalCache::Array array, u32 layer, u32 x, u
         const auto at = static_cast<std::size_t>(&cache - _local_cache.data());
         const auto by = drawn ? static_cast<std::size_t>(drawn - _local_cache.data()) : _local_cache.size();
         const std::size_t first = gi_sun_cache + 1;
-        if (at == by || (array == LocalCache::Array::Sun && by < _local_cache.size() && at >= first && by >= first &&
-                         (at - first) / 2 == (by - first) / 2))
+        if (at == by ||
+            (by < _local_cache.size() && at >= first && by >= first && (at - first) / 2 == (by - first) / 2))
             continue;
         cache.valid = false;
     }
@@ -644,14 +645,20 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             append(dynamic_pieces);
     }
     const bool cache_on = lights.cache_shadows;
+    // Fog can need the identity of a portal map even when the map is drawn
+    // every frame. Only overlapping lamp images need this extra check.
+    const bool fog_history =
+        ctx.portal_shadow_pass && ctx.fog_volume_wanted && ctx.lu.local[1] > 1 && ctx.scene.fog.volumetric.history > 0;
+    const auto track = [&](const LocalView& view) { return ctx.shadow_history || (fog_history && !view.portal_sun); };
     std::array<u8, view_limit> deferred{}, compact{};
     for (u32 v = 0; v < _local_views.size(); ++v) {
-        // Immutable opaque selections are already validated by the gather key.
-        // Keep them in the source-relative program, rather than expanding them
-        // merely to serialize the same transforms for every map every frame.
-        compact[v] = hits[v] && plans[v]->rigid && cache_on && !ctx.shadow_history && !ctx.public_local;
-        deferred[v] =
-            hits[v] && (!cache_on || compact[v]) && !ctx.shadow_history && !ctx.public_local && !_local_views[v].gi_sun;
+        // The gather key proves rigid rows for map reuse. Fog also needs
+        // their content hash, including when history starts after admission.
+        const auto& view = _local_views[v];
+        const bool reusable = hits[v] && !ctx.shadow_history && !ctx.public_local;
+        const bool needs_key = cache_on || track(view);
+        compact[v] = reusable && needs_key && plans[v]->rigid && (!track(view) || plans[v]->fog_casters);
+        deferred[v] = reusable && (!needs_key || compact[v]) && !view.gi_sun;
     }
     const GpuFrustum& camera = ctx.frustums[0];
     const bool culled = ctx.scene.cull;
@@ -1354,7 +1361,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                                                         : LocalCache::Array::Local;
         const auto* particles = particle_cast_view(view.view_projection);
         // (The GI's sun map always: the GI's own, and the map kept is the one it would draw again.)
-        bool cacheable = (cache_on || ctx.shadow_history || view.gi_sun) && (!particles || !particles->unstable);
+        bool cacheable = (cache_on || track(view) || view.gi_sun) && (!particles || !particles->unstable);
         if (cacheable) {
             std::vector<u8>& bytes = _local_payload;
             bytes.clear();
@@ -1363,7 +1370,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                           : view.moon     ? generation_moon
                           : view.gi_sun   ? generation_gi
                                           : generation_local);
-            if (view.portal_sun) {
+            if (ctx.portal_shadow_pass) {
                 payload.value(ctx.portal_sun.count);
                 payload.append(ctx.portal_sun.lights.data(), ctx.portal_sun.count * sizeof(PortalSunLight));
             }
@@ -1374,6 +1381,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             payload.value(view.size);
             payload.value(particles ? particles->key : u64{0});
             payload.append(view.view_projection.m, sizeof(view.view_projection.m));
+            const auto header = bytes.size();
             if (compact[v]) {
                 const auto& key = plans[v]->key;
                 payload.value(key.scene);
@@ -1387,15 +1395,14 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                 payload.value(key.frustum.count);
                 payload.append(key.frustum.planes.data(), key.frustum.count * sizeof(Vec4f));
             }
-            for (const Found& f : found[v]) {
+            const auto append_caster = [&](const Found& f) {
                 const DrawRef& ref = _refs[f.ref];
                 const Material3D& m = ref.draw->material;
                 const auto* texture = m.blend == Blend3D::Mask
                                           ? dynamic_cast<const GpuTextureBackend*>(m.texture.backend().get())
                                           : nullptr;
                 if (m.blend == Blend3D::Mask && texture && texture->premultiplied()) {
-                    cacheable = false; // a render target: drawn into without a trace
-                    break;
+                    return false; // a render target: drawn into without a trace
                 }
                 payload.value(ref.mesh->serial);
                 payload.value(ref.mesh->content);
@@ -1407,8 +1414,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                 if (const auto* surface = shadow_surface(m, ref.skinned);
                     surface && !surface_key(payload, m, surface, shadow_time(ctx.scene, m), _offset_eye,
                                             _offset_forward, surface_maps(m))) {
-                    cacheable = false;
-                    break;
+                    return false;
                 }
                 if (m.blend == Blend3D::Mask) {
                     cutout_key(payload, m);
@@ -1430,14 +1436,47 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                     payload.value(ctx.lod[0].pixels);
                     payload.value(ctx.lod[0].force);
                 }
-            }
+                return true;
+            };
+            // Group rigid rows even on the first streamed frame. The same
+            // content must give the same fog history before and after admission.
+            const bool fog = fog_history && !view.portal_sun && !ctx.shadow_history;
+            const bool split = fog && !compact[v];
+            const auto append_group = [&](bool rigid) {
+                for (const Found& f : found[v]) {
+                    if (split) {
+                        const auto& ref = _refs[f.ref];
+                        if ((ref.retainable && static_shadow_ref(ref, ctx.scene)) != rigid)
+                            continue;
+                    }
+                    if (!append_caster(f))
+                        return false;
+                }
+                return true;
+            };
+            if (split)
+                cacheable = append_group(true);
+            const auto live = bytes.size();
+            cacheable = cacheable && append_group(false);
             if (cacheable) {
                 const bool same = cache.valid && cache.compact == bool(compact[v]) && cache.payload == bytes;
-                if (ctx.shadow_history && (!same || !cache.fingerprinted)) {
+                const bool save_rigid = split && plans[v] && plans[v]->valid && plans[v]->rigid;
+                if (track(view) && (!same || !cache.fingerprinted || save_rigid)) {
                     // Views share map slots, but each view's temporal identity
                     // follows its own content even after another view used it.
                     cache.revision = 1469598103934665603ull;
-                    taa_hash(cache.revision, bytes.data(), bytes.size());
+                    u64 rigid = cache.revision;
+                    taa_hash(cache.revision, bytes.data(), fog ? header : bytes.size());
+                    if (fog) {
+                        if (compact[v])
+                            rigid = *plans[v]->fog_casters;
+                        else
+                            taa_hash(rigid, bytes.data() + header, live - header);
+                        if (save_rigid)
+                            plans[v]->fog_casters = rigid;
+                        taa_hash(cache.revision, rigid);
+                        taa_hash(cache.revision, bytes.data() + live, bytes.size() - live);
+                    }
                     cache.fingerprinted = true;
                 } else if (!same) {
                     ++cache.revision;
@@ -1447,7 +1486,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                     view.cached = true;
                     // Portal phases share one image. Keep both selections ready;
                     // the pair may only be reused when neither phase changed.
-                    if (!view.portal_sun) {
+                    if (!ctx.portal_shadow_pass) {
                         ++stats.local_shadow_cached;
                         continue;
                     }

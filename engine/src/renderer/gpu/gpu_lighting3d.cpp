@@ -13,6 +13,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <kin/core/hash.hpp>
 #include <kin/platform/log.hpp>
 #include <utility>
 
@@ -36,8 +37,8 @@ struct FrameUniforms {
     f32 environment[4];                          // intensity, last specular level, specular_aa, 1: environment
     f32 environment_matrix[16];                  // the scene's space to the environment's
     f32 shadow_matrix[max_shadow_cascades * 16]; // a cascade each (one map: the first)
-    f32 shadow[4];                               // cascades, 0, a texel (uv)
-    f32 cascade_bias[max_shadow_cascades * 4];   // per cascade: depth bias, normal offset
+    f32 shadow[4];                               // cascades, receiver plane, texel (uv), sun slope
+    f32 cascade_bias[max_shadow_cascades * 4];   // depth bias, normal offset, penumbra scale (texels/depth)
     f32 cascade_end[max_shadow_cascades];        // the view depth where each cascade ends,
     f32 cascade_blend[max_shadow_cascades];      // and where it starts to fade into the next
     f32 cascade_forward[4];                      // the camera's forward
@@ -448,6 +449,137 @@ void GpuRenderer3D::blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuVi
     dispatch(view._ao_raw, view._ao_across, view._contact_raw, view._contact_across);
 }
 
+GridLight PortalLamp::packed() const {
+    GridLight g;
+    put(g.at, image.position, image.radius);
+    const f32 size = std::max(image.size, .01f);
+    put_color(g.colour, image.color, size * size);
+    const auto cone = spot_cone(image);
+    // A projected point has constant angular weight and uses a single perspective map.
+    put(g.axis, point ? Vec3f{} : cone.axis, point ? -1.f : cone.cos_outer);
+    put(g.cone, {point ? 1.f : cone.scale, f32(slot), f32(link + 1)}, point ? 1.f : 0.f);
+    return g;
+}
+
+std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum* camera,
+                                     bool baked, std::size_t limit) {
+    std::vector<PortalLamp> lamps;
+    if (!limit)
+        return lamps;
+    for (u32 i = 0; i < plan.count; ++i) {
+        const auto& [entry, exit] = plan.links[i];
+        const f32 width = plan.lights[i].direction[3], height = plan.lights[i].aperture[0];
+        const Quatf turn = portal_rotation(exit, entry);
+        const auto consider = [&](const auto& source, u32 index) {
+            const f32 intensity = std::max({source.color.r, source.color.g, source.color.b});
+            if (!(intensity > 0 && source.radius > 0) || (baked && source.bake == LightBake3D::Baked))
+                return;
+            const Vec3f p = exit.rotation.conjugate().rotate(source.position - exit.position);
+            if (!(p.z > 1e-4f && p.z < source.radius))
+                return;
+            const Vec3f nearest{std::max(std::abs(p.x) - width, 0.f), std::max(std::abs(p.y) - height, 0.f), p.z};
+            const f32 distance = length(nearest);
+            if (distance >= source.radius)
+                return;
+            const Vec3f position = entry.position + turn.rotate(source.position - exit.position);
+            if (camera && scene.cull && !sphere_in(*camera, position, source.radius))
+                return;
+            SpotLightSource3D image;
+            constexpr bool spot = requires { source.direction; };
+            if constexpr (spot) {
+                const auto cone = spot_cone(source);
+                const Vec3f axis = exit.rotation.conjugate().rotate(cone.axis);
+                // Maximum projection onto the axis over the rectangle, versus the shortest distance.
+                if (-dot(p, axis) + width * std::abs(axis.x) + height * std::abs(axis.y) <= cone.cos_outer * distance)
+                    return;
+                image = source;
+                image.direction = turn.rotate(cone.axis);
+            } else {
+                image.color = source.color;
+                image.radius = source.radius;
+                image.size = source.size;
+                image.volumetric = source.volumetric;
+                image.shadow_enabled = source.shadow_enabled;
+                image.shadow_resolution = source.shadow_resolution;
+                image.shadow_bias = source.shadow_bias;
+                image.shadow_normal_offset = source.shadow_normal_offset;
+                image.shadow_near_plane = source.shadow_near_plane;
+                image.shadow_distance = source.shadow_distance;
+                image.shadow_softness = source.shadow_softness;
+            }
+            image.position = position;
+            const f32 strength =
+                shadow_importance(intensity, image.radius, position, image.radius, scene.camera.position);
+            const auto before =
+                std::ranges::find_if(lamps, [&](const PortalLamp& l) { return l.importance < strength; });
+            if (lamps.size() < limit || before != lamps.end()) {
+                const u64 name = source.id ? (1ull << 32) | source.id : u64(index) + 1;
+                const u64 key = (u64(i) << 48) | (u64(spot) << 40) | name;
+                lamps.insert(before, PortalLamp{image, i, !spot, key, strength});
+                if (lamps.size() > limit)
+                    lamps.pop_back();
+            }
+        };
+        // A lamp outside the camera frustum can light a visible surface through an off-screen exit.
+        for (u32 j = 0; j < scene.lights.points.size(); ++j)
+            consider(scene.lights.points[j], j);
+        for (u32 j = 0; j < scene.lights.spots.size(); ++j)
+            consider(scene.lights.spots[j], j);
+    }
+    return lamps;
+}
+
+// Camera motion can reorder the images. Exclude the map slot, link index and flags.
+u64 portal_lamp_image_hash(const GridLight& image) {
+    return hash_bytes(&image, offsetof(GridLight, cone) + sizeof(f32));
+}
+
+PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const GridLight> images) {
+    PortalLampRegions regions{};
+    for (const GridLight& image : images) {
+        const u32 i = u32(image.cone[2]) - 1;
+        auto& region = regions[i];
+        if (!region.reach) {
+            const auto& link = plan.links[i];
+            region.centre = link.entry.position;
+            region.key = hash_bytes(&link, sizeof(link));
+        }
+        region.reach = std::max(region.reach, image.at[3]);
+        region.key += portal_lamp_image_hash(image);
+    }
+    return regions;
+}
+
+bool contains_region(const PortalLampRegions& regions, const PortalLampRegion& region) {
+    return std::ranges::any_of(regions, [&](const auto& r) { return r.reach > 0 && r.key == region.key; });
+}
+
+namespace {
+// Fit each axis of the off-axis perspective to the common opening, including a PCF guard band.
+// A slit gets the same number of shadow samples across it as a square opening.
+LocalShadowView3D portal_lamp_view(const PortalLamp& lamp, const PortalSunPlan& plan, u32 resolution) {
+    const auto& entry = plan.links[lamp.link].entry;
+    const auto& aperture = plan.lights[lamp.link];
+    const auto& light = lamp.image;
+    const Vec3f forward = entry.rotation.rotate({0, 0, 1}), up = entry.rotation.rotate({0, 1, 0});
+    const Mat4f view = Mat4f::look_at(light.position, light.position + forward, up);
+    const Vec3f centre = view.apply(entry.position);
+    const f32 guard = 1.f + 2.f * shadow_guard_texels / f32(resolution);
+    const f32 x = aperture.direction[3] * guard, y = aperture.aperture[0] * guard;
+    LocalShadowView3D v;
+    v.tan_half = std::max(x, y) / -centre.z; // conservative texel size for depth bias
+    v.near_plane = std::max(light.shadow_near_plane, .001f);
+    v.far_plane = std::max(local_shadow_far(light.shadow_distance, light.radius), 2 * v.near_plane);
+    Mat4f projection = Mat4f::perspective(90, 1, v.near_plane, v.far_plane);
+    projection.at(0, 0) = -centre.z / x;
+    projection.at(1, 1) = -centre.z / y;
+    projection.at(0, 2) = centre.x / x;
+    projection.at(1, 2) = centre.y / y;
+    v.view_projection = projection * view;
+    return v;
+}
+} // namespace
+
 void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     const Scene3D& scene = ctx.scene;
     const Lights3D& lights = scene.lights;
@@ -489,6 +621,8 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         stats.spots = static_cast<u32>(ctx.spots.size());
     }
 
+    const bool sun_filter = (lights.sun_shadow_strength > 0 && lights.sun_shadow_strength < 1) ||
+                            (lights.sun_shadow_angle > 0 && ctx.shadows);
     if (ctx.surface_only) {
         ctx.spot_layers.assign(ctx.spots.size(), -1.f);
         ctx.point_layers.assign(ctx.chosen.size(), -1.f);
@@ -506,8 +640,7 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
             lu.point_shadow[4 * i] = -1.f;
         lu.counts[0] = static_cast<f32>(std::min<std::size_t>(ctx.spots.size(), max_spot_lights));
         lu.counts[3] = std::clamp(lights.sun_shadow_strength, 0.f, 1.f);
-        ctx.lights_variant = _lights_available && (!ctx.spots.empty() || ctx.chosen.size() > max_lights ||
-                                                   (lights.sun_shadow_strength > 0 && lights.sun_shadow_strength < 1));
+        ctx.lights_variant = _lights_available && (!ctx.spots.empty() || ctx.chosen.size() > max_lights || sun_filter);
         return;
     }
     // Which of them, and of the point lights in view, have a shadow map: the most important, kept while they stay among
@@ -525,11 +658,9 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
                             !(ctx.baked && lights.fill.bake == LightBake3D::Baked) &&
                             lights.fill.color.r + lights.fill.color.g + lights.fill.color.b > 0.0f &&
                             length_squared(lights.fill.direction) > 0.0f;
-    const bool needs_variant = !ctx.spots.empty() || asked || moon_asked ||
-                               (lights.sun_shadow_strength < 1.0f && lights.sun_shadow_strength > 0.0f);
+    const bool needs_variant = !ctx.spots.empty() || asked || moon_asked || sun_filter;
     if (needs_variant && !_lights_available) {
-        warn_once(_lights_warned, "3D: spot lights, local shadows or the fill light's shadow asked for, but this "
-                                  "device's shaders for them were not made: off");
+        warn_once(_lights_warned, "3D: extended lighting shaders unavailable, using basic lights and sun shadows");
     }
     std::vector<i32> spot_slot_of(ctx.spots.size(), -1), point_slot_of(ctx.chosen.size(), -1);
     if (maps_possible && asked) {
@@ -599,6 +730,41 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     for (u32 j = 0; j < ctx.chosen.size(); ++j) {
         side = point_slot_of[j] >= 0 ? std::max(side, local_resolution(*ctx.chosen[j].second, lights)) : side;
     }
+    // Keep ordinary lights and their shadow assignments first. Both types of portal lamp use
+    // spare spot entries, including when the light grid falls back to the fixed block.
+    auto lamps =
+        portal_lamps(scene, ctx.portal_sun, &ctx.frustums[0], ctx.baked != nullptr,
+                     _lights_available && ctx.spots.size() < max_spot_lights ? max_spot_lights - ctx.spots.size() : 0);
+    std::array<u32, max_spot_shadow_maps> portal_sizes{};
+    // Keep ownership by source and link across changes in importance order. Each view has its
+    // own set of candidates. Ordinary spots always get their physical slots first.
+    auto& slots = ctx.view->_portal_lamp_slots;
+    if (maps_possible && !lamps.empty() && asked && spot_cap) {
+        std::array<u32, max_spot_shadow_maps> spare{};
+        u32 count = 0;
+        for (u32 slot = 0; slot < spot_cap; ++slot)
+            if (std::ranges::find(spot_slot_of, i32(slot)) == spot_slot_of.end())
+                spare[count++] = slot;
+        slots.held.resize(count);
+        slots.keep = 1;
+        std::array<ShadowRequest3D, max_spot_lights> requests{};
+        for (std::size_t k = 0; k < lamps.size(); ++k)
+            if (lamps[k].image.shadow_enabled)
+                requests[k] = {lamps[k].key, lamps[k].importance};
+        std::vector<i32> assigned;
+        assign_shadow_slots(slots, {requests.data(), lamps.size()}, shadow_hysteresis, assigned);
+        for (std::size_t k = 0; k < lamps.size(); ++k) {
+            if (assigned[k] < 0)
+                continue;
+            const u32 slot = spare[assigned[k]];
+            lamps[k].slot = i32(slot);
+            portal_sizes[slot] = local_resolution(lamps[k].image, lights);
+            side = std::max(side, portal_sizes[slot]);
+            any_spot_map = true;
+        }
+    } else {
+        slots.held.clear();
+    }
     if ((any_spot_map || any_point_map) && _local_map && side < _local_side) {
         if (++_local_smaller < _release_after)
             side = _local_side;
@@ -622,7 +788,9 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
                 local_resolution(*ctx.chosen[j].second, lights);
     std::vector<std::pair<u32, u32>> wanted_maps;
     for (u32 slot = 0; slot < _spot_slots.held.size() && slot < max_spot_shadow_maps; ++slot)
-        if (_spot_slots.held[slot] != 0)
+        if (portal_sizes[slot])
+            wanted_maps.push_back({slot, local_map_size(portal_sizes[slot], side)});
+        else if (_spot_slots.held[slot] != 0)
             wanted_maps.push_back({slot, local_map_size(_spot_slot_resolution[slot], side)});
     for (u32 slot = 0; slot < _point_slots.held.size() && slot < max_point_shadow_maps; ++slot)
         if (_point_slots.held[slot] != 0) {
@@ -636,6 +804,8 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         // Not made: no local shadows this render (the lights still light).
         std::fill(spot_slot_of.begin(), spot_slot_of.end(), -1);
         std::fill(point_slot_of.begin(), point_slot_of.end(), -1);
+        for (auto& lamp : lamps)
+            lamp.slot = -1;
         any_spot_map = any_point_map = false;
     }
 
@@ -669,8 +839,8 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
                       std::max(light.shadow_normal_offset, 0.0f), std::clamp(light.shadow_softness, 0.25f, 4.0f),
                       local_shadow_far(light.shadow_distance, radius), at.layer, at.x, at.y);
     };
-    const auto add_view = [&](const LocalShadowView3D& v, u32 map, u32 res, u32 kind, u32 owner, Vec3f centre,
-                              f32 radius, Vec3f eye, Vec3f axis) {
+    const auto make_view = [&](const LocalShadowView3D& v, u32 map, u32 res, u32 kind, u32 owner, Vec3f centre,
+                               f32 radius, Vec3f eye, Vec3f axis) {
         LocalView view;
         view.eye = eye;
         view.axis = axis;
@@ -692,8 +862,7 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         view.centre = centre;
         view.radius = radius;
         view.bounded = true;
-        _local_views.push_back(std::move(view));
-        return static_cast<u32>(_local_views.size() - 1);
+        return view;
     };
     for (u32 k = 0; k < ctx.spots.size(); ++k) {
         if (spot_slot_of[k] < 0) {
@@ -707,7 +876,7 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         f32 r;
         spot_bounding_sphere(l, c, r);
         set_layer(layer, v, res, l, l.radius);
-        add_view(v, layer, res, 0, ctx.spots[k], c, r, l.position, kin::spot_cone(l).axis);
+        _local_views.push_back(make_view(v, layer, res, 0, ctx.spots[k], c, r, l.position, kin::spot_cone(l).axis));
     }
     for (u32 j = 0; j < ctx.chosen.size(); ++j) {
         if (point_slot_of[j] < 0) {
@@ -728,12 +897,52 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
         for (u32 f = 0; f < cube_faces; ++f) {
             const LocalShadowView3D v = cube_face_view(l, f, res);
             set_layer(base + f, v, res, l, l.radius);
-            const u32 view = add_view(v, base + f, res, 1, index, l.position, l.radius, l.position, axes[f]);
+            auto view = make_view(v, base + f, res, 1, index, l.position, l.radius, l.position, axes[f]);
             const Vec3f up = std::abs(axes[f].y) > 0.99f ? Vec3f{0.0f, 0.0f, -1.0f} : Vec3f{0.0f, 1.0f, 0.0f};
             // A face no visible surface can fall in is not drawn.
-            _local_views[view].wanted =
+            view.wanted =
                 !ctx.scene.cull || pyramid_in(ctx.frustums[0], l.position, axes[f], up, v.tan_half, v.far_plane);
+            _local_views.push_back(std::move(view));
         }
+    }
+
+    lu.local[1] = f32(lamps.size());
+    for (std::size_t k = 0; k < lamps.size(); ++k) {
+        const auto& lamp = lamps[k];
+        const auto& l = lamp.image;
+        const GridLight g = lamp.packed();
+        std::memcpy(lu.spots + 16 * (ctx.spots.size() + k), &g, sizeof(g));
+        ctx.portal_volumetric[k] = l.volumetric;
+        ctx.portal_lamp_keys[k] = lamp.key;
+        if (lamp.slot < 0)
+            continue;
+        // The lamp may be the only map in this view. The two clipped phases are recorded with
+        // the portal sunlight after the ordinary local views, using the same atlas and sampler.
+        ctx.local_depth = &_local_map;
+        const u32 map = u32(lamp.slot), res = places[map].size;
+        auto v = portal_lamp_view(lamp, ctx.portal_sun, res);
+        set_layer(map, v, res, l, l.radius);
+        // Pushing a receiver along its normal by a long-axis texel can leave a narrow map.
+        const auto& opening = ctx.portal_sun.lights[lamp.link];
+        const f32 x = opening.direction[3], y = opening.aperture[0];
+        lu.local_b[4 * map + 1] *= std::min(x, y) / std::max(x, y);
+        const auto& [entry, exit] = ctx.portal_sun.links[lamp.link];
+        const Vec3f normal = entry.rotation.rotate({0, 0, 1});
+        auto receiver = make_view(v, map, res, 0, lamp.link, l.position, l.radius, l.position, normal);
+        receiver.clip = plane_through(entry.position, normal);
+        receiver.clip.w -= .005f;
+        receiver.cache = portal_lamp_cache + 2 * map;
+        ctx.portal_lamp_views.push_back(receiver);
+        const Mat4f through = Mat4f::translation(entry.position) * Mat4f::rotation(portal_rotation(exit, entry)) *
+                              Mat4f::translation(-exit.position);
+        v.view_projection = v.view_projection * through;
+        const Vec3f eye = portal_point(entry, exit, l.position);
+        auto source = make_view(v, map, res, 0, lamp.link, eye, l.radius, eye, exit.rotation.rotate({0, 0, -1}));
+        source.clip = ctx.portal_sun.source_clip[lamp.link];
+        source.clip.w -= .005f;
+        source.cache = receiver.cache + 1;
+        source.append_depth = true;
+        ctx.portal_lamp_views.push_back(source);
     }
 
     // The fill light's cascades (the moon).
@@ -836,10 +1045,8 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     lu.counts[0] = static_cast<f32>(std::min<std::size_t>(ctx.spots.size(), max_spot_lights));
     lu.counts[3] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
     // (More point lights than the plain shaders loop over: the grid's, in the light variants, draws them all.)
-    ctx.lights_variant =
-        _lights_available &&
-        (!ctx.spots.empty() || any_spot_map || any_point_map || ctx.moon_cascades > 0 ||
-         (lights.sun_shadow_strength < 1.0f && lights.sun_shadow_strength > 0.0f) || ctx.chosen.size() > max_lights);
+    ctx.lights_variant = _lights_available && (!ctx.spots.empty() || !lamps.empty() || any_spot_map || any_point_map ||
+                                               ctx.moon_cascades > 0 || sun_filter || ctx.chosen.size() > max_lights);
 
     // Idle arrays go back after a while, as the view's targets do.
     const bool local_used = any_spot_map || any_point_map;
@@ -878,7 +1085,7 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
     list.clear();
     spheres.clear();
     if (ctx.grid_possible) {
-        list.reserve(ctx.chosen.size() + ctx.spots.size());
+        list.reserve(ctx.chosen.size() + ctx.spots.size() + u32(ctx.lu.local[1]));
         spheres.reserve(list.capacity());
         for (std::size_t j = 0; j < ctx.chosen.size(); ++j) {
             const PointLightSource3D& l = *ctx.chosen[j].second;
@@ -905,6 +1112,11 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
             f32 r;
             spot_bounding_sphere(l, c, r);
             spheres.push_back({c, r});
+        }
+        for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
+            const GridLight g = ctx.lu.portal_lamp(i);
+            list.push_back(g);
+            spheres.push_back({{g.at[0], g.at[1], g.at[2]}, g.at[3]});
         }
     }
 
@@ -989,6 +1201,7 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
 void GpuRenderer3D::push_local_lights(const FrameCtx& ctx, u32 s, u32 slot) {
     LocalLightUniforms u = ctx.lu;
     if (s != 0) {
+        u.local[1] = 0; // the overlay is in camera space, without the world's openings
         const Mat4f to_space = ctx.scenes[1]->camera.view().inverse() * ctx.scene.camera.view();
         for (u32 k = 0; k < static_cast<u32>(u.counts[0]); ++k) {
             f32* o = u.spots + 16 * k;
@@ -1166,10 +1379,13 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     f.environment[2] = std::clamp(ctx.scene.specular_aa, 0.0f, 1.0f); // the overlay's too, as anisotropy
     // Receiver bias in each cascade's own texels; the shader optionally
     // corrects each PCF tap for the geometric receiver plane.
+    const f32 slope = lit_by_sun_shadow && lights.sun_shadow_angle > 0.0f
+                          ? std::tan(std::min(lights.sun_shadow_angle, 5.0f) * (3.14159265f / 360.0f))
+                          : 0.0f;
     put(f.shadow,
         {static_cast<f32>(std::max(ctx.cascades, 1u)), lights.shadow_receiver_plane_bias ? 1.0f : 0.0f,
          ctx.sun_size > 0 ? 1.0f / static_cast<f32>(ctx.sun_size) : 0.0f},
-        0.0f);
+        slope);
     put(f.cascade_forward, scene.camera.forward(), 0.0f);
     // The overlay is not occluded: it is not in the pre-pass (the world's
     // occlusion would darken a gun by what is behind it, not by its own creases).
@@ -1190,6 +1406,18 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         std::memcpy(f.shadow_matrix, ctx.light_vp.m, 16 * sizeof(f32));
         f.cascade_bias[0] = std::max(lights.shadow_bias, 0.0f) * ctx.texel_world / ctx.depth_range;
         f.cascade_bias[1] = std::max(lights.shadow_normal_offset, 0.0f) * ctx.texel_world;
+    }
+    if (slope > 0) {
+        // A unit of reverse depth spans depth_range world units along the light.
+        // The orthographic rows convert a world radius to NDC on each axis.
+        for (u32 k = 0; k < ctx.cascades; ++k) {
+            const f32 range = ctx.cascades > 1 ? ctx.plan.cascade[k].depth_range : ctx.depth_range;
+            const f32 scale = 0.5f * static_cast<f32>(ctx.sun_size) * range * slope;
+            for (u32 axis = 0; axis < 2; ++axis) {
+                const f32* row = f.shadow_matrix + 16 * k + axis;
+                f.cascade_bias[4 * k + 2 + axis] = scale * length(Vec3f{row[0], row[4], row[8]});
+            }
+        }
     }
     for (std::size_t i = 0; i < points; ++i) {
         put(f.lights + i * 8, to_space.apply(ctx.chosen[i].second->position), ctx.chosen[i].second->radius);
@@ -1411,10 +1639,10 @@ void GpuRenderer3D::record_gi_probes(FrameCtx& ctx) {
     } else if (ctx.gi) {
         const Mat4f to_environment =
             Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -ctx.scene.lights.environment_rotation);
-        ctx.gi_lit = _lights_available && gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment,
-                                                    ctx.stats, {ctx.portal_sun.lights.data(), ctx.portal_sun.count},
-                                                    ctx.sun_depth ? ctx.sun_depth->handle() : nullptr,
-                                                    ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
+        ctx.gi_lit =
+            _lights_available &&
+            gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment, ctx.stats, ctx.portal_sun,
+                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
         ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
     }
 }

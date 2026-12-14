@@ -150,8 +150,10 @@ Recipe build_frame(detail::FrameConfig3D config = {}) {
         resolve.reads.push_back(motion);
         f.history(resolve, "temporal_colour");
     }
-    if (config.ssr)
+    if (config.ssr) {
+        resolve.reads.push_back(depth);
         resolve.writes.push_back(f.resource({.name = "next_reflection_colour", .persistent = true}));
+    }
     f.add(FrameStage3D::DepthOfField, {.name = "depth_of_field", .reads = {resolved}, .writes = {focused}});
     f.add(FrameStage3D::MotionBlur, {.name = "motion_blur", .reads = {focused}, .writes = {camera_effects}});
     f.add(FrameStage3D::Picking,

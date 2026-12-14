@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstring>
 
 namespace kin::gpu {
 
@@ -107,7 +108,7 @@ static_assert(sizeof(CloudApplyUniforms) == 160);
 // mat4s, std140 with no padding to get wrong.
 struct LocalLightUniforms {
     f32 counts[4]; // spot lights, the moon's cascades, the moon's strength, the sun's
-    f32 local[4];  // 1 / the local array's side
+    f32 local[4];  // 1 / the local array's side, number of portal lamps following the ordinary spots
     f32 moon[4];   // a texel of the moon's map (uv)
     f32 moon_matrix[max_shadow_cascades * 16];
     f32 moon_bias[max_shadow_cascades * 4]; // per cascade: depth bias, normal offset
@@ -122,6 +123,12 @@ struct LocalLightUniforms {
     f32 local_b[(max_spot_shadow_maps + max_point_shadow_maps) * 4];
     f32 local_c[max_local_shadow_layers * 4]; // per map: its corner in its layer (uv), its layer
     f32 local_p[max_point_shadow_maps * 4];   // per cube: the light's position, its faces' half angle's tangent
+
+    GridLight portal_lamp(u32 i) const {
+        GridLight g;
+        std::memcpy(&g, spots + 16 * (u32(counts[0]) + i), sizeof(g));
+        return g;
+    }
 };
 // SDL_GPU binds at most 4 KiB of a uniform block (MAX_UBO_SECTION_SIZE).
 static_assert(sizeof(LocalLightUniforms) <= 4096);
@@ -237,6 +244,9 @@ struct GpuRenderer3D::FrameCtx {
     bool geometry_only = false, surface_only = false, public_shadow = false, public_local = false;
     bool portal_shadow_pass = false;
     PortalSunPlan portal_sun;
+    f32 portal_volumetric[max_spot_lights]{}; // scales for the lamp images in lu
+    u64 portal_lamp_keys[max_spot_lights]{};  // source and link for each image, including unshadowed lamps
+    std::vector<LocalView> portal_lamp_views; // clipped receiver/source pairs sharing a perspective map
     SurfaceStage3D surface_stage = SurfaceStage3D::All;
     const GpuTexture* particle_depth = nullptr;
     const GpuTexture* sun_depth = nullptr;

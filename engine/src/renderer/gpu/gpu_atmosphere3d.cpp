@@ -2,6 +2,7 @@
 
 #include "gpu_device.hpp"
 #include "gpu_frame3d.hpp"
+#include "gpu_lighting3d.hpp"
 #include "gpu_pass3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
@@ -11,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <kin/core/hash.hpp>
 #include <kin/platform/log.hpp>
 #include <utility>
 
@@ -20,6 +22,8 @@ namespace {
 
 // The stretches each ray of the fog's sunlit share is walked in (closer together near the camera).
 constexpr u32 fog_sun_steps = 16;
+// Below this ratio of dimmer to brighter light a changed beam drops its lighting history.
+constexpr f32 fog_changed_ratio = .8f;
 // fog_volume.comp's Params (Fog3D::volumetric).
 struct FogVolumeUniforms {
     f32 eye[4];     // w: the volume's depth
@@ -43,8 +47,10 @@ struct FogVolumeUniforms {
     f32 sun_shadow[4]; // cascades (0: none), the view depth they reach
     f32 cloud_map[4];  // the clouds' shadow (kin_cloud_shadow's map and toward; toward.w 0: none)
     f32 cloud_toward[4];
+    f32 portal_sun[4]; // x: opening count, y: previous images appended after the lights
+    PortalSunLight portal[max_portal_sun_maps];
 };
-static_assert(sizeof(FogVolumeUniforms) == 672);
+static_assert(sizeof(FogVolumeUniforms) == 1840);
 // fog_volume_depth.comp's.
 struct FogReachUniforms {
     f32 unproject_zw[4];
@@ -550,7 +556,7 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     // fog's intensity and their own `volumetric`.
     const f32 intensity = std::max(settings.intensity, 0.0f);
     std::vector<GridLight> list;
-    list.reserve(ctx.chosen.size() + ctx.spots.size());
+    list.reserve(ctx.chosen.size() + ctx.spots.size() + u32(ctx.lu.local[1]) + view._fog_lamp_count);
     for (std::size_t j = 0; j < ctx.chosen.size(); ++j) {
         const PointLightSource3D& l = *ctx.chosen[j].second;
         const f32 k = intensity * std::max(l.volumetric, 0.0f);
@@ -580,6 +586,32 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         put(g.axis, cone.axis, cone.cos_outer);
         const f32 layer = local_maps && s < ctx.spot_layers.size() ? ctx.spot_layers[s] : -1.0f;
         put(g.cone, {cone.scale, layer, 0.0f}, 0.0f);
+        list.push_back(g);
+    }
+    const u32 first_image = static_cast<u32>(list.size());
+    std::array<u64, max_spot_lights> sources{};
+    decltype(view._fog_lamp_shadows) shadows{};
+    for (u32 i = 0; i < u32(ctx.lu.local[1]); ++i) {
+        const f32 k = intensity * std::max(ctx.portal_volumetric[i], 0.f);
+        if (k <= 0)
+            continue;
+        sources[list.size() - first_image] = ctx.portal_lamp_keys[i];
+        GridLight g = ctx.lu.portal_lamp(i);
+        for (int c = 0; c < 3; ++c)
+            g.colour[c] *= k;
+        if (!local_maps)
+            g.cone[1] = -1;
+        // Fog has no use for the point/spot flag of a projected lamp. Tell
+        // the volume when either half of its map changed since this view's
+        // last render. Other views may have used the slot in between.
+        g.cone[3] = 0;
+        if (g.cone[1] >= 0 && ctx.lu.local[1] > 1 && settings.history > 0) {
+            const u32 slot = u32(g.cone[1]);
+            const u32 first = portal_lamp_cache + 2 * slot;
+            shadows[slot] = {_local_cache[first].revision, _local_cache[first + 1].revision};
+            if (shadows[slot] != view._fog_lamp_shadows[slot])
+                g.cone[3] = fog_changed_ratio;
+        }
         list.push_back(g);
     }
     // The sun and the fill light (VolumetricFog3D::sun_and_moon), scattered as the main pass's fog scatters the sun.
@@ -659,8 +691,59 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
                                std::fmod(0.5f + n * 0.5497004779f, 1.0f)}
                        : Vec3f{0.5f, 0.5f, 0.5f};
     FogVolumeUniforms u{};
+    const u32 lit_by = static_cast<u32>(list.size());
+    const u32 lamp_count = lit_by - first_image;
+    // Match images individually, even for two lamps sharing an opening. Consume
+    // each match once so adding or removing an identical lamp still registers.
+    std::array<u64, max_spot_lights> keys{};
+    std::array<bool, max_spot_lights> matched{};
+    for (u32 i = 0; i < lamp_count; ++i) {
+        auto& image = list[first_image + i];
+        const auto& link = ctx.portal_sun.links[u32(image.cone[2]) - 1];
+        keys[i] = hash_bytes(&link, sizeof(link), portal_lamp_image_hash(image));
+        if (!previous)
+            continue;
+        u32 j = 0;
+        while (j < view._fog_lamp_count && (matched[j] || view._fog_lamps[j].key != keys[i]))
+            ++j;
+        if (j < view._fog_lamp_count) {
+            matched[j] = true;
+            continue;
+        }
+        // Two lamps can exchange positions. Prefer this source's own motion,
+        // falling back to the nearest position if it has no previous image.
+        const f32 radius = image.at[3];
+        f32 motion2 = radius * radius;
+        for (u32 k = 0; k < view._fog_lamp_count; ++k) {
+            const auto& old = view._fog_lamps[k].image;
+            const Vec3f delta{old.at[0] - image.at[0], old.at[1] - image.at[1], old.at[2] - image.at[2]};
+            if (view._fog_lamps[k].source == sources[i]) {
+                // A spot's falloff can sweep past a cell even when the axis
+                // barely moves near a reversal. Start shortening history at
+                // a third of the translation threshold. Points have no axis.
+                const Vec3f turn{old.axis[0] - image.axis[0], old.axis[1] - image.axis[1], old.axis[2] - image.axis[2]};
+                constexpr f32 turn_scale = 3.f;
+                motion2 =
+                    std::max(length_squared(delta), turn_scale * turn_scale * radius * radius * length_squared(turn));
+                break;
+            }
+            motion2 = std::min(motion2, length_squared(delta));
+        }
+        // Ramp up from 0.1% to 0.5% of the range so tiny shifts don't amplify jitter.
+        const f32 t = std::clamp((std::sqrt(motion2) / radius - .001f) / .004f, 0.f, 1.f);
+        image.cone[3] = std::lerp(fog_changed_ratio, .98f, t * t * (3 - 2 * t));
+    }
+    // Old images are only for rejecting history. Keep them out of the light grid.
+    if (previous) {
+        for (u32 j = 0; j < view._fog_lamp_count; ++j)
+            if (!matched[j])
+                list.push_back(view._fog_lamps[j].image);
+        u.portal_sun[1] = f32(list.size() - lit_by);
+    }
+    u.portal_sun[0] = f32(ctx.portal_sun.count);
+    std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.count, u.portal);
     put(u.eye, eye, depth);
-    put(u.forward, forward, static_cast<f32>(list.size()));
+    put(u.forward, forward, static_cast<f32>(lit_by));
     put(u.ray00, ray00, 0.0f);
     put(u.ray_x, ray_x, 0.0f);
     put(u.ray_y, ray_y, 0.0f);
@@ -711,7 +794,6 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         locals_block.counts[1] = 0.0f;
     }
 
-    const u32 lit_by = static_cast<u32>(list.size());
     if (list.empty()) {
         list.push_back(GridLight{}); // (bound, never read: the count is 0)
     }
@@ -798,6 +880,10 @@ bool GpuRenderer3D::fog_volume(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         SDL_EndGPUComputePass(pass);
     }
     view._fog_volume_written = written;
+    view._fog_lamp_count = lamp_count;
+    for (u32 i = 0; i < lamp_count; ++i)
+        view._fog_lamps[i] = {keys[i], sources[i], list[first_image + i]};
+    view._fog_lamp_shadows = shadows;
     view._fog_volume_valid = true;
     view._fog_volume_previous = view_projection;
     view._fog_volume_eye = eye;

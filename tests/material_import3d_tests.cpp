@@ -977,6 +977,87 @@ void godot_graphs() {
     CHECK(!water && contains_text(water.diagnostics.front(), "a text shader (water.gdshader)"));
 }
 
+void godot_backlight() {
+    Scratch scratch;
+    const auto project = scratch.path / "project", out = scratch.path / "kin";
+    MaterialImportOptions3D options{.project = project, .content = scratch.path, .out = out};
+    const auto source = project / "leaf.tres";
+    write(source, R"([gd_resource type="StandardMaterial3D" format=3]
+[ext_resource type="Texture2D" path="res://leaf.png" id="1"]
+[resource]
+albedo_texture = ExtResource("1")
+transparency = 2
+backlight_enabled = true
+backlight = Color(0.5, 0.25, 1, 0)
+)");
+    CHECK(save_image(picture(40, 100, 30), project / "leaf.png"));
+    const auto leaf = import_godot_graph(source, options);
+    CHECK(leaf && !has_note(*leaf, "backlight") && !leaf->graph.empty());
+    const auto file = load_materials3d_asset(leaf->file);
+    CHECK(file && file->base.material.graph == leaf->graph.lexically_relative(scratch.path));
+    const auto& p = file->base.material;
+    CHECK(p.blend == Blend3D::Mask && p.texture && p.texture->asset == "project/leaf.png");
+    const auto g = compile_material_graph3d(material_import::read_file(leaf->graph));
+    CHECK(g.ok() && g.parameters.size() == 1 && g.parameters[0].type == GraphType3D::Vec3);
+    const auto& tint = p.params.at(g.parameters[0].name).value;
+    CHECK(std::abs(tint[0] - 0.214041f) < 1e-5f && std::abs(tint[1] - 0.050876f) < 1e-5f && tint[2] == 1);
+    CHECK(contains_text(g.surface, "s.backlight") && contains_text(g.surface, "s.base_color"));
+    write(project / "red.tres", "[gd_resource type=\"StandardMaterial3D\" format=3]\n[resource]\n"
+                                "backlight_enabled = true\nbacklight = Color(1, 0, 0, 1)\n");
+    const auto red = import_godot_graph(project / "red.tres", options);
+    CHECK(red && red->graph == leaf->graph);
+    CHECK(red->asset.base.material.params.at(g.parameters[0].name).value[0] == 1);
+
+    // A linear backlight map with the default black tint still transmits. The ORM map keeps its slot.
+    write(project / "fabric.tres", R"([gd_resource type="ORMMaterial3D" format=3]
+[ext_resource type="Texture2D" path="res://leaf.png" id="1"]
+[ext_resource type="Texture2D" path="res://mask.png" id="2"]
+[resource]
+orm_texture = ExtResource("1")
+backlight_enabled = true
+backlight_texture = ExtResource("2")
+)");
+    CHECK(save_image(picture(0, 64, 32), project / "mask.png"));
+    const auto fabric = import_godot_graph(project / "fabric.tres", options);
+    CHECK(fabric && !fabric->graph.empty());
+    const auto mapped = compile_material_graph3d(material_import::read_file(fabric->graph));
+    CHECK(mapped.ok() && mapped.parameters.size() == 2);
+    const auto& map = mapped.parameters[1];
+    CHECK(map.type == GraphType3D::Texture && map.layered() && !map.srgb);
+    const auto bound = load_materials3d_asset(fabric->file);
+    CHECK(bound && bound->base.material.metallic_roughness &&
+          bound->base.material.metallic_roughness->asset == "project/leaf.png");
+    const auto& tex = bound->base.material.params.at(map.name).texture;
+    CHECK(tex && tex->asset == "project/mask.png");
+
+    // Port 18 is already linear. It takes the graph's Albedo, even when that replaces a white stock surface.
+    write(project / "visual.tres", R"([gd_resource type="ShaderMaterial" format=3]
+[sub_resource type="VisualShaderNodeVec3Constant" id="a"]
+constant = Vector3(0.125, 0, 1)
+[sub_resource type="VisualShaderNodeVec3Constant" id="b"]
+constant = Vector3(0.75, 0.5, 0)
+[sub_resource type="VisualShader" id="v"]
+nodes/fragment/2/node = SubResource("a")
+nodes/fragment/3/node = SubResource("b")
+nodes/fragment/connections = PackedInt32Array(2, 0, 0, 0, 3, 0, 0, 18)
+[resource]
+shader = SubResource("v")
+)");
+    const auto visual = import_godot_graph(project / "visual.tres", options);
+    CHECK(visual && !has_note(*visual, "Backlight"));
+    const auto shader = compile_material_graph3d(material_import::read_file(visual->graph));
+    CHECK(shader.ok() && contains_text(shader.surface, "s.backlight") && contains_text(shader.surface, "0.75"));
+
+    options.write = false;
+    for (const std::string settings : {"backlight_enabled = true", "backlight = Color(1, 0, 0, 1)",
+                                       "shading_mode = 0\nbacklight_enabled = true\nbacklight = Color(1, 1, 1, 1)"}) {
+        write(project / "off.tres",
+              "[gd_resource type=\"StandardMaterial3D\" format=3]\n[resource]\n" + settings + "\n");
+        const auto off = import_godot_graph(project / "off.tres", options);
+        CHECK(off && off->graph.empty() && !off->asset.base.material.graph);
+    }
+}
+
 void corpus() {
     const char* project = std::getenv("KIN_TEST_GODOT_PROJECT");
     if (!project)
@@ -1570,6 +1651,7 @@ int main() {
     RUN(unreal_specular_and_volume_lighting);
     RUN(unity_graphs);
     RUN(godot_graphs);
+    RUN(godot_backlight);
     RUN(corpus);
     RUN(unity_corpus);
     std::cout << "material import tests passed\n";
