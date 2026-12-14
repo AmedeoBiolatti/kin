@@ -148,6 +148,7 @@ struct Dispatch {
     VkDescriptorSet probe_set{};
     Range probe_input;
     NativeRayProbes probes;
+    Vec2i reflection_extent{};
     bool reuse_build = false;
     std::shared_ptr<NativeProbeQueryLog> query_log;
     u64 source_render = 0;
@@ -339,7 +340,7 @@ struct Dispatch {
         gpu.vkCmdBindDescriptorSets(out->commands, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &d.probe_set, 0,
                                     nullptr);
         if (reflection) {
-            gpu.vkCmdDispatch(out->commands, (out->width + 7) / 8, (out->height + 7) / 8, 1);
+            gpu.vkCmdDispatch(out->commands, (d.reflection_extent.x + 7) / 8, (d.reflection_extent.y + 7) / 8, 1);
             return true;
         }
         const u32 count = d.probes.batch[1] * d.probes.batch[2];
@@ -1228,23 +1229,28 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         const u32 mode = State::reflection_mode + u32(mapped);
         state.ensure_pipeline(mode, native_probe_shader(mapped ? "reflection_maps.comp.spv" : "reflection.comp.spv"),
                               false, false);
-        native_require(depth.width() == params.sizes.z && depth.height() == params.sizes.w &&
-                           output.size() >= u64(depth.width()) * depth.height() * 12 &&
+        const u64 pixels = u64(depth.width()) * depth.height();
+        native_require(params.sizes.z >= 1 && params.sizes.z <= depth.width() && params.sizes.w >= 1 &&
+                           params.sizes.w <= depth.height() && output.size() >= pixels * 12 &&
                            output.size() <= state.pipeline.gpu->device_properties.limits.maxStorageBufferRange,
                        "native reflection output extent or storage range");
-        if (params.batch[2]) {
-            const u64 pixels = u64(depth.width()) * depth.height();
-            const u64 prior = u64((depth.width() + 1) / 2) * ((depth.height() + 1) / 2);
-            native_require(output.size() >= pixels * 12 + prior * 8, "native reflection picture missing");
+        if (params.pyramid_word) {
+            const auto grid = params.prior_grid;
+            native_require(params.pyramid_word == pixels * 3 && grid.x > 0 && grid.y > 0 &&
+                               u32(grid.x) <= (depth.width() + 1) / 2 && u32(grid.y) <= (depth.height() + 1) / 2 &&
+                               output.size() >= pixels * 12 + u64(grid.x) * grid.y * 8,
+                           "native reflection picture missing");
         }
         auto& recording = state.recording();
         const auto slot = std::size_t(&recording - state.recordings.data());
         native_require(slot < state.pool->probe_inputs.size(), "native reflection recording slots exhausted");
         auto d = recording.dispatch;
+        d->reflection_extent = {i32(params.sizes.z), i32(params.sizes.w)};
         d->probe_input = state.pool->probe_inputs[slot];
         native_require(d->probe_input.size != 0, "native reflection inputs unavailable");
         params.batch[3] = u32(state.materials.size());
-        const auto bytes = offsetof(NativeRayReflections, portals) + params.portal_count[0] * sizeof(RayPortal);
+        native_require(params.portal_count <= params.portals.size(), "native reflection portal limit");
+        const auto bytes = offsetof(NativeRayReflections, portals) + params.portal_count * sizeof(RayPortal);
         std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, bytes);
         return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error);
     } catch (const std::exception& e) {

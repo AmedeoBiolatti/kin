@@ -3855,8 +3855,8 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
 
 With `KIN_EXPERIMENTAL_VULKAN_ACCESS` and a device created with native ray queries,
 a polished surface can show objects outside the camera view. Enable this in C++
-on a full-size perspective view. It works with temporal anti-aliasing
-and with an MSAA colour target.
+on a perspective view. It works with temporal anti-aliasing, an MSAA
+colour target and views rendering part of a larger texture.
 
 ```cpp
 scene.ssr.enabled = true;
@@ -3897,6 +3897,14 @@ geometry. A fifth crossing counts as a miss.
 Check `debug_stats().ray_reflections_hybrid` for this path.
 `ray_reflection_instances` counts the rigid instances available to rays.
 `ray_reflection_proxies` counts those using a material stand-in.
+
+Portal, mirror and water cameras can borrow the main view's diffuse GI
+through `lit_by` and still trace their own reflections. They use the
+current scene's meshes, materials and `scene.ssr.max_native_bytes`.
+Compatible cameras can share reflection geometry. Borrowing GI alone
+does not grant access to the main view's native GI arena. Screen history
+belongs to each camera and follows changes in `view.render_size()`.
+
 Hybrid views always use filtered mirror rays. For a single-sample stock
 scene, request stochastic glossy reflections with their own temporal
 filter. Keep the two reflection switches above enabled.

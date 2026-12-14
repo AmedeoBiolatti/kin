@@ -1655,7 +1655,7 @@ comparison.
 
 Create a [ray-capable renderer](#experimental-stock-renderer-selection)
 and enable [ray reflections](../../docs/rendering_3d.md#experimental-vulkan-ray-reflections).
-The option defaults off. It needs a full-size perspective view with a
+The option defaults off. It needs a perspective view with a
 single-sample D32F prepass and octahedral RG16F normals. The colour
 pass may use MSAA. TAA uses the same
 normal channels in an RGBA16F texture with velocity. Reconstruction uses
@@ -1687,8 +1687,8 @@ when material descriptors are available. The raster passes keep the
 original scene. Deformation, transparency, portal pictures, local
 lights and indirect lighting can appear in the screen result. The
 ray hit applies distance fog along the reflected path.
-Decals, borrowed GI, an empty rigid
-subset or a rejected native allocation keep ordinary SSR.
+Decals, an empty rigid subset or a rejected native allocation keep
+ordinary SSR.
 `ray_reflections_hybrid` identifies the combined mode.
 `ray_reflection_instances` and `ray_reflection_proxies` count all
 native instances and the subset using baked stand-ins respectively.
@@ -1717,6 +1717,18 @@ whose average depth disagrees with its own. After temporal resolve
 the renderer replaces this pyramid with the lit picture for possible
 SSR fallback on the next frame.
 `ssr_traces` counts only screen-space traces.
+
+When a view renders part of a larger texture, the dispatch, unprojection
+and texture footprint use the active extent. The stored picture begins
+after the full allocation for trace records. Hybrid reprojection uses
+the half-size grid of the previous picture, even when the current part
+has grown or shrunk. Resizing the backing texture resets history.
+
+Views rendered with `lit_by` resolve the lender's diffuse probes when
+available. They still use their own reflection inputs and standalone
+reflection budget, including before the lender has any light. A borrowed
+view can share a compatible reflection arena with other cameras.
+It does not build GI or reuse the lender's native GI material snapshot.
 
 The dispatch uses its own fence-retired parameters, material upload
 and descriptors. A view with active native GI uses that scene's arena

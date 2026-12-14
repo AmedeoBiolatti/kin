@@ -73,9 +73,10 @@ struct NativeRayReflections {
     Vec4f unproject_xy, unproject_zw, sizes;
     std::array<u32, 4> batch{};
     Vec4f sun_direction, sun_colour, ambient, ground, tuning;
-    Mat4f previous; // previous picture's world-to-clip matrix, valid when batch.z is set
+    Mat4f previous; // previous picture's world-to-clip matrix, valid when pyramid_word is set
     Vec4f fog;      // RGB and distance density along the reflected segment
-    std::array<u32, 4> portal_count{};
+    u32 portal_count = 0, pyramid_word = 0;
+    Vec2i prior_grid{}; // previous picture's actual half-size grid, independent of this render's extent
     RayPortals portals;
 };
 static_assert(sizeof(NativeRayReflections) == 304 + sizeof(RayPortals));

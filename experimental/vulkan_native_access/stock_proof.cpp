@@ -192,11 +192,20 @@ void check_reflections(Fixture& f, bool native) {
     check(center(f.picture(view), 1) < 8 && stats.ray_reflections_shared && stats.ray_gi_tlas_builds == 1 &&
               stats.ray_reflections_native_bytes == stats.ray_gi_native_bytes,
           "mirror reflects the current lamp while GI keeps a reference");
-    gi.enabled = false;
     f.scene.ssr.max_native_bytes = 32ull << 20;
     f.scene.taa.enabled = true;
     lamp.set_emission({1, 0, 0});
     submit();
+    // The lender's last native scene still has the lamp switched off. Borrow only its diffuse lighting.
+    {
+        auto glossy = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+        f.scene.ssr.native_glossy = true;
+        check(bool(f.raster.render(glossy, f.scene, view)) && stats.gi_resolved && !stats.ray_gi_active &&
+                  !stats.ray_reflections_shared && stats.ray_glossy_active && center(f.pixels(glossy), 0) > 160,
+              "borrowed native GI preserves the reflection camera's current emission");
+        f.scene.ssr.native_glossy = false;
+    }
+    gi.enabled = false;
     for (int i = 0; i < 3; ++i) {
         const auto jittered = f.picture(view);
         check(stats.ray_reflections_active && !stats.ray_reflections_shared && stats.taa_dispatches &&
@@ -367,7 +376,8 @@ void check_hybrid_reflections(Fixture& f, bool native) {
     check(bool(view), "hybrid MSAA view");
     const auto& stats = f.raster.debug_stats();
     const auto center = [&](const auto& pixels, int c) {
-        return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4 + c];
+        const auto part = view.render_size();
+        return pixels[(part.y / 2 * view.size().x + part.x / 2) * 4 + c];
     };
     Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
     mirror.double_sided = true;
@@ -448,6 +458,41 @@ void check_hybrid_reflections(Fixture& f, bool native) {
         check(stats.ray_reflections_hybrid && stats.ssr_traces && center(foreground, 0) > 120 &&
                   center(foreground, 1) < 60,
               "screen-only detail in front of the opening survives");
+
+        auto lender = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+        auto& gi = scene.global_illumination;
+        gi = {.enabled = true, .area = {{-4, -1, -3}, {4, 3, 5}}, .cell = .25f, .levels = 1, .side = 32, .height = 32};
+        gi.emitters = GiEmitters3D::Probes;
+        gi.probes.rays = 16;
+        gi.probes.per_render = 128;
+        check(f.raster.can_render_part(view, scene, lender), "portal can use a larger backing texture");
+        const auto borrowed = [&](Vec2i part) {
+            const bool lit = f.raster.global_illumination_lit(lender);
+            check(view.set_render_size(part) && f.raster.render(view, scene, lender) && view.render_size() == part,
+                  "borrowed portal keeps its active extent");
+            check(stats.gi_resolved == lit && !stats.gi_voxels && !stats.gi_probes && !stats.ray_gi_active &&
+                      !stats.ray_reflections_shared,
+                  "portal resolves the lender's probes without building GI");
+            return f.pixels(view);
+        };
+        view.reset_history();
+        scene.portals[0].entry.position = {0, .3f, 1};
+        check(center(borrowed({121, 73}), 1) > 160 && stats.ray_reflections_hybrid && !stats.ssr_traces,
+              "offscreen lamp before the lender has probes");
+        f.picture(lender);
+        check(f.raster.global_illumination_lit(lender), "main camera prepared GI");
+        check(center(borrowed({97, 59}), 1) > 160 && stats.ray_reflections_hybrid && stats.ssr_traces,
+              "smaller portal follows hardware rays while borrowing GI");
+        scene.portals[0].entry.position = {0, 1.1f, -1};
+        check(center(borrowed({139, 83}), 0) > 120 && stats.ray_reflections_hybrid && stats.ssr_traces,
+              "larger portal reads the preceding smaller screen picture");
+        check(center(borrowed(view.size()), 0) > 120 && stats.ray_reflections_hybrid,
+              "full portal keeps screen history from a partial picture");
+        scene.ssr.max_native_bytes = 1;
+        check(center(borrowed({121, 73}), 0) > 120 && !stats.ray_reflections_active && stats.ssr_traces &&
+                  !stats.ray_reflections_fallback.empty(),
+              "borrowed lighting cannot bypass the reflection budget or discard warm SSR");
+        std::cout << "PASS borrowed GI, changing portal extents, hardware hits and warm SSR fallback\n";
     }
     std::cout << "PASS hybrid reflections with MSAA, fog, offscreen and screen-only hits, cut and SSR fallback\n";
 }

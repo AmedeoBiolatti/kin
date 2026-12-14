@@ -17,11 +17,12 @@ layout(set = 0, binding = 8) uniform sampler2D uGuide;
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     mat4 to_world;
     vec4 unproject_xy, unproject_zw, sizes; // pixel half-angle, sample number (0 for mirror), width, height
-    uvec4 batch; // y: valid glossy history, z: SSR trace and previous picture, w: material count
+    uvec4 batch; // y: valid glossy history, w: material count
     vec4 sun_direction, sun_colour, ambient, ground, tuning;
     mat4 previous;
     vec4 fog;
-    uvec4 portal_count;
+    uint portal_count, pyramid_word;
+    ivec2 prior_grid;
     KinRayPortal portals[8];
 } params;
 #include "kin_depth.inc.glsl"
@@ -30,7 +31,7 @@ float receiver_depth;
 
 int next_portal(vec3 origin, vec3 way, inout float limit) {
     int nearest = -1;
-    for (uint i = 0u; i < p.portal_count.x; ++i) {
+    for (uint i = 0u; i < p.portal_count; ++i) {
         float t;
         if (kin_portal_crossing(p.portals[i], origin, way, limit, t)) {
             nearest = int(i);
@@ -90,9 +91,9 @@ vec4 screen_hit(uint i, vec3 position, vec3 way, out float distance) {
     vec2 uv = clip.xy / clip.w * vec2(.5, -.5) + .5;
     vec2 edge = min(uv, 1.0 - uv);
     if (min(edge.x, edge.y) <= 0.0) return vec4(0);
-    ivec2 size = ivec2(p.sizes.zw);
-    uint first = uint(size.x * size.y) * 3u;
-    ivec2 grid = (size + 1) / 2;
+    // A portal may render a different part of the same target each frame.
+    // Its previous picture starts after the full trace allocation, at its own grid size.
+    ivec2 grid = p.prior_grid;
     vec2 at = uv * vec2(grid) - .5;
     ivec2 base = ivec2(floor(at));
     vec2 f = fract(at);
@@ -101,7 +102,7 @@ vec4 screen_hit(uint i, vec3 position, vec3 way, out float distance) {
     for (int k = 0; k < 4; ++k) {
         ivec2 offset = ivec2(k & 1, k >> 1);
         ivec2 q = clamp(base + offset, ivec2(0), grid - 1);
-        uint word = first + uint(q.y * grid.x + q.x) * 2u;
+        uint word = p.pyramid_word + uint(q.y * grid.x + q.x) * 2u;
         vec4 tap = vec4(unpackHalf2x16(result[word]), unpackHalf2x16(result[word + 1u]));
         vec2 weights = mix(1.0 - f, f, vec2(offset));
         if (tap.w > 0.0)
@@ -152,10 +153,10 @@ void main() {
             if (cosine > 0.0) {
                 float distance = 0.0;
                 vec4 screen = vec4(0);
-                if (p.batch.z != 0u)
+                if (p.pyramid_word != 0u)
                     screen = screen_hit(i, origin - n * p.tuning.y, way, distance);
                 // SSR can keep foreground detail. A picture at or behind a portal belongs to the camera's ray.
-                if (screen.a > 0.0 && p.portal_count.x > 0u) {
+                if (screen.a > 0.0 && p.portal_count > 0u) {
                     float limit = distance + p.tuning.z;
                     if (next_portal(origin, way, limit) >= 0)
                         screen = vec4(0);

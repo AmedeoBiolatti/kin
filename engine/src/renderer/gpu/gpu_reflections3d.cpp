@@ -462,7 +462,7 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     if (ctx.hybrid_reflections || !ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy ||
         !ctx.taa || !ctx.previous_storage || view._samples != 1 || view.extent() != view._size ||
         _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || scene.fog.enabled || !scene.decals().empty() ||
-        _gi_borrowed || ctx.sky_pass || scene.overlay_if_any() ||
+        ctx.sky_pass || scene.overlay_if_any() ||
         !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
         return false;
     // The guide uses the stock rigid vertex shader. Never substitute it for
@@ -648,10 +648,10 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
     try {
         if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
             throw std::runtime_error("native ray queries were not enabled on this device");
-        if (view.extent() != view._size || _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
-            throw std::runtime_error("ray reflections require a full-size D32F prepass");
-        if (!scene.decals().empty() || _gi_borrowed)
-            throw std::runtime_error("ray reflections do not support decals or borrowed GI");
+        if (_ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+            throw std::runtime_error("ray reflections require a D32F prepass");
+        if (!scene.decals().empty())
+            throw std::runtime_error("ray reflections do not support decals");
         if (!(settings.max_distance > .001f && settings.max_distance <= 65504.f) ||
             !std::isfinite(settings.intensity) || !std::isfinite(settings.max_roughness))
             throw std::runtime_error("invalid ray reflection distance, intensity or roughness");
@@ -662,11 +662,12 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         const auto down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
         const auto unproject = unproject_coefficients(ctx.main_projection);
         NativeRayReflections params{};
-        params.portal_count[0] = pack_ray_portals(scene, params.portals);
+        params.portal_count = pack_ray_portals(scene, params.portals);
         params.to_world = scene.camera.view().inverse();
         params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
         params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};
-        params.sizes = {1.f / (ctx.main_projection.at(1, 1) * view._size.y), 0, f32(view._size.x), f32(view._size.y)};
+        const auto extent = view.extent();
+        params.sizes = {1.f / (ctx.main_projection.at(1, 1) * extent.y), 0, f32(extent.x), f32(extent.y)};
         params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
         params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
         params.ambient = {up.r, up.g, up.b, 0};
@@ -677,14 +678,16 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
             params.batch[1] = ctx.glossy_history;
             params.tuning.w = std::clamp(settings.max_roughness, 0.f, 1.f);
         }
+        // Borrowing probes only affects diffuse lighting. The lender may have different draws or a different budget.
         const bool shared = stats.ray_gi_active && view._gi.ray_scene;
         std::optional<Scene3D> rigid;
         u32 proxies = 0;
         if (ctx.hybrid_reflections) {
             if (!shared)
                 reflection_geometry(scene, rigid.emplace(), proxies);
-            if (screen && view._ssr_prior_grid == Vec2i{(view._size.x + 1) / 2, (view._size.y + 1) / 2}) {
-                params.batch[2] = 1;
+            if (screen) {
+                params.pyramid_word = ssr_layout(view._size, extent).pyramid_word;
+                params.prior_grid = view._ssr_prior_grid;
                 params.previous = view._ssr_prior;
                 params.tuning.w = std::clamp(settings.intensity, 0.f, 1.f);
             }

@@ -680,7 +680,7 @@ void GpuRenderer3D::bake_gi_proxies(const Scene3D& scene) {
     std::erase_if(_gi_proxies, [&](const auto& entry) { return entry.second.used + gi_proxy_idle < frame; });
     bool wanted = scene.global_illumination.enabled && !_gi_off;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    wanted |= scene.ssr.enabled && scene.ssr.native_ray_query && !_gi_borrowed &&
+    wanted |= scene.ssr.enabled && scene.ssr.native_ray_query &&
               SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
 #endif
     if (!wanted || !_gi_available || !_capabilities.surface_pass || _gi_proxy_broken) {

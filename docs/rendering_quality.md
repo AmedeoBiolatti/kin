@@ -56,6 +56,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.30](#q630-first-appearance-of-the-pool) measures the first appearance with fresh GI volumes.
 [Q6.31](#q631-sharing-ray-traced-geometry-across-cameras) measures the cost of building the same ray-traced geometry for several cameras.
 [Q6.32](#q632-reflection-rays-through-portals) checks which room a reflected ray sees through an opening.
+[Q6.33](#q633-hardware-reflections-with-borrowed-gi) checks the linked cameras when the main view supplies their diffuse lighting.
 
 ## What was measured
 
@@ -4119,8 +4120,8 @@ ten views to cover a full arena and checks a one-byte budget.
 ### Memory and images across the five cameras
 
 The 960×540 Atrium replay on the RTX 4080 Laptop GPU still used
-independent GI for each camera. Views borrowing GI through `lit_by`
-keep their existing SSR fallback. With hybrid reflections active,
+independent GI for each camera. At this stage views borrowing GI through
+`lit_by` still fell back to SSR. With hybrid reflections active,
 the five cameras used three 32 MiB reflection arenas instead of five.
 Tracked GPU payload at pool entry fell from 877.76 to 813.76 MiB.
 The 64 MiB saving persisted while the production cache kept the
@@ -4208,6 +4209,54 @@ a scene filled with repeated crossings.
 Open `out/runs/renderer-q632/atrium.html` in the native worktree for
 the side-by-side captures. The same directory's `measurements.zip`
 includes the viewer, raw images, replay scripts, timings and test logs.
+
+## Q6.33 Hardware reflections with borrowed GI
+
+The Atrium's usual `SceneSession3D` path lends the main camera's GI
+to its linked views. These views often draw a small picture into a
+larger texture to avoid resizing it every frame. At frame 181 the
+portal used 320×512 pixels of a 384×540 target. The two pool pictures
+each used 64×128 pixels of a 192×128 target.
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now dispatches over the active picture and reprojects screen hits
+using the previous picture's dimensions. Each camera still gets its
+own reflection inputs. A Vulkan test shrinks and grows a portal,
+checks the offscreen lamp and a screen-only box, then forces a native
+allocation failure to check SSR fallback. Another test switches a
+lamp on after the lender renders. The borrower sees the new emission.
+
+### Atrium with shared lighting
+
+The comparison used the 960×540 Atrium on the RTX 4080 Laptop GPU.
+Both modes borrowed GI. The main view used hybrid reflections during
+measurement. Only the linked cameras switched between the SSR fallback
+and hybrid reflections. Each group of four moves ran SSR, hybrid,
+hybrid, SSR. Each move began with one SSR frame to reset native arenas.
+After four warm-up moves the last 96 frames of each complete move
+gave 576 moving samples per mode. Timing excluded image readbacks.
+
+| Time in ms | SSR median | Hybrid median | SSR p95 | Hybrid p95 |
+|---|---:|---:|---:|---:|
+| Recording linked views on CPU | 0.66 | 0.79 | 1.12 | 1.41 |
+| Scene step through present | 6.31 | 6.44 | 10.74 | 10.95 |
+| Through present with all four linked views | 6.50 | 6.72 | 10.98 | 12.18 |
+
+Across the 1,808-frame run all 2,336 linked renders requesting hybrid
+reflections used them, including 1,448 partial pictures. No linked view
+built its own voxels or probes. The mirror and pool cameras shared one
+32 MiB reflection arena. The portal needed another for its different
+meshes. With all four linked views visible, median tracked GPU payload
+rose from 343.90 to 407.90 MiB. The view cache can retain an arena
+after the pool leaves the picture.
+
+Against Q6.32 all 12 SSR-only main captures matched pixel for pixel.
+All 12 hybrid main captures and 20 linked pictures changed. The
+comparison uses only the rendered region of each texture. Open
+`out/runs/renderer-q633/atrium.html` in the native worktree to inspect
+the floor through the portal, the mirror and both pool pictures.
+`measurements.zip` beside it contains the captures, scripts, timings
+and GPU test logs.
 
 ## What to improve and how to check it
 
