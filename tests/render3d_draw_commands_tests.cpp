@@ -232,6 +232,39 @@ void check(Renderer2D& renderer) {
     assert(r.render(third, scene));
     assert(read(view) == reference.pixels && read(third) == reference.pixels);
     renderer.present();
+    // Rebuilding an interleaved stream each frame leaves the two meshes' visible rows noncontiguous.
+    // A material change within a mesh must split its run. Compare with individual draws through motion.
+    scene = Scene3D{};
+    scene.camera = Camera3D::look_at({0, 0, 8}, {});
+    scene.lights.ambient = {.6f, .6f, .6f};
+    const auto small = r.create_mesh(meshes::box({.4f, .4f, .4f})).value_or({});
+    assert(small);
+    for (bool temporal : {false, true}) {
+        scene.taa.enabled = temporal;
+        auto streamed = r.create_view(extent, {.samples = 1}).value_or({});
+        auto individual = r.create_view(extent, {.samples = 1}).value_or({});
+        assert(streamed && individual);
+        for (u32 frame = 0; frame < 5; ++frame) {
+            scene.clear();
+            for (u32 i = 0; i < 80; ++i) {
+                const auto x = i % 17 ? .8f * f32(i % 10) - 3.6f + .04f * frame : 100.f;
+                const auto y = .8f * f32(i / 10) - 2.8f;
+                assert(scene.draw(i % 2 ? box : small, Mat4f::translation({x, y, 0}),
+                                  materials[i % 2 ? (i < 40 ? 0 : 1) : 2], colors::white, i + 1));
+            }
+            const auto batched = shoot(true, temporal ? streamed : view);
+            const auto plain = shoot(false, temporal ? individual : view);
+            assert(batched.pixels == plain.pixels && batched.pick == plain.pick);
+            assert(batched.stats.triangles == plain.stats.triangles &&
+                   batched.stats.instances == plain.stats.instances);
+            if (frame) {
+                assert(batched.stats.draws == 3 && batched.stats.main_batched_draws == 3);
+                assert(batched.stats.main_merged_draws + batched.stats.draws == plain.stats.draws);
+                assert(batched.stats.draw_index_upload_bytes == batched.stats.instances * sizeof(u32));
+                assert(!batched.stats.draw_plan_builds && !batched.stats.draw_material_upload_bytes);
+            }
+        }
+    }
     // Invisible incompatibilities are not batch barriers. Moving the camera
     // exposes those rows without changing the compiled source schedule; world
     // decal rounds and overlay transparency must preserve equal-depth winners.

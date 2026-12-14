@@ -219,6 +219,42 @@ void output_sequence(Renderer2D& renderer) {
     }
     std::cout << "HDR bloom and exposure sequence digest " << digest << '\n';
 }
+// A slanted silhouette crosses the viewport border. Exercise clamped depth taps, odd shading sizes
+// and the sharpen pass's edge history, including a cut back to the first camera.
+void temporal_edges(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    const auto slab = r3d.create_mesh(meshes::box({3, 5, .1f})).value_or({});
+    assert(slab);
+    for (const float scale : {1.f, .67f}) {
+        if (scale < 1 && !r3d.capabilities().temporal_upscaling)
+            continue;
+        auto view = r3d.create_view({159, 119}, {.samples = 1, .hdr = true, .render_scale = scale}).value_or({});
+        assert(view);
+        const auto sequence = [&] {
+            std::vector<u8> frames;
+            // A cut discards history but continues the jitter sequence. Replay full periods at both scales.
+            for (int i = 0; i < 16; ++i) {
+                Scene3D scene;
+                scene.camera = Camera3D::look_at({.03f * i, 0, 4}, {});
+                scene.taa.enabled = true;
+                scene.taa.sharpness = .6f;
+                const auto pose = Mat4f::translation({-3.4f + .2f * i, .6f, 0}) * Mat4f::rotation_z(27.f);
+                assert(scene.draw(slab, pose, {.color = colors::white, .unlit = true}, colors::white, 1));
+                const auto pixels = shoot(renderer, r3d, view, scene);
+                assert(r3d.debug_stats().taa_dispatches == 2);
+                frames.insert(frames.end(), pixels.begin(), pixels.end());
+            }
+            return frames;
+        };
+        const auto frames = sequence();
+        view.reset_history();
+        assert(sequence() == frames);
+        u64 digest = 1469598103934665603ull;
+        for (u8 value : frames)
+            digest = (digest ^ value) * 1099511628211ull;
+        std::cout << "TAA edge sequence scale " << scale << " digest " << digest << '\n';
+    }
+}
 // Each pair uses a fixed recipe, so cache hits cannot mask a dispatch or scratch change.
 // Compare full-size pixels outside the measured frames. Software Vulkan supplies counts only.
 void frame_cost(Renderer2D& renderer, bool benchmark) {
@@ -768,6 +804,7 @@ int main(int argc, char** argv) {
             check_gpu(renderer);
             stock_graph_parity(renderer);
             output_sequence(renderer);
+            temporal_edges(renderer);
         }
         return 0;
     } catch (const std::exception& e) {

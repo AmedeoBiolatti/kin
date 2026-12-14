@@ -233,15 +233,25 @@ void test_ssr(Renderer2D& r, Renderer3D& r3d) {
         assert(view);
         std::vector<Rgb> extra; // the pixels at `probe_points` of the last frame
         std::vector<Vec3f> probe_points;
+        ReflectionCapture3D probe;
+        Environment3D environment;
+        bool covered = false;
+        float height = 0.5f;
         const auto frame = [&](bool ssr, Material3D floor = {.color = colors::white, .metallic = 1, .roughness = 0}) {
             Scene3D scene;
             scene.camera = Camera3D::look_at({0, 1, 4}, floor_point, 60);
             scene.lights.sun.color = {};
             scene.lights.ambient = {0.05f, 0.05f, 0.05f};
+            scene.lights.environment = environment;
             scene.ssr.enabled = ssr;
+            if (probe)
+                scene.lights.reflection_probes.push_back({.position = {0, 1, 0}, .diffuse = false, .capture = probe});
             assert(scene.draw(plane, Mat4f::trs({0, 0, 0}, {}, {20, 1, 20}), floor));
             assert(
-                scene.draw(box, Mat4f::translation({0, 0.5f, 0}), {.color = Color::rgb(240, 20, 20), .unlit = true}));
+                scene.draw(box, Mat4f::translation({0, height, 0}), {.color = Color::rgb(240, 20, 20), .unlit = true}));
+            if (covered)
+                assert(scene.draw(box, Mat4f::trs({0, 0.75f, 2.25f}, {}, {0.7f, 0.45f, 0.12f}),
+                                  {.color = Color::rgb(20, 20, 245), .unlit = true}));
             r.clear(colors::black);
             assert(r3d.render(view, scene));
             const u32 traces = r3d.debug_stats().ssr_traces;
@@ -314,6 +324,48 @@ void test_ssr(Renderer2D& r, Renderer3D& r3d) {
         std::cerr << "no ssr (" << (hdr ? "hdr" : "ldr") << "): " << plain.r << " " << plain.g << " " << plain.b
                   << " traces " << none << "\n";
         assert(none == 0 && plain.r < 120 && std::abs(plain.r - plain.g) < 20); // the grey ambient
+
+        // A blue blocker hides the red box from the camera but is above the reflected ray. When it
+        // moves away the old blue pixels must give way to the local probe until red is available.
+        Scene3D room;
+        assert(room.draw(box, Mat4f::trs({0, 1, 0}, {}, {20, 20, 20}),
+                         {.color = Color::rgb(20, 190, 20), .unlit = true, .double_sided = true}));
+        probe = r3d.create_reflection_capture(64).value_or({});
+        assert(probe && r3d.capture_reflection(probe, room, {0, 1, 0}));
+        const auto green = [](Rgb c) { return c.g > c.r + 80 && c.g > c.b + 80; };
+        for (const float roughness : {0.0f, 0.4f}) {
+            const Material3D polished{.color = colors::white, .metallic = 1, .roughness = roughness};
+            view.reset_history();
+            covered = true;
+            assert(green(frame(true, polished).first));
+            covered = false;
+            const auto [revealed, traced] = frame(true, polished);
+            assert(traced == 1 && green(revealed));
+            assert(red(frame(true, polished).first));
+            covered = true;
+            assert(green(frame(true, polished).first));
+            covered = false;
+            assert(green(frame(true, polished).first));
+            assert(red(frame(true, polished).first));
+        }
+        // Lift the box above the screen. Its mirrored centre still projects onto the visible floor.
+        height = 2.2f;
+        probe_points = {{0, 0, 4.0f - 3.5f / (1.0f + height)}};
+        (void)frame(true);
+        assert(green(extra.front()));
+        // Outside a probe, the same miss should keep the environment. The bright grey
+        // panorama is distinct from the dark ambient fallback tested above.
+        probe = {};
+        const std::vector<float> grey_sky(64 * 32 * 3, 0.4f);
+        environment = r3d.create_environment({64, 32}, grey_sky).value_or({});
+        assert(environment);
+        (void)frame(true);
+        const Rgb sky = extra.front();
+        assert(sky.r > plain.r + 50 && std::abs(sky.r - sky.g) < 10 && std::abs(sky.r - sky.b) < 10);
+        height = 0.5f;
+        const auto returned = frame(true).first;
+        assert(std::abs(returned.r - sky.r) < 15 && std::abs(returned.g - sky.g) < 15);
+        assert(red(frame(true).first));
     }
     std::cout << "ssr: reflections\n";
 }

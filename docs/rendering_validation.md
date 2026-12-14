@@ -183,6 +183,10 @@ Bistro or arbitrary adapters. Large scene assets and rendered artifacts stay
 outside Git. Bistro needs its external source/content paths; it is not bundled
 with CI.
 
+The [Bistro quality study](rendering_quality.md) compares Kin, Unreal and Godot
+with Blender Cycles and follows individual shadow, reflection and material
+errors back to the scene. Linked portals have a separate set of GPU checks.
+
 Keep baseline/candidate binaries and output directories separate. Measure normal
 frame throughput independently from GPU pass markers and readbacks; include
 warm-up, repeated alternating runs, effective settings and hardware telemetry.
