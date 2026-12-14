@@ -1,0 +1,65 @@
+// Material maps are the same SDL image views and samplers used by rasterisation.
+// Map indices start at one. The fixed descriptor count matches KIN_VK_PROBE_MAPS.
+layout(set = 0, binding = 10) uniform sampler2D maps[128];
+
+struct Surface {
+    vec2 uv;
+    float uv_area;
+    vec3 normal;
+};
+
+Surface surface_at(Material m, uint primitive, vec2 bary, mat3 to_world) {
+    uint attr = m.triangles.z + primitive * 15u;
+    vec2 a = vec2(vertices[attr], vertices[attr + 1u]);
+    vec2 ab = (vec2(vertices[attr + 5u], vertices[attr + 6u]) - a) * m.uv.xy;
+    vec2 ac = (vec2(vertices[attr + 10u], vertices[attr + 11u]) - a) * m.uv.xy;
+    vec2 uv = a * m.uv.xy + m.uv.zw + ab * bary.x + ac * bary.y;
+    uint start = m.triangles.x + primitive * 9u;
+    vec3 origin = vertex(start);
+    vec3 edge1 = to_world * (vertex(start + 3u) - origin);
+    vec3 edge2 = to_world * (vertex(start + 6u) - origin);
+    float ratio = abs(ab.x * ac.y - ab.y * ac.x) / max(length(cross(edge1, edge2)), 1e-20);
+    vec3 normal = vertex(attr + 2u) * (1.0 - bary.x - bary.y) +
+                  vertex(attr + 7u) * bary.x + vertex(attr + 12u) * bary.y;
+    return Surface(uv, ratio, normal);
+}
+
+vec4 sample_map(uint index, Surface hit, float distance, bool decode) {
+    // Use a quarter of the probe ray angular spacing for the linear footprint.
+    // The UV/world area ratio includes both instance scale and material tiling.
+    vec2 size = vec2(textureSize(maps[nonuniformEXT(index - 1u)], 0));
+#ifdef KIN_REFLECTIONS
+    // A mirror sees a pixel cone over both legs of the ray.
+    float radius = (receiver_depth + distance) * p.sizes.x;
+    float area = 3.14159265 * radius * radius;
+#else
+    float area = 0.78539816 * distance * distance / float(p.batch.z);
+#endif
+    float lod = 0.5 * log2(max(hit.uv_area * size.x * size.y * area, 1e-20));
+    vec4 texel = textureLod(maps[nonuniformEXT(index - 1u)], hit.uv, lod);
+    if (decode)
+        texel.rgb = mix(pow((texel.rgb + 0.055) / 1.055, vec3(2.4)), texel.rgb / 12.92,
+                        lessThanEqual(texel.rgb, vec3(0.04045)));
+    return texel;
+}
+
+bool covered(uint instance, uint primitive, vec2 bary, mat3 to_world, float distance) {
+    if (instance >= p.batch.w)
+        return false;
+    Material m = materials[instance];
+    if (primitive >= m.triangles.y || m.maps.x == 0u)
+        return false;
+    Surface hit = surface_at(m, primitive, bary, to_world);
+    return sample_map(m.maps.x, hit, distance, false).a * m.mask.x >= m.mask.y;
+}
+
+void apply_maps(inout Material m, Surface hit, float distance) {
+    vec3 base = vec3(1);
+    if (m.maps.x != 0u)
+        base = sample_map(m.maps.x, hit, distance, (m.maps.z & 1u) != 0u).rgb;
+    m.albedo_side.rgb *= base;
+    if (m.maps.y != 0u)
+        m.emission.rgb *= sample_map(m.maps.y, hit, distance, (m.maps.z & 2u) != 0u).rgb;
+    else if (m.mask.z == 0.0)
+        m.emission.rgb *= base;
+}

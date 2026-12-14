@@ -30,15 +30,18 @@ layout(set = 1, binding = 2, rgba16f) uniform image3D uProbeData;
 
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
-    uvec4 batch; // y: the batch's probes, z: rays a probe
+    uvec4 batch; // y: probes, z: lighting rays per probe, w: optional non-solar answer offset in vec4s
     mat4 rotation;
-    vec4 misc;   // x: hysteresis, y: the farthest distance kept (in spacings)
+    vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference
+    vec4 light_history;    // per-level sunlight cap, leaving visibility and probe age intact
+    vec4 emission_history; // independent cap for emission and sky feedback
 #ifdef KIN_GI_ADAPTIVE
     uvec4 adaptive; // state offset (vec4s), wake epoch, force updates, reserved
 #endif
 } p;
 
 shared vec4 found[256];
+shared vec3 non_solar[256];
 shared vec3 ways[256];
 shared uint backs;
 #ifdef KIN_GI_ADAPTIVE
@@ -48,6 +51,24 @@ shared uvec4 scheduling;
 shared float updates; // the probe's updates so far
 shared vec2 moments_inside[196];   // the moments' tile inside its border, after this update
 shared vec4 irradiance_inside[36]; // the irradiance's
+
+shared vec4 non_solar_inside[36];
+shared vec4 group_inside[2][36];
+
+vec4 answer(uint index) {
+#ifdef KIN_GI_ADAPTIVE
+    return uintBitsToFloat(answers[index]);
+#else
+    return rays[index];
+#endif
+}
+
+#ifdef KIN_GI_ADAPTIVE
+bool changed(vec3 target, vec3 previous) {
+    vec3 tolerance = vec3(1e-4) + .01 * max(abs(target), abs(previous));
+    return any(greaterThan(abs(target - previous), tolerance));
+}
+#endif
 
 vec3 fibonacci(uint i, uint n) {
     const float phi = 2.399963229728653 * float(i);
@@ -116,6 +137,10 @@ void main() {
     }
     const uint local = gl_LocalInvocationIndex;
     const uint n = p.batch.z;
+    const bool split = p.batch.w != 0u;
+    const ivec3 non_solar_delta = ivec3(counts.x * 8, 0, 0);
+    const bool groups = split && imageSize(uIrradiance).y == counts.y * 16;
+    const ivec3 group_delta = ivec3(0, counts.y * 8, 0);
 #ifdef KIN_GI_ADAPTIVE
     const uint state_at = p.adaptive.x + uint(k * counts.x * counts.y * counts.z + index);
     const uint base = b * (n + 16u);
@@ -148,11 +173,12 @@ void main() {
 #endif
     for (uint r = local; r < n; r += 256u) {
 #ifdef KIN_GI_ADAPTIVE
-        const vec4 v = uintBitsToFloat(answers[base + 16u + r]);
+        const vec4 v = answer(base + 16u + r);
 #else
-        const vec4 v = rays[b * n + r];
+        const vec4 v = answer(b * n + r);
 #endif
         found[r] = v;
+        if (split) non_solar[r] = answer(p.batch.w + b * n + r).rgb;
         ways[r] = normalize(mat3(p.rotation) * fibonacci(r, n));
 #ifndef KIN_GI_ADAPTIVE
         if (v.w < 0.0) {
@@ -196,7 +222,8 @@ void main() {
         const uint i = local - 196u;
         const ivec2 t = ivec2(1 + int(i % 6u), 1 + int(i / 6u));
         const vec3 dir = direction_of(t, 8);
-        vec3 sum = vec3(0.0);
+        vec3 sum = vec3(0.0), non_solar_sum = vec3(0.0);
+        vec3 group_sum[2] = vec3[2](vec3(0), vec3(0));
         float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
             // A one-sided back hit is invalid lighting, not a black surface. Keep it in moments/classification,
@@ -206,26 +233,86 @@ void main() {
             }
             const float w = max(0.0, dot(dir, ways[r]));
             sum += w * found[r].rgb;
+            if (split) non_solar_sum += w * non_solar[r];
+            if (groups) {
+                // All 36 directions read the same two slots. Keep these out of shared
+                // memory so the 256-ray case still fits the 16 KiB workgroup budget.
+                const uint slot = p.batch.w + (p.batch.y + b) * n + r;
+                group_sum[0] += w * answer(slot).rgb;
+                group_sum[1] += w * answer(slot + p.batch.y * n).rgb;
+            }
             total += w;
         }
         const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
         vec4 value = imageLoad(uIrradiance, at);
+        vec4 steady = split ? imageLoad(uIrradiance, at + non_solar_delta) : vec4(0);
 #ifdef KIN_GI_ADAPTIVE
-        if (data.w < 0.0) value = vec4(0);
-        if (total > 1e-6) {
-            vec3 target = sum / total;
-            vec3 tolerance = vec3(1e-4) + .01 * max(abs(target), abs(value.rgb));
-            if (any(greaterThan(abs(target - value.rgb), tolerance))) atomicOr(unstable, 1u);
-        } else {
-            atomicOr(unstable, 1u);
-            if (data.w < 0.0) imageStore(uIrradiance, at, vec4(0));
+        if (data.w < 0.0) {
+            value = steady = vec4(0);
+            if (total <= 1e-6) {
+                imageStore(uIrradiance, at, value);
+                if (split) imageStore(uIrradiance, at + non_solar_delta, steady);
+            }
         }
+        if (total <= 1e-6) atomicOr(unstable, 1u);
 #endif
+        // These two tiles are independent of the current emission gains. The base tile
+        // above them contains only the sun, sky and untagged lamps.
+        if (groups) {
+            for (int j = 0; j < 2; ++j) {
+                const ivec3 pos = at + group_delta + j * non_solar_delta;
+                vec4 bank = imageLoad(uIrradiance, pos);
+#ifdef KIN_GI_ADAPTIVE
+                if (data.w < 0.0) bank = vec4(0);
+#endif
+                if (total > 1e-6) {
+                    const bool stale = bank.a != p.misc.z;
+                    const vec3 sample_light = group_sum[j] / total;
+#ifdef KIN_GI_ADAPTIVE
+                    if (changed(sample_light, bank.rgb)) atomicOr(unstable, 1u);
+#endif
+                    bank.rgb = mix(sample_light, bank.rgb, stale ? 0.0 : min(keep, p.emission_history[k]));
+                    bank.a = p.misc.z;
+                }
+                imageStore(uIrradiance, pos, bank);
+                group_inside[j][i] = bank;
+            }
+        }
         if (total > 1e-6) {
-            value = vec4(mix(sum / total, value.rgb, keep), counted);
+            const vec3 target = sum / total;
+            const float light_keep = min(keep, p.light_history[k]);
+            vec3 combined = mix(target, value.rgb, light_keep);
+            vec3 visible = target;
+            if (split) {
+                const vec3 other = non_solar_sum / total;
+#ifdef KIN_GI_ADAPTIVE
+                if (changed(other, steady.rgb)) atomicOr(unstable, 1u);
+#endif
+                const bool muted = p.misc.z < 0.0;
+                const bool was_muted = steady.a < 0.0;
+                const bool stale = was_muted && -steady.a != abs(p.misc.z);
+                const float other_keep = stale ? 0.0 : min(keep, p.emission_history[k]);
+                const vec3 filtered = mix(other, steady.rgb, other_keep);
+                // The displayed tile excludes any muted estimate. Never subtract it a second
+                // time or let an old, incompatible group contribute when a different lamp returns.
+                if (muted || was_muted || light_keep != other_keep) {
+                    const vec3 sun = max(target - other, vec3(0));
+                    const vec3 old_sun = was_muted ? value.rgb : max(value.rgb - steady.rgb, vec3(0));
+                    const vec3 sunlight = mix(sun, old_sun, light_keep);
+                    combined = muted ? sunlight : min(sunlight + filtered, vec3(65504));
+                    if (muted) visible = sun;
+                }
+                steady = vec4(filtered, muted ? p.misc.z : counted);
+                imageStore(uIrradiance, at + non_solar_delta, steady);
+            }
+#ifdef KIN_GI_ADAPTIVE
+            if (changed(visible, value.rgb)) atomicOr(unstable, 1u);
+#endif
+            value = vec4(combined, counted);
             imageStore(uIrradiance, at, value);
         }
         irradiance_inside[i] = value;
+        if (split) non_solar_inside[i] = steady;
     }
     memoryBarrierShared();
     barrier();
@@ -237,7 +324,13 @@ void main() {
     } else if (local < 88u) {
         const ivec2 t = border_texel(int(local - 60u), 8);
         const ivec2 from = source_of(t, 8) - 1;
-        imageStore(uIrradiance, ivec3(probe.xy * 8 + t, probe.z), irradiance_inside[from.y * 6 + from.x]);
+        const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
+        imageStore(uIrradiance, at, irradiance_inside[from.y * 6 + from.x]);
+        if (split) imageStore(uIrradiance, at + non_solar_delta, non_solar_inside[from.y * 6 + from.x]);
+        if (groups) {
+            for (int j = 0; j < 2; ++j)
+                imageStore(uIrradiance, at + group_delta + j * non_solar_delta, group_inside[j][from.y * 6 + from.x]);
+        }
     }
     if (local == 0u) {
 #ifdef KIN_GI_ADAPTIVE

@@ -1376,38 +1376,43 @@ bool GpuFrame::record_native(const GpuTexture& output, const GpuTexture& depth, 
     return result;
 }
 
-bool GpuFrame::record_native_probes(const GpuBuffer& rays, const GpuBuffer& list, const GpuTexture& probes,
-                                    const GpuTexture& irradiance, const GpuTexture& moments,
-                                    const std::shared_ptr<NativeGpuResource>& owner, NativeProbeRecorder recorder,
-                                    bool cycle) {
+bool GpuFrame::retains_native(const std::shared_ptr<NativeGpuResource>& owner) const {
+    return std::find(_native_owners.begin(), _native_owners.end(), owner) != _native_owners.end();
+}
+
+bool GpuFrame::record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, const GpuTexture& first,
+                                  const GpuTexture& second, const GpuTexture* moments,
+                                  const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder recorder,
+                                  bool cycle, std::span<const SDL_GPUTextureSamplerBinding> maps) {
     if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
         owner->_device != _device->handle() || !recorder || !rays.belongs_to(_device->handle()) ||
-        !list.belongs_to(_device->handle()) || !probes.belongs_to(_device->handle()) ||
-        !irradiance.belongs_to(_device->handle()) || !moments.belongs_to(_device->handle()))
-        return SDL_SetError("native probe pass has invalid, foreign or failed-frame bindings");
-    const bool added = std::find(_native_owners.begin(), _native_owners.end(), owner) == _native_owners.end();
+        !first.belongs_to(_device->handle()) || !second.belongs_to(_device->handle()) || (list && !moments) ||
+        (list && !list->belongs_to(_device->handle())) || (moments && !moments->belongs_to(_device->handle())))
+        return SDL_SetError("native ray pass has invalid, foreign or failed-frame bindings");
+    const bool added = !retains_native(owner);
     if (added) {
         if (_native_owners.size() >= 64)
             return SDL_SetError("native frame owner budget exhausted");
         _native_owners.push_back(owner);
     }
     struct Call {
-        NativeProbeRecorder recorder;
+        NativeRayRecorder recorder;
         void* user;
         bool invoked = false;
     } call{recorder, owner->get()};
-    auto invoke = [](const KinVkContext* context, const KinVkProbeOutput* output, void* user) -> bool {
+    auto invoke = [](const KinVkContext* context, const KinVkRayOutput* output, void* user) -> bool {
         auto& c = *static_cast<Call*>(user);
         c.invoked = true;
         try {
             return c.recorder(context, output, c.user);
         } catch (...) {
-            return SDL_SetError("native probe callback threw an exception");
+            return SDL_SetError("native ray callback threw an exception");
         }
     };
     const bool result =
-        kin_vk_record_probes(_device->handle(), _command_buffer, rays.handle(), list.handle(), probes.handle(),
-                             irradiance.handle(), moments.handle(), cycle, invoke, &call);
+        kin_vk_record_rays(_device->handle(), _command_buffer, rays.handle(), list ? list->handle() : nullptr,
+                           first.handle(), second.handle(), moments ? moments->handle() : nullptr, cycle,
+                           maps.data(), u32(maps.size()), invoke, &call);
     if (!call.invoked && added)
         _native_owners.pop_back();
     if (call.invoked && !result)

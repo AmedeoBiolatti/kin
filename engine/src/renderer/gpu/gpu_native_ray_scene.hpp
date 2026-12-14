@@ -8,6 +8,7 @@
 #include <string>
 
 namespace kin::gpu {
+class GpuRenderer3D;
 struct NativeGpuTimestamp;
 // Per-view bounded completion sink, retained independently of the scene cache and in-flight dispatches.
 struct NativeProbeQueryLog {
@@ -43,6 +44,10 @@ struct NativeRaySceneStats {
     u64 blas_creations = 0, tlas_creations = 0, descriptor_sets = 0, slot_reuses = 0;
     u32 cached_meshes = 0, instances = 0;
     u64 probe_revision = 0; // geometry/material changes detected during adaptive preparation, before submission
+    f32 emission_change = 0; // largest relative change to the gathered emission since the previous preparation
+    i32 emission_reference = 1; // negative for the untagged blackout, magnitude identifies the material snapshot
+    bool emission_groups = false;
+    std::array<Vec4f, 2> emission_scale{}; // RGB gains per group, w identifies the unscaled history
 };
 // Must match the camera that produced the unjittered geometry attachments.
 // Distances and normal offset are world units; direction points toward the selected light.
@@ -61,6 +66,14 @@ struct NativeRayProbes {
     std::array<u32, 4> adaptive{};      // state offset (vec4s), wake epoch, force updates, reserved; zero for legacy
 };
 static_assert(sizeof(NativeRayProbes) == 288);
+// Mirrors reflection.comp.glsl. The inverse projection includes the prepass jitter and crop.
+struct NativeRayReflections {
+    Mat4f to_world;
+    Vec4f unproject_xy, unproject_zw, sizes;
+    std::array<u32, 4> batch{};
+    Vec4f sun_direction, sun_colour, ambient, ground, tuning;
+};
+static_assert(sizeof(NativeRayReflections) == 208);
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
@@ -73,7 +86,10 @@ public:
     bool prepare(const Scene3D&, std::string& error);
     static bool validate_probe_scene(const Scene3D&, std::string& error);
     bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false,
-                        bool adaptive = false);
+                        bool adaptive = false, GpuRenderer3D* renderer = nullptr);
+    bool record_reflections(GpuFrame&, const GpuBuffer&, const GpuTexture& depth, const GpuTexture& normals,
+                            const GpuTexture* material, const Scene3D&, GpuRenderer3D&, NativeRayReflections,
+                            bool reuse_gi, std::string& error);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});
@@ -86,6 +102,8 @@ public:
     NativeRaySceneStats stats() const;
 
 private:
+    bool prepare_materials(const Scene3D&, GpuRenderer3D*, bool reflections, std::string&);
+    bool prepare_scene(const Scene3D&, std::string& error, bool probes);
     struct State;
     std::unique_ptr<State> _state;
 };

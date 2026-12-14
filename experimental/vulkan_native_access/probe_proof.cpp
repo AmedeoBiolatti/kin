@@ -1,11 +1,13 @@
 #include "gpu_native_ray_resources.hpp"
 #include "gpu_native_ray_scene.hpp"
 #include "gpu_renderer2d_backend.hpp"
+#include "gpu_renderer3d.hpp"
 
 #include <array>
 #include <cmath>
 #include <cstring>
 #include <iostream>
+#include <kin/assets/texture_file.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
@@ -85,6 +87,7 @@ void check_native_probes(App& app) {
     auto& window = app.create_window({.title = "native GI probe proof", .width = 96, .height = 96, .hidden = true});
     auto backend = std::make_unique<GpuRenderer2DBackend>(window, false, true);
     auto& device = backend->native_device();
+    auto* gpu = static_cast<GpuRenderer3D*>(backend->renderer_3d());
     Renderer2D renderer(std::move(backend));
     Renderer3D raster(renderer);
     auto mesh = raster.create_mesh(meshes::plane({100, 100})).value_or({});
@@ -127,10 +130,10 @@ void check_native_probes(App& app) {
             need(bool(scene.draw(mesh, Mat4f::translation({0, 0, 1}) * Mat4f::rotation_x(-90), Material3D{})),
                  "probe occluder submission");
     };
-    auto gather = [&] {
-        need(cache.prepare_probes(scene, shader, error), error);
+    auto gather_with = [&](NativeRayScene& target) {
+        need(target.prepare_probes(scene, shader, error, false, false, gpu), error);
         auto frame = device.begin_frame();
-        need(cache.record_probes(frame, rays, list, probes, irradiance, moments, params, error), error);
+        need(target.record_probes(frame, rays, list, probes, irradiance, moments, params, error), error);
         frame.submit();
         std::vector<u8> bytes;
         need(device.read_buffer(rays.handle(), 0, 256, bytes), "probe ray readback");
@@ -138,6 +141,7 @@ void check_native_probes(App& app) {
         std::memcpy(result.data(), bytes.data(), 256);
         return result;
     };
+    auto gather = [&] { return gather_with(cache); };
     auto verify = [&](const auto& samples, float plane, bool back, bool black) {
         for (u32 i = 0; i < 16; ++i) {
             const float z = 1.f - (2.f * i + 1) / 16;
@@ -159,6 +163,14 @@ void check_native_probes(App& app) {
         }
     };
     source(2);
+    {
+        // Nine pending instance and material ranges alone exceed this limit.
+        NativeRayScene bounded(device, KIN_VK_SHADOW_SHADER,
+                               {.meshes = 1, .instances = 32768, .bytes = 33ull << 20});
+        need(!bounded.prepare_probes(scene, shader, error) && !error.empty() && !bounded.recordable(error) &&
+                 bounded.stats().buffer_allocations == 0,
+             "reject over-budget probe snapshots before allocating either native arena");
+    }
     need(cache.prepare_probes(scene, shader, error), error);
     {
         auto cancelled = device.begin_frame();
@@ -279,6 +291,37 @@ void check_native_probes(App& app) {
     need(std::abs(bounced[3].x - srgb_to_linear(128.f / 255) * .25f) < .0002f &&
              std::abs(bounced[3].y - .25f) < .0002f && bounced[3].z == 0,
          "analytic previous-probe bounce feedback");
+    {
+        // A distinct second feedback tile separates emission and sky bounces from sunlight.
+        auto wide = device.create_volume(32, 16, 2, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        std::vector<u16> tiles(32 * 16 * 2 * 4);
+        for (u32 i = 0; i < tiles.size(); ++i)
+            tiles[i] = i % 4 == 3 ? 0x3c00 : ((i / 4) % 32 < 16 ? 0x3400 : 0x3000);
+        upload(device, wide, 32, 16, 2, tiles);
+        auto dual = device.create_buffer(
+            SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 512);
+        material.set_emission({0, .5f, 0});
+        params.sun_colour.y = 1;
+        source(2);
+        need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+        auto frame = device.begin_frame();
+        need(!cache.record_probes(frame, rays, list, probes, wide, moments, params, error),
+             "split gather refuses a single answer buffer");
+        need(cache.record_probes(frame, dual, list, probes, wide, moments, params, error), error);
+        frame.submit();
+        std::vector<u8> bytes;
+        need(device.read_buffer(dual.handle(), 0, 512, bytes), "split ray readback");
+        std::array<Vec4f, 32> answers;
+        std::memcpy(answers.data(), bytes.data(), 512);
+        need(std::abs(answers[3].y - 1.75f) < .0002f && std::abs(answers[19].y - .625f) < .0002f &&
+                 answers[3].w == bounced[3].w,
+             "combined and non-solar answers include emission and distinct previous bounces");
+        need(answers[15].w == 1e4f && std::abs(answers[15].y - .1f) < .0001f && answers[31].y == answers[15].y,
+             "sky miss contributes to both answers");
+        material.set_emission({0, 0, 0});
+        params.sun_colour.y = 0;
+        source(2);
+    }
     params.probes[1].z = .5f;
     const auto reduced = gather();
     need(std::abs(reduced[3].x - bounced[3].x * .5f) < .0002f && std::abs(reduced[3].y - bounced[3].y * .5f) < .0002f,
@@ -411,9 +454,278 @@ void check_native_probes(App& app) {
                  counted_stats.blas_builds == 1 && counted_stats.descriptor_sets == 192,
              "query-mode toggles reuse native arenas and acceleration structures");
     }
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(device.handle()), "kin.vulkan.rt.maps", false)) {
+        need(renderer.set_color_space(ColorSpace::Linear), "sRGB colour texture setup");
+        const u8 cells[] = {255, 0, 0, 255, 0, 255, 0, 0};
+        const auto texture = renderer.create_texture_from_rgba(cells, {2, 1});
+        renderer.set_scale_mode(texture, ScaleMode::Nearest);
+        material = {.emissive = 1, .texture = texture};
+        material.wrap_u = Wrap3D::Repeat;
+        source(2);
+        const auto across = gather();
+        need(across[0].y == 1 && across[1].x == 1, "barycentric UVs cross the middle of the plane");
+        material.uv_scale = {0, 0};
+        scene.global_illumination.probes.native_adaptive_history = true;
+        material.uv_offset = {1.25f, .5f};
+        source(2);
+        auto hit = gather()[0];
+        need(hit.x == 1 && hit.y == 0 && hit.z == 0, "wrapped red base-relative emission");
+        {
+            // The first instance of the plane has no texture. A later one still needs its hit attributes.
+            constexpr u64 limit = 256ull << 20;
+            NativeRayScene fitted(device, KIN_VK_SHADOW_SHADER, {.meshes = 2, .instances = 3, .bytes = limit});
+            const auto dense = raster.create_mesh(meshes::plane({100, 100}, 17)).value_or({});
+            auto plane = [&](const Mesh3D& shape, float z, const Material3D& surface) {
+                need(bool(scene.draw(shape, Mat4f::translation({0, 0, z}) * Mat4f::rotation_x(-90), surface)),
+                     "shared probe plane");
+            };
+            Material3D blue;
+            blue.set_emission({0, 0, 1});
+            scene.clear();
+            plane(mesh, 6, {});
+            plane(dense, 4, blue);
+            plane(mesh, 2, material);
+            const auto red = gather_with(fitted)[0];
+            const auto first = fitted.stats();
+            need(red.x == 1 && red.z == 0 && first.native_bytes < limit && first.blas_builds == 2 &&
+                     first.cached_meshes == 2 && first.instances == 3, "size the arena for unique mapped geometry");
+            scene.clear();
+            plane(dense, 1, blue);
+            plane(mesh, 2, material);
+            const auto closer = gather_with(fitted)[0];
+            const auto next = fitted.stats();
+            need(closer.x == 0 && closer.z == 1 && next.blas_builds == first.blas_builds &&
+                     next.tlas_builds == first.tlas_builds + 1 && next.buffer_allocations == first.buffer_allocations &&
+                     next.native_bytes == first.native_bytes, "draw reordering reuses the fitted mesh structures");
+            source(2);
+            need(gather_with(fitted)[0].x == 1 && fitted.stats().cached_meshes == 1,
+                 "removing the first draw preserves the remaining mesh and material");
+        }
+        const auto warm = cache.stats();
+        material.uv_offset.x = .75f;
+        source(2);
+        hit = gather()[0];
+        need(hit.x == 0 && hit.y == 1, "opaque surface samples RGB independently of alpha");
+        need(cache.stats().emission_change == 1, "base-relative emission follows UV edits");
+        gather();
+        need(cache.stats().emission_change == 0, "unchanged emitter does not repeat the transition");
+        material.texture_samplers[0] = TextureSampler3D{.mip = MipFilter3D::None};
+        material.uv_offset.x = .5f;
+        source(2);
+        hit = gather()[0];
+        need(std::abs(hit.x - .5f) < .01f && std::abs(hit.y - .5f) < .01f, "bilinear base map");
+        material.texture_samplers[0].reset();
+        material.uv_offset.x = .25f;
+        const u8 blue[] = {0, 0, 255, 255};
+        material.emissive_texture = renderer.create_texture_from_rgba(blue, {1, 1});
+        material.set_emission({1, 1, .25f}, 2);
+        source(2);
+        hit = gather()[0];
+        need(hit.x == 0 && hit.y == 0 && hit.z == .5f, "separate emission colour and map");
+        need(cache.stats().blas_builds == warm.blas_builds && cache.stats().tlas_builds == warm.tlas_builds,
+             "map and sampler edits reuse both acceleration structures");
+        material.blend = Blend3D::Mask;
+        material.uv_offset.x = .75f;
+        source(2);
+        need(gather()[0].w == 1e4f, "cutout primary sees the sky");
+        const auto masked = cache.stats();
+        need(renderer.update_texture(material.emissive_texture, {0, 0}, {1, 1}, blue), "emissive texture update");
+        gather();
+        need(cache.stats().emission_change == 1, "texture version triggers emission response");
+        material.uv_offset.x = .25f;
+        source(2);
+        need(std::abs(gather()[0].w - 2 / .9375f) < .001f, "cutout primary sees the plane");
+        need(renderer.update_texture(texture, {0, 0}, {2, 1}, cells), "base texture update");
+        const u8 hole[] = {255, 255, 255, 0};
+        need(renderer.update_texture(texture, {0, 0}, {1, 1}, hole), "punch hole in current backing");
+        need(gather()[0].w == 1e4f && cache.stats().tlas_builds == masked.tlas_builds,
+             "updated mask is visible without a TLAS rebuild");
+        need(cache.stats().emission_change == 0, "independent emission ignores base map edits");
+        const auto ambient = scene.lights.ambient;
+        scene.lights.ambient = {0, 0, 0};
+        const auto prepare_lamp = [&](float strength) {
+            material.emissive = strength;
+            source(2);
+            need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+            return cache.stats();
+        };
+        const auto lit_lamp = prepare_lamp(2);
+        const auto muted = prepare_lamp(0);
+        need(muted.emission_reference == -lit_lamp.emission_reference && muted.emission_change == 0 &&
+                 muted.probe_revision != lit_lamp.probe_revision, "switch-off retains transport and wakes the grid");
+        need(prepare_lamp(0).probe_revision == muted.probe_revision, "muted state stays settled");
+        const auto restored = prepare_lamp(2);
+        need(restored.emission_reference == lit_lamp.emission_reference && restored.emission_change == 0 &&
+                 restored.probe_revision != muted.probe_revision, "restore the matching emission history");
+        prepare_lamp(0);
+        const auto replacement = prepare_lamp(1);
+        need(replacement.emission_reference != lit_lamp.emission_reference && replacement.emission_change == .5f,
+             "a different brightness invalidates the muted history");
+        scene.lights.ambient = {.1f, 0, 0};
+        prepare_lamp(1);
+        const auto with_sky = prepare_lamp(0);
+        need(with_sky.emission_reference > 0 && with_sky.emission_change == 1, "preserve ambient on lamp changes");
+        using Group = Material3D::EmissionGroup;
+        const auto banks = [&](float a, float b, Group second = Group::B) {
+            material.native_emission_group = Group::A;
+            material.emissive = a;
+            source(2);
+            auto other = material;
+            other.native_emission_group = second;
+            other.emissive = b;
+            need(bool(scene.draw(mesh, Mat4f::translation({0, 0, 4}) * Mat4f::rotation_x(-90), other)), "second bank");
+            need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+            return cache.stats();
+        };
+        const auto both = banks(1, 2);
+        const auto only_b = banks(0, 2);
+        const auto only_a = banks(1, 0);
+        const auto neither = banks(0, 0);
+        const auto again = banks(1, 2);
+        const Vec3f unit{1, 1, 1};
+        need(both.emission_groups && only_b.emission_scale[0].xyz() == Vec3f{} &&
+                 only_b.emission_scale[1].xyz() == unit && only_a.emission_scale[0].xyz() == unit &&
+                 only_a.emission_scale[1].xyz() == Vec3f{} && neither.emission_scale[0].xyz() == Vec3f{} &&
+                 neither.emission_scale[1].xyz() == Vec3f{} && again.emission_scale == both.emission_scale,
+             "independent banks share a stable material snapshot under ambient light");
+        need(only_a.probe_revision == only_b.probe_revision && only_a.emission_change == 0 &&
+                 only_b.emission_change == 0 && neither.emission_change == 0 && again.emission_change == 0,
+             "gain edits preserve settled probes and steady light");
+        banks(0, 2);
+        material.emission_color = {.5f, 0, .5f};
+        const auto tinted = banks(.5f, 3);
+        need(tinted.emission_scale[0].xyz() == Vec3f{.25f, 0, 1} &&
+                 tinted.emission_scale[1].xyz() == Vec3f{.75f, 0, 3} &&
+                 tinted.probe_revision == both.probe_revision, "dim, brighten and tint from the lit reference");
+        material.emission_color = {1, 1, .25f};
+        need(banks(1, 2).emission_scale == both.emission_scale, "zero channels can return without drift");
+        const auto shared = banks(1, 2, Group::A);
+        const auto dimmed = banks(.25f, .5f, Group::A);
+        need(dimmed.emission_scale[0].xyz() == Vec3f{.25f, .25f, .25f} &&
+                 dimmed.probe_revision == shared.probe_revision, "different lamps share proportional gains");
+        const auto subset = banks(0, 2, Group::A);
+        need(subset.emission_scale[0].xyz() == unit && subset.emission_change == 1 &&
+                 subset.emission_reference != shared.emission_reference, "partial edits retire scaled samples");
+        const auto cold = banks(1, 2, Group::A);
+        need(cold.probe_revision != subset.probe_revision && cold.emission_change == 1,
+             "a previously dark emitter needs its own samples");
+        banks(0, 0, Group::A);
+        material.uv_offset.x += .1f;
+        const auto remapped = banks(0, 0, Group::A);
+        need(remapped.emission_reference != cold.emission_reference && remapped.emission_scale[0].xyz() == unit,
+             "UV changes cannot revive the hidden group");
+        scene.lights.ambient = ambient;
+        scene.global_illumination.probes.native_adaptive_history = false;
+        material = {};
+        params.sun_direction = {.70710678f, 0, -.70710678f, 1};
+        params.sun_colour = {1, 1, 1, 0};
+        source(2);
+        blocker.blend = Blend3D::Mask;
+        blocker.texture = texture;
+        blocker.uv_scale = {0, 0};
+        blocker.uv_offset = {.25f, .5f};
+        need(bool(scene.draw(mesh, Mat4f::translation({hit_x + 1, 0, 1}) * Mat4f::rotation_x(-90) *
+                                       Mat4f::scaling({.005f, .005f, .005f}), blocker)), "cutout sun blocker");
+        need(std::abs(gather()[0].x - cosine) < .001f, "secondary sun ray crosses a hole");
+        need(renderer.update_texture(texture, {0, 0}, {2, 1}, cells), "restore opaque texel");
+        need(gather()[0].x == 0, "opaque texel blocks the secondary sun ray");
+        params = base_params;
+        // Mip chains stop when the shorter side reaches one. The 2x2 checker
+        // has one predictable linear-light mip, unlike the 2x1 coverage strip.
+        const u8 checker[] = {255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255};
+        const auto minified = renderer.create_texture_from_rgba(checker, {2, 2});
+        renderer.set_scale_mode(minified, ScaleMode::Mipmapped);
+        material = {.emissive = 1, .texture = minified};
+        material.uv_scale = {4096, 4096};
+        source(2);
+        hit = gather()[0];
+        need(std::abs(hit.x - .5f) < .02f && std::abs(hit.y - .5f) < .02f, "minified map selects the mip");
+        need(renderer.set_color_space(ColorSpace::Gamma), "restore colour texture setup");
+        // The gamma pipeline views sRGB BC1 as UNORM. Endpoint 0 is red 16/31.
+        CompressedImage bc1{.format = TextureFormat::Bc1RgbaSrgb, .size = {4, 4}};
+        bc1.levels.push_back({{4, 4}, {0, 0x80, 0, 0, 0, 0, 0, 0}});
+        if (auto compressed = renderer.create_texture_compressed(bc1)) {
+            material = {.emissive = 1, .texture = compressed};
+            source(2);
+            hit = gather()[0];
+            need(std::abs(hit.x - .23f) < .01f && hit.y == 0 && hit.z == 0, "BC1 colour decoded once");
+        }
+        // The base level covers the plane. The two coarsest mips are transparent.
+        CompressedImage bc3{.format = TextureFormat::Bc3RgbaUnorm, .size = {4, 4}};
+        for (int side : {4, 2, 1}) {
+            std::vector<u8> block(16);
+            block[0] = side == 4 ? 255 : 0;
+            bc3.levels.push_back({{side, side}, block});
+        }
+        if (auto leaves = renderer.create_texture_compressed(bc3)) {
+            const auto leaf = raster.create_mesh(meshes::plane({.25f, .25f})).value_or({});
+            Material3D cutout;
+            cutout.blend = Blend3D::Mask;
+            cutout.texture = leaves;
+            cutout.alpha_cutoff = .5f;
+            cutout.texture_samplers[0] = TextureSampler3D{};
+            material = {};
+            material.set_emission({0, 0, 1});
+            const auto through = [&](float z, float scale = 1.f) {
+                source(4);
+                const auto transform = Mat4f::translation({hit_x * z * .5f, 0, z}) * Mat4f::rotation_x(-90) *
+                                       Mat4f::scaling({scale, 1, scale});
+                need(bool(scene.draw(leaf, transform, cutout)), "BC3 cutout in front of emitter");
+                return gather()[0];
+            };
+            need(through(.15f).w < .2f, "near cutout keeps full resolution coverage");
+            const auto far = through(2);
+            need(far.z == 1 && std::abs(far.w - 4 / .9375f) < .001f, "far cutout reveals the next opaque hit");
+            const auto builds = cache.stats().tlas_builds;
+            cutout.texture_samplers[0]->mip = MipFilter3D::None;
+            need(through(2).w < 3, "disabled mip filtering keeps the distant blocker");
+            cutout.texture_samplers[0]->mip = MipFilter3D::Linear;
+            cutout.uv_scale = {.01f, .01f};
+            need(through(2).w < 3 && cache.stats().tlas_builds == builds, "low UV density restores distant coverage");
+            cutout.uv_scale = {1, 1};
+            need(through(2, 32).w < 3, "world transform changes the cutout footprint");
+
+            material = {};
+            params.sun_direction = {.70710678f, 0, -.70710678f, 1};
+            params.sun_colour = {1, 1, 1, 0};
+            cutout.double_sided = true;
+            const auto sunlight = [&](MipFilter3D filter) {
+                source(2);
+                cutout.texture_samplers[0]->mip = filter;
+                const auto transform = Mat4f::translation({hit_x + 1, 0, 1}) * Mat4f::rotation_x(-90);
+                need(bool(scene.draw(leaf, transform, cutout)), "BC3 sun blocker");
+                return gather()[0].x;
+            };
+            need(sunlight(MipFilter3D::None) == 0 && std::abs(sunlight(MipFilter3D::Linear) - cosine) < .001f,
+                 "secondary rays respect the selected cutout mip");
+            params = base_params;
+            // Between the 4x4 and 2x2 levels, nearest can keep a leaf that
+            // trilinear filtering has already made transparent.
+            bc3.levels.front().bytes[0] = 132;
+            cutout.texture = renderer.create_texture_compressed(bc3);
+            cutout.texture_samplers[0]->mip = MipFilter3D::Linear;
+            need(through(.35f).w > 4, "filtered cutout reveals the emitter");
+            cutout.texture_samplers[0]->mip = MipFilter3D::Nearest;
+            need(through(.35f).w < .4f, "nearest mip retains coverage before the halfway point");
+            // In BC3's six-alpha palette, selector 7 is opaque even with zero endpoints.
+            // Sample the final texel of the 4x4 block, in the high selector bits.
+            bc3.levels.front().bytes[0] = 0;
+            bc3.levels.front().bytes[7] = 7 << 5;
+            cutout.texture = renderer.create_texture_compressed(bc3);
+            cutout.texture_samplers[0]->mip = MipFilter3D::Linear;
+            cutout.uv_offset = {.375f, .375f};
+            need(through(.35f).w < .4f, "opaque BC3 selector keeps the partially filtered leaf");
+            cutout.uv_offset = {};
+            bc3.levels.back().bytes[2] = 7;
+            cutout.texture = renderer.create_texture_compressed(bc3);
+            need(through(2).w < 3, "opaque BC3 selector in the last mip prevents distance culling");
+        }
+        std::cout << "PASS native GI material sampling, emission, primary and secondary masks, texture updates\n";
+    }
+    material = {};
     material.blend = Blend3D::Mask;
     source(2);
-    need(!cache.prepare_probes(scene, shader, error) && !error.empty(), "cutout GI is refused before native recording");
+    need(!cache.prepare_probes(scene, shader, error) && !error.empty(), "a cutout without a base map is refused");
     cache.clear();
     device.wait_idle();
     need(cache.stats().native_bytes == 0 && cache.stats().buffer_frees == cache.stats().buffer_allocations,
@@ -438,14 +750,17 @@ void check_native_probes(App& app) {
     Material3D glow;
     glow.set_emission({.2f, .1f, .05f});
     need(bool(stock.draw(cube, Mat4f::identity(), glow)), "stock GI test geometry");
-    auto picture = [&](bool native) {
+    auto picture = [&](bool native, bool supported = true) {
+        const bool admitted = native && supported && stock.lights.points.empty();
         stock.global_illumination.probes.native_ray_query = native;
         auto view = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
         for (int i = 0; i < 12; ++i) {
             need(bool(raster.render(view, stock)), "stock GI render");
             const auto& s = raster.debug_stats();
-            need(s.ray_gi_counting_active ==
-                     (native && stock.lights.points.empty() && stock.debug.native_gi_query_counts),
+            if (admitted && i == 1)
+                need(s.ray_gi_blas_builds == 1 && s.ray_gi_tlas_builds == 1,
+                     "initial voxel allocation preserves the prepared native scene");
+            need(s.ray_gi_counting_active == (admitted && stock.debug.native_gi_query_counts),
                  "stock GI uses counted gather only when requested and admitted");
             need(stock.debug.native_gi_query_counts || s.ray_gi_query_count == 0,
                  "default-off view has no query completion sink");
@@ -453,9 +768,9 @@ void check_native_probes(App& app) {
         }
         const auto& stats = raster.debug_stats();
         need(stats.gi_resolved && stats.gi_lit, "stock GI probe resolve");
-        if (native && stock.lights.points.empty())
+        if (admitted)
             need(stats.ray_gi_active && stats.ray_gi_fallback.empty(), "stock RT GI admitted");
-        if (native && !stock.lights.points.empty())
+        if (native && !admitted)
             need(!stats.ray_gi_active && !stats.ray_gi_fallback.empty(),
                  "unsupported native GI selects voxel fallback");
         auto target = renderer.create_render_target({64, 64});
@@ -471,6 +786,15 @@ void check_native_probes(App& app) {
         return pixels;
     };
     const auto native_picture = picture(true);
+    stock.clear();
+    auto glass = glow;
+    glass.blend = Blend3D::Alpha;
+    glass.color.a = 120;
+    need(bool(stock.draw(cube, Mat4f::identity(), glass)), "submit blended surface");
+    const auto blended = picture(false);
+    need(picture(true, false) == blended, "blended surface falls back to the same voxel pixels");
+    stock.clear();
+    need(bool(stock.draw(cube, Mat4f::identity(), glow)), "restore opaque surface");
     stock.debug.native_gi_query_counts = true;
     need(picture(true) == native_picture, "stock counted gather preserves update/resolve pixels");
     auto counted_a = raster.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
@@ -552,7 +876,8 @@ void check_native_probes(App& app) {
 #endif
             const auto& stats = raster.debug_stats();
             const bool native = stock.global_illumination.probes.native_ray_query && stock.lights.points.empty() &&
-                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native;
+                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native &&
+                                glow.receives_shadow;
             need(stats.gi_lit && stats.gi_resolved && stats.ray_gi_active == native, "lighting-pass backend selection");
             need(stats.ray_gi_fallback.empty() == (!stock.global_illumination.probes.native_ray_query || native),
                  "lighting-pass fallback reason");
@@ -630,6 +955,12 @@ void check_native_probes(App& app) {
     need(draw(live, 1) == fresh_picture(1), "exact-area fallback initializes radiance and its area cache");
     stock.global_illumination.emitters = GiEmitters3D::Probes;
     need(draw(live, 1) == fresh_picture(1), "probe-only lighting resumes native gathering");
+    glow.receives_shadow = false;
+    submit({.5f, 0, 0});
+    need(draw(live, 1) == fresh_picture(1), "a material edit on a warm native scene selects voxel lighting");
+    glow.receives_shadow = true;
+    submit({.5f, 0, 0});
+    need(draw(live, 1) == fresh_picture(1), "restoring the material resumes native gathering");
     refuse_native = true;
     submit({.5f, 0, 0});
     std::string admission;

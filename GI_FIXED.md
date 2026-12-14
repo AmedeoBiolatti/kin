@@ -71,7 +71,8 @@ gathering does not remove the complete voxel GI pipeline or its allocated volume
 |---|---|
 | Public probe settings and opt-in | [scene3d.hpp](engine/include/kin/render3d/scene3d.hpp) |
 | Scene/probe scheduling, backend selection, pass recording | [gpu_gi3d.cpp](engine/src/renderer/gpu/gpu_gi3d.cpp) |
-| Native triangle gathering and hit lighting | [probe.comp.glsl](experimental/vulkan_native_access/probe.comp.glsl) |
+| Native triangle gathering and hit lighting | [probe.inc.glsl](experimental/vulkan_native_access/probe.inc.glsl) |
+| Hit attributes, filtering and alpha coverage | [probe_material.inc.glsl](experimental/vulkan_native_access/probe_material.inc.glsl) |
 | Voxel gathering baseline | [gi_probe_trace.comp.glsl](engine/shaders/gi_probe_trace.comp.glsl) |
 | Probe placement | [gi_probe_place.comp.glsl](engine/shaders/gi_probe_place.comp.glsl) |
 | Irradiance/moment blending and inside classification | [gi_probe_update.comp.glsl](engine/shaders/gi_probe_update.comp.glsl) |
@@ -109,12 +110,12 @@ The scene still needs a valid GI area, cell size and volume configuration.
 The native flag defaults off. The ordinary probe defaults are 128 rays,
 2,048 probes per render and 0.97 hysteresis; the room overrides these settings.
 
-The current supported profile requires static mesh data, stock opaque solid
-nonmetallic diffuse materials, white vertex colours, and no material maps or
-custom shaders/surfaces. Uniform material colour, instance tint, emission,
-double-sided materials and rigid instance transforms are supported. Participating
-materials must cast and receive shadows and be lit. Skinning, morphing, dynamic
-mesh data and portal-conditional casters are rejected by the native collector.
+Q6.2 accepts static stock opaque and alpha-tested meshes with white vertex
+colours. It supports material colour, instance tint, base and emissive maps,
+two-sided surfaces and rigid transforms. Materials must be lit and cast and
+receive shadows. Blending, custom surfaces, skinning, morphing, dynamic meshes
+and portal-conditional casters select voxel fallback. See the [map limits and
+Bistro benchmark](experimental/vulkan_native_access/README.md#q62-textured-probe-hits).
 
 Lighting is restricted to sun plus ambient/ground ambient, with probe-only
 emitters. Local/fill lights, environment or sky maps, exact area-light mode,
@@ -139,10 +140,11 @@ Each scheduled ray writes a `vec4` into the existing ray buffer:
 | Miss | Ambient/ground-ambient hemisphere | `1e4` sentinel |
 | Sleeping probe | Zero | Zero; the update workgroup also exits |
 
-Primary queries seek the closest opaque triangle and include back faces for
-classification. They do not terminate at the first encountered intersection.
-Secondary sun visibility queries may terminate on any blocker. Hit normals are
-computed from triangle edges and transformed with the inverse transpose.
+Primary queries find the closest accepted triangle, including backs for
+classification. Opaque instances use hardware intersection directly. For a
+masked instance the query tests base alpha times material and instance opacity
+against the cutoff before accepting. A sun query can stop at the first accepted
+blocker. Both queries use the same material sampler and coverage test.
 
 The current hit-lighting equation, using Kin's units, is:
 
@@ -153,10 +155,12 @@ hit radiance = emission
                          + previous probe lighting * feedback * probe intensity)
 ```
 
-Sun visibility respects the scene's shadow-strength setting. The native gather
-uses geometric face normals for all hit shading. It does not interpolate mesh
-vertex normals. That is sufficient for the box fixture, but smooth meshes can
-disagree with raster lighting despite passing the material restrictions.
+Sun visibility respects shadow strength. Geometric face normals control facing
+and the secondary ray offset. Mapped hits shade with barycentrically interpolated
+vertex normals, transformed with the inverse transpose and oriented to the face.
+Plain hits retain face normals. Like voxel GI, bounce uses diffuse base colour
+even for metals. Normal, occlusion and metallic-roughness maps still affect the
+raster surface.
 
 **Do not introduce an extra division by pi as a supposed fix.** Kin light colours
 and stored probe lighting use irradiance divided by pi. The probe update's
@@ -166,18 +170,23 @@ and compare the different storage/lookup factors in the [RTXGI math guide](https
 
 ### 2.5 Native ownership and memory
 
-The bridge ABI is 4. Probe recording accepts two SDL storage buffers and three
-sampled single-level 3D atlases: probe data and irradiance in RGBA16F, moments in
-RG16F. It validates device/pass state, resource ownership, usages and extents.
-It resolves current SDL backings, uses SDL's buffer cycling/tracking transitions,
-and retains the required resources through submission or cancellation. Native
-handles remain callback-local; no native queue submission is introduced.
+Bridge ABI 6 takes two SDL storage buffers, three sampled single-level 3D
+atlases (probe data and irradiance in RGBA16F, moments in RG16F), and up to 128
+2D map and sampler pairs. It resolves the active SDL backings at recording,
+tracks textures and samplers through submission or cancellation and keeps native
+handles local to the callback. Adaptive state uses the buffer preservation
+introduced in ABI 5.
 
-The default AS arena uses 32 MiB in two native buffer allocations. GI has its own
-pipeline/descriptors; the current scene state reports 128 descriptor sets across
-the reused sun layout and GI layout. Nine fence-retired host ranges retain
-immutable parameters/materials for queued recordings. Default scene limits are
-64 meshes and 1,024 instances; these are bounded experiment limits.
+The stock GI path allows 2,048 meshes and 2,048 instances per view. Direct
+users of the lower-level cache default to 64 and 1,024. The default 32 MiB
+arena uses two native buffer allocations. Set
+`scene.global_illumination.probes.max_native_bytes` for larger scenes.
+Above 32 MiB, [Q6.3](experimental/vulkan_native_access/README.md#q63-scene-preparation-and-memory)
+treats the setting as a ceiling. The initial allocation depends on unique
+geometry, mapped hit attributes and driver-reported build sizes. A later scene
+that outgrows this cache can trigger voxel fallback and a fresh allocation.
+Nine fence-retired ranges hold immutable parameter and material snapshots.
+Each shader variant allocates 64 descriptor sets on first use.
 
 Static geometry reuses BLASes. Instance changes can rebuild the TLAS; emission
 changes update material data without rebuilding either AS. The room produced
