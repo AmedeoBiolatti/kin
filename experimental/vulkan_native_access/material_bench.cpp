@@ -169,7 +169,7 @@ int run_material_bench(int argc, char** argv) {
     };
     int frame = 0;
     for (const auto& shot : shots) {
-        const int frames = gi.enabled ? 384 : 16;
+        const int frames = (gi.enabled || track) ? 384 : 16;
         for (int i = 0; i < frames; ++i, ++frame) {
             Vec3f eye = shot.eye;
             if (i >= 256 && i < 352)

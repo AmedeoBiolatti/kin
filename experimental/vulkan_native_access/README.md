@@ -1005,6 +1005,7 @@ absolute path of `kin_vulkan_scene_bench`.
 "$BENCH" --gi-bistro "$CONTENT" off D
 "$BENCH" --gi-bistro "$CONTENT" rt RT --track
 "$BENCH" --gi-bistro "$CONTENT" voxel VT --track
+"$BENCH" --gi-bistro "$CONTENT" off DT --track
 ```
 
 The three 512 × 320 cameras use a daytime sun, black environment and the same
@@ -1014,7 +1015,10 @@ up to 1,536 MiB. Each prefix yields a CPU and a source-frame GPU timing CSV
 and final images. For each 384-frame GI shot, compare frames 128–255 at rest
 and 256–351 in motion. Compare the paired images from the separate tracking
 runs at frames `i` and `606 - i` for `i = 255, 259, ..., 299`. Their readbacks
-disturb timing. The GI-off control uses 16 frames per shot.
+disturb timing. The GI-off control uses 16 frames per shot by default.
+With `--track` it follows the same 384-frame sweep as both GI paths. Use
+the matching GI-off image at each position to identify surfaces in shade.
+The control also checks that the direct lighting agrees on the return trip.
 
 ### Q6.3 scene preparation and memory
 
