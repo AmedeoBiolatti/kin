@@ -40,6 +40,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.14](#q614-separate-sunlight-history) measures the effect of keeping emission and sky history stable as sunlight changes.
 [Q6.15](#q615-changing-emission) measures lamp switches under steady sunlight.
 [Q6.16](#q616-independent-lamp-groups) switches two groups independently with ambient light.
+[Q6.17](#q617-dimming-and-tinting-lamps) measures continuous fades and colour changes.
 
 ## What was measured
 
@@ -2953,6 +2954,97 @@ See `4b664e6d` on `experiment/renderer3d-ray-emission-groups`. Open
 the captures. The adjacent `measurements.zip` contains the response
 images, all capture hashes, timings, checks and reproduction scripts.
 Apply its `benchmark.patch` to `0348f285` for the Q6.15 baseline.
+
+## Q6.17 dimming and tinting lamps
+
+On the Bistro street, **mean absolute RGB error dropped from 2.945 to
+0.006** across five fades. All 41 sampled frames matched the Q6.17
+held lighting controls to within one 8-bit value per channel. All ten
+[Q6.16 switches](#q616-independent-lamp-groups) reached 90% recovery
+on the first rendered frame, down from 16–32 frames.
+
+### Applying colour at the surface
+
+The [two groups](#keeping-other-lights-steady) already have independent
+estimates of indirect light. Diffuse transport in the native gather is
+linear per colour channel until saturation. Multiplying the red channel
+of every emitter in a group by half also halves the red light it
+contributes after bouncing.
+
+Q6.17 keeps gathering the original light. Surface shading adds the
+two groups using their current RGB multipliers. This works even for
+probes skipped by the adaptive scheduler. When the multipliers change,
+the renderer drops the previous resolved GI for that frame so temporal
+filtering cannot bring back the old colour. The probe histories remain
+intact.
+
+Keep the material tags fixed and apply a common multiplier per channel
+within each group. A cold channel cannot supply light it has never
+sampled. Non-proportional edits or changes to geometry, maps or other
+material inputs require a new reference. Retiring a scaled reference
+discards the previous estimates of both groups until probes refresh.
+
+### Five fades on the street
+
+The benchmark uses the same 96 emitting draws, ambient light and steady
+sunlight as Q6.16. Over 128 frames, group A dims to 12.5% and group B
+moves from unit RGB multipliers to `(0.25, 0.5, 1.5)`. The next 128
+frames reverse the fade. Five cycles span frames 1280–2560.
+
+Every 32 frames, compare the image with a run held at the matching
+point on the ramp. Each renderer has five controls. Error is measured
+in 8-bit channels over the same [20,712 shaded pixels](#strong-emission).
+The relative error divides by the difference between the two held
+endpoints at the same frame.
+
+| Metric | Q6.16 | Q6.17 |
+|---|---:|---:|
+| Mean absolute RGB error | 2.945 | 0.006 |
+| Worst sampled frame, mean absolute error | 7.474 | 0.010 |
+| Mean error relative to a full fade | 33.58% | 0.068% |
+| Mean error across all 35,672 shaded pixels | 2.076 | 0.005 |
+| Largest channel error anywhere in the 41 images | 83 | 1 |
+
+Using the Q6.16 controls for both renderers gives Q6.17 a mean error
+of 0.013. The two versions' held images differ by more than one level
+at eight of 33,587,200 pixel samples, with a maximum difference of 14.
+These controls measure response to animation. They provide no independent
+reference for physical accuracy.
+
+The ten abrupt switches had a mean error of 0.011 against the Q6.16
+controls, down from 1.063. Every sample stayed within 0.42% of the
+change. The untagged lamp and sunlight tests differed from Q6.16 at
+106 pixel samples across 638 images. Every changed channel differed
+by one level.
+
+### Cost of animated emission
+
+The grouped surface lookup reads three irradiance tiles per direction,
+up from one. Both renderers peaked at 1,878.52 MiB of reported GPU
+payload and scheduled 32,768 lighting slots per frame. Neither rebuilt
+the acceleration structures during the animation. Both rebuilt 56,674
+voxel blocks across 482 frames including the final deferred update.
+
+| RTX 4080 Laptop GPU, frames 1281–2560 | Q6.16 | Q6.17 |
+|---|---:|---:|
+| Median gather | 0.281 ms | 0.278 ms |
+| Median full view | 1.593 ms | 1.610 ms |
+| Median full view without voxel rebuilds | 1.474 ms | 1.494 ms |
+| Full view 95th percentile | 13.872 ms | 13.870 ms |
+
+These are medians across three interleaved uncapped runs per version
+without tracking readbacks. All six reported thermal throttling.
+The median graphics clock during each fade sequence was 1,290 MHz.
+In the final steady window the medians ranged from 285 to 705 MHz,
+making that window unsuitable for comparing cost. The observed 0.017 ms
+increase during fades is specific to this 512×320 run on a throttled
+GPU. Higher resolutions need a separate measurement.
+
+See `ae4ec108` on `experiment/renderer3d-ray-emission-animation`.
+Open `out/runs/renderer-q617/index.html` in the native worktree to
+compare all 41 samples. The adjacent `measurements.zip` contains
+the measured images, capture hashes, timings, tests and analysis
+scripts. Apply its `benchmark.patch` to `4b664e6d` for the baseline.
 
 ## What to improve and how to check it
 
