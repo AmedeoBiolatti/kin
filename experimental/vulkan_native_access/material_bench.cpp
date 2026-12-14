@@ -137,7 +137,7 @@ bool response_sample(int frame) {
 
 int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
-                           "[--response step|bright|dim|pulse|sweep|west] [--baked-emission] "
+                           "[--response step|bright|dim|pulse|sweep|west|lamps|lamps-pulse|lamps-off] [--baked-emission] "
                            "[--adaptive-history] [--track | --fps N]";
     require(argc >= 5, usage);
     std::string_view grid, response;
@@ -151,7 +151,8 @@ int run_material_bench(int argc, char** argv) {
         } else if (arg == "--response" && response.empty() && i + 1 < argc) {
             response = argv[++i];
             require(response == "step" || response == "bright" || response == "dim" || response == "pulse" ||
-                        response == "sweep" || response == "west",
+                        response == "sweep" || response == "west" || response == "lamps" ||
+                        response == "lamps-pulse" || response == "lamps-off",
                     usage);
         } else if (arg == "--baked-emission" && !baked_emission) {
             baked_emission = true;
@@ -216,6 +217,18 @@ int run_material_bench(int argc, char** argv) {
     if (baked_emission)
         std::cout << "Bistro full baked emission\n";
     submit(scene, assets, root, baked_emission);
+    // Keep geometry and textures fixed, including during a true zero-strength switch.
+    std::vector<std::pair<std::size_t, float>> lamps;
+    if (response.starts_with("lamps")) {
+        for (std::size_t i = 0; i < scene.draws().size(); ++i) {
+            const auto& m = scene.draws()[i].material;
+            if (m.emits_light())
+                lamps.emplace_back(i, m.emissive);
+        }
+        require(!lamps.empty(), "no emitting draws to switch");
+        std::cout << "Bistro switching " << lamps.size() << " emitting draws" << std::endl;
+    }
+    bool lamps_off = false;
     auto view = r3d.create_view({width, height}, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
     require(bool(view), "create material benchmark view");
     struct Shot {
@@ -254,6 +267,17 @@ int run_material_bench(int argc, char** argv) {
             if (long_run) {
                 eye.x += float(std::max(0, std::min(i - street_start, street_return - i))) / 20.f;
                 scene.lights.sun = street_sun(daylight, response, i);
+                const bool middle = i >= light_hold && i < 2 * light_hold;
+                const bool off = response == "lamps-off" || (middle && (response == "lamps" ||
+                    (response == "lamps-pulse" && ((i - light_hold) / transition) % 2 == 0)));
+                if (off != lamps_off) {
+                    for (const auto& [index, strength] : lamps) {
+                        auto m = scene.draws()[index].material;
+                        m.emissive = off ? 0.f : strength;
+                        require(bool(scene.set_draw_material(index, m)), "change lamp strength");
+                    }
+                    lamps_off = off;
+                }
             } else if (i >= 256 && i < 352) {
                 eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;
             }
