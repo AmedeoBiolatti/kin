@@ -323,7 +323,10 @@ index compaction writes the next reserved slot and advances only on acceptance,
 preserving the original active index stream. Current visibility and all counts
 still refresh each render; there is no camera-result cache. Result views rebind
 after shape/backing changes under the existing layout-budget rules.
-Other views keep the general LOD/cascade prefix and scatter. Upload scheduling contains only selected streamed
+For shadows with one level and one piece per draw, the piece already holds the draw's final counts. The renderer
+counts the total size of each cascade list, then assigns all offsets in source order. A one-copy piece can scatter
+its shadow indices directly. Draws spanning several pieces or levels keep the general reduction.
+Upload scheduling contains only selected streamed
 pieces and transparent refs, skipping whole resident runs. It reuses its workspace and parallelizes actual opaque
 packing work. Transparent sorting, skin/history offsets, prepared-upload mappings and GPU buffer lifetimes stay
 the same. Local shadows can remain enabled, with no additional transform/skin-bound pass.
@@ -434,10 +437,13 @@ This costs 12 bytes per full-detail triangle on qualifying meshes, shared by all
 casters use the same vertices, UVs and winding as the colour draw.
 
 Shadow preparation compiles selected copy spans into depth-command metadata and read-only source spans first.
-Live selections have independent scratch storage; unchanged static rows can feed the compiler read-only from their
-saved plan when no image/history fingerprint is needed. Cached programs supply contiguous index sources; live rows
-supply source-relative spans. Streamed union slots and cluster runs are assigned in source order before emission,
-preserving prepared-upload reuse and copy correspondence.
+Live selections have independent scratch storage. Unchanged static rows can feed the compiler directly from their
+saved plan. For a rigid opaque selection, the plan key also identifies those rows for map reuse. Portal fog
+stores a hash of the fixed rows with the plan and combines it with current map settings and live caster data.
+Streaming and retained draws use the same content for this check, so admitting a plan preserves fog history.
+Particle shadow history still uses the full set of caster records. Cached programs supply contiguous index
+sources and live rows supply source-relative spans. Streamed union slots and cluster runs are assigned in
+source order before emission, preserving prepared-upload reuse and copy correspondence.
 
 The compiler holds one 128-row locality window on the stack. It orders row indices, then emits compatible depth
 runs directly, including merges across adjacent windows. Exact current comparator keys validate a saved permutation;
@@ -506,8 +512,16 @@ Current visibility and retention still determine adjacency: a hidden incompatibl
 span is no barrier, while a visible fallback or instance-table change splits a
 batch. Transparent mesh copies and particles retain a separate stream sorted by
 current depth. World opaque/transparent and overlay opaque/transparent blocks
-keep their original stable order, including equal-depth ties. Sources resubmitted
-every render retain the immediate path rather than repeatedly build this plan.
+keep their original stable order, including equal-depth ties.
+
+A scene that rebuilds its commands each frame stays on the immediate path. After observing the scene once,
+Kin can combine adjacent visible single-copy draws in the sorted main pass when they share the mesh, scene,
+clip and full stock material. The draw reads the current streamed instances through a list of row indices
+(four bytes per batched copy). The same index selects its previous transform under TAA. This leaves the
+original instance order available for picking, depth and shadows. The index list shares the draw-command
+budget and upload buffer with the static path. No persistent material table is needed for these runs.
+Skinned, clustered, multi-level, custom, subsurface and transparent draws keep individual submissions.
+This optimization also requires indexed shader support and skips baked, prepared and standalone surface views.
 
 For eligible static direct draws, a stock shader can read its material constants
 from a retained GPU table: 80 bytes per source row, at most 4 MiB across eight
@@ -524,7 +538,7 @@ is separate from the material cap (at most 256 KiB with the current material-row
 limit). Material tables upload only when source commands change. Moving batches,
 skinning, unlit specialization, custom shaders, wireframes, LOD, exposed
 instance spans and budget/feature fallbacks use their existing main shaders and
-draws. Under TAA and with baked lighting only discard-free opaque runs merge
+draws. For material-table batching under TAA and with baked lighting only discard-free opaque runs merge
 (their velocity and bake variants are those runs'); cut-outs are drawn one draw each. Camera, light, pose and texture-content edits remain live. Legacy texture
 scale/mip changes and global sampling settings are resolved when binding each
 current texture class. No new public shader ABI is required. `warm_up()` prepares
@@ -880,8 +894,27 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   selection/blending; the correction applies independently in each cascade.
   These are receiver uniforms: changing them updates shading while a valid
   cached depth map remains reusable. No additional texture or shadow pass is
-  allocated. Local-light and moon bias settings are unchanged. A single-sided
-  mesh casts with the faces it shows, toward the sun: for a closed mesh that
+  allocated. Local-light and moon bias settings are unchanged.
+
+  **Contact-hardening sun shadows.** Set `scene.lights.sun_shadow_angle = 0.53f`
+  for the sun size used in the [Bistro comparison](rendering_quality.md#q1-sun-shadows).
+  The value is the full angular diameter in degrees (0 to 5). Zero, the default,
+  keeps the original 3 × 3 PCF. The visible sky disc and specular highlights
+  remain controlled separately by `sky.sun_size`. The scene environment field
+  has the same name, `sun_shadow_angle`.
+
+  With a positive angle the native light shaders probe four blocker distances
+  per cascade using the existing comparison sampler. Contacts keep the original
+  kernel. Wider shadows use 16 disk taps with receiver-plane correction, even
+  when `shadow_receiver_plane_bias` is off. The radius is capped at 9.5 texels.
+  Thin or overlapping casters can escape the probes, and a very wide penumbra
+  can show steps. Enabling this can switch a simple scene to the extended light
+  shaders. It needs no extra image, prepass or shadow redraw. WebGL2 and the
+  basic shader fallback keep fixed PCF. The setting affects direct sun shadows,
+  leaving local lights, moon, baked illumination and transported portal light
+  unchanged. Screen-space contact shadows can still be enabled independently.
+
+  A single-sided mesh casts with the faces it shows toward the sun. For a closed mesh that
   is the same shadow as both sides for half the work, but a lone quad facing
   away from the sun (a ceiling seen from below) casts nothing. Make it
   `double_sided` to cast from both sides. `stats()` counts the shadow map's
@@ -1196,12 +1229,11 @@ the plan's G5b results.
   lamp's panel a millimetre under a ceiling keeps its light). A jump flood (Rong and Tan) gives the distances:
   exactly zero in surface voxels and at least one in empty voxels. The ray marcher uses this same distance read
   for occupancy and step length. Each surface voxel also keeps a byte of conservative triangle coverage in
-  2 x 2 x 2 subcells, the union of every touching triangle that passes the voxelizer's cutout test. When a probe
-  ray would hit a one-sided back, it checks the subcells it crosses first: a ray through an empty part of the
-  voxel continues, rather than taking the owner's back as a black surface. A covered subcell retains the coarse
-  hit distance for probe visibility; unknown coverage retains the hit too. Front and two-sided hits keep their
-  coarse estimator. This reduces false dark occlusion without claiming an exact triangle intersection; it does
-  not change the occupancy used for probe placement, lighting or voxel debug views. Made again only where
+  2 x 2 x 2 subcells, the union of every touching triangle that passes the voxelizer's cutout test. A probe
+  ray checks the subcells it crosses before accepting either side of the voxel's owner. A ray through empty
+  subcells continues. Covered and unknown cells keep the coarse entry distance for probe visibility. The owner
+  still supplies one normal and material for the whole voxel. Probe placement, direct lighting and voxel debug
+  views still use whole voxels. Made again only where
   something changed, by blocks of 8 x 8 x 8 voxels: those a
   copy that came, went, moved or changed (a pose, a mesh, a material's colour, textures, or whether it emits, a tint)
   covers or covered, a voxel more each way,
@@ -1255,7 +1287,8 @@ the plan's G5b results.
   surface in the way: none), and the probes' light (the bounce of the render before), plus its emission. A double-sided
   voxel has each side's own light, so a wall between a lit room and a dark one is dark on the dark side. Each render
   lights the blocks it made and an eighth of all the others in turn (a light that changes is in all of it within eight
-  renders).
+  renders). This pass accepts up to 256 local lights, including point and spot images through
+  [linked portals](#mirrors-and-portals-on-entities). Ordinary lamps take the first slots.
 - **The GI's sun map:** the sun's light reaches a voxel through the sun's own view of the meshes, as the main pass's
   shadows, not through the voxels: an orthographic map (`gi_sun_map_side`, 4096, a side) along the sun over the whole
   of `area` (whatever the camera sees), drawn as the local lights' maps are, before the GI, and kept while nothing in
@@ -1287,8 +1320,11 @@ the plan's G5b results.
   counts them). With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
-  Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). One whose rays meet more
-  than a quarter backs of one-sided surfaces is inside something and gives nothing.
+  Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). Local hits on one-sided
+  backs contribute to the distance moments and the inside test only. If more than a quarter of the rays hit
+  such backs, the probe gives no light. Each irradiance texel averages the remaining rays by cosine weight, including
+  genuine black surfaces. With no usable weight it keeps its previous light and update count.
+  See the [indirect light measurements](rendering_quality.md#q2-indirect-light).
 - **What a surface reads:** the probes of the finest level whose window holds it: the eight round the position moved
   out three tenths of a spacing along the normal, each weighted by distance, by whether it is in front of the surface,
   and by whether it can see it (Chebyshev's inequality on its distances that way); times `intensity`. Visibility tests
@@ -1608,6 +1644,8 @@ square, no brighter than at the light's `size`, a spot's cone), through its shad
 frames average the rest), times a Henyey-Greenstein lobe of `anisotropy` (0.3) over 4 pi. The air is the fog's own
 (`density` from `start`, `height_density`), and scatters all it takes out, times `intensity` and each light's own
 `volumetric` (`PointLightSource3D`, `SpotLightSource3D` and their ECS components; 0 leaves a light out of the fog).
+For [linked portals](#mirrors-and-portals-on-entities), the fog uses the same lamp images and shadow maps as
+the visible surfaces. The aperture test runs at each cell's sample point, so small openings benefit from finer tiles.
 `fog_volume_integrate.comp` sums each column front to back (each slice's light over its length in closed form, times the
 share that gets through the air before it, held at no less than `1 - max_opacity`), and after the main pass
 `fog_volume_apply.frag` adds the sum at the depth the pre-pass (which it turns on) drew at each pixel (the whole
@@ -3373,9 +3411,11 @@ r3d.render(view, scene);       // then the view that sees the mirror
   the wall round the opening.
 - **Close up.** Kin's views clamp depth at the near plane rather than clip there, so a flat portal stays whole however
   close the camera comes. A camera that passes the plane before the game moves it through (an eye ahead of the body
-  whose crossing moves it) has the flat surface behind it; draw the surface as the box `portal_surface_transform(entry,
-  depth)` places (`meshes::box({1, 1, 1})`, its material `double_sided`): inside it the camera sees its faces, which
-  read their own pixels of the picture (a portal's projector is the camera's own projection).
+  whose crossing moves it) has the flat surface behind it. While the eye is inside the opening and looking through
+  it, keep rendering the whole first picture even when `planar_on_screen` rejects the plane. Draw it on the inside
+  of a double-sided unit box placed with `portal_surface_transform(entry, depth)`. Let the front extend just past
+  the eye so the projector never divides by zero at the plane. Each face reads the corresponding pixels of the
+  picture. Use a flat surface outside the box so its sides cannot show past the opening at a slant.
 - **Which views to render.** `planar_on_screen(camera, aspect, centre, rotation, size)` gives where a mirror or a
   portal shows on screen (0..1), or nothing when it is out of view or seen from behind: its view need not be rendered
   then. **Only where it shows:** `Camera3D::window` makes a view of part of a camera's frame (an off-centre
@@ -3442,8 +3482,9 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   its opening (as `portal_straddle` finds them) within half a metre of it: the four latest, on both surfaces of the
   pair, in the window surface's parameters (`planar_window.surface.glsl`, `kin_planar_window`). The effect fades out as
   the camera that sees the surface comes within a metre and a half of its plane (gone by a quarter of a metre): a
-  follow camera at the opening sees the room beyond as it is, not a whole screen of effect. The gallery's `atrium`: P cycles
-  them (`--effect N` starts with one).
+  follow camera at the opening sees the room beyond as it is. The gallery's `atrium` cycles the effects with P
+  (`--effect N` starts with one). `PlanarViews3D` keeps the exit in view while a perspective eye looking through
+  the opening is on the plane or less than 25 cm behind it. The game still moves the traveller with `portal_step`.
 - **What renders.** A mirror's picture when it is on screen, of where it shows (two pixels round it, in steps of 64;
   where the renderer can render part of a view, each picture at its own size into a view that only grows, to the
   largest picture it has shown, so that a moving eye does not resize views, all their targets made again, every few
@@ -3458,8 +3499,8 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   (`Scene3D::show_overlay`: a first-person scene's hands are not in its mirrors). A scene with global illumination
   lights them by the view's (`PlanarViews3D::render`'s `lit_by`; `SceneSession3D` passes its view): what is seen
   through a portal or in a mirror is lit as it is seen directly, and no picture builds a GI of its own. Views are kept
-  from frame to frame and
-  dropped with their entities. `PlanarViews3D::views_rendered()` and `views_skipped()` count them. Whatever is
+  from frame to frame and dropped with their entities. A picture skipped for a frame starts with fresh temporal
+  history when it returns. `PlanarViews3D::views_rendered()` and `views_skipped()` count them. Whatever is
   half-way through a portal is drawn at its exit too (`portal_straddle`, `Scene3D::draw_again`): every copy of the
   scene's draws whose bounds straddle an opening, plain, skinned (a character walking through: its pose as it is) or an
   instance batch's, with its id, whole, and an opaque one again where it is, whole, in the pictures only (`DrawClip3D`).
@@ -3487,7 +3528,106 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   sampler. The combined map is reused only when both caster passes and all openings are unchanged.
   Rebuild cooked material graphs and custom surface shaders to include the new direct-light term.
   Transported sunlight also enters the GI voxel lighting, so it can bounce from the receiving surfaces.
-  Point and spot lights, particle shading and volumetric fog still use their ordinary direct-light paths.
+  Point and spot lights can also light a mesh through one link, even when the sun and GI are off.
+  A lamp in front of the exit appears behind the entry. The direction of a spot rotates with the link.
+  Range, falloff and the apparent size of the light use the entire path. The first opening between a
+  surface and an ordinary lamp stops its straight ray. The linked path must enter the matching opening
+  from the front. A portal beyond the lamp has no effect.
+
+  On the stock renderer's extended lighting path, ordinary lights have priority. Each transported lamp
+  uses one free entry in the 16-spot block, even with the light grid enabled. The renderer
+  ranks lamp images by shadow importance. A shadowed image of either kind takes one spare
+  `max_shadowed_spots` slot. A perspective map fitted to the opening covers both segments, including
+  the source side outside the camera view. Both clipped passes share its depth, and a second opening
+  can block the beam in this map. The cache reuses the map only when both passes are unchanged.
+  Among the selected images, each view gives the previous map holders the same 1.5× importance
+  multiplier as ordinary lights. Keep links in a stable order and give lamps unique nonzero `id`
+  values if their order changes. Unnamed lamps use their position in the source list.
+
+  On meshes and in fog, a shadowed image fades just inside the opening. The projection fits
+  the two axes separately, so a tall slit uses the full width of its map. The fade spans three
+  texels on each axis at the opening times the lamp's `shadow_softness`. Without a map there is
+  no inward fade. Range still applies, but geometry and further openings on the source side cannot
+  cast shadows. Without a free light entry the lamp contributes no linked light to surfaces or fog.
+
+  On meshes, when that fade covers less than half a pixel, the shader blends in the fraction of
+  the pixel that sees the lamp through the opening. It samples the shadow inside the covered part.
+  This keeps a narrow beam visible as it passes between pixel centres, even without a shadow map.
+  At a diagonal edge, the filter accounts for the taper of the pixel's corners. When two
+  edges cut the same pixel, it measures the intersection of the projected pixel and the
+  opening. If the pixel covers many shadow texels, the shader staggers the shadow
+  samples over the visible intervals. The wider interval in shadow texels
+  selects the grid. Up to three filter spacings the shader uses 3 × 3 samples.
+  From three to six it blends the 3 × 3 and 5 × 5 results. Beyond six it
+  normally uses the 5 × 5 grid. This keeps samples across a narrow slit in place as
+  [the opening grows taller](rendering_quality.md#q514-steady-shadows-as-a-doorway-opens).
+  Each sample follows the depth of a tilted receiver. The larger grid breaks up straight rows to
+  reduce [flicker from moving shadows](rendering_quality.md#q510-moving-cameras-and-oblique-blockers).
+
+  For a [long, nearly axis-aligned footprint](rendering_quality.md#q515-sampling-long-slits),
+  the shader staggers 24 comparisons along three parallel lines. The projected
+  pixel must be over four times as long on one axis as the other. The longer visible
+  interval must cover at least 24 texels and 24 filter spacings. This leaves
+  half a texel at each end for bilinear filtering, even at a fully blocked edge.
+  Up to half a texel of corner taper, all samples have equal weight.
+  As [the opening rolls](rendering_quality.md#q516-rolling-slits-and-turning-lamps),
+  the shader blends this result with the weighted 5 × 5 grid until the larger
+  taper reaches three texels. Only the weighted grid runs beyond that point.
+  Thin blockers can still pass between samples.
+
+  Rebuild cooked materials and custom surface shaders for the lamp path. A direct-light callback gets
+  the original point or spot kind and the mapped position. Volumetric fog uses the same one-link path,
+  including the source lamp's `volumetric` multiplier. No extra shadow map is needed for fog.
+  A large change in scattered light shortens the fog's lighting history inside the beam.
+  Each view tracks individual projected lamps, including lamps that share an opening.
+  When a lamp or link changes, the filter responds to smaller differences inside the new
+  beam. Within the old projected lamp's range it also checks for a drop in the colours
+  that lamp carried. This works [with or without shadow maps](rendering_quality.md#q511-moving-lamps-in-fog).
+  A red lamp can leave without resetting the history of a steady blue beam. Two lamps
+  contributing red still share one red history.
+
+  When a projected lamp moves, even a small change in the combined light can be real.
+  The filter [responds faster inside the moving beam](rendering_quality.md#q512-partial-beam-movement)
+  as the lamp travels from 0.1% to 0.5% of its radius per render. For a spot it
+  also measures how far a turn moves the beam axis at that radius. A turn gets
+  three times the weight of a translation, so the response ramps up between
+  about 0.019° and 0.095° per render, even when the lamp stays in place.
+  The stronger response wins. Smaller movements keep the usual response to limit sampling noise.
+
+  To track [turns and crossings](rendering_quality.md#q513-turning-and-crossing-lamps-in-fog),
+  the view identifies each source by link index, lamp kind and light `id`.
+  Keep the links in a stable order. Give moving lights unique nonzero IDs if
+  their submission order can change. With `id` zero, the renderer uses the light's
+  index in the point or spot list. If the view has no previous image of that
+  source, it estimates motion from the nearest previous projected lamp.
+
+  With multiple projected lamps the view also tracks each lamp's shadow casters on both
+  sides of the link. A [moving shutter](rendering_quality.md#q58-overlapping-lamps-in-fog)
+  triggers the faster response in that lamp's channels for one frame, with shadow caching
+  on or off. The air's extinction keeps its usual history.
+  Particle lighting still uses the original lamp positions.
+
+  GI voxel lighting selects lamp images separately so an off-screen wall can bounce light into view
+  even when all 16 visible spot entries are taken. Each image uses one spare entry in the GI pass's
+  256-light list. The voxel shadow ray walks to the entry and continues from the exit to the lamp,
+  even with local shadow maps off. Both segments share the ray's 512-step limit. Keep the lamp and
+  both ends of the link inside the GI windows. A missing segment, an exhausted budget or another
+  opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
+  their own four-crossing limit. Voxel rays still test a sharp opening. When changed geometry
+  intersects either segment of a projected lamp's beam, probes near the receiving opening
+  temporarily retain less irradiance history in the affected lamps' colour channels.
+  Blocking a red beam leaves a nearby blue beam's history weight alone. Beams that share
+  a channel still share its history. Slower GI levels give more weight to each new sample.
+  This leaves probe distance history and the ray budget unchanged. Detection uses
+  bounding spheres and the opening edges, so large objects near a beam can still trigger it.
+  Changes to a linked lamp or either opening shorten history in all channels around the old and
+  new entry positions. Each region uses the longest lamp range on that link. The view tracks
+  up to 16 recent regions, replacing the oldest first. Nearby unrelated bounce can respond
+  faster too.
+  See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors),
+  [moving lights](rendering_quality.md#q55-moving-portals-and-subpixel-lighting),
+  [diagonal beams and colour changes](rendering_quality.md#q56-diagonal-beams-and-colour-changes)
+  and [tiny openings and overlapping beams](rendering_quality.md#q57-tiny-openings-and-overlapping-beams).
 - **Going through.** `portal_step(world, from, to)` (Lua `scene3d.portal_step(from, to)`) tests a step against every
   enabled portal: where it ends, out of the exit, and the turn to give its facing and velocity (`turn`, a quaternion),
   or nothing (nil). `portal_poses(entity)` gives an entity's portal and its exit as the camera3d.hpp helpers take them.
@@ -3599,10 +3739,10 @@ every probe, writes `probes/<authored id>.hdr` and sets their `baked` (save the 
 
 ## Screen-space reflections
 
-`scene.ssr.enabled` traces each pixel's mirror reflection through the depth pre-pass
-and reads what it meets from the previous frame's picture: a polished floor shows the columns standing on it, a wet
-road the cars, where they are on the screen. They take over from the reflection probes and the environment where the
-trace finds something; a mirror's or a portal's picture still wins where it shows.
+In perspective views, `scene.ssr.enabled` traces each pixel's mirror reflection through the depth pre-pass.
+A polished floor can show columns standing on it, a wet road the cars. A hit takes over from the reflection
+probes and environment where the previous camera saw a surface at the expected depth. A mirror's or portal's
+own picture still wins where it shows.
 
 ```cpp
 scene.ssr.enabled = true;       // authored: SceneEnvironment3D's "ssr_enabled" (and ssr_max_roughness, ...)
@@ -3617,8 +3757,9 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   depth; where the ray passes behind what it holds by less than the thickness, or crosses it between two steps (a ray
   along a surface), it has hit, five halvings find where, and the hit counts if that point is on the surface. It keeps
   how far the hit is, not its colour. After each frame's
-  temporal resolve the frame's picture is kept as a pyramid (half size, then each level half the one before; linear,
-  or decoded where the view's output is sRGB) in the same buffer. The main pass's stock lit shaders take the hit
+  temporal resolve the frame's picture is kept as a linear colour pyramid in the same buffer, starting at half
+  size and halving again at each level. The first level also holds the nearest contributing surface's depth.
+  The main pass's stock lit shaders take the hit
   distance its pixel traced, if it traced its own surface (by its depth: glass and the overlay, not in the pre-pass,
   get none), follow the fragment's own reflection (its normal map's) that far, and read the previous picture there at the pyramid level as wide as the reflection's lobe is at that distance: a rough surface reflects a
   blurred picture. Where a rough surface's lobe spans neighbours whose rays hit and miss (the edge of what it
@@ -3626,6 +3767,12 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   counted): a brushed brass frame shows a soft smear of a figure in front of it, as a path tracer does, not a
   sharp-edged cut-out where its own ray stops hitting. With temporal anti-aliasing each pixel starts its march at a different point (averaged over
   frames); without, all start alike (no noise, some banding).
+- **When something moves.** The shader projects the hit into the previous view and compares its depth
+  with the four nearby depths at the first pyramid level, weighted by their contributions to the pixel.
+  A blocker moving out of the way can leave its colour in the previous picture. Where the depths disagree,
+  the reflection fades back to a box probe or the environment until a matching picture is available.
+  The same check applies when a rough surface borrows a distance from neighbouring hits. Call
+  `view.reset_history()` after a camera cut. See the [movement test](rendering_quality.md#q3-reflections).
 - **Where they fade.** Toward the screen's edges, toward the end of the rays, for rays that come back toward the camera
   (what they meet is behind it), as the surface roughens to `max_roughness`, where the surface's own shape turns fast
   across the screen (a small curved thing: its neighbours' hits are not its own), where the normal map turns the
@@ -3633,8 +3780,10 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   a thing's own reflection probe (one without parallax, captured from its centre: a chrome ball) reflects it.
 - **Costs.** About 0.3 to 0.45 ms of the GPU at 1280 x 720 (RTX 4080 Laptop), the pre-pass it needs included (the
   half-size trace was 0.1 to 0.2 ms less); a buffer a view of 12 bytes a pixel plus about 3 for the picture's pyramid.
-- **Limits.** Only what is on screen, as last frame showed it (what just appeared reflects a frame late; what is off
-  screen is the probes'). A normal map's detail is followed with the face's hit distance: close for bumps, off for steep
+- **Limits.** Only what is on screen, as last frame showed it. Colour changes or motion between surfaces at
+  similar depths can still show a frame late. For important off-screen detail, place a
+  [reflection probe](#reflection-probes) near the receiver and limit its influence to that area.
+  A normal map's detail is followed with the face's hit distance: close for bumps, off for steep
   ones (which fade to the probes). The stock lit shaders, material graphs and surfaces (the light variants: a scene
   with them draws with those); custom material shaders and WebGL2 have none.
 
@@ -5218,7 +5367,8 @@ as the studio. Every field kin has is written, so the file replaces a model's im
   (`Material3D::uv_scale`, `uv_offset`), and the texture filter and repeat as every map's sampler.
 
 Maps inside the content root are referenced where they are; others are copied into `<out>/textures`, beside the
-maps made. What kin does not show as Godot does is printed as a note for each material (backlight, proximity and distance fade, refraction, detail maps, front-face culling,
+maps made. What kin does not show as Godot does is printed as a note for each material (backlight without
+`--graphs`, proximity and distance fade, refraction, detail maps, front-face culling,
 subtract and multiply blending, ...), not dropped silently. Maps a material needs repacked but kin cannot decode (DDS,
 KTX) are left out with their factor kept, and said. Every file written is read back through
 `parse_materials3d_asset` first.
@@ -5317,6 +5467,17 @@ parameters fill more than the 64 floats gets their values (the material's) as co
   vertex, normal and view are in view space, kin's in the world's (noted: the same where only angles count, as in a
   fresnel); an Expression node of one assignment becomes a `glsl` node.
 
+With `--graphs`, Godot's `StandardMaterial3D` and `ORMMaterial3D` also keep backlighting on lit surfaces.
+Kin converts the backlight colour from sRGB, adds the backlight map's linear RGB, then multiplies by
+the surface's linear base colour. A VisualShader's Backlight output is already linear and multiplies
+its Albedo. Both feed `KinSurface::backlight`, which uses Kin's two-sided foliage lighting.
+The [Bistro measurements](rendering_quality.md#q4-materials) show where the lighting differs.
+
+Standard and ORM materials share a `kin_godot_backlight.kingraph` in each output folder, with the tint in
+each material's parameters. Those with a map share `kin_godot_backlight_map.kingraph`. The extra texture
+uses the graph map array's repeated, filtered sampling and leaves all five stock maps in place.
+Disabled backlighting, a black tint without a map and unlit materials need no extra graph.
+
 `tools/import_material/godot_probe.gd` (headless Godot) and `make_unity_fixture.py` make the Tier 2 test fixtures.
 
 #### Comparing with the source engines (the material lineup)
@@ -5327,8 +5488,9 @@ colour spaces: these should match to the pixel) over four lit spheres (one sun, 
 described in words and made as graphs in both engines.
 
 1. `python3 make_assets.py <folder>`: the textures (PNG) and meshes (`.glb`) all three engines load.
-2. Godot: in a project holding the assets and `godot_lineup.gd`, `godot --headless --path <project> --import`, then
-   `godot --path <project> --script res://godot_lineup.gd -- --out godot.png` (windowed: it renders). It saves the
+2. In a Godot project holding the assets and `godot_lineup.gd`, run `godot --headless --path <project> --import`.
+   Enable mipmap generation for `checker.png` and reimport it so both engines filter the tiled checker
+   at reduced size. Run `godot --path <project> --script res://godot_lineup.gd -- --out godot.png`. It saves the
    materials as VisualShaders.
 3. Unreal: `unreal_lineup.py` in the editor of a project with AA, GI, reflections, AO and grain off
    (`LINEUP_DIR=<folder> LINEUP_OUT=unreal.png`; see its header). It saves the materials under `/Game/Lineup`;
