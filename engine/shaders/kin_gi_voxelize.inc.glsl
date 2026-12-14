@@ -8,11 +8,10 @@
 // than a voxel) is taken as double-sided. A triangle touches a voxel when its plane passes through the voxel's box and
 // the box's three axis-aligned projections overlap the triangle's (Schwarz and Seidel's conservative surface
 // voxelization, 2010): every voxel it
-// passes through, so no ray gets between them. A thread an item; a triangle over more than a few columns of voxels
-// (along the axis its normal is nearest) is shared by its workgroup's threads, a column each. One level's window at a
-// time, and only the voxels of its blocks of 8 x 8 x 8 marked to be made again (`Work`, a bit a stored block): the
-// rest keep what they have (G5c). A workgroup a run of 64 of a copy's triangles, those listed (`Work` too: the runs
-// that reach the blocks to make).
+// passes through, so no ray gets between them. Each team takes a triangle, striding over its columns of voxels
+// along the axis its normal is nearest. One level's window at a time, and only the voxels of its blocks of 8 x 8 x 8
+// marked to be made again (Work, a bit a stored block): the rest keep what they have (G5c). Work also lists the
+// runs of 64 of a copy's triangles that reach the blocks to make.
 layout(local_size_x = 64) in;
 
 layout(set = 0, binding = 0) uniform sampler2D uBase;     // the material's base colour (white without)
@@ -153,6 +152,7 @@ bool load(uint id, out Tri t, out Corners k) {
     }
     t.lo = max(ivec3(floor(lo)), from);
     t.hi = min(ivec3(floor(hi)), to);
+#ifndef KIN_GI_ATTRIBUTES
     const vec3 critical = vec3(greaterThan(t.n, vec3(0.0)));
     t.d1 = dot(t.n, critical - t.v0);
     t.d2 = dot(t.n, (vec3(1.0) - critical) - t.v0);
@@ -166,6 +166,7 @@ bool load(uint id, out Tri t, out Corners k) {
         t.nzx[i] = vec2(-e[i].x, e[i].z) * sy;
         t.dzx[i] = -dot(t.nzx[i], from.zx) + max(0.0, t.nzx[i].x) + max(0.0, t.nzx[i].y);
     }
+#endif
     const vec3 a = abs(t.n);
     t.w = a.x >= a.y && a.x >= a.z ? 0 : a.y >= a.z ? 1 : 2;
     t.u = (t.w + 1) % 3;
@@ -173,7 +174,12 @@ bool load(uint id, out Tri t, out Corners k) {
     return true;
 }
 
-bool touches(Tri t, ivec3 voxel) {
+bool needs_visit(Tri t, ivec3 voxel) {
+#ifdef KIN_GI_ATTRIBUTES
+    // visit() checks this dirty voxel's unique owner. Only a triangle that
+    // already passed the overlap and alpha tests can own it.
+    return true;
+#else
     const vec3 q = vec3(voxel);
     const float np = dot(t.n, q);
     if ((np + t.d1) * (np + t.d2) > 0.0) {
@@ -186,6 +192,7 @@ bool touches(Tri t, ivec3 voxel) {
         }
     }
     return true;
+#endif
 }
 
 // The barycentric weights of the triangle's point nearest `q` (Ericson, Real-Time Collision Detection, 5.1.5).
@@ -331,13 +338,13 @@ void column(Tri t, Corners k, ivec2 c, uint item) {
         voxel[t.w] = w;
         if (p.low.w != 0) {
             // A dense box needs neither the dirty-mask lookup nor wrapping rejected triangle/voxel pairs.
-            if (touches(t, voxel)) {
+            if (needs_visit(t, voxel)) {
                 visit(t, k, voxel, kin_gi_wrap(voxel, ivec3(p.size.xyz)), item);
             }
         } else {
             // A moving window's bounding box may cover several thin slabs. Reject the kept blocks before SAT.
             const ivec3 st = kin_gi_wrap(voxel, ivec3(p.size.xyz));
-            if (dirty_at(st) && touches(t, voxel)) {
+            if (dirty_at(st) && needs_visit(t, voxel)) {
                 visit(t, k, voxel, st, item);
             }
         }
@@ -354,46 +361,27 @@ ivec2 column_at(Tri t, uint i) {
     return ivec2(t.lo[t.u] + int(i % across), t.lo[t.v] + int(i / across));
 }
 
-shared uint shared_items[64];
-shared uint shared_count;
-
 void main() {
+    // Four independent triangles per group. Wide triangles share their columns
+    // without queuing a second pass or making the other teams reload them.
+    const uint lanes = 16u; // gi_voxel_lanes in gpu_gi3d.cpp
     const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    if (group >= p.first.w) {
-        return; // the whole workgroup
+    const uint run = group / lanes; // 64 threads per group, 64 triangles per run
+    if (run >= p.first.w) {
+        return;
     }
-    const uint triangle = work[p.first.z + group * 2u + 1u] * 64u + gl_LocalInvocationIndex;
-    const uint id = work[p.first.z + group * 2u] * p.mesh.y + triangle;
-    if (gl_LocalInvocationIndex == 0u) {
-        shared_count = 0u;
+    const uint within = (group % lanes) * (64u / lanes) + gl_LocalInvocationIndex / lanes;
+    const uint triangle = work[p.first.z + run * 2u + 1u] * 64u + within;
+    if (triangle >= p.mesh.y) {
+        return;
     }
-    memoryBarrierShared();
-    barrier();
-    if (triangle < p.mesh.y) {
-        Tri t;
-        Corners k;
-        if (load(id, t, k)) {
-            const uint n = columns(t);
-            if (n <= 8u) {
-                for (uint i = 0u; i < n; ++i) {
-                    column(t, k, column_at(t, i), p.size.w + id);
-                }
-            } else {
-                shared_items[atomicAdd(shared_count, 1u)] = id;
-            }
-        }
-    }
-    memoryBarrierShared();
-    barrier();
-    const uint wide = shared_count;
-    for (uint s = 0u; s < wide; ++s) {
-        const uint shared_id = shared_items[s];
-        Tri t;
-        Corners k;
-        load(shared_id, t, k);
+    const uint id = work[p.first.z + run * 2u] * p.mesh.y + triangle;
+    Tri t;
+    Corners k;
+    if (load(id, t, k)) {
         const uint n = columns(t);
-        for (uint i = gl_LocalInvocationIndex; i < n; i += 64u) {
-            column(t, k, column_at(t, i), p.size.w + shared_id);
+        for (uint i = gl_LocalInvocationIndex % lanes; i < n; i += lanes) {
+            column(t, k, column_at(t, i), p.size.w + id);
         }
     }
 }

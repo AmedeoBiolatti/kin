@@ -242,8 +242,12 @@ int run(const Options& o) {
     return 0;
 }
 } // namespace
+int run_material_bench(int argc, char** argv);
+
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string_view(argv[1]) == "--gi-bistro")
+            return run_material_bench(argc, argv);
         return run(options(argc, argv));
     } catch (const std::exception& e) {
         std::fprintf(stderr, "scene_bench: %s\n", e.what());

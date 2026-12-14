@@ -22,8 +22,9 @@ struct Ranges {
         free.reserve(capacity);
         free.push_back({0, bytes});
     }
+    static VkDeviceSize aligned(VkDeviceSize bytes) { return (bytes + 255) & ~VkDeviceSize(255); }
     Range take(VkDeviceSize bytes) {
-        bytes = (bytes + 255) & ~VkDeviceSize(255);
+        bytes = aligned(bytes);
         for (std::size_t i = 0; i < free.size(); ++i) {
             auto& range = free[i];
             if (range.size < bytes)
@@ -62,7 +63,7 @@ struct AsSlot {
     VkDeviceAddress address = 0;
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     VkAccelerationStructureBuildGeometryInfoKHR build{};
-    Range input, storage, scratch;
+    Range input, storage, scratch, attributes;
     u32 capacity = 0, count = 0;
     bool built = false;
     Pending pending;
@@ -73,6 +74,10 @@ struct MeshEntry {
     std::weak_ptr<IMeshBackend3D> mesh;
     u64 serial = 0, content = 0;
     std::shared_ptr<Blas> blas;
+};
+struct MeshInput {
+    MeshEntry* entry;
+    bool mapped;
 };
 struct Snapshot : AsSlot {
     std::vector<VkAccelerationStructureInstanceKHR> instances;
@@ -100,26 +105,83 @@ struct Pool {
     std::vector<std::shared_ptr<Snapshot>> snapshots;
     std::array<std::shared_ptr<Descriptor>, recordings> descriptors;
     VkDescriptorPool descriptor_pool{};
+    std::array<Range, 9> probe_inputs{};
+    std::array<Range, 9> probe_counters{};
+    VkDeviceSize input_bytes = 0;
+    bool fitted = false;
+
+    // Large probe scenes have both per-triangle hit data and device-specific AS
+    // sizes. Count each distinct mesh once, leaving room for replacements without
+    // reserving the entire user limit or eight copies of the largest mesh.
+    VkDeviceSize fit_probes(std::span<const MeshInput> meshes, u64 probe_bytes) {
+        fitted = true;
+        const auto scratch_align = gpu.properties.minAccelerationStructureScratchOffsetAlignment;
+        const auto storage_bytes = [&](const VkAccelerationStructureBuildSizesInfoKHR& sizes) {
+            return Ranges::aligned(sizes.accelerationStructureSize) +
+                   Ranges::aligned(sizes.buildScratchSize + scratch_align);
+        };
+        AsSlot slot;
+        const auto top = describe(slot, limits.instances, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
+        VkDeviceSize device_bytes =
+            probe_inputs.size() * (storage_bytes(top) + Ranges::aligned(sizeof(NativeGiQueries3D)));
+        const auto instances = Ranges::aligned(u64(slot.capacity) * sizeof(VkAccelerationStructureInstanceKHR));
+        input_bytes = probe_inputs.size() * (instances + Ranges::aligned(probe_bytes));
+        for (const auto& source : meshes) {
+            const auto count = source.entry->key->gi_triangles.size() / 3;
+            native_require(count && count <= UINT32_MAX / 3, "native mesh primitive limit");
+            const auto sizes = describe(slot, u32(count), VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR);
+            device_bytes += storage_bytes(sizes);
+            input_bytes += Ranges::aligned(count * 3 * sizeof(Vec3f));
+            if (source.mapped)
+                input_bytes +=
+                    Ranges::aligned(source.entry->key->native_vertices.size() * sizeof(GpuMesh3D::NativeVertex));
+        }
+        native_require(input_bytes + device_bytes <= limits.bytes, "native fixed arena exhausted");
+        // Preserve the usual small-scene headroom when a level starts empty.
+        const auto spare = (limits.bytes - input_bytes - device_bytes) / 2;
+        input_bytes += std::min<VkDeviceSize>(8ull << 20, spare) & ~VkDeviceSize(255);
+        device_bytes += std::min<VkDeviceSize>(24ull << 20, spare) & ~VkDeviceSize(255);
+        return device_bytes;
+    }
+
     Pool(SDL_GPUDevice* d, std::shared_ptr<NativeRayBudget> budget, Pipeline p, NativeRaySceneLimits options,
-         std::shared_ptr<NativeRaySceneStats> counters)
+         std::shared_ptr<NativeRaySceneStats> counters, std::span<const MeshInput> meshes, u64 probe_bytes)
         : gpu(d, 0, std::move(budget)), pipeline(std::move(p)), limits(options), stats(std::move(counters)) {
         try {
             KIN_PROFILE_SCOPE("ray.pool.init");
-            const auto host_bytes = (limits.bytes / 4) & ~u64(255);
-            native_require(host_bytes && limits.bytes - host_bytes >= 256, "native fixed arena budget");
-            input = &gpu.buffer(host_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
-                                nullptr, true);
-            const auto device_bytes = (limits.bytes - gpu.budget->used) & ~u64(255);
+            input_bytes = (limits.bytes / 4) & ~u64(255);
+            const auto fitted_bytes = probe_bytes && limits.bytes > NativeRaySceneLimits{}.bytes
+                                          ? fit_probes(meshes, probe_bytes) : 0;
+            native_require(input_bytes && limits.bytes - input_bytes >= 256, "native fixed arena budget");
+            if (probe_bytes)
+                native_require(input_bytes <= gpu.device_properties.limits.maxStorageBufferRange,
+                               "native GI input arena exceeds storage binding limit");
+            using Mapping = NativeRayResources::Mapping;
+            const auto allocate_input = [&](Mapping mapping) {
+                input = &gpu.buffer(input_bytes,
+                                    VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR |
+                                        VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                    nullptr, mapping);
+            };
+            // Fixed splits spend the remaining budget after the driver's input alignment.
+            if (!fitted)
+                allocate_input(Mapping::Host);
+            const auto device_bytes = fitted ? fitted_bytes : (limits.bytes - gpu.budget->used) & ~u64(255);
             native_require(device_bytes, "native fixed arena budget");
             device = &gpu.buffer(device_bytes, VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR |
-                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            native_vkcheck(gpu.vkMapMemory(gpu.context.device, input->memory, 0, host_bytes, 0, &mapped),
+                                                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            // Large scenes know both sizes. Reserve mandatory AS storage before trying
+            // to keep the attributes read by every probe hit in local memory too.
+            if (fitted)
+                allocate_input(Mapping::PreferLocal);
+            native_vkcheck(gpu.vkMapMemory(gpu.context.device, input->memory, 0, input_bytes, 0, &mapped),
                            "map native input arena");
             const auto max_blas = std::size_t(limits.meshes) * (recordings + 1);
             blas.reserve(max_blas);
             snapshots.reserve(recordings + 1);
-            inputs.init(host_bytes, max_blas + recordings + 3);
-            storage.init(device_bytes, 2 * (max_blas + recordings + 1) + 2);
+            inputs.init(input_bytes, 2 * max_blas + recordings + probe_inputs.size() + 3);
+            storage.init(device_bytes, 2 * (max_blas + recordings + 1) + 2 + probe_counters.size());
             descriptor_pool = gpu.make_pool(recordings);
             for (auto& descriptor : descriptors) {
                 descriptor = std::make_shared<Descriptor>();
@@ -127,7 +189,7 @@ struct Pool {
                 ++stats->descriptor_sets;
             }
             // A game records once a frame: eight submissions plus its next snapshot.
-            for (u32 i = 0; i < 9; ++i) {
+            for (u32 i = 0; i < probe_inputs.size(); ++i) {
                 auto slot = std::make_shared<Snapshot>();
                 snapshots.push_back(slot);
                 create(*slot, limits.instances, VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR);
@@ -140,12 +202,22 @@ struct Pool {
         }
     }
     ~Pool() { cleanup(); }
+    void warm_probes(u64 bytes, bool counted) {
+        for (auto& range : probe_inputs)
+            if (!range.size)
+                range = inputs.take(bytes);
+        if (counted)
+            for (auto& range : probe_counters)
+                if (!range.size)
+                    range = storage.take(sizeof(NativeGiQueries3D));
+    }
     void release(AsSlot& slot) noexcept {
         if (slot.handle)
             gpu.vkDestroyAccelerationStructureKHR(gpu.context.device, slot.handle, nullptr);
         slot.handle = VK_NULL_HANDLE;
         slot.address = 0;
         inputs.release(slot.input);
+        inputs.release(slot.attributes);
         storage.release(slot.storage);
         storage.release(slot.scratch);
         slot.capacity = 0;
@@ -171,7 +243,7 @@ struct Pool {
             }
     }
     void warm_meshes(std::size_t active) {
-        if (!active)
+        if (!active || fitted)
             return;
         KIN_PROFILE_SCOPE("ray.pool.warm");
         u32 capacity = 1;
@@ -192,44 +264,55 @@ struct Pool {
                 throw;
         }
     }
-    void create(AsSlot& slot, u32 count, VkAccelerationStructureTypeKHR type) {
+    // The size query needs the build description, but no buffer addresses.
+    // Use this same description when creating the actual acceleration structure.
+    VkAccelerationStructureBuildSizesInfoKHR describe(AsSlot& slot, u32 count, VkAccelerationStructureTypeKHR type) {
         const bool top = type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         const auto maximum = top ? gpu.properties.maxInstanceCount : gpu.properties.maxPrimitiveCount;
         native_require(count <= maximum, "native AS primitive/instance limit");
-        const auto capacity = u32(std::min<u64>(maximum, std::bit_ceil(u64(std::max(1u, count)))));
+        const auto capacity =
+            !top && fitted ? count : u32(std::min<u64>(maximum, std::bit_ceil(u64(std::max(1u, count)))));
+        slot.capacity = capacity;
+        slot.geometry = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
+        if (top) {
+            slot.geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            slot.geometry.geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+        } else {
+            slot.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            slot.geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+            auto& triangles = slot.geometry.geometry.triangles;
+            triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
+            triangles.vertexStride = sizeof(Vec3f);
+            triangles.maxVertex = capacity * 3 - 1;
+            triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
+        }
+        slot.build = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
+        slot.build.type = type;
+        slot.build.flags = !top && limits.blas_fast_build
+                               ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
+                               : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+        slot.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+        slot.build.geometryCount = 1;
+        slot.build.pGeometries = &slot.geometry;
+        VkAccelerationStructureBuildSizesInfoKHR sizes{
+            VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
+        gpu.vkGetAccelerationStructureBuildSizesKHR(
+            gpu.context.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &slot.build, &capacity, &sizes);
+        return sizes;
+    }
+    void create(AsSlot& slot, u32 count, VkAccelerationStructureTypeKHR type) {
+        const bool top = type == VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
         release(slot);
         try {
-            slot.input =
-                inputs.take(u64(capacity) * (top ? sizeof(VkAccelerationStructureInstanceKHR) : 3 * sizeof(Vec3f)));
-            slot.geometry = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
-            if (top) {
-                slot.geometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-                auto& instances = slot.geometry.geometry.instances;
-                instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-                instances.data.deviceAddress = input->address + slot.input.offset;
-            } else {
-                slot.geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-                slot.geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-                auto& triangles = slot.geometry.geometry.triangles;
-                triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-                triangles.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
-                triangles.vertexStride = sizeof(Vec3f);
-                triangles.vertexData.deviceAddress = input->address + slot.input.offset;
-                triangles.maxVertex = capacity * 3 - 1;
-                triangles.indexType = VK_INDEX_TYPE_NONE_KHR;
-            }
-            slot.build = {VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-            slot.build.type = type;
-            slot.build.flags = !top && limits.blas_fast_build
-                                   ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR
-                                   : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-            slot.build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-            slot.build.geometryCount = 1;
-            slot.build.pGeometries = &slot.geometry;
-            VkAccelerationStructureBuildSizesInfoKHR sizes{
-                VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-            gpu.vkGetAccelerationStructureBuildSizesKHR(
-                gpu.context.device, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &slot.build, &capacity, &sizes);
+            const auto sizes = describe(slot, count, type);
+            slot.input = inputs.take(u64(slot.capacity) * (top ? sizeof(VkAccelerationStructureInstanceKHR)
+                                                               : 3 * sizeof(Vec3f)));
+            const auto address = input->address + slot.input.offset;
+            if (top)
+                slot.geometry.geometry.instances.data.deviceAddress = address;
+            else
+                slot.geometry.geometry.triangles.vertexData.deviceAddress = address;
             slot.storage = storage.take(sizes.accelerationStructureSize);
             const auto alignment = gpu.properties.minAccelerationStructureScratchOffsetAlignment;
             slot.scratch = storage.take(sizes.buildScratchSize + alignment);
@@ -244,7 +327,6 @@ struct Pool {
             slot.build.scratchData.deviceAddress =
                 (device->address + slot.scratch.offset + alignment - 1) & ~VkDeviceAddress(alignment - 1);
             slot.address = gpu.as_address(slot.handle);
-            slot.capacity = capacity;
             ++(top ? stats->tlas_creations : stats->blas_creations);
         } catch (...) {
             release(slot);
@@ -274,6 +356,8 @@ struct Pool {
             create(**best, count, type);
         }
         auto result = *best;
+        // Reassignment is fence-safe here. Never reuse hit data from the previous mesh.
+        inputs.release(result->attributes);
         result->count = count;
         result->built = false;
         result->pending = {};
@@ -289,15 +373,26 @@ struct Pool {
                     source.gi_triangles.size() * sizeof(Vec3f));
         return result;
     }
+    void hit_attributes(Blas& slot, const GpuMesh3D& mesh) {
+        native_require(mesh.native_vertices.size() == u64(slot.count) * 3, "missing native hit attributes");
+        if (!slot.attributes.size) {
+            const auto bytes = mesh.native_vertices.size() * sizeof(GpuMesh3D::NativeVertex);
+            slot.attributes = inputs.take(bytes);
+            std::memcpy(static_cast<u8*>(mapped) + slot.attributes.offset, mesh.native_vertices.data(), bytes);
+        }
+    }
     std::shared_ptr<Snapshot> scene(std::span<const VkAccelerationStructureInstanceKHR> instances,
-                                    std::span<const MeshEntry> meshes) {
+                                    std::span<const MeshInput> meshes) {
         KIN_PROFILE_SCOPE("ray.tlas.create");
         auto result =
             take(snapshots, u32(instances.size()), VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR, recordings + 1);
         result->instances.reserve(limits.instances);
         result->meshes.reserve(limits.meshes);
         result->instances.assign(instances.begin(), instances.end());
-        result->meshes.assign(meshes.begin(), meshes.end());
+        result->meshes.clear();
+        // A queued snapshot must own its BLAS references even after the next cache edit.
+        for (const auto& mesh : meshes)
+            result->meshes.push_back(*mesh.entry);
         if (!instances.empty())
             std::memcpy(static_cast<u8*>(mapped) + result->input.offset, instances.data(), instances.size_bytes());
         return result;

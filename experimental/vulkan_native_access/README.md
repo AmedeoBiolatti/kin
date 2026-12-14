@@ -1,10 +1,21 @@
 # Native Vulkan access experiment
 
-Branch: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. This branch owns the
+Original experiment: `exp/vulkan-native-access`, based on Kin `f3e66e1d`. It owns the
 bridge, its isolated proof, internal scene cache, device/ledger hooks, optional
 runtime device flag, GPU timestamp profiling, Blockfield comparison adapter and
-opaque Bistro geometry benchmark. The
+opaque Bistro geometry benchmark and experimental probe GI gather. The
 renderer CPU optimization edits in the original worktree are outside this experiment.
+
+Current integration is on `fix/gi-native-lighting`, rebased onto local `main`
+`25cd849b` on 2026-11-13. Renderer changes from main are inherited; native/GI
+hooks remain this branch's responsibility. Blockfield has moved to the
+[kin gallery](https://github.com/AmedeoBiolatti/kin-gallery). Its engine-local
+adapter and route runner are no longer included. The Blockfield commands and
+measurements below describe the historical experiment, retained in
+`backup/gi-native-lighting-before-main-20261113`; a porting patch is saved at
+`out/runs/gi-main-rebase-20261113/blockfield-experiment.patch`.
+The standalone proof, GI room and Bistro tools remain here. Their comparison
+runners use `compare_common.py` and do not depend on gallery example files.
 
 The experiment tests whether Kin can add native ray-query work while retaining
 SDL_GPU's device, command submission and normal raster rendering. Enable it explicitly:
@@ -42,8 +53,10 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 3, including queue-family identity
-and timestamp-only recording). An RGBA8, single-sample,
+and callback are internal experiment interfaces. ABI 8 accepts the two
+prepass textures and an optional RGBA8 material guide as an alternative
+to the three GI atlases for the storage buffer output.
+For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
 [standalone geometry contract](../../docs/render_graph.md#geometry-operations-and-data-attachments).
@@ -922,3 +935,1087 @@ validation in both SDL API modes with no reported errors/hazards. Eight existing
 renderer, startup-policy, direct-cache, geometry/preparation, material-input/lifetime
 and attachment-graph checks passed in each mode. Experiment-disabled factory/backend
 syntax and corrected 2D-only syntax checks passed. Shared SDL sources remain clean.
+
+
+## Experimental triangle-hit probe GI
+
+See [GI_FIXED.md](../../GI_FIXED.md) for the guide comparison, implemented blend
+and voxel-lighting fixes, remaining work, validation criteria and measurement limits.
+
+With both experimental build options enabled, set
+`scene.global_illumination.probes.native_ray_query = true` and
+`scene.global_illumination.emitters = GiEmitters3D::Probes`. The flag defaults off.
+This replaces the voxel ray gather with closest triangle hits; it keeps the existing
+voxel placement, probe scheduling, irradiance/distance histories,
+classification and half-resolution resolve. Direct sun shadows remain raster maps.
+Native gathering skips voxel lighting and its dedicated GI sun map unless the Radiance debug view needs them; that
+debug view refreshes the whole volume, including strength-only emission edits made
+while lighting was skipped. Voxel gathering and unsupported-scene fallback retain
+voxel lighting. Fresh probe histories initialize the whole radiance volume before
+voxel gathering, including the first render after switching back from native mode.
+Native admission now runs before shadow-map planning. Failed native preparation
+therefore still gets a voxel sun map in the same render. Cold native-only views
+do not allocate that map; a map created by an earlier voxel/debug consumer stays
+cached, and is refreshed on demand after caster or sun changes. Raster direct sun
+shadows are unchanged.
+It is a correctness/performance prototype, with no production material parity claim.
+
+### Q6.2 textured probe hits
+
+Static stock opaque and masked meshes support material colour, instance tint,
+base-relative and independent emission, and two-sided surfaces. Mapped hits
+interpolate mesh UVs and shading normals. Geometry still decides back faces and
+ray offsets. Both probe and sun visibility rays test masked candidates against
+the base alpha cutoff, including material and instance opacity. Plain opaque
+instances require no candidate checks. The separate native camera-shadow
+experiment still requires opaque casters.
+
+The gather binds the raster base and emissive textures directly. Material UV
+scale, offset, wrapping and filter settings apply. The explicit mip footprint
+uses a quarter of the probe ray angular spacing, hit distance and the triangle's
+UV-to-world area ratio. This isotropic estimate can soften distant foliage or
+miss grazing-angle detail. Hardware decodes sRGB textures. The shader decodes sRGB bytes in UNORM views, including BC1, BC3, BC7 and ASTC 4 × 4. Like voxel GI, the bounce treats metals as diffuse
+and ignores normal, occlusion and metallic-roughness maps. Raster shading keeps
+its full material.
+
+The mapped variant needs nonuniform sampled-image indexing and room for 128
+map/sampler pairs plus three atlases. Repeated pairs share one slot. Devices
+without that feature can still use plain hits. Changing a texture, sampler or
+UV transform wakes adaptive probes while reusing geometry. Changing a draw
+between opaque and masked updates the instance flags and rebuilds the TLAS.
+A mesh on a mapped-capable native device retains 60 bytes of UVs and normals
+per static level-zero triangle on the CPU. The native arena uploads those
+attributes once per mapped BLAS slot. The scene uses at most 2,048 meshes and
+2,048 instances. Set the per-view ceiling with `probes.max_native_bytes`.
+See [Q6.3](#q63-scene-preparation-and-memory) for the allocation policy.
+
+Unsupported maps, exhausted budgets, blending, non-white vertex colours,
+custom surfaces, skinned/morphed/dynamic meshes, local/fill lights, sky or
+environment maps, exact area emitters, particles, weather and overlays select
+voxel gathering. Check `RenderDebugStats3D::ray_gi_fallback` for the reason.
+Changing gather backend invalidates history. Native recording failures after
+admission fail the frame.
+
+The optional workload uses the external Bistro port's baked content directory
+containing `level/level.json` and `models/`. In a native Vulkan build, run
+the following from a writable capture directory with `BENCH` set to the
+absolute path of `kin_vulkan_scene_bench`.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt R1
+"$BENCH" --gi-bistro "$CONTENT" voxel V1
+"$BENCH" --gi-bistro "$CONTENT" off D
+"$BENCH" --gi-bistro "$CONTENT" rt RT --track
+"$BENCH" --gi-bistro "$CONTENT" voxel VT --track
+"$BENCH" --gi-bistro "$CONTENT" off DT --track
+```
+
+The three 512 × 320 cameras use a daytime sun, black environment and the same
+non-blended surfaces. Night-only placements and additive and blended parts are
+excluded. Baked emission strengths use a fixed 0.02 scale. The native run allows
+up to 1,536 MiB. Each prefix yields a CPU and a source-frame GPU timing CSV
+and final images. For each 384-frame GI shot, compare frames 128–255 at rest
+and 256–351 in motion. Compare the paired images from the separate tracking
+runs at frames `i` and `606 - i` for `i = 255, 259, ..., 299`. Their readbacks
+disturb timing. The GI-off control uses 16 frames per shot by default.
+With `--track` it follows the same 384-frame sweep as both GI paths. Use
+the matching GI-off image at each position to identify surfaces in shade.
+The control also checks that the direct lighting agrees on the return trip.
+
+### Q6.3 scene preparation and memory
+
+A view with a probe budget above 32 MiB sizes its two buffers on first use.
+The CPU collects each unique mesh in first-draw order and includes UVs and
+normals if any of its draws uses a map. The allocator queries Vulkan for
+bottom-level acceleration structure (BLAS) storage and scratch space using
+each actual triangle count. It also accounts for nine top-level structures
+(TLAS), material snapshots, query counters and alignment. The remaining
+budget allows up to 8 MiB extra for inputs and 24 MiB for device storage.
+These views skip preallocating eight spares sized for the largest mesh.
+Small probe budgets and the camera-shadow path retain the fixed split of
+one quarter host input and three quarters device storage.
+
+The buffers stay fixed while the view uses this cache. Large changes to the
+mesh set can exhaust its spare space even below the configured ceiling.
+In that case the stock renderer uses voxel GI for that frame, releases the
+cache through the existing retirement path and sizes a fresh one on the next
+attempt. A scene above the ceiling stays on voxel GI. Check `ray_gi_native_bytes`
+for actual allocation and `ray_gi_fallback` for rejected requests.
+
+The mesh lookup table persists across frames. The renderer verifies mesh
+lifetime, serial and content before reuse. Reordering draws changes instance
+order without invalidating unchanged BLASes. The lookup table never determines
+shader indices. The ordered draw list does, and queued snapshots retain
+ownership of the structures they reference.
+
+For a comparison, use independent processes and alternate build order.
+Match GPU samples by source frame and compare CPU render-call times separately.
+The CPU CSV's `payload` includes the native buffers. The GPU CSV's `blas` and
+`tlas` counts show work in the source frame, while the CPU CSV reports builds
+through the previous submission. Compare captures against the same gather path
+with direct image equality, including the separate `--track` runs.
+
+### Q6.4 probe input placement
+
+Masked candidates and committed hits read positions, UVs and normals from
+the input buffer on every gather. For probe budgets above 32 MiB, allocate
+the required device storage for acceleration structures and scratch first.
+Then prefer a device-local memory type for the input buffer that also allows
+coherent CPU writes. Check the buffer's allowed types and heap sizes. If no local
+memory type qualifies or the local allocation returns
+`VK_ERROR_OUT_OF_DEVICE_MEMORY`, use a compatible coherent host type when
+available. Smaller pools and camera shadows keep their original placement.
+
+This can increase video memory use on discrete GPUs. The two buffer sizes,
+allocation ceiling, mapping lifetime and snapshot retirement rules stay the
+same. Compare device memory telemetry alongside Kin's tracked bytes. Use
+the Q6.2 commands with identical assets, ray counts and camera paths.
+
+### Q6.5 distance bounds for alpha-tested surfaces
+
+A ray through a dense canopy can test hundreds of triangles after its mip
+footprint has made every leaf transparent. For a square power-of-two BC3
+texture with a complete mip chain, Kin bounds the alpha of the last two
+levels at upload. Both levels fit in one block each. The bound includes
+the explicit opaque selector and leaves two alpha codes of headroom below
+the material cutoff. Other textures keep the full test.
+
+The mesh cache records the smallest UV area per unit surface area across
+all triangles. Degenerate triangles disable the optimization. A bound on
+the instance transform's area expansion converts the result to world
+space. Instances covering at least one UV tile per square unit before
+material tiling can join the short-range group. Changing a texture or
+cutoff across that eligibility boundary updates the TLAS instance mask.
+The BLAS stays valid. UV and sampler edits only affect the query range.
+
+For the smallest adjusted density `d` in the group and `n` rays per probe,
+the existing footprint reaches the 2 × 2 mip at `sqrt(n / (pi * d))`.
+The CPU adds 12.5% distance headroom. Unknown samplers, disabled mips,
+anisotropy, nonzero sampler bias or an unusable range select the original
+single traversal. With a valid range, a primary or sun ray checks all
+geometry up to that distance. On a miss it traces the full interval again
+with the short-range group excluded. The overlap avoids a gap at the
+boundary. All other surfaces still participate at every distance.
+
+Repeat the Q6.2 commands and compare against Q6.4 with the same sampler
+settings and budget. The native proof covers near leaves, opaque surfaces
+behind cutouts, changes to tiling, scale and mip filtering, secondary sun
+blockers and the opaque BC3 selector.
+
+### Q6.6 filtered cutout distance and frame timing
+
+For the Q6.5 group, the CPU now also bounds the 4 × 4 mip. Let `a` be the
+previous upper bound across 2 × 2 and 1 × 1, `b` the 4 × 4 bound and
+`k = 255 * cutoff - 2`. Membership already guarantees `a < k`. With
+linear mip filtering, a blend with weight `w` on the finer level has
+alpha at most `a + w * (b - a)`. The cutoff is therefore safe one mip
+earlier when `b <= k`, or `(k - a) / (b - a)` mips earlier otherwise.
+Nearest mip filtering switches half a level earlier. A missing 4 × 4
+level uses 255 as the upper bound.
+
+For an advance of `f` levels, multiply each draw's UV density by
+`2^(2*f)` before taking the group minimum. This scales its required
+distance by `2^-f`. The two-code allowance, distance headroom, overlapping
+queries and sampler restrictions still apply. The native proof checks
+the different coverage of nearest and linear filtering and an opaque
+selector in the last texel of the 4 × 4 block.
+
+To compare frame pacing, run the Q6.2 commands while sampling GPU clocks
+and power limits. The CPU CSV appends `start_unix_us` just before the timed
+render call. The GPU CSV appends `reported_frame`, the CPU frame in which
+the timing became available. Use the source frame's start and the end
+of the reporting render call to locate nearby telemetry. These times
+bound the work only approximately. Keep using the source frame for
+camera windows and GPU durations.
+
+### Q6.7 voxel block updates
+
+Hardware and voxel probe gathering both use the distance field for probe
+placement. When a window gains a slab, the voxelizer now distributes the
+wide triangles of each 64-triangle run across up to four teams. A single
+wide triangle retains the full workgroup. The material pass checks the
+owner selected by the coverage pass, which already tested triangle overlap
+and cutout alpha. Keep the dirty-block check in both passes. Entries
+outside the updated blocks can hold unrelated scratch data.
+
+The jump flood seeds every voxel of each disjoint flood box before reading
+any temporary seeds. Only the persistent textures need toroidal addressing.
+Scratch addresses use window coordinates and a level offset. The final
+round writes distances only inside the write box and produces no seeds.
+The five rounds, search radius, tie breaking and placement rules are unchanged.
+
+Use both Q6.2 gathering modes. In each moving window, join the CPU CSV's
+`blocks` column to the GPU CSV by source frame. For these cameras, frames
+287, 320, 640 and 735 each rebuild 96 blocks. Compare their view times
+separately as well as keeping them in the usual motion percentiles.
+In `kin_render3d_tests test_gpu_gi_scene_scrolls`, moving one slab in
+each direction must reproduce a fresh build byte for byte, including
+distances and material data in a 96 × 64 × 96 window.
+
+### Q6.8 pacing the Bistro comparison
+
+The Q6.2 commands run uncapped by default. To compare GPU work at a
+similar submission rate on a laptop with variable clocks, add `--fps N`
+to the benchmark. Use a positive integer. For example, run both modes
+with the same limit and separate output prefixes.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt paced-rt --fps 240
+"$BENCH" --gi-bistro "$CONTENT" voxel paced-voxel --fps 240
+```
+
+After presenting, the benchmark waits until one frame period has passed
+since the start of the render call. A frame that overruns its period
+does not borrow time from the next frame. The wait is outside `cpu_ms`
+and the GPU timestamps. Frame numbers, camera motion, GI settings and
+CSV columns are unchanged. Keep `--track` in a separate run.
+
+Check the actual spacing of consecutive `start_unix_us` samples. A cap
+sets a minimum interval and the wait can overshoot. Report that spacing
+alongside the GPU view time. A lower GPU time under a cap can coexist
+with fewer frames per second. Interleave capped and uncapped runs, and
+record both core and memory clocks, power limits and temperature.
+
+For the street motion check, frames 641 through 734 exclude the two
+slab updates. Compare these same 94 source frames across runs. Keep the
+updates in the ordinary motion window. The clock readings near a frame
+are approximate and several frames can share a reading.
+
+### Q6.10 probe coverage on the Bistro sweep
+
+The street camera puts the far façade near the end of the original probe
+window. Use `--grid` to compare wider coverage at the same ray budget.
+
+| Grid | Cells per level | Cell size | Probe spacing | Horizontal width | Total probes |
+|---|---|---|---|---|---:|
+| `base` (default) | 96 × 64 × 96 | 0.5 m | 2 m | 48 m | 9,216 |
+| `coarse` | 96 × 64 × 96 | 0.75 m | 3 m | 72 m | 9,216 |
+| `wide` | 128 × 64 × 128 | 0.5 m | 2 m | 64 m | 16,384 |
+| `two-level` | 96 × 64 × 96 | 0.5 and 1 m | 2 and 4 m | 48 and 96 m | 18,432 |
+
+Each grid updates 1,024 probes per frame with 32 rays each. The two
+levels share that budget, so a probe can take longer to refresh. The
+setting applies to both `rt` and `voxel`. GI-off runs have no probe grid.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt base --track
+"$BENCH" --gi-bistro "$CONTENT" rt outer --grid two-level --track
+"$BENCH" --gi-bistro "$CONTENT" rt timed --grid two-level --fps 240
+```
+
+Compare the two settled street images in the 56 × 108 rectangle starting
+at (266, 65) from the top left. Check the near wall at (363, 45), 95 × 128,
+and all the paired views too. Measure frame times without `--track` and
+include block updates. Their frame numbers depend on the grid.
+
+### Q6.11 street travel and lighting response
+
+Use `--response step` to run a single 3,840-frame street shot. The
+camera moves 12 m along X and back. After it stops, the sun dims to
+10% and then returns to full strength. `bright` and `dim` hold the sun at
+the respective intensities throughout the same path. Omitting the option
+retains the original three shots. Keep separate output prefixes.
+
+```sh
+for grid in base two-level
+do
+    for light in step bright dim
+    do
+        "$BENCH" --gi-bistro "$CONTENT" rt "$grid-$light" --grid "$grid" --response "$light" --track
+    done
+    "$BENCH" --gi-bistro "$CONTENT" rt "$grid-timed" --grid "$grid" --response step --fps 240
+done
+"$BENCH" --gi-bistro "$CONTENT" off direct --response step --track
+```
+
+| Frames | Step run |
+|---|---|
+| 0–383 | Warm up at the street camera with full sun |
+| 384–623 | Move 5 cm per frame from X = −14 m to −2 m |
+| 624–863 | Return at the same speed |
+| 864–1279 | Hold the starting pose |
+| 1280–2559 | Hold the dim sun |
+| 2560–3839 | Restore full sun |
+
+The frame numbers in both CSVs are zero-based. With `--track`, compare
+frames `i` and `1246 - i` for `i = 383, 393, …, 613`. The benchmark also
+captures three frames on either side of every 2 m of travel. Use the
+`blocks` column to locate updates. The base window scrolls in 4 m
+increments and the second in 8 m increments. Compare each change with
+neighbouring frames and the same camera movement with GI off.
+
+The light changes are sampled at offsets 0–15 and then every 16 frames
+through 1264. Frame 2559 ends the dim hold. The final unsuffixed street
+PNG is frame 3839. Compare each step image with the constant-light
+control for that frame, using the same grid. The control images retain
+the same camera and probe update sequence. Measure timing separately
+without `--track`, with and without the cap.
+
+### Q6.12 adaptive sunlight history
+
+Set `scene.global_illumination.probes.native_adaptive_history` to respond
+to changes in sunlight and [emission](#q615-changing-emission). It defaults off, requires
+native gathering and works with or without `native_adaptive_updates`.
+The latter controls classification and skipping. The history option
+preserves the schedule, ray budget, visibility moments and probe age.
+Voxel fallback always uses normal history.
+
+The first native render with the option enabled establishes a baseline.
+Divide the largest absolute channel change in linear sun RGB since the
+last render by the largest channel in either colour (at least 0.0001).
+A fraction above 0.1 starts a new response. Q6.12 initially used the
+fraction directly as the weight of the new light. Q6.13 also responds
+to direction and adjusts recovery as described below.
+
+Compare against the [same street controls](#q611-street-travel-and-lighting-response)
+with the option off. The only extra benchmark argument is `--adaptive-history`
+for `rt`. For example, run the following in a fresh output directory.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt fixed --grid two-level --response step --track
+"$BENCH" --gi-bistro "$CONTENT" rt adaptive --grid two-level --response step --adaptive-history --track
+```
+
+Compare pre-step images byte for byte. Measure the error against the
+matching held-light images throughout each transition. Check variation
+during recovery and late in each hold. Omit `--track` for timing.
+
+### Q6.13 changing sunlight and mixed illumination
+
+The direction trigger compares the normalized direction to its value
+at the last trigger or initialization. A chord longer than 0.1 (about
+5.7 degrees) with a peak channel above 0.0001 counts as a turn. Small
+rotations accumulate. Changing only the length of the vector has no effect.
+
+The initial weight of the new light is the smoothstep of the colour
+fraction between 0 and 1, with a minimum of 0.5 on a turn. For weight
+`w`, the old irradiance counts as `1/w - 1` samples. Add one per full
+level of round-robin slots, then two per level after the first two
+sweeps. New-probe priority slots do not advance the count. With `n`
+prior samples, the level retains at most `n/(n+1)` of the old light,
+subject to the usual young-probe and hysteresis limits. The cap applies
+to a whole batch on that level. In Q6.13 it also shortened the history of
+steady lamps and signs. [Q6.14](#q614-separate-sunlight-history) limits
+the sunlight cap to indirect sunlight. Changes to ambient light or
+emission alone do not trigger this cap.
+
+The [street benchmark](#q611-street-travel-and-lighting-response) keeps
+the same captures, camera, sample schedule and 3,840 frames. These extra
+`--response` values use zero-based frame numbers.
+
+| Value | Sun |
+|---|---|
+| `pulse` | Alternate 10% and full light every 128 frames from 1280 through 2559 for five cycles, then hold full light |
+| `sweep` | Move the X component from +0.6 to −0.6 in 128 linear steps over frames 1280–1407, then back over 2560–2687 |
+| `west` | Hold the mirrored direction throughout |
+
+For `pulse`, compare each interval with `bright` or `dim`. For `sweep`,
+compare with `west` from frame 1408 and `bright` from 2688, after each
+move. Pass `--baked-emission` to keep the lamps and signs at their
+original strengths instead of the 0.02 daytime scale. Apply the same
+option to both controls. For example, to run the mixed test use
+
+```sh
+for light in pulse bright dim
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "mixed-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+### Q6.14 separate sunlight history
+
+With `native_adaptive_history` enabled and no [group tags](#q616-independent-lamp-groups), each native lighting ray supplies
+two answers. The first carries combined light and distance. The second
+carries emission, sky light and their diffuse bounces. They share the
+same hit, material evaluation, probe weights and visibility. A sky miss
+contributes to both. The sun visibility ray is still issued at most once.
+One-sided back hits contribute no light to either history.
+
+The left half of the RGBA16F irradiance atlas stores combined light.
+The right half stores the second contribution using normal hysteresis
+unless an [emission change](#q615-changing-emission) shortens it.
+During a sunlight response, subtract that contribution from each of
+the new and previous combined values, clamp negative differences to zero,
+then blend the two sunlight estimates using the level cap. Add the normally
+filtered contribution back. When the weights agree, blend combined light
+directly. The surface resolve always reads the combined tile. Feedback
+reads both tiles in the same direction. Saturation and half precision
+can hide weak sunlight beside very strong emission.
+
+The second tile adds 512 bytes per stored probe. The second answer
+array follows all primary answers in the same buffer and adds 16 bytes
+per lighting slot. Classification rays have no second answer. With
+adaptive updates, persistent state follows both arrays and convergence
+requires both histories to settle. Placement and recovery reset both.
+Switching atlas widths, including on voxel fallback, starts fresh probes.
+The default and voxel paths keep a single tile.
+
+Use the [mixed benchmark](#q613-changing-sunlight-and-mixed-illumination)
+and its two held controls with the same build. Check the pre-switch
+captures for equality. Compare error and variation in shaded regions
+where steady emitters contribute, then repeat at the daytime emission
+scale. Include the atlas and answer buffer in GPU payload measurements.
+
+### Q6.15 changing emission
+
+With `native_adaptive_history` enabled, compare each instance's linear
+emission RGB with the previous native material snapshot. Divide the
+largest absolute channel change by the peak channel across both colours
+(with a floor of 0.0001). A change in the sampled emission texture,
+version, sampler or UV transform counts as a full change. A base-relative
+emitter without a separate emission map uses its base map for this check.
+
+When the maximum change exceeds 10%, apply the [same recovery curve](#q613-changing-sunlight-and-mixed-illumination)
+independently to the second tile on each level. The cap affects the
+whole grid, including other emitters and ambient light in that tile.
+The sunlight response has its own counter. Changing ambient light alone
+does not start an emission response.
+
+A switch from lit to completely dark has a faster path. It requires
+black sky and ground ambient, unchanged geometry, material order and
+maps, with only emission factors changing to zero. The gather keeps
+sampling the previous factors using the same rays. The combined tile
+shows sunlight alone as each probe updates. The second tile keeps the
+estimate for the lamps, including their bounces. When the same group
+returns, probes add that contribution back on their next visit.
+Both switches wake settled probes. A different material snapshot or
+geometry invalidates the hidden estimate. Untagged partial switches, a cold
+start with the lamps already off and scenes with ambient light use the
+ordinary emission response.
+
+The second tile's negative alpha marks a hidden estimate and identifies
+its material snapshot. Native feedback adds this estimate back only
+for a matching snapshot. The surface resolve still reads just the
+combined tile. The update stores the probe age in the combined alpha
+as before. This uses the Q6.14 atlas and ray buffers without growing
+either one.
+
+The street benchmark changes all emitting draw strengths with
+`Scene3D::set_draw_material`. Sunlight stays constant. With
+`--baked-emission`, the on state uses the original material strengths.
+The off state sets the strengths to zero, so voxel emitter membership
+also changes. Use `bright` and `lamps-off` as the held controls.
+
+| Response | Zero-based switch frames |
+|---|---|
+| `lamps` | Off at 1280, back on at 2560 |
+| `lamps-pulse` | Off at 1280, then alternate every 128 frames through 2432 |
+| `lamps-off` | Off from the first render |
+
+```sh
+for light in lamps lamps-pulse bright lamps-off
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "emission-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Compare against the held image at the same frame and check that
+`pulse` with steady lamps retains its existing sunlight response.
+Omit `--track` for timing.
+
+### Q6.16 independent lamp groups
+
+Use `native_ray_query` and `native_adaptive_history` with
+`GiEmitters3D::Probes`. Tag the materials before warming the view.
+The two groups may use different strengths, colours and emission maps.
+Untagged materials stay with skylight. For example, assign one material
+to a shop window and the other to a street lamp.
+
+```cpp
+using Group = Material3D::EmissionGroup;
+window_material.native_emission_group = Group::A;
+street_material.native_emission_group = Group::B;
+```
+
+Use `Scene3D::set_draw_material` to change `emissive` on every
+emitting draw in the group. Keep the tag when turning it off. Either
+group can turn off, both can turn off, or the groups can swap in one
+render. Sun, sky, ground ambient and untagged lamps keep contributing.
+Tags are experimental C++ inputs. They have no effect on voxel GI or
+when adaptive history is disabled.
+
+Q6.16 applied switches as each probe updated. [Q6.17](#q617-dimming-and-tinting-lamps)
+applies changes during shading, using the same four 8×8 tiles per
+probe. The top row holds ungrouped lighting and its non-solar part.
+The bottom row holds the two reference groups including their bounces.
+
+The extra row costs 1,024 bytes per stored probe beyond Q6.15. Two extra
+RGB answers in vec4 slots cost 32 bytes per scheduled lighting ray.
+Classification keeps its existing slots and adaptive state follows all
+four answer ranges. Placement clears the whole atlas entry. Changing
+between tagged and untagged layouts starts the volume over.
+
+The Bistro benchmark alternates the 96 emitting draws between A and B
+in submission order. It keeps sunlight and linear ambient RGB
+`(0.04, 0.05, 0.06)` fixed. Starting with both groups on, `groups`
+visits the following states at 128-frame intervals from frame 1280.
+
+| Frame | Active groups | Held control |
+|---:|---|---|
+| 1280 | B | `groups-b` |
+| 1408 | Both | `groups-on` |
+| 1536 | A | `groups-a` |
+| 1664 | Both | `groups-on` |
+| 1792 | B | `groups-b` |
+| 1920 | Neither | `groups-off` |
+| 2048 | A | `groups-a` |
+| 2176 | B | `groups-b` |
+| 2304 | A | `groups-a` |
+| 2432 | Both | `groups-on` |
+
+```sh
+for light in groups groups-on groups-a groups-b groups-off
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "bank-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Compare each switch with the held destination at the same frame.
+Omit `--track` for timing. Check `lamps-pulse` and `pulse` separately
+to cover untagged scenes.
+
+### Q6.17 dimming and tinting lamps
+
+Give each group a lit reference with the [Q6.16 tags](#q616-independent-lamp-groups).
+For independent emission, copy the authored material each frame before
+applying the new strength and colour. For example, with `t` between zero
+and one, repeat these operations on the original materials for all
+draws in their respective groups.
+
+```cpp
+auto dimmed = window_material;
+dimmed.emissive *= 1.f - .875f * t;
+scene.set_draw_material(window_draw, dimmed);
+
+auto tinted = street_material;
+tinted.emission_color = street_material.emission_color *
+                        LinearRgb{1.f - .75f * t, 1.f - .5f * t, 1.f + .5f * t};
+scene.set_draw_material(street_draw, tinted);
+```
+
+The renderer compares each instance's linear emission with its stored
+reference. Within a group, all emitting instances must have the same
+multiplier for each channel to within floating-point rounding. This
+works with different colours, strengths and maps. A reference channel
+of zero can stay zero. A nonzero channel can fade to zero and return.
+Changes to the base colour of a base-relative lamp also affect its
+albedo and require an ordinary material update.
+
+The geometry, draw order, textures, samplers, UVs and other material
+inputs must stay fixed. Inconsistent multipliers, a newly lit channel
+without a reference, or a multiplier beyond 65,504 cause a fresh
+snapshot. When replacing a scaled reference the renderer retires
+the old generation for both groups. Its contribution is unavailable
+until the updated probes gather new samples. Ordinary edits at unit
+gain retain the existing change filter. Very high radiance can saturate
+the half-precision tiles, limiting the accuracy of rescaling.
+
+While the snapshot matches, native rays and bounce feedback keep
+estimating both reference groups. Gain changes leave settled probes
+on their existing update schedule. Each group's tile stores its generation
+in alpha. The surface resolve, irradiance debug view and voxel lighting
+feedback read the two matching groups and apply the current multipliers.
+A view borrowing another view's probes also uses its multipliers.
+Every grouped lookup reads three tiles per direction. No additional
+probe or ray storage is needed beyond Q6.16. Changing gains discards
+the previous resolved GI for that frame when temporal antialiasing is
+active. This does not reset the probe volume.
+
+The `groups-fade` benchmark uses the formulas above under the same
+sunlight and ambient lighting as `groups`. From frame 1280, `t` rises
+from zero to one over 128 frames and returns over the next 128.
+Five cycles finish at frame 2560. Compare frames every 32 steps with
+the matching held light at 0%, 25%, 50%, 75% or 100% of the fade.
+
+```sh
+for light in groups-fade groups-on groups-fade25 groups-fade50 groups-fade75 groups-fade100
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "fade-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Omit `--track` for timing. Include the full view in the comparison.
+The gather interval excludes the extra texture reads during resolve.
+
+### Q6.18 voxel reuse during lamp animation
+
+Use the same materials and benchmark as [Q6.17](#q617-dimming-and-tinting-lamps).
+Keep the draw list stable and use `scene.set_draw_material` to change a
+lamp's strength or linear emission colour. While a tagged lamp uses
+independent emission and stays lit, the voxelizer keeps the uncoloured
+emissive map sample, or white for an unmapped lamp. A numbered emitter
+supplies the current colour times strength. Each draw gets its own slot,
+so even lamps in the same group can diverge. In that case the native
+gather may replace the reference as described above.
+
+The emission and radiance views and `read_gi_scene` use those live
+values. The emitter buffer now holds four floats per entry. RGB scales
+the voxel sample and the fourth component retains the scalar strength
+for exact area lights. At the 2,048-entry limit this uses 32 KiB,
+up from 8 KiB. Draws without a slot still bake their full emission.
+A mapped lamp can differ slightly from the old readback because
+half-precision rounding now precedes the colour multiplication.
+
+A fully dark material loses emissive priority when triangles share
+a voxel. Crossing that boundary still invalidates the affected blocks.
+Merging or splitting draws can change their slots. Entering or leaving
+grouped native GI rebuilds every level together, including on the first
+frame of voxel fallback.
+
+In the `groups-fade` CSV, check the `blocks` column. The initial build
+and camera motion still do work. Expect zero blocks from frame 1280
+through the final hold. Use `groups` as a separate on/off control.
+
+### Q6.19 fading lamps on a 1080p walk
+
+The ordinary street response separates camera travel from lamp edits.
+Add `--walk-1080p` to `--response groups-fade` or `--response groups-on`
+to combine the Q6.11 route with a 1920×1080 view and default temporal
+anti-aliasing. The benchmark checks for a TAA dispatch each frame
+and a history reset only on the first frame.
+
+```sh
+for light in groups-fade groups-on
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "walk-$light" --grid two-level --response "$light" \
+        --walk-1080p --baked-emission --adaptive-history --track
+done
+```
+
+Frames 0–383 warm the stationary view. During frames 384–863 the camera
+travels 12 m along X and back in 5 cm steps. In `groups-fade` the lamps
+follow two [Q6.17](#q617-dimming-and-tinting-lamps) cycles. They reach
+the strongest tint at frames 511 and 767 and return to the original
+light at 639 and 895. Frames 896–1023 hold the original light.
+`groups-on` follows the same camera path with steady lamps.
+
+Compare the `blocks` column frame by frame across both responses.
+The two-level grid still has to build new slabs as the camera moves.
+`--track` keeps the samples around grid crossings, the ramp endpoints,
+the transition into the final hold and the last frame. Omit it for
+timings. Use GPU timestamps by source frame and report the 480 moving
+frames separately from the warm-up and stationary frames.
+
+### Q6.21 preparing voxel coverage before a crossing
+
+Repeat the [1080p walk](#q619-fading-lamps-on-a-1080p-walk). The last
+two columns of the frame CSV, `prepared` and `reused`, count blocks.
+A preparation selects triangle owners in scratch storage on a frame
+with no visible rebuild. A crossing can use those owners when every
+window matches the prediction and the scene inputs are unchanged.
+The `blocks` column still counts only the visible rebuild.
+
+Compare the highest GPU view time across a crossing and the two
+preceding frames. Check the sum too, since the renderer visits the
+scene on two frames. Include the first step and turnaround in the
+whole-walk statistics. The first step has no prior motion to predict
+it, and an approach to a boundary can reverse before crossing it.
+
+### Q6.22 reusing the selection for a predicted slab
+
+Use the same walk and frame counters as Q6.21. The view keeps the
+CPU selection for one predicted slab, including a search that found
+no runs. An empty result has no GPU coverage to count in `prepared`
+or `reused`. At the crossing it still contributes to `blocks`.
+Compare `cpu_ms` at preparation and delivery separately and as a
+pair. The walk includes two empty crossings at frames 424 and 584.
+
+### Q6.23 extracting the GI scene during lamp fades
+
+Use the [1080p walk](#q619-fading-lamps-on-a-1080p-walk) with
+`groups-fade`. The draw revision of the scene changes with every
+lamp edit. The static draws keep their own revisions. Check the
+CPU render time in `cpu_ms` over moving frames 384–863 and on
+stationary frames 256–383 and 928–991. Compare the same frames
+with tracking disabled for both builds. For the image check use
+`--track` on both `groups-fade` and `groups-on`.
+
+### Q6.24 profiling native scene preparation
+
+Use the same Q6.23 walk and compare the same source frames. Time
+`select_ray_gi` separately from frame graph recording. It includes
+scene validation, preparing geometry for ray queries and packing the
+probe materials. The first frame checks support before allocating
+the scene. On subsequent frames with the same budget,
+`prepare_probes` performs the only validation. Changing a material
+can still select voxel lighting before sun shadows are planned.
+
+For CPU submission costs, use `RenderDebugStats3D::graph_pass_ms`
+with the pass indices from `stock_frame_graph3d()`. The main, sun
+shadow and prepass times include recording draw commands. Use the
+GPU timestamps in the benchmark CSV for the cost on the device.
+Run the benchmark without extra timers for the full `cpu_ms`
+comparison.
+
+### Native ray reflections
+
+Create a [ray-capable renderer](#experimental-stock-renderer-selection)
+and enable [ray reflections](../../docs/rendering_3d.md#experimental-vulkan-ray-reflections).
+The option defaults off. It needs a full-size, single-sample perspective
+view, sampled D32F depth and octahedral RG16F normals. TAA uses the same
+normal channels in an RGBA16F texture with velocity. Reconstruction uses
+the current jittered projection. The default mirror mode traces one
+closest hit per covered prepass pixel, including for receivers that
+may later reject it.
+
+The ray scene accepts static stock opaque and base-masked meshes with
+white vertex colours, shadow casting and reception, retained triangles
+and up to 2,048 meshes and instances. Rigid transforms can change.
+Base and emission maps use the same material descriptors and alpha
+tests as GI, with mip selection based on the reflected pixel footprint.
+Hits return diffuse sun and ambient light plus emission. Sun visibility
+uses a second ray over the configured distance. This pass has no
+recursive specular or indirect diffuse evaluation at the hit. It does
+not trace normal-map detail. Sky maps, local or fill lights, skinning,
+transparent or custom surfaces, particles, weather, fog, decals,
+overlays and borrowed GI fall back to ordinary SSR.
+
+The main pass reads two packed half pairs (linear RGB and hit distance)
+and the receiver depth in the existing three-word trace buffer.
+Misses have zero distance. Before the main pass, the renderer builds
+a pyramid of current hit colours and receiver depths in the space
+normally used for the previous picture. A sharp mirror keeps its
+full-resolution hit. A glossy receiver reads adjacent levels based
+on roughness and hit distance, reducing the contribution of texels
+whose average depth disagrees with its own. After temporal resolve
+the renderer replaces this pyramid with the lit picture for possible
+SSR fallback on the next frame.
+`ssr_traces` counts only screen-space traces.
+
+The dispatch uses its own fence-retired parameters, material upload
+and descriptors. A view with active native GI uses that scene's arena
+and acceleration structures. A pending build may be reused only when
+its recording is retained by the same frame. GI may gather against a
+reference emission when the lamps change. Reflection hits always read
+the current emission. Without native GI the view owns a separate scene.
+The debug fields `ray_reflections_shared`, `ray_reflections_native_bytes`,
+`ray_reflections_blas_builds` and `ray_reflections_tlas_builds` describe
+the scene used. Count a shared arena only once.
+
+For a paired measurement add `--reflections ssr` or `--reflections rt`
+to the same [Bistro walk](#q619-fading-lamps-on-a-1080p-walk). Compare
+the GPU `view` times and CPU render calls over frames 384–863. The
+benchmark checks the selected backend and sharing on each frame.
+
+### Glossy reflections
+
+Set `scene.ssr.native_glossy` alongside native ray reflections and TAA,
+or select `--reflections glossy --walk-1080p`. The two existing benchmark
+modes, `rt` and `ssr`, keep the mirror and screen-space paths respectively.
+
+The rigid velocity prepass writes an extra RGBA8 target containing
+octahedral world normals and the roughness factor times the green
+channel of the metallic-roughness map. This lets the ray pass skip
+rough receivers outside the reflection range. It samples one visible
+GGX microfacet normal per traced pixel with a spatially rotated sequence,
+using squared perceptual roughness for the GGX width. The fourth half
+of each trace holds the outgoing Smith masking weight with a negative
+sign for misses. Samples below the surface have zero weight.
+
+The first frame after a history reset traces every eligible pixel.
+Later frames rotate the sampled corner of each 2×2 block. Receivers
+with roughness below 0.18 still trace every pixel. From 0.18 to below
+0.32 the opposite corner also traces. At 0.32 and above a single
+corner suffices on a uniform surface. Each candidate for skipping
+checks the selected corner's depth, packed normal and roughness.
+An incompatible or absent corner forces a local ray. Skipped pixels
+write their own receiver depth and zero weight, so they contribute
+neither hits nor misses. The resolve and both histories stay full size.
+Sparse sampling can increase noise and lose small highlights.
+
+The resolve filters incident radiance and hit coverage together. It
+uses the local depth, normal and roughness to select neighbours. The
+main pass fills uncovered directions from probes or the environment
+and applies its usual specular BRDF. This approximation factorises the
+BRDF and the incoming radiance. It can miss narrow highlights.
+
+Motion vectors and the change in jitter locate the previous sample.
+Each camera owns its own history. A cut, skipped frame, resize, large
+camera step, changed trace distance or roughness limit discards it.
+Switching a draw's emission on or off resets the view's reflection
+history, including offscreen changes. Continuous lamp fades retain
+history and can lag behind rapid changes. Moving geometry,
+depth edges, changed normals and changed roughness reject history
+locally. A sharp mirror at roughness 0.06 or below skips both filters.
+The history still precedes the ordinary full-view TAA pass.
+
+Two four-word histories and the material guide cost 36 bytes per pixel
+(71.2 MiB at 1920×1080) in addition to the mirror path. They live
+outside the acceleration structure arena. Each history has a 128 MiB
+limit. Unavailable guides, missing TAA or larger views keep the
+deterministic native path when possible. Check `ray_glossy_active`
+and `ray_glossy_history` alongside the ordinary reflection status.
+
+### Native probe recording
+
+The probe entry point takes two SDL storage buffers and three sampled
+single-level 3D atlases (probe data RGBA16F, irradiance RGBA16F, moments RG16F).
+ABI 6 adds the optional 2D map/sampler array and retains the ABI 5 option of preserving the writable ray buffer between recordings for adaptive
+state; ordinary gather still cycles it. The bridge resolves current buffer/texture backings, uses SDL's compute prepare/
+cycle/track transitions, and restores default usage. Views and buffers cannot escape
+the callback. GI reuses the sun implementation's AS cache/pool code; each view's GI state owns
+its own cache, pipeline and descriptors. Nine fence-retired host ranges retain immutable
+parameters/materials while queued recordings finish. A warmed static scene creates
+no additional native buffer allocations, AS objects or descriptor sets. This does
+not assert zero CPU heap allocation: the existing GI scheduler uses CPU vectors.
+The default native pool remains 32 MiB in two allocations; descriptor/pipeline driver
+memory and the existing voxel/probe textures are additional.
+
+The `Rays` GPU timestamp interval records either native sun visibility or probe gather.
+For the voxel comparison it brackets the corresponding voxel gather. Whole-view cost
+still includes voxel geometry/distance passes, probe update and resolve. Attempted probe rays
+include sleeping probes, which exit before tracing; secondary sun rays are additional.
+
+For actual shader-level query counts, opt into `scene.debug.native_gi_query_counts`.
+This selects a separate counted shader; uncounted gathering has no counter atomics/readback.
+`ray_gi_counting_active` describes the current dispatch, while
+`ray_gi_queries[0..ray_gi_query_count)` contains fence-completed samples with a
+one-based, per-view `source_render`. Results can arrive after counting is disabled
+or native gathering falls back, and completion order is not guaranteed: join by
+`source_render`. The counters separate scheduled probes/slots,
+sleeping/inside/active states at gather entry, invalid entries, primary queries,
+misses, geometric front/back hits, double-sided back hits, secondary sun queries
+and invalid hit metadata. In ordinary mode, inside probes still trace. Double-sided backs are a
+subset of back hits; active does not assert a later lighting contribution.
+The counters count logical rays. A Q6.5 ray that continues after a near miss
+issues two Vulkan queries and contributes one outcome. Hardware node visits
+and candidate intersection counts are outside this telemetry.
+
+The [D validation record](../../GI_FIXED.md#67-d-correctness-and-quality-validation-2026-11-12)
+covers hardware/software correctness and bounded image comparisons. The subsequent
+[performance follow-up](../../GI_FIXED.md#68-performance-follow-up-without-competing-compute-2026-11-12)
+finds improvements in settled fixtures and unfavorable changing-scene medians.
+All new image gates pass, but thermal/clock variation also affects unchanged
+controls, so the general timing gate remains open and D stays off by default.
+The [CPU-parity rebase rerun](../../GI_FIXED.md#69-cpu-parity-rebase-and-rerun-2026-11-12)
+includes all changes through `perf/render3d-cpu-parity` at `53a07924`. Native and
+shared-renderer validation pass with unchanged images. The small GI fixtures
+show little direct timing change from that rebase; D's settled/changing pattern
+and the thermal measurement limits remain.
+The subsequent [interleaved A/A and A/B calibration](../../GI_FIXED.md#610-interleaved-aa-and-ab-calibration-2026-11-12)
+records CPU activity and substantial identical-binary timing variation. Small
+CPU-rebase effects and the changing-scene D penalty remain unresolved.
+
+Opt into `probes.native_adaptive_updates` only with native gathering. It adds 16
+fixed diagnostic rays to the configured 16–256 lighting rays; the total million-slot
+cap includes both. Diagnostics do not enter lighting/moments or issue sun queries.
+Inside probes trace diagnostics alone and recover lighting in the same visit.
+After 64 lighting updates and eight quiet irradiance checks, settled probes refresh
+once every eight candidate visits. A significant refresh resumes continuous updates.
+Noisy probes can remain active indefinitely. Moments are held during skips.
+
+Geometry, materials, lighting, camera, layout or placement changes wake the entire
+volume and restart the warm-up period. The existing candidate list stays on the
+CPU; 16 bytes per stored probe retain epoch/convergence state on the GPU in the
+ray buffer, without scheduling readback/waits. Newly active, relocated and recovered
+inside probes reset their histories. The flag defaults off and voxel fallback is
+unchanged. `scene.debug.native_gi_force_updates` bypasses skips while retaining the
+same fixed classifier for image comparisons.
+
+`classification_queries` counts additional diagnostic queries; `primary_queries`
+and its hit outcomes count lighting queries only. `lighting_probes * rays` equals
+`primary_queries`; `settled_probes` counts candidates skipped by convergence.
+These are separate from sleeping probes and entry-state `inside_probes`.
+`ray_gi_adaptive_active`, `ray_gi_wake_epoch` and
+`ray_gi_classification_slots` describe the current dispatch. `gi_probes_updated`
+and `gi_rays` retain candidate/scheduled-lighting-slot semantics, including sleepers
+and settled candidates. Actual work needs the asynchronous counters.
+
+Nine aligned counter ranges reuse the existing device arena; each counted dispatch
+clears its counters, performs atomics and copies 64 bytes to its fence-retired
+host-input slot. No extra native buffer allocations are needed for counting.
+Completion storage is bounded to nine samples per view; `ray_gi_query_dropped`
+reports cumulative overflow. CPU collection only polls existing fences. The counted
+gather's timestamp includes this instrumentation, so measure its overhead separately
+and use the normal shader for ordinary performance comparisons.
+
+The asset-free room uses the existing proof executable, with cached raster direct
+shadows, 1,728 probes and 64 rays per probe. Frame 120 moves the occluder; frame 240
+changes the ceiling emitter from white to blue. Captures happen only after each run.
+The room disables the separate GI sun map, using the existing voxel sun march so
+all GI passes are inside the timed stock graph.
+
+```sh
+cmake --build out/build/dev --target kin_vulkan_access_probe
+KIN_RENDER_BACKEND=gpu SDL_VIDEO_DRIVER=x11 SDL_AUDIO_DRIVER=dummy \
+  out/build/dev/bin/kin_vulkan_access_probe --gi-room rt out/runs/probe-room 360 480
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/probe-comparison
+```
+
+Append `64 1` after the room's width to use 64 rays per probe and enable counting,
+for example `--gi-room rt out/runs/probe-counts 360 480 64 1`. This writes
+`*.queries.csv` with zero-based source/observation frames and verifies query
+conservation, complete coverage, zero completion drops and no device-idle waits
+inside render. After capturing frame 359 it disables counting, waits once and
+records one untimed render to drain the final samples. That drain is excluded
+from the ordinary timing CSVs and identified in JSON; the PNG still shows the
+requested final frame. Normal room runs retain their existing timing/capture behavior.
+
+The room's `rays` argument selects rays per probe (16–256, default 64).
+The runner exposes the same setting as `--rays`; the fixed grid retains 1,728
+probes, so 128/256 rays schedule 221,184/442,368 primary rays per update. For example:
+
+```sh
+python3 experimental/vulkan_native_access/run_probe_compare.py \
+  out/build/dev/bin/kin_vulkan_access_probe out/runs/probe-rays-256 \
+  --rays 256 --repeats 4 --skip-captures
+```
+
+An optional final `case.json` after `counts` supplies bounded validation controls:
+
+```json
+{"fixture":"thick","spacing":4,"per_render":1728,"phase":2,
+ "emission_only":true,"sun_map":false,"timestamps":false}
+```
+
+Fixtures are `historical` (unchanged defaults), `thick` (0.6-unit solid walls,
+same interior faces), `dense` (256 additional 960-triangle spheres), `furnace`,
+and `isolation-left`/`isolation-right` with optional `-thick` suffixes. Isolation
+closes the exterior and divides the rooms; only the left room contains an emitter.
+`phase` is -1 for the historical timeline or 0/1/2 for a fixed scene state;
+`spacing` is 2/4/8 voxels and `per_render` is 1–16,384 requested probe updates,
+subject to the engine's ray cap. Unknown keys, invalid types and out-of-range
+values are refused. Report JSON/CSV records effective budgets and actual work.
+`"adaptive":true` selects D for native room runs; add `"force_updates":true`
+for the same fixed classification with continuous lighting updates. Both default
+false. Counting also exports diagnostic queries, settled candidates and actual
+lighting probes; ordinary timing runs should keep counters disabled.
+
+Case runs write `PREFIX.scene.json` containing the actual meshes, camera and
+linear material/light values. `probe_truth.py` reuses the reference tool's
+coordinate/camera/light mapping, renders CPU Cycles, and writes raw EXR/NPZ plus
+Kin ACES/sRGB PNG. For a case capture at `out/runs/gi-case`, for example:
+
+```sh
+mkdir -p out/runs
+out/build/dev/bin/kin_vulkan_access_probe --gi-room rt out/runs/gi-case 512 320 64 0 case.json
+blender -b -t 8 --python experimental/vulkan_native_access/probe_truth.py -- \
+  out/runs/gi-case.scene.json out/runs/gi-truth-seed0 512 0
+```
+
+Use a second seed for noise measurement. The final optional truth argument sets
+diffuse bounces (default 8); increasing to 16 provides a reference convergence
+check. Emission-only rooms avoid the known ambient mapping difference. This is
+an approximate Principled-to-diffuse-gather comparison, not full BRDF parity.
+Compare eroded common interior masks so black backgrounds/exterior faces cannot
+dilute error. Keep reference noise separate from candidate error.
+
+For normal frame measurements, set `timestamps:false`, keep `counts=0` and
+disable validation layers. CSV additionally records CPU work through present
+and start-to-start intervals for the **preceding** frame, including logging.
+Collect GPU timestamp attribution in a separate run; the view interval does not
+include every operation outside the stock graph, such as GI sun-map preparation.
+Captures/scene export occur after timing. Keep binaries, settings and telemetry
+with results and require an idle GPU window for performance signoff.
+
+The [2026-11-12 validation](../../GI_FIXED.md#66-performance-and-quality-validation-2026-11-12)
+records two-seed reference errors, density/ray controls, energy/isolation gates,
+lighting-change response and the dense geometry case. Quality controls pass with
+measurable approximation error; the shared, unstable GPU prevents a clean timing
+verdict. No GI algorithm or backend default changed in this validation step.
+
+The standard `run_probe_compare.py` comparison alternates off/voxel/native order, matches geometry/probe/shadow
+schedules and source-frame timing cohorts, and checks warmed native object counts.
+It writes raw timings, telemetry, final captures and a JSON report. Extra captures
+at frames 96/128/240/248 show convergence and changes without readbacks in timed
+runs. The full proof checks analytic radiance/distance, closest hits, back faces,
+sun occlusion/strength, previous-probe feedback/intensity, queued material snapshots,
+cancellation, admission recovery, static
+cache reuse and pixel-identical voxel fallback. It also exercises lighting turns
+with no work in a small voxel volume; those turns skip upload/dispatch.
+
+Query-accounting evidence is retained in `out/runs/gi-native-query-counts-20261112/`.
+Two alternating normal/counted 360-frame pairs produced all 360 count samples
+without drops, conserved the query totals and kept byte-identical room captures.
+In renders 96–119, 1,728 probes/110,592 scheduled slots comprised 302 sleepers,
+three inside probes and 1,423 active probes: 91,264 primary queries and about
+15,830 secondary sun queries per render. After movement, 308 sleepers and about
+three inside probes left 90,880 primaries plus about 15,571–15,580 sun queries.
+The inside-probe budget is therefore small in this fixture; these data alone do
+not establish a benefit from a new inside-probe scheduling policy.
+Across 261 common measured source frames per pair, normal/counted median gather
+intervals were 0.083616/0.087040 ms and 0.082848/0.086400 ms (about 4.1–4.3% higher
+with instrumentation). These are provisional overhead observations: telemetry
+records concurrent GPU workloads and uncontrolled thermals/clocks. They are not
+an ordinary gather-throughput result. NVIDIA and lavapipe passed the native proof
+and four focused GI suites with core/synchronization/shader-access validation;
+there were no reported errors or hazards. Existing maintenance9 layer-count
+warnings remain. Experiment-disabled renderer/GI syntax checks passed.
+
+
+### Room evidence (2026-11-11, provisional)
+
+`out/runs/vulkan-probe-gi-20261111/final/` contains six 360-frame runs at
+480 x 360 and twelve convergence/change captures. Each final pair has 261 matched
+source frames after 96 warm-up frames; the final three frames are not collected.
+The room has 120 triangles, 1,728 probes and 110,592 attempted primary rays per
+update. Both gather modes visibly differ from GI-off; the emitter colour change
+also changes indirect lighting away from the emitter. These display-space checks
+establish a working lighting path, not error against a reference renderer.
+
+| Paired repeat | Interval | Voxel median / mean (ms) | Native median / mean (ms) |
+|---|---|---:|---:|
+| 0 | Gather | 0.084 / 0.175 | 0.083 / 0.177 |
+| 1 | Gather | 0.084 / 0.159 | 0.082 / 0.100 |
+| 0 | Inclusive view | 0.296 / 0.511 | 0.284 / 0.652 |
+| 1 | Inclusive view | 0.298 / 0.507 | 0.280 / 0.404 |
+
+The RTX 4080 Laptop was at 88 C, with another CUDA process holding about 9.7 GiB
+and varying GPU load. An earlier pass gave native gather medians near 0.15 ms
+against voxel 0.09–0.11 ms; the final means also change ordering between repeats.
+There is no reliable throughput win established under this contention. This tiny
+room is a correctness/convergence fixture; larger geometry and an idle GPU are
+needed before a performance decision. Retained voxel passes and the coarse probe
+grid also mean this prototype establishes neither memory savings nor a general
+quality advantage over the existing GI implementation.
+
+Across motion and emission changes, native storage stays at 32 MiB in two
+allocations, with zero frees and no warmed AS-object/descriptor growth. One BLAS
+build is followed by two total TLAS builds (initial and moved occluder); changing
+emission rebuilds neither. Five focused CTest suites passed: GI resolve, GI surface
+history, GI history, geometry and runtime. The expanded native proof passed on
+NVIDIA and llvmpipe under Khronos core plus synchronization/shader-access
+validation; full 360-frame native/voxel hardware rooms and a 16-frame software
+native room also produced no validation errors. SDL's existing 3D-image
+`layerCount` maintenance9 compatibility warnings remain in the logs. Three affected
+translation units also passed syntax checks with the experiment disabled.
+
+
+### Larger ray budgets (2026-11-11, provisional)
+
+`out/runs/vulkan-probe-rays-20261111/` records 36 runs: 64/128/256 rays per probe,
+four alternating-order repetitions of off/voxel/native at each count, 360 frames
+per run, with the same room/grid, raster direct shadows and movement/emission
+schedule. Counts were swept in increasing order. Each voxel/native pair retained
+261 common source-frame samples after warm-up. Each run checks its actual ray
+budget, unchanged warmed native allocation/object counts, AS build attribution and
+nonidentical GI-on/off captures. `summary.json` summarizes the raw per-count reports.
+
+Values below are the median of the four run medians, not independent GPU-exclusive
+throughput measurements:
+
+| Rays/probe | Scheduled primary rays/update | Voxel gather (ms) | Native gather (ms) | Voxel view (ms) | Native view (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 64 | 110,592 | 0.084 | 0.082 | 0.303 | 0.280 |
+| 128 | 221,184 | 0.127 | 0.136 | 0.414 | 0.411 |
+| 256 | 442,368 | 0.287 | 0.268 | 1.119 | 0.925 |
+
+At 256, gather run medians ranged 0.243–0.318 ms for voxel and 0.213–0.411 ms for
+native: native won two of four paired medians. Four times the scheduled rays cost
+about 3.4x voxel / 3.3x native gather in these summaries, with no repeatable native
+crossover established. CUDA contention persisted; telemetry snapshots showed
+87–89 C and graphics clocks of 1,080–1,290 MHz. The view interval also includes
+probe-update work whose cost rises with rays. Sleeping probes still exit before
+traversal, and native sun-visibility rays are additional to the scheduled budget.
+
+All native runs retained two 32 MiB-total buffer allocations with no warmed
+allocation/AS-object/descriptor growth. The SDL ray-result buffer does scale with
+budget: 1.69 / 3.38 / 6.75 MiB of logical payload per backing (cycling/driver storage
+is additional). Maximum-budget native/voxel runs and the 16-ray lower bound passed
+Khronos core/synchronization validation; 15/257-ray CLI inputs were rejected.
+No engine rendering algorithm or ray-count cap changed for this sweep.
