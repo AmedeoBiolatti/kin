@@ -38,6 +38,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.12](#q612-adaptive-sunlight-history) shortens probe history after sudden changes in sunlight and checks recovery noise.
 [Q6.13](#q613-moving-sun-and-repeated-lighting-changes) tests sun motion, repeated switches and full-strength emissive materials.
 [Q6.14](#q614-separate-sunlight-history) measures the effect of keeping emission and sky history stable as sunlight changes.
+[Q6.15](#q615-changing-emission) measures lamp switches under steady sunlight.
 
 ## What was measured
 
@@ -2740,7 +2741,7 @@ restoration relative to Q6.13. The [variation measure](#variation-during-recover
 fell by 45% and 23%. After restoration the image still fluctuated
 more than fixed history (0.89 versus 0.55). The held-bright control
 measured 0.67. The experiment keeps emission steady throughout.
-Changes to the emitters themselves still use ordinary history.
+For changes to the emitters themselves, see [Q6.15](#q615-changing-emission).
 
 ### Daytime controls
 
@@ -2781,6 +2782,84 @@ Open `out/runs/renderer-q614/index.html` in that worktree to compare
 frames and curves. The adjacent `measurements.zip` contains the new
 captures, controls, timings and analysis scripts. The scripts read
 the prior captures and masks from the Q6.13 archive.
+
+## Q6.15 changing emission
+
+On the Bistro street, indirect light reached 90% of the change in
+**13 frames after switch-off and 32 after switch-on**, down from
+640 and 576 with Q6.14. The test switched all 96 emitting draws
+together under steady sunlight, with black ambient light. The result
+applies to a previously lit group returning at its original strength.
+
+### Keeping a lamp estimate while the lamps are off
+
+The first trial used the [sunlight recovery curve](#following-the-sun)
+independently for emission and sky light. It removed old light quickly,
+but the probes rarely sampled small, bright emitters. Throwing away the
+previous estimate on every switch increased the error on restoration.
+
+Q6.15 keeps sampling the previous group while it is off. As probes
+update, only sunlight goes into the visible tile. The second tile keeps
+the estimated emission and its bounces. When the same group returns,
+probes can add its contribution back on their next visit. This uses
+the existing rays and both Q6.14 tiles. A change to the material
+snapshot or geometry invalidates the hidden estimate.
+
+With ambient lighting, a partial switch or a cold start, the renderer
+uses the independent filter. Large emission changes shorten history for
+the whole non-solar tile, including steady neighbouring lamps and sky
+light. These cases do not have the same rapid restoration guarantee.
+The option remains disabled by default.
+
+### Lighting response on the street
+
+The isolated switch held each state for 1,280 frames. The repeated test
+alternated every 128 frames for five cycles. Both use the same
+[20,712 shaded pixels](#strong-emission) as Q6.14. Each sample compares
+the image with a run held at its destination lighting. Recovery requires
+all later samples in the interval to remain within 10% of the difference
+between controls.
+
+| Metric, off / on | Q6.14 | Filter only | Q6.15 |
+|---|---:|---:|---:|
+| Isolated switch, frames to 90% | 640 / 576 | 14 / 560 | 13 / 32 |
+| Repeated switches reaching 90%, out of five | 0 / 0 | 5 / 0 | 5 / 5 |
+| Repeated switches, mean absolute RGB error | 8.37 / 7.13 | 2.00 / 13.40 | 2.03 / 2.24 |
+| Error remaining at +112 frames | 40.53% / 35.95% | 1.37% / 66.42% | 0.06% / 0.07% |
+
+All ten repeated switches reached the threshold at the first or second
+16-frame sample. Mean error uses offsets 0 through 112 every 16 frames.
+[Variation](#variation-during-recovery) over offsets 32–112 matched
+the respective held controls to three decimals at 0.273 / 0.672.
+Both held controls and the previous sun-switch test with steady lamps
+matched Q6.14 byte for byte across 319 captures each.
+
+### GPU cost of lamp switching
+
+Both versions peaked at 1,859.52 MiB of reported GPU payload and
+scheduled 32,768 lighting slots per frame. Zeroing emission changed voxel
+emitter membership. Both versions rebuilt 185 blocks at each switch
+and 47 two frames later, with no extra acceleration structure builds.
+
+| RTX 4080 Laptop GPU, full view | Q6.14 | Q6.15 |
+|---|---:|---:|
+| Median with lamps off | 1.330 ms | 1.301 ms |
+| Median with lamps on | 1.406 ms | 1.360 ms |
+| Median over the first 32 frames after each switch | 1.120 ms | 1.159 ms |
+| 95th percentile over those frames | 8.931 ms | 10.315 ms |
+
+These are medians across three interleaved uncapped runs per version,
+without tracking readbacks. Each steady interval covers 1,024 frames
+starting 128 frames after the switch. All six runs hit the power limit
+and shared the GPU with other processes. The higher transition spikes
+warrant a dedicated timing run. The data cannot isolate a speedup or
+regression from the history change.
+
+On `experiment/renderer3d-ray-emission-history`, `b7259818` adds the
+benchmark to Q6.14 and `0348f285` implements the response. Open
+`out/runs/renderer-q615/index.html` in the native worktree to compare
+the cycles. The adjacent `measurements.zip` contains the captures,
+measurements, trial patch and reproduction scripts.
 
 ## What to improve and how to check it
 
