@@ -94,6 +94,12 @@ An image sky still needs a runtime environment-map handle, set on the active
 These values survive save/load, inspection, patches and collection. RGB file
 fields stay linear triples; HDR colours are never encoded as byte tints.
 
+The opt-in native Vulkan experiment provides provisional C++ stock sun ray-query
+selection with raster fallback. It requires explicit device feature creation and
+single-sample unjittered views; see the [experiment's setup, coverage and diagnostics](../experimental/vulkan_native_access/README.md#experimental-stock-renderer-selection).
+Scenes with linked portals use raster shadow maps to light both sides of each opening.
+Normal builds retain the shadow-map interfaces below.
+
 ## Automatic rendering paths
 
 Renderer implementation A/B environment variables have been retired. The supported optimizations are automatic;
@@ -212,7 +218,9 @@ lights, and draws.
 
 The GPU renderer reuses the mesh draw/piece/task layout for persistent commands and structurally identical resubmissions.
 `draw_identity()` and `draw_revision()` identify that command set: mesh submissions and `clear()` change its revision;
-moving a scene gives the destination a fresh identity and invalidates the source. After clear/resubmission into the same
+moving a scene gives the destination a fresh identity and invalidates the source. Within that identity, `Draw::revision`
+records the last submission, extension or material replacement of that draw. Pose changes, texture updates, shared
+batch edits and writes through an exposed instance span have their own rules. After clear/resubmission into the same
 scene/storage, exact weak-owner/mesh/batch/range/group checks can reuse the layout despite a changed revision. Changed
 mesh identity, ranges, skin layout, group layout or scene identity rebuild it. Material and instance content are read
 afresh; no content hash is used to establish correctness. Camera, light and particle changes do
@@ -1244,7 +1252,21 @@ the plan's G5b results.
   changed is made in the first level at once after a render in which nothing changed there, else (something that
   keeps moving: an animated character, a falling prop) every fourth render; in level k every 4 x 2^k renders, the
   levels in different renders (the light it bounces is low and slow, the probes' kept over many renders).
-  `debug_stats()`: `gi_built` (anything made this render), `gi_blocks`.
+  A view keeps the hashes and bounds of the previous submission in draw order. For an unchanged static draw
+  whose copies all reach the area, it can reuse that range even if another draw changed. It checks both maps'
+  versions and scale modes each time. Emitters, surface shaders, render targets, dynamic meshes, skinned copies,
+  shared batches and scenes with exposed instance spans still use the full check.
+  On a quiet frame, if the camera moved at most one base cell, the renderer checks whether two more such steps
+  would bring in a single slab. It can select that slab's triangle owners and facing bits early in the view's
+  existing scratch buffers. The current textures, distances, lighting and probes stay on the actual window.
+  The view also keeps the selected instances and triangle runs for that slab. At the crossing it checks that
+  the selected instances still belong to the same draws and reads their current material and pose data. Even an
+  empty selection saves a second search. The crossing still clears the old surfaces and floods the distances.
+  Changes to the voxel inputs, pending edits or a different crossing discard the prediction. A turn can leave
+  some coverage work unused.
+  In `debug_stats()`, `gi_built` and `gi_blocks` count visible updates. `gi_prepared_blocks` counts coverage work
+  done early, and `gi_reused_blocks` counts how many of the visible blocks used that work. `gi_dispatches` includes
+  early dispatches.
 - **Emitters:** how strongly a material emits is not part of its voxels. An emissive draw's voxels hold its emission at
   a strength of one and the number of its emitter (the draw's material, its strength left out: up to
   `max_gi_emitters`, 2048, numbered afresh with each whole build), and the GI's light multiplies by the emitter's
@@ -1325,6 +1347,37 @@ the plan's G5b results.
   such backs, the probe gives no light. Each irradiance texel averages the remaining rays by cosine weight, including
   genuine black surfaces. With no usable weight it keeps its previous light and update count.
   See the [indirect light measurements](rendering_quality.md#q2-indirect-light).
+  With `KIN_EXPERIMENTAL_VULKAN_ACCESS`, `probes.native_ray_query` optionally replaces
+  only the gather with triangle-hit radiance/distance for a restricted opaque diffuse
+  profile. Native gathering skips unused voxel lighting and its GI sun map; the Radiance debug view retains both.
+  Scenes with linked portals use voxel gathering so light can cross an opening.
+  All unsupported scenes retain the voxel path and its first-frame sun map.
+  Optional `probes.native_adaptive_updates` adds 16 fixed classification rays per
+  eligible native probe, preserves the configured lighting-ray budget and periodically
+  refreshes converged probes. Scene/camera/lighting changes wake the entire volume.
+  It defaults off; voxel fallback retains continuous updates.
+  Optional `probes.native_adaptive_history` temporarily shortens the history of indirect sunlight after
+  a large frame-to-frame change in sun colour or intensity, or about six degrees of accumulated sun motion.
+  Each level recovers at its own update rate. Large material emission edits separately shorten the history
+  shared by emission and sky light. When all emitters turn off together with no ambient light, native GI
+  keeps estimating their indirect light without displaying it, ready for the same lamps to turn back on.
+  Adaptive history adds 512 bytes per stored probe and 16 bytes per lighting slot in the batch.
+  To animate two groups independently, set `Material3D::native_emission_group` to
+  `Material3D::EmissionGroup::A` or `B`. Keep the tags fixed and multiply every lamp in a group by
+  the same linear RGB factors relative to its original emission. This covers dimming, tinting and
+  switching off. Shading applies the factors on the current render even if a probe skips its update.
+  With grouped native GI active, a numbered, independently emissive draw keeps its voxel map samples
+  through tint changes. The emitter lookup supplies the current RGB gain to voxel lighting, debug views
+  and readback. Keep the draw list stable. Switching fully off or on changes voxel ownership priority
+  and still rebuilds affected blocks. Leaving grouped native GI restores the ordinary voxels on that frame.
+  Having any tagged materials adds a further 1,024 bytes per stored probe and 32 bytes per lighting
+  slot. Each surface lookup then reads two additional tiles. Switching layouts resets the volume.
+  Adaptive history defaults off and works independently of update skipping. Probe age, distance
+  moments and the ray budget stay intact across compatible edits. See the
+  [animation example and reuse conditions](../experimental/vulkan_native_access/README.md#q617-dimming-and-tinting-lamps).
+  Optional `scene.debug.native_gi_query_counts` diagnostics report asynchronous,
+  source-render-attributed primary/secondary query counts; `gi_rays` remains scheduled slots. See the
+  [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).
 - **What a surface reads:** the probes of the finest level whose window holds it: the eight round the position moved
   out three tenths of a spacing along the normal, each weighted by distance, by whether it is in front of the surface,
   and by whether it can see it (Chebyshev's inequality on its distances that way); times `intensity`. Visibility tests
@@ -3786,6 +3839,58 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   A normal map's detail is followed with the face's hit distance: close for bumps, off for steep
   ones (which fade to the probes). The stock lit shaders, material graphs and surfaces (the light variants: a scene
   with them draws with those); custom material shaders and WebGL2 have none.
+
+### Experimental Vulkan ray reflections
+
+With `KIN_EXPERIMENTAL_VULKAN_ACCESS` and a device created with native ray queries,
+a polished surface can show objects outside the camera view. Enable this in C++
+on a single-sample perspective view. It works with temporal anti-aliasing.
+
+```cpp
+scene.ssr.enabled = true;
+scene.ssr.native_ray_query = true;
+scene.ssr.max_distance = 40.0f;
+scene.ssr.max_roughness = 0.35f;
+```
+
+The renderer traces one mirror bounce from the prepass normal. It shades hits
+using the current material, emission, ambient light and shadowed sunlight.
+Misses keep the ordinary probe or environment contribution. The main pass
+applies the receiver's Fresnel response and roughness fade. Planar pictures
+still take precedence. Glossy surfaces read a filtered version of the
+current reflections. The approximation works best on smooth surfaces.
+
+For rough surfaces, request stochastic glossy reflections with their own
+temporal filter. Keep the two reflection switches above enabled.
+
+```cpp
+scene.taa.enabled = true;
+scene.ssr.native_glossy = true;
+```
+
+In this mode, the material's roughness and its metallic-roughness map
+control the distribution of ray directions. Surfaces at or below 0.06
+roughness keep a single sharp mirror hit. The glossy filter uses the
+velocity prepass, so without TAA the renderer keeps the deterministic
+mirror path. With history, the renderer traces fewer rays on rough
+surfaces. In a uniform 2×2 block, roughness below 0.18 keeps four
+samples, 0.18 to below 0.32 uses two and 0.32 or above uses one.
+The positions rotate each frame. Thin details and surface boundaries
+can require extra rays. The first frame after a reset uses full sampling.
+Call `view.reset_history()` when teleporting the camera,
+including on a portal crossing. Keep a separate view per portal camera.
+Check `debug_stats().ray_glossy_active` for the mode and
+`ray_glossy_history` for whether the previous frame was available.
+Individual pixels may reject it. Switching a material's emission on
+or off resets the reflection history for that view. At 1080p the guide
+and both history buffers add about 71 MiB per active view.
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+shares geometry with native GI when active. With no native GI, the view has
+its own budget in `scene.ssr.max_native_bytes` (32 MiB by default). Unsupported
+scenes and devices retain screen-space reflections where available. Check
+`debug_stats().ray_reflections_active` and `ray_reflections_fallback` for the
+selected path and reason. Both fields are experimental.
 
 ## Subsurface scattering
 

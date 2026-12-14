@@ -6,6 +6,9 @@
 #endif
 #include "../rounded_rect_loop.hpp"
 #include "embedded_gpu_shader.hpp"
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+#include "gpu_native_ray_scene.hpp"
+#endif
 
 #include <kin/assets/texture_file.hpp>
 #include <kin/platform/log.hpp>
@@ -16,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -151,8 +155,18 @@ void append_loop_ring(std::vector<gpu::GpuVertex>& out, const std::vector<Vec2f>
 
 } // namespace
 
-GpuRenderer2DBackend::GpuRenderer2DBackend(Window& window, bool vsync)
-    : _window(&window), _device(window, device_options(vsync)) {
+GpuRenderer2DBackend::GpuRenderer2DBackend(Window& window, bool vsync
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                         , bool native_ray_query
+#endif
+)
+    : _window(&window), _device(window, [&] {
+          auto options = device_options(vsync);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+          options.native_ray_query = native_ray_query;
+#endif
+          return options;
+      }()) {
     _vertex_shader = gpu::GpuShader::from_embedded(_device, SDL_GPU_SHADERSTAGE_VERTEX,
                                                "textured_quad.vert.spv",
                                                /*uniform_buffers=*/1, /*samplers=*/0);
@@ -1455,6 +1469,24 @@ Texture GpuRenderer2DBackend::create_texture(Vec2i size, TextureFormat format, c
     return Texture{std::make_shared<gpu::GpuTextureBackend>(std::move(tex), false, ScaleMode::Nearest, format)};
 }
 
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+static u8 bc3_block_alpha_bound(const CompressedImage::Level& level) {
+    // The last three mips fit in one block each. Interpolated alpha is bounded
+    // by the endpoints except for selector 7 in the six-alpha palette (always 1).
+    const auto& b = level.bytes;
+    if (b[0] <= b[1]) {
+        u64 indices = 0;
+        for (int i = 0; i < 6; ++i)
+            indices |= u64(b[2 + i]) << (8 * i);
+        for (int y = 0; y < level.size.y; ++y)
+            for (int x = 0; x < level.size.x; ++x)
+                if (((indices >> (3 * (4 * y + x))) & 7) == 7)
+                    return 255;
+    }
+    return std::max(b[0], b[1]);
+}
+#endif
+
 Texture GpuRenderer2DBackend::create_texture_compressed(const CompressedImage& image) {
     // An sRGB file's colour is kept as create_texture_from_rgba keeps colour: decoded as sampled in a linear
     // pipeline, stored encoded in a gamma one (whose 3D shaders decode it, and whose 2D draws show it as it is).
@@ -1464,8 +1496,20 @@ Texture GpuRenderer2DBackend::create_texture_compressed(const CompressedImage& i
         return {}; // the device cannot sample the format (Renderer2D says so)
     }
     // Its levels are the file's: set_scale_mode(Mipmapped) only picks the sampler that reads them.
-    return Texture{std::make_shared<gpu::GpuTextureBackend>(std::move(tex), false, ScaleMode::Nearest, image.format,
-                                                            image.levels.size() > 1)};
+    auto backend = std::make_shared<gpu::GpuTextureBackend>(std::move(tex), false, ScaleMode::Nearest, image.format,
+                                                           image.levels.size() > 1);
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+    if ((image.format == TextureFormat::Bc3RgbaUnorm || image.format == TextureFormat::Bc3RgbaSrgb) &&
+        image.size.x == image.size.y && std::has_single_bit(u32(image.size.x)) && image.levels.size() >= 2 &&
+        image.levels.back().size.x == 1) {
+        const auto n = image.levels.size();
+        backend->native_tail_alpha = std::max(bc3_block_alpha_bound(image.levels[n - 2]),
+                                              bc3_block_alpha_bound(image.levels[n - 1]));
+        if (n >= 3)
+            backend->native_4x4_alpha = bc3_block_alpha_bound(image.levels[n - 3]);
+    }
+#endif
+    return Texture{std::move(backend)};
 }
 
 bool GpuRenderer2DBackend::update_texture(const Texture& texture, Vec2i at, Vec2i size, const u8* pixels) {
@@ -2503,6 +2547,30 @@ Texture GpuRenderer2DBackend::create_storage_texture(Vec2i size, TextureFormat f
                                texture_format_bytes(format), SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
     return Texture{std::make_shared<gpu::GpuTextureBackend>(std::move(tex), false, ScaleMode::Nearest, format)};
 }
+
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+bool GpuRenderer2DBackend::record_native_shadow(gpu::NativeRayScene& scene, const Texture& output,
+                                               const GeometryTargets3D& geometry, const gpu::NativeRayShadow& shadow,
+                                               std::string& error) {
+    const auto* out = as_gpu(output.backend().get());
+    const auto* depth = as_gpu(geometry.depth.backend().get());
+    const auto* normals = as_gpu(geometry.normals.backend().get());
+    if (!out || !depth || !normals) {
+        error = "native shadow textures must belong to this GPU renderer";
+        return false;
+    }
+    ensure_frame();
+    flush_to_frame();
+    if (!scene.record(*_frame, out->texture(), depth->texture(), normals->texture(), error, shadow))
+        return false;
+    for (const auto& texture : {output, geometry.depth, geometry.normals}) {
+        retain(texture);
+        as_gpu(texture.backend().get())->mark_material_read(_frame_serial);
+    }
+    out->bump_version();
+    return true;
+}
+#endif
 
 bool GpuRenderer2DBackend::dispatch_compute(ComputeShaderHandle handle, Vec2i groups, const ComputeBindings& bindings) {
     if (handle.value == 0 || handle.value > _compute_pipelines.size()) {

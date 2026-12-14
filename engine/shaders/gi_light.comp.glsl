@@ -32,7 +32,7 @@ layout(std430, set = 0, binding = 10) readonly buffer Blocks {
     uint blocks[]; // a stored block: x, y and z (8 bits each), and its level (the top 8)
 };
 layout(std430, set = 0, binding = 11) readonly buffer Emitters {
-    float strengths[]; // each emitter's emissive strength this render (an emissive voxel's alpha: its number, from 1)
+    vec4 strengths[]; // RGB multiplies the voxel sample, w scales exact area lights. Voxel alpha indexes from 1.
 };
 // Area lights (GlobalIllumination3D::area_lights): the emitters lit exactly (kin_area_light.inc.glsl), and for each
 // GI emitter whether it is one of them (its voxels' own glow then stays out: the light it gives is counted here).
@@ -85,7 +85,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
 #include "kin_portal_lamp.inc.glsl"
 
 float kin_area_strength(uint gi_emitter) {
-    return strengths[gi_emitter - 1u];
+    return strengths[gi_emitter - 1u].w;
 }
 
 #define KIN_AREA_LINES 2
@@ -272,7 +272,7 @@ void main() {
     const uint emitter = uint(glow.a + 0.5);
     const bool exact = emitter > 0u && p.area.y > 0.5 && emitter <= uint(p.area.z) &&
                        explicit_emitters[emitter - 1u] != 0u; // lit as an area light: its glow is not the probes'
-    const vec3 emission = exact ? vec3(0.0) : (glow.a > 0.5 ? glow.rgb * strengths[emitter - 1u] : glow.rgb);
+    const vec3 emission = exact ? vec3(0.0) : (glow.a > 0.5 ? glow.rgb * strengths[emitter - 1u].rgb : glow.rgb);
     // The area lights' (the front's kept from render to render while their scene and strengths stay, but for the
     // blocks made this render).
     vec3 area = vec3(0.0), area_back = vec3(0.0);

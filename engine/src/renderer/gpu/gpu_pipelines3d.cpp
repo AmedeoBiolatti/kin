@@ -864,10 +864,7 @@ bool GpuRenderer3D::validate_material_inputs(const Scene3D& scene, std::span<con
 
 SDL_GPUTextureSamplerBinding GpuRenderer3D::texture_binding(const Texture& texture, Wrap3D wrap_u, Wrap3D wrap_v,
                                                             std::optional<TextureSampler3D> sampler) {
-    const ITextureBackend* backend = texture.backend().get();
-    const auto* gpu = backend && backend->kind() == ITextureBackend::Kind::Gpu
-                          ? static_cast<const GpuTextureBackend*>(backend)
-                          : nullptr;
+    const auto* gpu = gpu_texture(texture);
     return gpu && gpu->texture() && gpu->texture().handle() != _drawn_picture
                ? SDL_GPUTextureSamplerBinding{gpu->texture().handle(), sampler_for(*gpu, wrap_u, wrap_v, sampler)}
                : SDL_GPUTextureSamplerBinding{_owner->_white.handle(), _owner->_sampler_linear};

@@ -511,26 +511,28 @@ void largest_pieces() {
 // emitters that stay (and new ones) keep having theirs.
 void emitter_numbers() {
     GiEmitterNumbers numbers;
+    const auto gain = [](f32 f) { return Vec4f{f, f, f, f}; };
     u32 steady[3]{};
     for (u32 render = 0; render < 8000; ++render) {
         for (u32 k = 0; k < 3; ++k) {
-            const u32 n = numbers.number(k + 1, 1.0f + static_cast<f32>(k), render);
+            const u32 n = numbers.number(k + 1, gain(1.0f + static_cast<f32>(k)), render);
             CHECK(n != 0 && (render == 0 || n == steady[k]));
             steady[k] = n;
         }
-        const u32 animated = numbers.number(1000 + render, 2.0f, render);
+        const u32 animated = numbers.number(1000 + render, gain(2.0f), render);
         CHECK(animated != 0 && animated <= max_gi_emitters);
         CHECK(animated != steady[0] && animated != steady[1] && animated != steady[2]);
-        CHECK(numbers.strength[animated - 1] == 2.0f);
+        CHECK(numbers.strength[animated - 1] == gain(2.0f));
     }
-    CHECK(numbers.number(77, 1.0f, 8000) != 0);
+    CHECK(numbers.number(77, gain(1.0f), 8000) != 0);
     // Another strength for the same one in the same render: none; and none when all are in use at once.
-    CHECK(numbers.number(1, 9.0f, 8001) != 0 && numbers.number(1, 8.0f, 8001) == 0);
+    CHECK(numbers.number(1, gain(9.0f), 8001) != 0 && numbers.number(1, gain(8.0f), 8001) == 0);
+    CHECK(numbers.number(1, Vec4f{9, 0, 0, 9}, 8001) == 0);
     GiEmitterNumbers full;
     for (u32 k = 0; k < max_gi_emitters; ++k)
-        CHECK(full.number(k, 1.0f, 5) == k + 1);
-    CHECK(full.number(99999, 1.0f, 5) == 0 && full.number(99999, 1.0f, 100) == 0);
-    CHECK(full.number(99999, 1.0f, 5 + gi_emitter_rest) != 0);
+        CHECK(full.number(k, gain(1.0f), 5) == k + 1);
+    CHECK(full.number(99999, gain(1.0f), 5) == 0 && full.number(99999, gain(1.0f), 100) == 0);
+    CHECK(full.number(99999, gain(1.0f), 5 + gi_emitter_rest) != 0);
     CHECK(full.of.size() == max_gi_emitters);
 }
 

@@ -7,14 +7,70 @@
 #include <kin/render3d/shadow_cascades3d.hpp>
 #include <kin/render3d/stats3d.hpp>
 #include <memory>
+#include <string>
 
 namespace kin {
+
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+enum class NativeGpuPhase3D : u32 { Sun, Geometry, Blas, Tlas, Rays, Main, Output, View, Count };
+constexpr u32 native_gpu_phase_count3d = u32(NativeGpuPhase3D::Count);
+struct NativeGpuSample3D {
+    u64 source_render = 0; // one-based per view, not the later CPU observation frame
+    u32 mask = 0, blas_builds = 0, tlas_builds = 0;
+    std::array<f64, native_gpu_phase_count3d> ms{}; // bottom-of-pipe boundary intervals; nested View is inclusive
+};
+// Gather-entry states and issued ray queries, not hardware traversal/intersection instruction counts.
+// Must match the counted native probe shader's sixteen uints.
+struct NativeGiQueries3D {
+    u32 scheduled_probes = 0, scheduled_slots = 0, sleeping_probes = 0, inside_probes = 0, active_probes = 0,
+        invalid_probes = 0;
+    u32 primary_queries = 0, misses = 0, front_hits = 0, back_hits = 0, double_sided_back_hits = 0,
+        secondary_sun_queries = 0, invalid_hits = 0;
+    u32 classification_queries = 0, settled_probes = 0, lighting_probes = 0;
+};
+static_assert(sizeof(NativeGiQueries3D) == 64);
+struct NativeGiQuerySample3D {
+    u64 source_render = 0; // one-based per view; completion can be observed in a later render
+    NativeGiQueries3D queries;
+};
+#endif
 
 // Detailed renderer instrumentation for tools, profilers and engine tests.
 // Inherits the same summary returned by stats(); no second counter store.
 // Implementation counters can change as the renderer changes. Reading this
 // snapshot never triggers a GPU readback.
 struct RenderDebugStats3D : RenderStats3D {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool ray_reflections_active = false, ray_reflections_shared = false;
+    bool ray_glossy_active = false, ray_glossy_history = false;
+    std::string ray_reflections_fallback;
+    u64 ray_reflections_blas_builds = 0, ray_reflections_tlas_builds = 0, ray_reflections_native_bytes = 0;
+    bool ray_shadow_active = false;
+    bool ray_gi_active = false;
+    std::string ray_gi_fallback;
+    u64 ray_gi_blas_builds = 0, ray_gi_tlas_builds = 0, ray_gi_native_bytes = 0;
+    u64 ray_gi_allocations = 0, ray_gi_frees = 0, ray_gi_as_creations = 0, ray_gi_descriptor_sets = 0;
+    bool ray_shadow_blas_fast_build = false;
+    std::string ray_shadow_fallback;
+    // Cumulative submitted AS builds observed at recording time, not planned builds.
+    u64 ray_shadow_blas_builds = 0, ray_shadow_tlas_builds = 0;
+    u64 ray_shadow_native_bytes = 0, ray_shadow_peak_native_bytes = 0;
+    u64 ray_shadow_buffer_allocations = 0, ray_shadow_buffer_frees = 0;
+    u64 ray_shadow_blas_creations = 0, ray_shadow_tlas_creations = 0;
+    u64 ray_shadow_descriptor_sets = 0, ray_shadow_slot_reuses = 0;
+    bool native_gpu_timing_supported = false;
+    std::string native_gpu_timing_error;
+    f64 native_gpu_timestamp_period_ns = 0;
+    u32 native_gpu_timestamp_valid_bits = 0, native_gpu_timing_count = 0;
+    u64 native_gpu_query_pools = 0, native_gpu_timing_skipped = 0;
+    std::array<NativeGpuSample3D, 9> native_gpu_timings{};
+    bool ray_gi_counting_active = false; // this render uses the instrumented shader
+    bool ray_gi_adaptive_active = false;
+    u32 ray_gi_wake_epoch = 0, ray_gi_classification_slots = 0; // current epoch; scheduled extra diagnostic slots
+    u32 ray_gi_query_count = 0;   // completed samples only, possibly from an earlier backend/flag setting
+    u64 ray_gi_query_dropped = 0; // cumulative per view; bounded completed-sample queue overflow
+    std::array<NativeGiQuerySample3D, 9> ray_gi_queries{};
+#endif
     // Explicit shared preparation: build counts belong to prepare(); reused
     // records and upload savings belong to a consuming operation.
     u64 preparation_records = 0, preparation_skin_bounds = 0, preparation_cpu_bytes = 0;
@@ -145,6 +201,8 @@ struct RenderDebugStats3D : RenderStats3D {
     u32 gi_levels = 0;
     bool gi_built = false;
     u32 gi_blocks = 0;
+    u32 gi_prepared_blocks = 0; // coverage only, without changing the visible grid
+    u32 gi_reused_blocks = 0;   // blocks in gi_blocks whose coverage was already prepared
     u32 gi_copies = 0;
     u64 gi_triangles = 0;
     u32 gi_dispatches = 0;
@@ -152,7 +210,7 @@ struct RenderDebugStats3D : RenderStats3D {
     // their light was in the picture, and whether it was read once a texel on what the pre-pass drew (else each
     // fragment read the probes).
     u32 gi_probes = 0, gi_probes_updated = 0;
-    u32 gi_rays = 0;
+    u32 gi_rays = 0; // scheduled lighting slots: includes sleepers/settled candidates, excludes native diagnostics/sun
     bool gi_lit = false;
     bool gi_sun_map = false; // the GI's voxels took the sun's light through its own sun map (else their march)
     bool gi_resolved = false;

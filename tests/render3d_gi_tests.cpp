@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <kin/platform/app.hpp>
@@ -37,9 +38,10 @@ struct Probes {
 struct Params {
     float to_world[16]{}, unproject_xy[4]{}, unproject_zw[4]{}, sizes[4]{}, eye[4]{}, forward[4]{};
     Probes probes;
+    std::array<Vec4f, 2> emission_scale{};
     float previous[16]{}, previous_eye[4]{}, previous_forward[4]{};
 };
-static_assert(sizeof(Params) == 352);
+static_assert(sizeof(Params) == 384);
 float half(u16 v) {
     const int e = (v >> 10) & 31;
     if (e == 31)
@@ -75,37 +77,44 @@ struct UpdateFixture {
         Probes probes;
         u32 batch[4]{0, 1, 16, 0};
         Mat4f rotation = Mat4f::identity();
-        float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings, changing openings
+        float misc[4]{0, 2, 0, 0}; // hysteresis, maximum distance in probe spacings
+        float light_history[4]{1, 1, 1, 1};
+        float emission_history[4]{1, 1, 1, 1};
         struct Opening {
             Vec4f area, history;
             Vec4f channels{1, 1, 1, 0};
         } openings[16]{};
+        u32 adaptive[4]{};
     } params;
-    static_assert(sizeof(Uniforms) == 976);
+    static_assert(sizeof(Uniforms) == 1024);
     gpu::GpuDevice& device;
     SDL_GPUComputePipeline* pipeline = nullptr;
     std::array<gpu::GpuTexture, 3> textures;
     gpu::GpuBuffer list;
     std::vector<Vec4f> rays;
     std::vector<float> irradiance, moments, data;
+    bool adaptive;
 
-    explicit UpdateFixture(gpu::GpuDevice& dev) : device(dev) {
+    explicit UpdateFixture(gpu::GpuDevice& dev, bool scheduled = false, bool split = false, bool groups = false)
+        : device(dev), adaptive(scheduled) {
         constexpr auto use = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE |
                              SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE;
-        textures[0] = dev.create_volume(8, 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        textures[0] =
+            dev.create_volume(split ? 16 : 8, groups ? 16 : 8, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
         textures[1] = dev.create_volume(16, 16, 1, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, use);
         textures[2] = dev.create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
         const u32 index = 0;
         list = dev.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, &index, sizeof(index));
         params.probes.counts[0] = params.probes.counts[1] = params.probes.counts[2] = 1;
         params.probes.bias[3] = params.probes.level[0][3] = 1;
-        const auto code = gi_test_shaders("gi_probe_update.comp.spv");
+        const auto code = gi_test_shaders(adaptive ? "gi_probe_update_adaptive.comp.spv" : "gi_probe_update.comp.spv");
         SDL_GPUComputePipelineCreateInfo info{};
         info.code = code.data();
         info.code_size = code.size();
         info.entrypoint = "main";
         info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-        info.num_readonly_storage_buffers = 2;
+        info.num_readonly_storage_buffers = adaptive ? 1 : 2;
+        info.num_readwrite_storage_buffers = adaptive ? 1 : 0;
         info.num_readwrite_storage_textures = 3;
         info.num_uniform_buffers = 1;
         info.threadcount_x = info.threadcount_y = 16;
@@ -115,34 +124,60 @@ struct UpdateFixture {
     }
     ~UpdateFixture() { SDL_ReleaseGPUComputePipeline(device.handle(), pipeline); }
     void seed(int texture, int side, std::span<const u16> value) {
-        std::vector<u16> pixels(side * side * value.size());
+        const u32 width = textures[texture].width();
+        std::vector<u16> pixels(width * side * value.size());
         for (size_t i = 0; i < pixels.size(); i += value.size())
             std::copy(value.begin(), value.end(), pixels.begin() + i);
-        upload_texture(device, textures[texture], side, side, 1, pixels.data(), u32(pixels.size() * sizeof(u16)));
+        SDL_GPUTransferBufferCreateInfo info{.usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                             .size = u32(pixels.size() * sizeof(u16))};
+        auto* transfer = SDL_CreateGPUTransferBuffer(device.handle(), &info);
+        need(transfer, "update seed transfer unavailable");
+        auto* mapped = SDL_MapGPUTransferBuffer(device.handle(), transfer, false);
+        need(mapped, "update seed mapping unavailable");
+        std::memcpy(mapped, pixels.data(), info.size);
+        SDL_UnmapGPUTransferBuffer(device.handle(), transfer);
+        auto* cmd = SDL_AcquireGPUCommandBuffer(device.handle());
+        need(cmd, "update seed command unavailable");
+        auto* copy = SDL_BeginGPUCopyPass(cmd);
+        need(copy, "update seed copy unavailable");
+        SDL_GPUTextureTransferInfo source{.transfer_buffer = transfer};
+        SDL_GPUTextureRegion target{.texture = textures[texture].handle(), .w = width, .h = u32(side), .d = 1};
+        SDL_UploadToGPUTexture(copy, &source, &target, false);
+        SDL_EndGPUCopyPass(copy);
+        complete(device.handle(), cmd);
+        SDL_ReleaseGPUTransferBuffer(device.handle(), transfer);
     }
     void reset(std::array<u16, 4> history = {}, u16 state = 0x3c00) {
-        seed(0, 8, history);
+        seed(0, textures[0].height(), history);
         seed(1, 16, std::array<u16, 2>{0x3800, 0x3400}); // mean .5, second moment .25
         seed(2, 1, std::array<u16, 4>{0, 0, 0, state});
     }
     void run() {
-        auto answers = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, rays.data(),
-                                            u32(rays.size() * sizeof(Vec4f)));
+        auto answers = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
+                                                (adaptive ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE : 0),
+                                            rays.data(), u32(rays.size() * sizeof(Vec4f)));
         device.flush_uploads();
         auto* cmd = SDL_AcquireGPUCommandBuffer(device.handle());
         need(cmd, "update command unavailable");
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> targets{
             {{.texture = textures[0].handle()}, {.texture = textures[1].handle()}, {.texture = textures[2].handle()}}};
-        auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, nullptr, 0);
+        const SDL_GPUStorageBufferReadWriteBinding state{.buffer = answers.handle(), .cycle = false};
+        auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, adaptive ? &state : nullptr, adaptive ? 1 : 0);
         need(pass, "update pass unavailable");
-        const std::array<SDL_GPUBuffer*, 2> buffers{answers.handle(), list.handle()};
-        params.batch[2] = u32(rays.size());
+        const std::array<SDL_GPUBuffer*, 2> buffers{adaptive ? list.handle() : answers.handle(), list.handle()};
+        if (!adaptive && !params.batch[3])
+            params.batch[2] = u32(rays.size());
         SDL_BindGPUComputePipeline(pass, pipeline);
-        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), 2);
-        SDL_PushGPUComputeUniformData(cmd, 0, &params, sizeof(params));
+        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), adaptive ? 1 : 2);
+        SDL_PushGPUComputeUniformData(cmd, 0, &params, adaptive ? sizeof(params) : offsetof(Uniforms, adaptive));
         SDL_DispatchGPUCompute(pass, 1, 1, 1);
         SDL_EndGPUComputePass(pass);
         complete(device.handle(), cmd);
+        if (adaptive) {
+            std::vector<u8> bytes;
+            need(device.read_buffer(answers.handle(), 0, u32(rays.size() * 16), bytes), "adaptive state readback");
+            std::memcpy(rays.data(), bytes.data(), bytes.size());
+        }
         std::array<std::vector<float>*, 3> outputs{&irradiance, &moments, &data};
         for (int i = 0; i < 3; ++i) {
             std::vector<u8> bytes;
@@ -157,7 +192,7 @@ struct UpdateFixture {
             }
         }
     }
-    float texel(int x, int y, int c = 0) const { return irradiance[(y * 8 + x) * 4 + c]; }
+    float texel(int x, int y, int c = 0) const { return irradiance[(y * textures[0].width() + x) * 4 + c]; }
 };
 
 void update_contracts(Window& window) {
@@ -256,7 +291,7 @@ void update_contracts(Window& window) {
     // A changed opening affects irradiance only near its receiving end. The visibility
     // moments still describe the local walls and keep their usual history.
     f.params.misc[0] = .9f;
-    f.params.misc[2] = 2;
+    f.params.misc[3] = 2;
     f.params.openings[0] = {{0, 0, 0, 2}, {1, .2f, .2f, .2f}}; // this level has already settled
     for (bool nearby : {false, true}) {
         f.params.openings[1] = {{nearby ? 1.f : 10.f, 0, 0, 2}, {.36f, .6f, .6f, .6f}};
@@ -274,7 +309,17 @@ void update_contracts(Window& window) {
     f.reset({0x4000, 0x4400, 0x4800, 0x4200});
     f.run();
     constant({1.36f, 3.5f, 7, 4});
-    f.params.misc[2] = 0;
+    f.params.misc[3] = 0;
+    f.params.misc[0] = .5f;
+
+    // A light step shortens irradiance history without restarting the age or disturbing visibility.
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.params.light_history[0] = .25f;
+    f.run();
+    constant({1.25f, 2.5f, 5, 4});
+    for (size_t i = 0; i < f.moments.size(); ++i)
+        near(f.moments[i], i % 2 ? .625f : .75f, "light step keeps normal distance history");
+    f.params.light_history[0] = 1;
 
     f.params.misc[0] = 0;
     f.reset();
@@ -310,6 +355,194 @@ void update_contracts(Window& window) {
     f.reset();
     f.run();
     need(f.moments == expected_moments, "back distances and clamped misses must preserve moment tiles/borders");
+    for (bool scheduled : {false, true}) {
+        UpdateFixture split(device, scheduled, true);
+        const u32 start = scheduled ? 16 : 0;
+        split.params.batch[3] = start + 16;
+        split.rays.resize(scheduled ? 49 : 32);
+        if (scheduled) {
+            split.params.adaptive[0] = 48;
+            split.params.adaptive[1] = 1;
+        }
+        const auto update = [&](Vec4f all, Vec4f other) {
+            std::fill_n(split.rays.begin() + start, 16, all);
+            std::fill_n(split.rays.begin() + start + 16, 16, other);
+            split.run();
+        };
+        split.reset();
+        split.params.misc[0] = .9f;
+        split.params.light_history[0] = .25f;
+        update({10, 6, 2, 1}, {2, 4, 2, 0});
+        update({6, 2, 6, 1}, {4, 2, 2, 0});
+        // Sun keeps 1/4 of (8,2,0), other sources keep 1/2 of (2,4,2) on the second visit.
+        for (int y = 0; y < 8; ++y)
+            for (int x = 0; x < 8; ++x)
+                for (int c = 0; c < 4; ++c) {
+                    near(split.texel(x, y, c), std::array<float, 4>{6.5f, 3.5f, 5, 2}[c], "split sunlight response");
+                    near(split.texel(x + 8, y, c), std::array<float, 4>{3, 3, 2, 2}[c], "ordinary emission history");
+                }
+        // Turning a lamp off takes the new emission immediately. Sunlight keeps 2/3 of (3.5,.5,3).
+        split.params.light_history[0] = 1.f;
+        split.params.emission_history[0] = 0.f;
+        update({2, 2, 6, 1}, {0, 0, 0, 0});
+        for (int c = 0; c < 4; ++c) {
+            near(split.texel(3, 3, c), std::array<float, 4>{3, 1, 4, 3}[c], "lamp switch keeps sun history and age");
+            near(split.texel(11, 3, c), std::array<float, 4>{0, 0, 0, 3}[c], "lamp off");
+        }
+        // Both light sources can change independently on the same visit.
+        split.params.light_history[0] = .25f;
+        split.params.emission_history[0] = .5f;
+        update({9, 7, 10, 1}, {5, 3, 2, 0});
+        for (int c = 0; c < 4; ++c) {
+            near(split.texel(0, 0, c), std::array<float, 4>{6.25f, 4.75f, 8, 4}[c], "simultaneous response");
+            near(split.texel(8, 0, c), std::array<float, 4>{2.5f, 1.5f, 1, 4}[c], "lamp history on border");
+        }
+        // While muted the second tile keeps gathering its group. A matching restoration uses
+        // that estimate exactly once. A different group gets no energy from the hidden lamp.
+        split.params.light_history[0] = split.params.emission_history[0] = 1.f;
+        split.reset();
+        split.params.misc[2] = -7;
+        update({5, 2, 0, 1}, {4, 0, 0, 0});
+        near(split.texel(3, 3), 1, "muted tile displays sunlight");
+        near(split.texel(11, 3), 4, "hidden emitter estimate");
+        split.params.misc[2] = 7;
+        update({1, 2, 0, 1}, {0, 0, 0, 0});
+        near(split.texel(3, 3), 3, "matching lamp restores history even on a missed sample");
+        split.params.misc[2] = -7;
+        update({5, 2, 0, 1}, {4, 0, 0, 0});
+        near(split.texel(3, 3), 1, "return to sunlight alone");
+        split.params.misc[2] = 8;
+        update({1, 2, 6, 1}, {0, 0, 6, 0});
+        near(split.texel(3, 3), 1, "replacement lamp cannot restore hidden red");
+        near(split.texel(3, 3, 2), 6, "replacement lamp starts fresh");
+        near(split.texel(3, 3, 3), 4, "replacement retains probe age");
+        const auto previous = split.irradiance;
+        update({0, 0, 0, -1}, {50, 50, 50, 0});
+        need(split.irradiance == previous, "zero valid weight preserves both tiles and borders");
+        if (scheduled) {
+            split.seed(2, 1, std::array<u16, 4>{0, 0, 0, 0xbc00});
+            update({0, 0, 0, -1}, {50, 50, 50, 0});
+            need(std::all_of(split.irradiance.begin(), split.irradiance.end(), [](float v) { return v == 0; }),
+                 "recovery clears both tiles even without valid lighting");
+        }
+    }
+    for (bool scheduled : {false, true}) {
+        UpdateFixture banks(device, scheduled, true, true);
+        const u32 start = scheduled ? 16 : 0;
+        banks.params.batch[3] = start + 16;
+        banks.params.misc[0] = .9f;
+        banks.params.misc[2] = 7;
+        banks.rays.resize(scheduled ? 81 : 64);
+        if (scheduled) {
+            banks.params.adaptive[0] = 80;
+            banks.params.adaptive[1] = 1;
+        }
+        banks.reset();
+        const auto visit = [&](float a, float b, float expected_a, float expected_b, float age) {
+            auto first = banks.rays.begin() + start;
+            std::fill_n(first, 16, Vec4f{1, 2, 3, 1}); // sunlight plus steady light
+            std::fill_n(first + 16, 16, Vec4f{1, 0, 1, 0});
+            std::fill_n(first + 32, 16, Vec4f{a, 0, 0, 0});
+            std::fill_n(first + 48, 16, Vec4f{0, 0, b, 0});
+            banks.run();
+            for (int y = 0; y < 8; ++y)
+                for (int x = 0; x < 8; ++x) {
+                    near(banks.texel(x, y), 1, "base excludes red lamp");
+                    near(banks.texel(x, y, 1), 2, "steady sunlight");
+                    near(banks.texel(x, y, 2), 3, "base excludes blue lamp");
+                    near(banks.texel(x, y, 3), age, "age survives group changes");
+                    near(banks.texel(8 + x, y), 1, "ambient remains separate");
+                    near(banks.texel(x, 8 + y), expected_a, "unscaled red group including borders");
+                    near(banks.texel(8 + x, 8 + y, 2), expected_b, "unscaled blue group including borders");
+                    near(banks.texel(x, 8 + y, 3), banks.params.misc[2], "lamp reference generation");
+                }
+        };
+        visit(4, 8, 4, 8, 1);
+        visit(0, 0, 2, 4, 2); // missed both lamps, preserve their unscaled estimates
+        visit(2, 4, 2, 4, 3);
+        banks.params.misc[2] = 8;
+        visit(0, 0, 0, 0, 4); // replacement cannot restore either old lamp
+    }
+    {
+        UpdateFixture a(device, true);
+        a.params.batch[2] = 16;
+        a.params.adaptive[0] = 32;
+        a.params.adaptive[1] = 1;
+        const auto seed_answers = [&] {
+            a.rays.assign(33, {100, 100, 100, 9}); // fixed classification answers must never enter lighting/moments
+            for (u32 i = 16; i < 32; ++i)
+                a.rays[i] = {1, 2, 3, .5f};
+            const std::array<u32, 4> state{1, 0, 63, 0};
+            std::memcpy(&a.rays[32], state.data(), 16);
+        };
+        const auto state = [&] {
+            std::array<u32, 4> value;
+            std::memcpy(value.data(), &a.rays[32], 16);
+            return value;
+        };
+        const auto field = [&](Vec4f expected) {
+            const std::array<float, 4> c{expected.x, expected.y, expected.z, expected.w};
+            for (size_t i = 0; i < a.irradiance.size(); ++i)
+                near(a.irradiance[i], c[i % 4], "adaptive lighting and copied borders");
+        };
+        seed_answers();
+        a.reset({0x3c00, 0x4000, 0x4200, 0x5400}); // matching RGB, 64 prior lighting updates
+        for (int i = 0; i < 8; ++i)
+            a.run();
+        need(state()[1] == 8 && state()[2] == 71, "eight quiet checks after warmup converge");
+        field({1, 2, 3, 72});
+        for (size_t i = 0; i < a.moments.size(); ++i)
+            near(a.moments[i], i % 2 ? .25f : .5f, "classification distances excluded from moments");
+        // A changed signal immediately clears convergence, even with a long history.
+        a.rays[16] = {100, 1, 1, .5f};
+        a.run();
+        need(state()[1] == 0, "radiance variability reactivates a converged probe");
+        seed_answers();
+        std::array<u32, 4> young{1, 7, 10, 0};
+        std::memcpy(&a.rays[32], young.data(), 16);
+        a.reset({0x3c00, 0x4000, 0x4200, 0x5400});
+        a.run();
+        need(state()[1] == 0 && state()[2] == 11, "young probes cannot converge early");
+        seed_answers();
+        for (u32 i = 0; i < 5; ++i)
+            a.rays[i].w = -1;
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200});
+        a.run();
+        field({2, 4, 8, 3});
+        need(a.data[3] == -1 && state()[1] == 0 && state()[2] == 0,
+             "diagnostic backs classify inside without lighting/history updates");
+        // At exactly 25% diagnostic backs the probe remains outside, irrespective of rotating lighting backs.
+        seed_answers();
+        for (u32 i = 0; i < 4; ++i)
+            a.rays[i].w = -1;
+        for (u32 i = 16; i < 32; ++i)
+            a.rays[i] = {0, 0, 0, -.5f};
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200});
+        a.run();
+        need(a.data[3] == 1 && state()[1] == 0, "only fixed diagnostics classify adaptive probes");
+        field({2, 4, 8, 3});
+        // Recovery discards the inaccessible old position/history, in the same visit as the new lighting.
+        seed_answers();
+        a.params.misc[0] = .99f;
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200}, 0xbc00);
+        a.run();
+        need(a.data[3] == 1, "inside-to-outside recovery");
+        field({1, 2, 3, 1});
+        // A skipped candidate must not touch any atlas; an epoch change overrides that skip.
+        seed_answers();
+        const std::array<u32, 4> asleep{1, 8, 100, 0x80000007u};
+        std::memcpy(&a.rays[32], asleep.data(), 16);
+        for (u32 i = 0; i < 16; ++i)
+            a.rays[i].w = -1;
+        a.reset({0x4000, 0x4400, 0x4800, 0x4200});
+        a.run();
+        need(a.data[3] == 1 && state() == asleep, "settled skip preserves state and lighting");
+        field({2, 4, 8, 3});
+        a.params.adaptive[1] = 2;
+        a.run();
+        need(a.data[3] == -1 && state()[0] == 2, "wake epoch overrides stale skip flags");
+    }
+    std::cout << "GI update: adaptive diagnostics, convergence, history preservation and recovery pass\n";
     std::cout << "GI update: valid/invalid radiance, rotation, classification, moments, borders and history pass\n";
 }
 
@@ -496,6 +729,34 @@ float coverage_at(Fixture& f, int x = 1, int y = 1, int channel = 0) {
 void resolve_contracts(Window& window) {
     gpu::GpuDevice device(window);
     gpu_ready = true;
+    {
+        Fixture f(device, 8, 8);
+        f.params.previous_eye[3] = 0;
+        f.inputs[2] = device.create_volume(64, 64, 4, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
+                                           SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        std::vector<float> ir(64 * 64 * 4 * 4, 1);
+        for (int z = 0; z < 4; ++z)
+            for (int y = 32; y < 64; ++y)
+                for (int x = 0; x < 64; ++x) {
+                    const int at = ((z * 64 + y) * 64 + x) * 4;
+                    ir[at] = ir[at + 1] = ir[at + 2] = x < 32 ? 2 : 4;
+                    ir[at + 3] = 7;
+                }
+        f.upload(2, 64, 64, 4, ir);
+        const auto check = [&](Vec4f a, Vec4f b, std::array<float, 3> expected) {
+            f.params.emission_scale = {a, b};
+            const auto light = f.run();
+            for (int c = 0; c < 3; ++c)
+                // Filtered sums can round down to the adjacent RGBA16F value.
+                need(std::abs(light[c] - expected[c]) <= expected[c] / 1024.f,
+                     "resolve lamp gains, channel " + std::to_string(c) + " expected " + std::to_string(expected[c]) +
+                         ", got " + std::to_string(light[c]));
+            need(std::abs(coverage_at(f) - 1) < .001f, "gains preserve probe coverage");
+        };
+        check({1, 1, 1, 7}, {1, 1, 1, 7}, {7, 7, 7});
+        check({.5f, 0, 2, 7}, {.25f, 1, .5f, 7}, {3, 5, 7});
+        check({0, 0, 0, 7}, {1, 1, 1, 8}, {1, 1, 1}); // one dark, one stale
+    }
     for (const std::string name : {"visible", "blocked", "dark", "missing", "background"}) {
         Fixture f(device, 8, 8);
         f.params.previous_eye[3] = 0;
@@ -1110,7 +1371,11 @@ u64 hash_code(const void* code, size_t size) {
 }
 
 void history_contracts(Window& window) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    auto backend = make_render_backend(window, false, true, true);
+#else
     auto backend = make_render_backend(window, false, true);
+#endif
     need(backend && backend->name() == "SDL_GPU", "SDL_GPU renderer required");
     Renderer2D renderer{std::move(backend)};
     Renderer3D r3d{renderer};
@@ -1187,6 +1452,26 @@ void history_contracts(Window& window) {
     need(!observer.fail_main, "main-pass failure was not exercised");
     draw(view, 0);
     draw(view, 1);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    scene.global_illumination.emitters = GiEmitters3D::Probes;
+    scene.global_illumination.probes.native_ray_query = true;
+    scene.global_illumination.probes.native_adaptive_history = true;
+    Material3D lamp;
+    lamp.native_emission_group = Material3D::EmissionGroup::A;
+    lamp.set_emission({1, 1, 1});
+    need(scene.set_draw_material(0, lamp).ok(), "add grouped lamp");
+    view.reset_history();
+    draw(view, 0);
+    if (r3d.debug_stats().ray_gi_active) {
+        draw(view, 1);
+        lamp.set_emission({1, .5f, .25f});
+        need(scene.set_draw_material(0, lamp).ok(), "change grouped lamp colour");
+        draw(view, 0); // previous resolved GI already contains untinted light
+        draw(view, 1);
+        need(r3d.debug_stats().ray_gi_active, "retained native GI after tint");
+        std::cout << "GI history discards old group gains for one frame\n";
+    }
+#endif
     std::cout << "GI history: reset, cut, toggles, resize, two views, failed resolve and failed frame pass\n";
 }
 #endif

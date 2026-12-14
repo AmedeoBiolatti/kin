@@ -244,6 +244,10 @@ bool GpuRenderer3D::resize_view(IViewBackend3D& base, Vec2i size) {
 // write whole targets (the temporal resolve's history, the HDR output and bloom, GI's screen probes, the fog's sun
 // shafts, the occlusion pyramid, picking, the contact shadows, the overlay's velocity).
 bool GpuRenderer3D::renders_part(const IViewBackend3D& base, const Scene3D& scene, const IViewBackend3D* lit_by) const {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (scene.lights.ray_query_shadow.enabled)
+        return false;
+#endif
     const auto* view = dynamic_cast<const GpuView3D*>(&base);
     return view && renders_part(*view, scene, scene.global_illumination.enabled && (!lit_by || lit_by == &base));
 }
@@ -278,8 +282,14 @@ const char* GpuRenderer3D::set_view_effects(IViewBackend3D& base, const ViewEffe
     return nullptr;
 }
 
+const GpuTextureBackend* GpuRenderer3D::gpu_texture(const Texture& texture) {
+    const auto* backend = texture.backend().get();
+    return backend && backend->kind() == ITextureBackend::Kind::Gpu ? static_cast<const GpuTextureBackend*>(backend)
+                                                                    : nullptr;
+}
+
 const GpuTextureBackend* GpuRenderer3D::post_texture(const Texture& texture, bool attachment) const {
-    const auto* gpu = dynamic_cast<const GpuTextureBackend*>(texture.backend().get());
+    const auto* gpu = gpu_texture(texture);
     const auto usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | (attachment ? SDL_GPU_TEXTUREUSAGE_COLOR_TARGET : 0);
     return gpu && gpu->texture() && gpu->texture().belongs_to(_device->handle()) && !texture.array_layers() &&
                    gpu->texture().format() == hdr_format && (gpu->texture().usage() & usage) == usage
@@ -358,6 +368,9 @@ u64 texture_bytes(const GpuTexture& t) {
 
 u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     u64 bytes = 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bytes += texture_bytes(view._ray_visibility);
+#endif
     for (const auto& h : view._taa_gpu_particles)
         bytes += h->samples ? h->samples->size() : 0;
     for (const GpuTexture* t : {&view._ao_chain,
@@ -431,9 +444,12 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     bytes += gi.distance ? voxels * (2 + 4 + 4 + 8) : 0u;
     bytes += gi.subcells ? voxels : 0u;
     bytes += gi.radiance ? voxels * 16 : 0u;
-    bytes += gi.irradiance ? static_cast<u64>(gi.probe_counts[0]) * gi.probe_counts[1] * gi.probe_counts[2] *
-                                 gi.probe_levels * (64 * 8 + 256 * 4 + 8)
-                           : 0u;
+    if (gi.irradiance) {
+        const u64 layers = static_cast<u64>(gi.probe_counts[2]) * gi.probe_levels;
+        // The native sunlight response keeps a second irradiance tile per probe.
+        bytes += layers * gi.irradiance.width() * gi.irradiance.height() * 8;
+        bytes += layers * gi.probe_counts[0] * gi.probe_counts[1] * (256 * 4 + 8);
+    }
     bytes += gi.light ? static_cast<u64>(gi.light.width()) * gi.light.height() * 16 : 0u;
     bytes += gi.last_light ? static_cast<u64>(gi.last_light.width()) * gi.last_light.height() * 16 : 0u;
     bytes += gi.coverage ? static_cast<u64>(gi.coverage.width()) * gi.coverage.height() * 2 : 0u;

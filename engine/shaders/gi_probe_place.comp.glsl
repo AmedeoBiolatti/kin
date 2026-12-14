@@ -97,9 +97,20 @@ void main() {
         state = best_room >= 0.5 ? 1.0 : -1.0;
     }
     bool traced = !fresh && imageLoad(uIrradiance, ivec3(stored.xy * 8 + 1, stored.z)).a > 0.5;
-    if (fresh) {
+    // Adaptive histories must not follow a probe out of sleep or to another position.
+    bool reset = fresh || (p.misc.z > .5 && state > 0.0 &&
+                          (before.w == 0.0 || length(best * cell - before.xyz) > 1e-3 * cell));
+    if (reset) {
+        traced = false;
         for (int t = 0; t < 64; ++t) {
-            imageStore(uIrradiance, ivec3(stored.xy * 8 + ivec2(t % 8, t / 8), stored.z), vec4(0.0));
+            const ivec3 at = ivec3(stored.xy * 8 + ivec2(t % 8, t / 8), stored.z);
+            imageStore(uIrradiance, at, vec4(0.0));
+            if (imageSize(uIrradiance).x == counts.x * 16)
+                imageStore(uIrradiance, at + ivec3(counts.x * 8, 0, 0), vec4(0.0));
+            if (imageSize(uIrradiance).y == counts.y * 16) {
+                imageStore(uIrradiance, at + ivec3(0, counts.y * 8, 0), vec4(0.0));
+                imageStore(uIrradiance, at + ivec3(counts.xy * 8, 0), vec4(0.0));
+            }
         }
         for (int t = 0; t < 256; ++t) {
             imageStore(uMoments, ivec3(stored.xy * 16 + ivec2(t % 16, t / 16), stored.z), vec4(0.0));

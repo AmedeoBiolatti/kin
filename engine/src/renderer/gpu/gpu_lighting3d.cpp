@@ -1013,9 +1013,13 @@ void GpuRenderer3D::choose_local_lights(FrameCtx& ctx) {
     _gi_sun_on = false;
     const GlobalIllumination3D& gi = scene.global_illumination;
     const Bounds3D& gi_area = gi.area;
-    if (maps_possible && scene.debug.gi_sun_map && gi.enabled && gi.probes.enabled && _gi_available && ctx.sun_shines &&
-        lights.sun_shadow_strength > 0.0f && length_squared(lights.sun.direction) > 0.0f && gi_area.size().x > 0 &&
-        gi_area.size().y > 0 && gi_area.size().z > 0 && ensure_gi_sun_map()) {
+    bool voxel_lighting = true;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    voxel_lighting = !ctx.view->_gi.ray_selected || scene.debug.gi_view == GiView3D::Radiance;
+#endif
+    if (voxel_lighting && maps_possible && scene.debug.gi_sun_map && gi.enabled && gi.probes.enabled && _gi_available &&
+        ctx.sun_shines && lights.sun_shadow_strength > 0.0f && length_squared(lights.sun.direction) > 0.0f &&
+        gi_area.size().x > 0 && gi_area.size().y > 0 && gi_area.size().z > 0 && ensure_gi_sun_map()) {
         const Vec3f to_sun = normalize(lights.sun.direction);
         const SunBox3D box = fit_sun_box(gi_area, to_sun);
         const Mat4f vp =
@@ -1437,6 +1441,16 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         f.ssr_pyramid[2] = static_cast<f32>(layout.pyramid_word);
         f.ssr_pyramid[3] = static_cast<f32>(view->_ssr_prior_grid.x + 4096 * view->_ssr_prior_grid.y);
         std::memcpy(f.ssr_previous, view->_ssr_prior.m, sizeof(f.ssr_previous));
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.stats.ray_reflections_active) {
+            // The pyramid now contains current hit radiance. Its grid always follows this view.
+            f.ssr[0] = 2.0f + std::clamp(ctx.scene.ssr.intensity, 0.f, 1.f);
+            // Negative selects the four-word temporal result in place of the three-word mirror trace.
+            f.ssr_pyramid[0] = ctx.stats.ray_glossy_active ? -1.f : ctx.reflection_filtered ? f32(layout.levels) : 0.f;
+            f.ssr_pyramid[1] = ctx.main_projection.at(1, 1);
+            f.ssr_pyramid[3] = 0.f;
+        }
+#endif
     }
     // The reflection probes too (prepare_reflections).
     if (s == 0 && ctx.probe_count > 0) {
@@ -1492,6 +1506,21 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     }
     ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
     ctx.contacted = want_contact && stats.contact_dispatches > 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (ctx.ray_shadow) {
+        const auto& options = scene.lights.ray_query_shadow;
+        const NativeRayShadow shadow{.camera = scene.camera,
+                                     .toward_light = lights.sun.direction,
+                                     .max_distance = options.max_distance,
+                                     .normal_offset = options.normal_offset,
+                                     .min_distance = options.min_distance};
+        const PassMarker ray_marker{commands, _gpu_markers, "kin3d.ray_query_sun"};
+        ctx.contacted =
+            view->_ray_scene->record(*_owner->_frame, view->_ray_visibility, view->_ao_depth, view->_ao_normals,
+                                     stats.ray_shadow_fallback, shadow, ctx.gpu_timestamps);
+        stats.ray_shadow_active = ctx.contacted;
+    }
+#endif
     ctx.cloud_shadowed = ctx.cloud_map && cloud_shadow_screen(ctx);
     ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
                                                ctx.temporal && !ctx.taa_reset, stats);
@@ -1504,6 +1533,10 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
         ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
     ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
     stats.ssr_traces = ctx.ssr ? 1 : 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (stats.ray_reflections_active)
+        stats.ssr_traces = 0;
+#endif
     if (ctx.ssr)
         ctx.lights_variant = true;
 }
@@ -1642,7 +1675,12 @@ void GpuRenderer3D::record_gi_probes(FrameCtx& ctx) {
         ctx.gi_lit =
             _lights_available &&
             gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment, ctx.stats, ctx.portal_sun,
-                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0);
+                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                      ,
+                      ctx.gpu_timestamps
+#endif
+            );
         ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
     }
 }

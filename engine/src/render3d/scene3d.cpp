@@ -407,6 +407,8 @@ Scene3D::DrawStamp::DrawStamp() {
     identity = next.fetch_add(1, std::memory_order_relaxed);
 }
 Scene3D::DrawStamp::DrawStamp(DrawStamp&& other) noexcept : DrawStamp() {
+    // The moved draws keep their individual revisions. The next edit must advance past them.
+    revision = other.revision;
     other.invalidate();
     ++other.revision;
 }
@@ -416,7 +418,7 @@ Scene3D::DrawStamp& Scene3D::DrawStamp::operator=(DrawStamp&& other) noexcept {
     pose = 0;
     DrawStamp fresh;
     identity = fresh.identity;
-    revision = 0;
+    revision = other.revision;
     ++other.revision;
     return *this;
 }
@@ -439,6 +441,7 @@ bool Scene3D::draw_instanced_operation(const InstanceBatch3D& batch, const Mater
     touch_draws();
     Draw draw{batch.mesh(), material, 0, static_cast<u32>(batch.instances().size())};
     draw.batch = batch;
+    draw.revision = draw_revision();
     _draws.push_back(std::move(draw));
     return _errors.empty();
 }
@@ -482,6 +485,7 @@ std::span<MeshInstance3D> Scene3D::add_instances(const Mesh3D& mesh, std::size_t
         draw.clip = clip;
         _draws.push_back(std::move(draw));
     }
+    _draws.back().revision = draw_revision();
     return {_instances.data() + first, count};
 }
 
@@ -686,7 +690,7 @@ Status3D Scene3D::set_draw_material(std::size_t draw, const Material3D& material
         const bool live = d.material_live();
         d.material = material;
         d.material_edits = static_cast<u8>(std::min<u32>(d.material_edits + 1u, 255u));
-        ++_draw_stamp.revision;
+        d.revision = ++_draw_stamp.revision;
         if (!live || !same_kind)
             ++_draw_stamp.layout;
     }

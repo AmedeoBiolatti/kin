@@ -548,10 +548,32 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                 }
                 mesh->gi_runs[r] = box;
             }
+        }
+        bool retain_triangles = _capabilities.global_illumination;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        mesh->native_uniform_colour = std::all_of(data.vertices.begin(), data.vertices.end(),
+                                                  [](const auto& vertex) { return vertex.color == colors::white; });
+        retain_triangles = retain_triangles || (!source.skinned() && !source.morphed() &&
+                                                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()),
+                                                                       "kin.vulkan.rt.enabled", false));
+#endif
+        if (retain_triangles) {
+            const std::size_t triangles = level0_count / 3;
             mesh->gi_triangles.reserve(triangles * 3);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            const bool mapped =
+                !mesh->dynamic && !source.skinned() && !source.morphed() &&
+                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+            if (mapped)
+                mesh->native_vertices.reserve(triangles * 3);
+#endif
             for (std::size_t i = 0; i < triangles * 3; ++i) {
                 const std::size_t v = data.indices.empty() ? i : data.indices[i];
                 mesh->gi_triangles.push_back(v < vertex_count ? data.vertices[v].position : Vec3f{});
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                if (mapped && v < vertex_count)
+                    mesh->native_vertices.push_back({data.vertices[v].uv, data.vertices[v].normal});
+#endif
             }
         }
         if (mesh->dynamic && _morph_pipeline) {

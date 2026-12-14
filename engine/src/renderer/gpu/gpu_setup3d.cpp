@@ -92,6 +92,18 @@ bool GpuRenderer3D::supported(SDL_GPUDevice* device) {
     return device && best_depth_format(device);
 }
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+void GpuRenderer3D::ensure_glossy_pipeline() {
+    if (!_glossy_shader)
+        _glossy_shader =
+            GpuShader::from_embedded(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, "prepass_glossy.frag.spv", 1, 2);
+    if (!_glossy_pipeline)
+        _glossy_pipeline =
+            make_compute(_device->handle(), "glossy_resolve.comp.spv",
+                         {.samplers = 2, .readonly_buffers = 2, .readwrite_buffers = 1, .readwrite_textures = 0});
+}
+#endif
+
 GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     : _owner(&owner), _device(&device), _post(owner, device, _fullscreen_shader, _capabilities) {
     _capabilities.shared_preparation = true;
@@ -1075,6 +1087,10 @@ GpuRenderer3D::~GpuRenderer3D() {
     if (_environment_sampler) {
         SDL_ReleaseGPUSampler(_device->handle(), _environment_sampler);
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (_glossy_pipeline)
+        SDL_ReleaseGPUComputePipeline(_device->handle(), _glossy_pipeline);
+#endif
     for (SDL_GPUComputePipeline* compute : {_probe_copy_pipeline,
                                             _filter_pipeline,
                                             _panorama_pipeline,

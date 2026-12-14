@@ -256,6 +256,9 @@ struct GpuRenderer3D::FrameCtx {
     u64 input_signature = 0;
     const Scene3D& scene;
     RenderDebugStats3D& stats;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    std::shared_ptr<NativeGpuTimestamp> gpu_timestamps;
+#endif
 
     // The camera, and the overlay's (null without one).
     f32 aspect = 1.0f;
@@ -264,6 +267,7 @@ struct GpuRenderer3D::FrameCtx {
     std::array<Mat4f, 2> drawn{};            // with the temporal anti-aliasing's jitter
     std::array<GpuFrustum, 2> frustums{};
     std::array<GpuFrustum, 2> whole_frustums{}; // without the clip plane: for draws it does not cut (DrawClip3D)
+    bool ray_shadow = false;
     bool sun_shines = false;
     bool decals = false; // Scene3D::decals to draw (they need the pre-pass)
     bool contact_wanted =
@@ -353,8 +357,14 @@ struct GpuRenderer3D::FrameCtx {
     bool prepass_ran = false;    // the depth and normal pre-pass began this render
     bool fog_sun_wanted = false; // Fog3D::sun_shadows asks for the fog's sunlit share (which needs the pre-pass)
     bool ssr_wanted = false;     // Scene3D::ssr asks for screen-space reflections (which need the pre-pass)
-    bool ssr = false;            // and this frame's trace is there for the main pass
-    bool fog_sun = false;        // and it was walked this render (fog_sun): the main pass leaves the sun's out
+    bool reflection_filtered = false;
+    bool glossy = false; // prepass has a second target for the glossy ray guide
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool glossy_history = false;
+    u64 glossy_key = 1469598103934665603ull;
+#endif
+    bool ssr = false;                  // and this frame's trace is there for the main pass
+    bool fog_sun = false;              // and it was walked this render (fog_sun): the main pass leaves the sun's out
     FogSunUniforms fog_sun_uniforms{}; // what fog_sun walked with, for fog_sun_apply
     bool fog_volume_wanted = false;    // Fog3D::volumetric asks for the lights' light in the fog (and the pre-pass)
     bool fog_volume = false;           // and it was lit this render (fog_volume): fog_volume_apply adds it

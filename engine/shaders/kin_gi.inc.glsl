@@ -29,6 +29,9 @@ struct KinGiProbes {
                     // strength; w: levels
     vec4 level[4];  // xyz: the window's first probe (whole numbers, in probe steps); w: the spacing (world)
     vec4 centre;    // xyz: unsnapped camera; abs(w): half a voxel block in probe steps; negative: last level is fixed
+#if defined(KIN_GI_PROBES) && !defined(KIN_GI_SPLIT_FEEDBACK)
+    vec4 emission_scale[2]; // surface reads only: RGB gains and matching lamp history generation
+#endif
 };
 
 #include "kin_gi_address.inc.glsl"
@@ -170,6 +173,9 @@ vec3 kin_gi_atlas(ivec3 stored, vec3 n, float tile, vec3 counts, float levels) {
 bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 grid, vec3 ways[4], int count,
                         out vec3 light[4], out float coverage, out float support) {
     const ivec3 counts = ivec3(g.counts.xyz);
+    const ivec2 extent = textureSize(uGiIrradiance, 0).xy;
+    const bool split = extent.x == counts.x * 16;
+    const bool groups = extent.y == counts.y * 16;
     const ivec3 base = clamp(ivec3(floor(grid)), ivec3(0), max(counts - 2, ivec3(0)));
     const vec3 alpha = clamp(grid - vec3(base), 0.0, 1.0);
     const float spacing = g.level[k].w;
@@ -223,9 +229,50 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
 #ifdef KIN_GI_RESOLVE_VISIBILITY
         unoccluded_total += base_crushed * share;
 #endif
-        for (int j = 0; j < count; ++j) {
-            sum[j] += weight * textureLod(uGiIrradiance, kin_gi_atlas(stored, ways[j], 8.0, g.counts.xyz, g.bias.w), 0.0).rgb;
+#ifdef KIN_GI_SPLIT_FEEDBACK
+        // Native bounce feedback reads both histories in one direction, sharing visibility and coordinates.
+        vec3 uv = kin_gi_atlas(stored, ways[0], 8.0, g.counts.xyz, g.bias.w);
+        if (split) uv.x *= 0.5;
+        if (groups) uv.y *= 0.5;
+        vec3 combined = textureLod(uGiIrradiance, uv, 0.0).rgb;
+        if (split) {
+            vec4 other = textureLod(uGiIrradiance, uv + vec3(0.5, 0, 0), 0.0);
+            // Negative alpha is an emitter estimate omitted from the displayed tile. Feed it
+            // back only for the same source group. counts.w carries its ID in native queries.
+            if (other.a < 0.0) {
+                if (abs(other.a + g.counts.w) > 0.25) other.rgb = vec3(0);
+                combined += other.rgb;
+            }
+            if (groups) {
+                // Bounce each group's unscaled radiance, regardless of its current gain.
+                for (int j = 0; j < 2; ++j) {
+                    vec4 bank = textureLod(uGiIrradiance, uv + vec3(0.5 * j, 0.5, 0), 0.0);
+                    if (abs(bank.a - g.counts.w) < 0.25)
+                        sum[2 + j] += weight * bank.rgb;
+                }
+            }
+            sum[1] += weight * other.rgb;
         }
+        sum[0] += weight * combined;
+#else
+        // Compose groups at lookup so even unvisited probes respond on the current render.
+        for (int j = 0; j < count; ++j) {
+            vec3 uv = kin_gi_atlas(stored, ways[j], 8.0, g.counts.xyz, g.bias.w);
+            if (split) uv.x *= 0.5;
+            if (groups) uv.y *= 0.5;
+            vec3 radiance = textureLod(uGiIrradiance, uv, 0.0).rgb;
+            if (groups) {
+                for (int bank = 0; bank < 2; ++bank) {
+                    const vec4 gain = g.emission_scale[bank];
+                    const vec4 reference = textureLod(uGiIrradiance, uv + vec3(0.5 * bank, 0.5, 0), 0.0);
+                    if (abs(reference.a - gain.w) < 0.25)
+                        radiance += reference.rgb * gain.rgb;
+                }
+                radiance = min(radiance, vec3(65504));
+            }
+            sum[j] += weight * radiance;
+        }
+#endif
         total += weight;
     }
     for (int j = 0; j < 4; ++j) {

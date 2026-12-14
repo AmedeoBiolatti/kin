@@ -13,6 +13,9 @@
 #include "gpu_post3d.hpp"
 #include "gpu_shader.hpp"
 #include "gpu_texture.hpp"
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "gpu_native_ray_scene.hpp"
+#endif
 
 #include <SDL3/SDL.h>
 #include <array>
@@ -26,6 +29,7 @@
 #include <kin/renderer/resource_graph.hpp>
 #include <kin/renderer/shader_reflect.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -64,6 +68,10 @@ public:
 };
 
 class GpuTextureBackend;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+class NativeGpuTimer;
+struct NativeProbeQueryLog;
+#endif
 
 // A view's bounding planes (xyz the normal, inward, length 1; w the offset),
 // from its view-projection matrix; an infinite far plane is left out.
@@ -207,6 +215,15 @@ public:
     std::vector<Bounds3D> gi_runs;
     // And level 0's triangles (three corners each, the mesh's space): the area lights' shadows (gpu_area_lights3d.hpp).
     std::vector<Vec3f> gi_triangles;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool native_uniform_colour = false;
+    struct NativeVertex {
+        Vec2f uv;
+        Vec3f normal;
+    };
+    static_assert(sizeof(NativeVertex) == 5 * sizeof(float));
+    std::vector<NativeVertex> native_vertices; // triangle order, only on texture-capable ray devices
+#endif
 };
 constexpr u32 gi_run_triangles = 64;
 // The GI scene's emitters: an emissive voxel holds its colour and, in its alpha (half float: whole numbers to 2048
@@ -408,6 +425,23 @@ public:
 
 private:
     friend class GpuRenderer3D;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    std::unique_ptr<NativeRayScene> _ray_scene;
+    std::unique_ptr<NativeRayScene> _reflection_scene;
+    u64 _reflection_budget = 0;
+    GpuTexture _glossy_material;
+    std::shared_ptr<GpuBuffer> _glossy_current, _glossy_previous;
+    u64 _glossy_serial = 0;
+    Vec2f _glossy_jitter{};
+    Vec3f _glossy_eye{}, _glossy_forward{};
+    u64 _glossy_key = 0;
+    GpuTexture _ray_visibility;
+    u64 _ray_budget = 0;
+    bool _ray_fast_build = false;
+    std::shared_ptr<NativeGpuTimer> _gpu_timer;
+    std::shared_ptr<NativeProbeQueryLog> _gi_query_log;
+    u64 _gpu_render_serial = 0;
+#endif
     // What a render fills, from the top-left (set_render_size): the whole when unset.
     Vec2i extent() const { return _extent.x > 0 ? _extent : _size; }
     bool upscaled() const { return _options.render_scale < 1.0f; }
@@ -428,7 +462,7 @@ private:
     GpuTexture _depth;
     GpuTexture _scene; // HDR: the resolved float picture
     // Screen-space reflections (ssr_trace): the half-size grid's results (three words a texel), then the previous
-    // frame's picture as a pyramid (ssr_keep_picture: two words a texel, half size down), and the camera it was seen
+    // frame's picture as a pyramid (ssr_pyramid: two words a texel, half size down), and the camera it was seen
     // with (unjittered); `_ssr_seen` when the pyramid holds one.
     std::shared_ptr<GpuBuffer> _ssr_buffer;
     Mat4f _ssr_prior{};
@@ -591,16 +625,58 @@ private:
     // read; a window's counts, the spacing in voxels, the levels, each window's first probe, those waiting to be traced
     // first, the next in turn, the updates so far (the rays' turn) and whether their light is shown.
     struct Gi {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        std::shared_ptr<NativeRayScene> ray_scene;
+        u64 ray_budget = 0;
+        bool ray_selected = false;
+        bool adaptive_on = false;
+        u32 adaptive_epoch = 0, adaptive_offset = 0, adaptive_count = 0;
+        u64 adaptive_key = 0;
+        bool sun_history_valid = false;
+        LinearRgb previous_sun{};
+        Vec3f sun_direction_anchor{}; // unit direction at the last history change
+        struct LightHistory {
+            f32 prior = 0;
+            std::array<u32, max_gi_levels> slots{}; // round-robin slots since the last change
+        };
+        LightHistory sun_history, emission_history;
+#endif
         GpuTexture distance, subcells, albedo, normal, emission, radiance, radiance_back;
         std::shared_ptr<GpuBuffer> owners, seeds;
         std::array<u32, 3> size{};
         u32 levels = 0;
         f32 cell = 0.0f;
         std::array<std::array<i32, 3>, max_gi_levels> origin{};
+        struct LevelJob {
+            u32 job, copy_first, copies, item_first, pair_first, pairs;
+        };
+        // One predicted slab. Keep indices only: draw pointers, joint offsets and the renderer's upload
+        // buffers belong to the current submission. An empty work list remembers a search with no runs.
+        struct PreparedSlab {
+            decltype(origin) target;
+            struct SelectedCopy {
+                std::size_t index;
+                u32 job;
+            };
+            std::vector<SelectedCopy> selected;
+            std::vector<LevelJob> jobs;
+            std::vector<u32> work; // dirty bits followed by (copy, run) pairs, ready for upload
+            u64 triangles = 0;
+        };
+        std::optional<PreparedSlab> prepared;
         u64 key = 0;
         bool valid = false; // the textures hold a built scene
         std::vector<std::pair<u64, Bounds3D>> copies;
-        std::vector<u64> copy_order; // last submission order; unchanged geometry needs no sort/diff
+        std::vector<std::pair<u64, Bounds3D>> copy_order; // same copies in submission order, before the sort
+        // A direct draw whose copies all reached the GI area can reuse its range in copy_order.
+        struct StaticDraw {
+            u64 revision = 0;
+            std::size_t first = 0;
+            std::array<u64, 2> versions{};
+            std::array<ScaleMode, 2> scales{};
+        };
+        u64 draw_scene = 0;
+        std::vector<StaticDraw> static_draws;
         std::vector<u32> made;
         std::vector<std::array<i32, 7>> rewritten;
         // The emitters (an emissive draw's material, its strength left out): each one's number (from 1, in the voxels'
@@ -675,7 +751,7 @@ private:
         // (1 to 1024, in the alpha) moves on when the area lights' scene or the GI emitters' strengths change.
         GpuTexture area_cache;
         u32 area_epoch = 1;
-        std::vector<f32> area_strengths;
+        std::vector<Vec4f> area_strengths;
         u64 area_settled_signature = 0;
         std::array<u32, 2> area_settled_at{};
         Bounds3D area_settled_box{};
@@ -685,6 +761,7 @@ private:
         Mat4f last_view_projection{};
         Vec3f last_eye{}, last_forward{};
         bool has_last = false;
+        std::array<Vec4f, 2> emission_scale{}; // gains on this view's stored lamp groups
         std::shared_ptr<GpuBuffer> rays, place_list, batch_list, light_list;
         std::array<u32, 3> probe_counts{};
         u32 spacing = 0, probe_levels = 0;
@@ -776,6 +853,9 @@ public:
 
 private:
     friend class GpuPreparedScene3D;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    friend class NativeRayScene;
+#endif
     friend struct LocalShadowDepthProbe; // Focused regression access; no public shadow-map exposure.
     bool preparation_live(u64 frame) const;
     // Whether every draw's shaders and inputs are whole and this device's. With `refused`, the draws that are not are
@@ -936,6 +1016,7 @@ private:
     void compute_contact_shadows(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Camera3D& camera,
                                  const Mat4f& projection, const ContactShadows3D& contact, const Vec3f& sun,
                                  RenderDebugStats3D& stats, bool blur_too = true);
+    static const GpuTextureBackend* gpu_texture(const Texture&);
     const GpuTextureBackend* post_texture(const Texture&, bool attachment) const;
     // Temporal anti-aliasing's targets for the view, made or kept; false if they can't be.
     bool ensure_taa_targets(GpuView3D& view, bool sharpen);
@@ -969,6 +1050,10 @@ private:
     detail::FrameConfig3D frame_config(const GpuView3D&, const Scene3D&, detail::FrameConfig3D) const;
     struct FrameCtx;
     struct DrawRef;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    void select_ray_shadow(FrameCtx& ctx);
+    void select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderDebugStats3D& stats);
+#endif
     // CameraEffects3D::motion_blur over `source` (the resolved picture): the blurred picture, or `source` itself where
     // the scene has none (or this frame cannot: no velocity, a reset).
     const GpuTexture* motion_blur(FrameCtx& ctx, const GpuTexture& source);
@@ -1065,8 +1150,16 @@ private:
     void prepare_reflections(FrameCtx& ctx);
     // Screen-space reflections: the trace (after the pre-pass, its compute with the others), and the copy of the
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool trace_ray_reflections(FrameCtx&);
+    void ensure_glossy_pipeline();
+    bool prepare_glossy(FrameCtx&);
+    bool resolve_glossy(FrameCtx&);
+    GpuShader _glossy_shader;
+    SDL_GPUComputePipeline* _glossy_pipeline = nullptr;
+#endif
     bool ssr_trace(FrameCtx& ctx);
-    void ssr_keep_picture(FrameCtx& ctx);
+    void ssr_pyramid(FrameCtx& ctx, bool reflection);
     // A capture can borrow another view's lighting instead of rebuilding its GI scene and probes.
     void record_gi_scene(FrameCtx& ctx);
     void record_gi_probes(FrameCtx& ctx);
@@ -1083,7 +1176,12 @@ private:
     // `to_environment`. True when the probes' light is in the picture this render.
     bool gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                    const GpuEnvironment3D* environment, const Mat4f& to_environment, RenderDebugStats3D& stats,
-                   const PortalSunPlan& portals, SDL_GPUTexture* portal_depth, f32 portal_texel);
+                   const PortalSunPlan& portals, SDL_GPUTexture* portal_depth, f32 portal_texel
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                   ,
+                   const std::shared_ptr<NativeGpuTimestamp>& timestamps = {}
+#endif
+    );
     // What the light variants bind for global illumination (samplers 12 and 13: the probes' light on the view, when
     // `resolved`), dummies without; and the probes' three atlases as the compute and the debug view read them.
     std::array<SDL_GPUTextureSamplerBinding, 3> gi_bindings(const GpuView3D& view, bool resolved) const;
@@ -1176,18 +1274,21 @@ private:
     SDL_GPUComputePipeline* _gi_place = nullptr;      // gi_probe_place.comp
     SDL_GPUComputePipeline* _gi_trace = nullptr;      // gi_probe_trace.comp
     SDL_GPUComputePipeline* _gi_update = nullptr;     // gi_probe_update.comp
-    SDL_GPUComputePipeline* _gi_resolve = nullptr;    // gi_resolve.comp
-    SDL_GPUComputePipeline* _gi_surface = nullptr;    // gi_surface.comp
-    SDL_GPUComputePipeline* _gi_area = nullptr;       // gi_area.comp
-    SDL_GPUComputePipeline* _gi_area_fill = nullptr;  // gi_area_fill.comp
-    SDL_GPUSampler* _gi_linear = nullptr;             // filtered, clamped on all three axes
-    GpuTexture _gi_none;                              // 1 x 1 x 1, zero: the probes' bindings without probes
-    GpuShader _gi_view_shader;                        // gi_view.frag
-    SDL_GPUSampler* _gi_sampler = nullptr;            // texel by texel, clamped (the shaders fetch)
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    SDL_GPUComputePipeline* _gi_update_adaptive = nullptr;
+#endif
+    SDL_GPUComputePipeline* _gi_resolve = nullptr;   // gi_resolve.comp
+    SDL_GPUComputePipeline* _gi_surface = nullptr;   // gi_surface.comp
+    SDL_GPUComputePipeline* _gi_area = nullptr;      // gi_area.comp
+    SDL_GPUComputePipeline* _gi_area_fill = nullptr; // gi_area_fill.comp
+    SDL_GPUSampler* _gi_linear = nullptr;            // filtered, clamped on all three axes
+    GpuTexture _gi_none;                             // 1 x 1 x 1, zero: the probes' bindings without probes
+    GpuShader _gi_view_shader;                       // gi_view.frag
+    SDL_GPUSampler* _gi_sampler = nullptr;           // texel by texel, clamped (the shaders fetch)
     // A build's copies (each draw's in a run: placing, normals, colour, first joint) and their joint matrices, a small
     // buffer bound where a draw has no skin, the lights, the blocks to make (a list, and a bit each); grow.
     std::shared_ptr<GpuBuffer> _gi_copies, _gi_joints, _gi_empty, _gi_lights, _gi_blocks, _gi_dirty;
-    // The emitters' strengths (GpuView3D::Gi::emitter_strength) of the last GI scene made: the GI's light and its view
+    // The emitters' strengths (GpuView3D::Gi::emitters.strength) of the last GI scene made: the GI's light and its view
     // read them.
     std::shared_ptr<GpuBuffer> _gi_emitters;
     // Area lights' reflections in the light variants: the LTC tables, and a buffer bound where there are none.

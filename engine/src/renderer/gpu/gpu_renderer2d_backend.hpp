@@ -28,10 +28,15 @@
 
 namespace kin {
 class IGpuParticleBackend3D;
+struct GeometryTargets3D;
 
 namespace gpu {
 class GpuRenderer3D;
 class GpuPost3D;
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+class NativeRayScene;
+struct NativeRayShadow;
+#endif
 // Wraps a GpuTexture so it lives behind a kin::Texture.
 class GpuTextureBackend : public ITextureBackend {
 public:
@@ -52,6 +57,11 @@ public:
         return std::exchange(_texture, std::move(texture));
     }
     bool mipmapped() const { return _mipmapped; }
+#if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
+    // Alpha bounds for immutable square BC3 textures, in UNORM8 codes.
+    u8 native_tail_alpha = 255; // maximum across 2x2 and 1x1
+    u8 native_4x4_alpha = 255;
+#endif
     // Render targets store premultiplied alpha; sampling them out uses the
     // premultiplied blend (matches the SDL backend's BLEND_PREMULTIPLIED).
     bool premultiplied() const { return _premultiplied; }
@@ -103,7 +113,18 @@ private:
 
 class GpuRenderer2DBackend final : public IRenderer2DBackend {
 public:
-    explicit GpuRenderer2DBackend(Window& window, bool vsync = true);
+    explicit GpuRenderer2DBackend(Window& window, bool vsync = true
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                  , bool native_ray_query = false
+#endif
+    );
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    gpu::GpuDevice& native_device() { return _device; }
+#ifdef KIN_EXPERIMENTAL_3D
+    bool record_native_shadow(gpu::NativeRayScene&, const Texture& output, const GeometryTargets3D&,
+                              const gpu::NativeRayShadow&, std::string& error);
+#endif
+#endif
     ~GpuRenderer2DBackend() override;
 
     GpuRenderer2DBackend(const GpuRenderer2DBackend&) = delete;

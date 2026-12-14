@@ -2,7 +2,7 @@
 // The GI's emitters' numbers (gpu_gi3d.cpp): each emissive draw's material (its strength left out) has one, kept in the
 // voxels it makes, and its strength this render. Private to the engine; tests include it directly.
 
-#include <kin/core/types.hpp>
+#include <kin/core/math3d.hpp>
 #include <unordered_map>
 #include <vector>
 
@@ -15,7 +15,7 @@ constexpr u32 gi_emitter_rest = 256;
 
 struct GiEmitterNumbers {
     std::unordered_map<u64, u32> of; // from 1
-    std::vector<f32> strength;
+    std::vector<Vec4f> strength;
     std::vector<u32> tick; // when each was last asked for
 
     void clear() {
@@ -26,7 +26,7 @@ struct GiEmitterNumbers {
 
     // `key`'s number, its strength `wanted` in render `now`; 0 when another draw gave it another strength in this
     // render, or every number is in use.
-    u32 number(u64 key, f32 wanted, u32 now) {
+    u32 number(u64 key, Vec4f wanted, u32 now) {
         if (const auto it = of.find(key); it != of.end()) {
             const u32 slot = it->second - 1;
             if (tick[slot] == now && strength[slot] != wanted)

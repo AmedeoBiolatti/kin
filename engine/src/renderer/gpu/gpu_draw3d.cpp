@@ -8,6 +8,9 @@
 #include "gpu_renderer3d.hpp"
 #include "gpu_visibility3d.hpp"
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+#include "gpu_vulkan_timing.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -15,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <kin/core/profile.hpp>
 #include <map>
 #include <optional>
 #include <tuple>
@@ -788,8 +792,23 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         const bool morph = !retained && ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
                            (ref.skinned ? bool(_prepass_velocity_morph_skinned_vertex_shader)
                                         : bool(_prepass_velocity_morph_vertex_shader));
-        SDL_GPUGraphicsPipeline* p =
-            velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph, retained);
+        SDL_GPUGraphicsPipeline* p;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.glossy && which == 0) {
+            p = _owner->_pipelines.get(GpuPipelineKey{
+                .vertex = (retained ? _prepass_velocity_indexed_vertex : _prepass_velocity_vertex_shader).handle(),
+                .fragment = _glossy_shader.handle(),
+                .blend = GpuBlendMode::Replace,
+                .format = hdr_format,
+                .layout = GpuVertexLayout::MeshVertices,
+                .depth_stencil = depth_format,
+                .depth = GpuDepthTest::TestWrite,
+                .cull = occluder.double_sided ? GpuCull::None : GpuCull::Back,
+                .extra_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+                .extra_write = true});
+        } else
+#endif
+            p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph, retained);
         if (!p) {
             continue;
         }
@@ -816,7 +835,20 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         if (ref.skinned) {
             binder.bind_skin(ref.mesh);
         }
-        if (cutout) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.glossy && which == 0) {
+            const std::array<SDL_GPUTextureSamplerBinding, 2> maps{
+                texture_binding(occluder.texture, occluder.wrap_u, occluder.wrap_v, occluder.texture_samplers[0]),
+                texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
+                                occluder.texture_samplers[1])};
+            SDL_BindGPUFragmentSamplers(target_pass, 0, maps.data(), u32(maps.size()));
+            const Vec4f guide[2]{
+                {cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, 0, 0},
+                {occluder.uv_scale.x, occluder.uv_scale.y, occluder.uv_offset.x, occluder.uv_offset.y}};
+            SDL_PushGPUFragmentUniformData(commands, 0, guide, sizeof(guide));
+        }
+#endif
+        if (cutout && !(ctx.glossy && which == 0)) {
             bind_cutout(commands, target_pass, occluder);
         }
         bind_offset(commands, target_pass, occluder, ref.skinned);
@@ -1083,6 +1115,7 @@ bool GpuRenderer3D::draw_geometry(FrameCtx& ctx, SDL_GPURenderPass* prepass, SDL
 }
 
 void GpuRenderer3D::prepass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.prepass");
     GpuView3D* view = ctx.view;
     const Scene3D& scene = ctx.scene;
     RenderDebugStats3D& stats = ctx.stats;
@@ -1113,8 +1146,8 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     if (!ctx.main_velocity &&
         (view->_post.filter || ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit ||
          ctx.fog_sun_wanted || ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.dof_prepass ||
-         ctx.sss_wanted || ctx.cloud_shadow_wanted) &&
-        _ao_available && (view->_post.filter || storage || ctx.taa || stats.retained_instances) &&
+         ctx.sss_wanted || ctx.cloud_shadow_wanted || ctx.ray_shadow) &&
+        _ao_available && (view->_post.filter || storage || ctx.taa || stats.retained_instances || ctx.ray_shadow) &&
         ensure_ao_targets(*view, ao.half_resolution, ao.enabled, want_contact, ctx.taa)) {
         SDL_GPUColorTargetInfo target{};
         target.texture = view->_ao_normals.handle();
@@ -1125,6 +1158,15 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
         // Reverse Z: the far plane, which the compute reads as sky.
         const SDL_GPUDepthStencilTargetInfo prepass_depth =
             depth_target(view->_ao_depth.handle(), SDL_GPU_STOREOP_STORE, /*cycle=*/true);
+        std::array<SDL_GPUColorTargetInfo, 2> targets{target};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        ctx.glossy = prepare_glossy(ctx);
+        if (ctx.glossy) {
+            targets[1] = target;
+            targets[1].texture = view->_glossy_material.handle();
+        }
+#endif
+        const u32 target_count = ctx.glossy ? 2 : 1;
         // With Lod3D::occlusion the pre-pass is two passes: the opaque meshes and the first pass's clusters, then (once
         // the depth pyramid is built from that and the second pass has tested the rest against it) the second pass's
         // clusters.
@@ -1132,8 +1174,12 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             return draw_geometry(ctx, pass, _ao_depth_format, second);
         };
         const auto record = [&] {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.gpu_timestamps)
+                view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, false);
+#endif
             const PassMarker geometry_marker{commands, _gpu_markers, "kin3d.prepass_geometry"};
-            auto* prepass = SDL_BeginGPURenderPass(commands, &target, 1, &prepass_depth);
+            auto* prepass = SDL_BeginGPURenderPass(commands, targets.data(), target_count, &prepass_depth);
             if (!prepass)
                 return false;
             ctx.velocity_drawn = true;
@@ -1143,13 +1189,15 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             if (ctx.occlusion) {
                 build_depth_pyramid(ctx, view->_ao_depth);
                 cluster_pass_gpu(ctx, 2);
-                SDL_GPUColorTargetInfo keep = target;
-                keep.load_op = SDL_GPU_LOADOP_LOAD;
-                keep.cycle = false;
+                for (auto& keep : targets) {
+                    keep.load_op = SDL_GPU_LOADOP_LOAD;
+                    keep.cycle = false;
+                }
                 SDL_GPUDepthStencilTargetInfo keep_depth = prepass_depth;
                 keep_depth.load_op = SDL_GPU_LOADOP_LOAD;
                 keep_depth.cycle = false;
-                if (SDL_GPURenderPass* rest = SDL_BeginGPURenderPass(commands, &keep, 1, &keep_depth)) {
+                if (SDL_GPURenderPass* rest =
+                        SDL_BeginGPURenderPass(commands, targets.data(), target_count, &keep_depth)) {
                     complete = draw_all(rest, /*second=*/true) && complete;
                     SDL_EndGPURenderPass(rest);
                 } else {
@@ -1159,6 +1207,10 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
             if (!ctx.taa) {
                 ctx.main_projection = scene.camera.projection_matrix(ctx.aspect);
             }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (ctx.gpu_timestamps)
+                view->_gpu_timer->mark(*_owner->_frame, ctx.gpu_timestamps, NativeGpuPhase3D::Geometry, true);
+#endif
             return complete;
         };
         stats.geometry_graph_reused = stats.graph_reused;
@@ -1422,6 +1474,7 @@ void GpuRenderer3D::cover_scattered(FrameCtx& ctx) {
 }
 
 bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.main");
     GpuView3D* view = ctx.view;
     RenderDebugStats3D& stats = ctx.stats;
     // The subsurface pass (subsurface_pass): the scattering materials alone, their scattered share of the diffuse
@@ -1586,8 +1639,13 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
         _owner->_sampler_linear};
     // (The clouds' shadow, when laid, holds the contact shadows' share too.)
     const SDL_GPUTextureSamplerBinding contact_binding{ctx.cloud_shadowed ? view->_cloud_screen.handle()
-                                                       : ctx.contacted    ? view->_contact_raw.handle()
-                                                                          : _owner->_white.handle(),
+
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                                       : ctx.ray_shadow && ctx.contacted
+                                                           ? view->_ray_visibility.handle()
+#endif
+                                                       : ctx.contacted ? view->_contact_raw.handle()
+                                                                       : _owner->_white.handle(),
                                                        _owner->_sampler_linear};
     const SDL_GPUTextureSamplerBinding shadow_binding{ctx.shadows ? ctx.sun_depth->handle() : _no_shadow.handle(),
                                                       _compare_sampler};
@@ -1625,7 +1683,11 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
     // a slot's content changed).
     std::array<SDL_GPUBuffer*, 8> fragment_storage{};
     SDL_GPUBuffer* const ssr_buffer =
-        ctx.ssr && view->_ssr_buffer ? view->_ssr_buffer->handle() : (_ssr_dummy ? _ssr_dummy->handle() : nullptr);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        ctx.stats.ray_glossy_active ? view->_glossy_previous->handle() :
+#endif
+        ctx.ssr && view->_ssr_buffer ? view->_ssr_buffer->handle()
+                                     : (_ssr_dummy ? _ssr_dummy->handle() : nullptr);
     bool material_slot_ready = false;
     u32 current_scene = 0;
     // The sky: after the scene's opaque meshes (their depth is in, so the triangle at the far plane shades only what is

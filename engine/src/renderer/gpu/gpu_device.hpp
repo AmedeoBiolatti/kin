@@ -19,6 +19,15 @@
 #include <utility>
 #include <vector>
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+struct KinVkContext;
+struct KinVkOutput;
+struct KinVkTimestamp;
+struct KinVkRayOutput;
+using NativeGpuRecorder = bool (*)(const KinVkContext*, const KinVkOutput*, void*);
+using NativeRayRecorder = bool (*)(const KinVkContext*, const KinVkRayOutput*, void*);
+#endif
+
 namespace kin {
 class Window;
 class JobSystem;
@@ -37,9 +46,40 @@ struct ClearColor {
 struct GpuDeviceOptions {
     bool debug = false;
     SDL_GPUPresentMode present_mode = SDL_GPU_PRESENTMODE_VSYNC;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool native_ray_query = false;
+#endif
 };
 
 std::string gpu_support_report();
+
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+// Renderer-thread token: cleanup is noexcept/idempotent and runs on final release or device teardown.
+class NativeGpuResource {
+public:
+    ~NativeGpuResource() { close(); }
+    NativeGpuResource(const NativeGpuResource&) = delete;
+    NativeGpuResource& operator=(const NativeGpuResource&) = delete;
+    void* get() const { return _resource.get(); }
+
+private:
+    friend class GpuDevice;
+    friend class GpuFrame;
+    NativeGpuResource(SDL_GPUDevice* device, std::shared_ptr<void> resource, void (*release)(void*) noexcept,
+                      void (*submitted)(void*) noexcept)
+        : _device(device), _resource(std::move(resource)), _release(release), _submitted(submitted) {}
+    SDL_GPUDevice* _device;
+    void close() noexcept {
+        if (_resource) {
+            _release(_resource.get());
+            _resource.reset();
+        }
+    }
+    std::shared_ptr<void> _resource;
+    void (*_release)(void*) noexcept;
+    void (*_submitted)(void*) noexcept;
+};
+#endif
 
 class GpuFrame;
 
@@ -183,6 +223,11 @@ public:
     // `bytes` of `src` from `offset` (waits for the GPU, on a fence of its own that it releases once signalled).
     bool read_buffer(SDL_GPUBuffer* src, u32 offset, u32 bytes, std::vector<u8>& out);
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    std::shared_ptr<NativeGpuResource> own_native(std::shared_ptr<void> resource, void (*release)(void*) noexcept,
+                                                  void (*submitted)(void*) noexcept = nullptr);
+    void retire_native(bool wait = false);
+#endif
     GpuFrame begin_frame(bool acquire_swapchain = false);
     void clear_render_target(GpuFrame& frame, const GpuTexture& target, ClearColor color);
     void present_texture(GpuFrame& frame, const GpuTexture& texture,
@@ -201,6 +246,14 @@ public:
 
 private:
     friend class GpuFrame;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    struct NativeSubmission {
+        SDL_GPUFence* fence = nullptr;
+        std::vector<std::shared_ptr<NativeGpuResource>> owners;
+    };
+    std::vector<NativeSubmission> _native_submissions;
+    std::vector<std::weak_ptr<NativeGpuResource>> _native_resources;
+#endif
 
     struct UploadSlice {
         SDL_GPUTransferBuffer* transfer = nullptr;
@@ -285,6 +338,17 @@ public:
     // frame; release it with SDL_ReleaseGPUFence.
     SDL_GPUFence* submit_with_fence();
     void upload_buffer(GpuBuffer& buffer, const void* data, u32 size);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool record_timestamp(const std::shared_ptr<NativeGpuResource>& owner, const KinVkTimestamp&);
+    bool record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
+                       const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
+    bool retains_native(const std::shared_ptr<NativeGpuResource>& owner) const;
+    // A probe list selects the three atlases. Without it, use depth, normals and optional glossy material.
+    bool record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, const GpuTexture& first,
+                            const GpuTexture& second, const GpuTexture* moments,
+                            const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder, bool cycle = true,
+                            std::span<const SDL_GPUTextureSamplerBinding> maps = {});
+#endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }
     SDL_GPUTexture* swapchain_texture() const { return _swapchain_texture; }
@@ -298,6 +362,10 @@ private:
     u32 _swapchain_width = 0;
     u32 _swapchain_height = 0;
     bool _submitted = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool _native_failed = false;
+    std::vector<std::shared_ptr<NativeGpuResource>> _native_owners;
+#endif
 };
 
 } // namespace kin::gpu

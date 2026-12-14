@@ -31,6 +31,10 @@ struct WindowedAppConfig {
     f32 max_frame_time = 0.25f;
     i32 max_steps = 8;
     bool vsync = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Request optional native Vulkan ray queries before any scene creates meshes.
+    bool native_ray_query = false;
+#endif
     bool yield_when_unpaced = true;
     // Most frames a second (0: the system's default: no cap, 60 on a phone; see AppConfig::max_fps).
     f32 max_fps = 0.0f;

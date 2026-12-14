@@ -9,6 +9,9 @@ releases may change APIs.
 
 ### Added
 
+- The opt-in [Vulkan experiment](../experimental/vulkan_native_access/README.md)
+  adds hardware ray queries for sun shadows, diffuse GI and glossy reflections.
+  Standard builds keep the existing rendering paths.
 - Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
   with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
   The default of zero keeps the fixed filter.

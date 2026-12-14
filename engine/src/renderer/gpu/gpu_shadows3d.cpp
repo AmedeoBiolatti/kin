@@ -138,6 +138,8 @@ u32 GpuRenderer3D::ensure_shadow_map(u32 resolution, u32 layers, u32 portal_laye
 }
 
 void GpuRenderer3D::fit_sun_shadow(FrameCtx& ctx) {
+    if (ctx.ray_shadow)
+        return; // selected before culling; no raster sun map or caster draws
     const Scene3D& scene = ctx.scene;
     // The sun's shadow: an orthographic view along its light over the area.
     const Lights3D& lights = scene.lights;

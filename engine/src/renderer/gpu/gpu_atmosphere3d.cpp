@@ -1347,8 +1347,13 @@ bool GpuRenderer3D::cloud_shadow_screen(FrameCtx& ctx) {
     const std::array<SDL_GPUTextureSamplerBinding, 3> in{
         SDL_GPUTextureSamplerBinding{view->_ao_depth.handle(), _point_sampler},
         SDL_GPUTextureSamplerBinding{view->_cloud_shadow.handle(), _owner->_sampler_linear},
-        SDL_GPUTextureSamplerBinding{ctx.contacted ? view->_contact_raw.handle() : _owner->_white.handle(),
-                                     _point_sampler}};
+        SDL_GPUTextureSamplerBinding{
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            ctx.ray_shadow && ctx.contacted ? view->_ray_visibility.handle() :
+#endif
+            ctx.contacted ? view->_contact_raw.handle()
+                          : _owner->_white.handle(),
+            _point_sampler}};
     SDL_BindGPUComputePipeline(pass, _cloud_screen_pipeline);
     SDL_BindGPUComputeSamplers(pass, 0, in.data(), static_cast<u32>(in.size()));
     SDL_PushGPUComputeUniformData(ctx.commands, 0, &u, sizeof(u));

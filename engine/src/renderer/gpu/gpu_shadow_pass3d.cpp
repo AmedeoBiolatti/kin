@@ -12,6 +12,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <kin/core/profile.hpp>
 #include <optional>
 #include <utility>
 
@@ -601,6 +602,7 @@ bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
 }
 
 bool GpuRenderer3D::shadow_pass(FrameCtx& ctx) {
+    KIN_PROFILE_SCOPE("render3d.sun_shadow");
     RenderDebugStats3D& stats = ctx.stats;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     SDL_GPUBuffer* storage = ctx.storage;
