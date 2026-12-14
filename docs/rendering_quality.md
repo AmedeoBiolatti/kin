@@ -23,6 +23,34 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q5.14](#q514-steady-shadows-as-a-doorway-opens) checks whether a fixed shadow changes as the opening grows taller.
 [Q5.15](#q515-sampling-long-slits) measures the cost of long slits and tracks both dimensions changing together.
 [Q5.16](#q516-rolling-slits-and-turning-lamps) checks rolling openings, moving strips and slow reversals in fog.
+[Q6](#q6-hardware-ray-query-gi) compares hardware and voxel tracing at two probe grid sizes on a static Bistro street.
+[Q6.1](#q61-moving-textured-cutouts) checks hardware GI as the camera crosses a grid boundary and a lit cutout moves.
+[Q6.2](#q62-textured-bistro) compares imported materials, cutouts and emissive maps in three Bistro views.
+[Q6.3](#q63-native-memory-and-cpu-cost) measures the cost of sizing the native buffers and indexing meshes.
+[Q6.4](#q64-gpu-memory-for-probe-hits) measures the effect of keeping hit data in video memory.
+[Q6.5](#q65-distant-cutouts) checks when probe rays can skip distant foliage.
+[Q6.6](#q66-filtered-cutouts-and-frame-timing) measures filtering and slow frames during camera motion.
+[Q6.7](#q67-voxel-block-updates) measures the cost of updating voxel blocks as the camera moves.
+[Q6.8](#q68-frame-pacing-and-sustained-street-slowdowns) compares paced and uncapped street sweeps.
+[Q6.9](#q69-bistro-gi-in-motion) checks both directions of the sweep against Cycles at 36 camera positions.
+[Q6.10](#q610-probe-coverage-on-the-street) measures why the far façade goes dark and compares four probe grids.
+[Q6.11](#q611-outer-grid-motion-and-sunlight-changes) follows the camera across grid boundaries and measures how long old light persists.
+[Q6.12](#q612-adaptive-sunlight-history) shortens probe history after sudden changes in sunlight and checks recovery noise.
+[Q6.13](#q613-moving-sun-and-repeated-lighting-changes) tests sun motion, repeated switches and full-strength emissive materials.
+[Q6.14](#q614-separate-sunlight-history) measures the effect of keeping emission and sky history stable as sunlight changes.
+[Q6.15](#q615-changing-emission) measures lamp switches under steady sunlight.
+[Q6.16](#q616-independent-lamp-groups) switches two groups independently with ambient light.
+[Q6.17](#q617-dimming-and-tinting-lamps) measures continuous fades and colour changes.
+[Q6.18](#q618-voxel-reuse-during-lamp-animation) checks voxel rebuilds and frame times during the same fades.
+[Q6.19](#q619-a-1080p-walk-with-taa-and-animated-lamps) repeats the comparison with camera motion and TAA at 1920×1080.
+[Q6.20](#q620-voxel-grid-crossings) measures the voxel passes when the moving grid crosses a block boundary.
+[Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) spreads predictable crossings over two frames.
+[Q6.22](#q622-reusing-triangle-selections) measures how much CPU time a second search for the same triangles costs.
+[Q6.23](#q623-reusing-static-draws-during-lamp-fades) checks the cost of extracting the GI scene on every frame.
+[Q6.24](#q624-cpu-cost-of-native-ray-preparation) profiles CPU draw submission and reduces the cost of native ray preparation.
+[Q6.25](#q625-hardware-ray-traced-reflections) tests offscreen reflections and measures the cost of sharing the native GI scene.
+[Q6.26](#q626-glossy-reflections-through-the-atrium-portal) compares rough and polished surfaces in the portal gallery and measures the cost on Bistro.
+[Q6.27](#q627-adaptive-sampling-for-glossy-reflections) measures how many rays rough surfaces can share without dimming the reflection.
 
 ## What was measured
 
@@ -1685,6 +1713,2182 @@ overlapped (59.22–67.81 and 56.52–70.76 µs). The earlier 48-group trial
 also showed a small increase, from 62.54 to 64.51 µs. With no roll the
 tall slit measured 48.11 and 49.47 µs. The fixed 2 m opening measured
 69.95 and 70.90 µs. The transition can take 49 comparisons per pixel.
+
+## Q6 hardware ray-query GI
+
+**Check probe coverage first.** On this street, widening the grid from 24 to 48 m
+reduced mean absolute RGB error in Kin Q5.16 from 33.16 to 13.64 at 64 rays per
+probe. On the experimental branch, hardware queries improved on voxel tracing
+at both widths. The 48 m grid with 32 hardware rays came within 0.15 levels of
+64 hardware rays. Keep this path experimental until it has a moving test.
+
+### What changed in the experiment
+
+On 13 December 2026 the Vulkan experiment at `0728ee6d` ran both paths on the
+RTX 4080 Laptop GPU. Ray queries replaced the voxel light gather, including the
+separate GI sun map. Placement, history and resolve still used Kin's probe
+system. Both paths drew direct shadows with the same four cached 2048² raster
+cascades. Each hardware run checked that queries stayed active without fallback.
+Kin Q5.16 at `1ededc3f` provides a separate baseline. Other renderer changes
+between revisions also affect GI, so compare the two paths within `0728ee6d`
+to isolate the effect of switching the gather.
+
+The fixture uses one million nearby opaque Bistro triangles in four static
+meshes, one neutral material, a black environment and a single sun. The view
+is fixed at 640 × 400. Each frame updates 1,024 of 9,216 probes with 0.9 history
+weight. A single 96 × 64 × 96 grid uses 0.25 or 0.5 m cells. Widening the grid
+also doubles probe spacing from 1 to 2 m. The distant facade gets more light
+while fine occluders have less spatial resolution.
+
+### Error against Cycles and GPU cost
+
+The reference averages two 256-sample Cycles renders in linear light before
+tone mapping. The seeds differ by 5.55 RGB levels. Both give the same ordering
+of the two tracing paths at each setting. Scores use the last of 360 frames
+without image alignment. Lower RGB error and FLIP are better.
+
+| Grid width | Rays per probe | Gather | RGB error / 255 | FLIP | SSIM ↑ | Gather µs | View ms |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 24 m | 32 | Voxel | 31.10 | 0.375 | 0.527 | 107.5 | 1.597 |
+| 24 m | 32 | Hardware | 27.87 | 0.342 | 0.564 | 118.2 | 1.425 |
+| 24 m | 64 | Voxel | 31.69 | 0.383 | 0.522 | 110.8 | 1.486 |
+| 24 m | 64 | Hardware | 28.57 | 0.353 | 0.562 | 170.7 | 1.506 |
+| 48 m | 32 | Voxel | 17.01 | 0.245 | 0.662 | 108.5 | 1.570 |
+| 48 m | 32 | Hardware | 12.46 | 0.172 | 0.681 | 101.5 | 1.593 |
+| 48 m | 64 | Voxel | 16.21 | 0.232 | 0.662 | 104.3 | 1.444 |
+| 48 m | 64 | Hardware | 12.31 | 0.170 | 0.682 | 142.0 | 1.677 |
+
+With 32 rays and 48 m coverage, hardware queries reduced RGB error by 27%.
+The street crop improved from 15.28 to 4.84 levels and the right wall from
+11.73 to 9.14. The distant building still had 19.33 levels of error. In Q5.16
+the 48 m voxel grid scored 14.40 at 32 rays and 13.64 at 64 rays.
+
+Timings are medians of three interleaved runs per setting, each using the
+median of 256 GPU timestamps for frames 96–351. Readback happened after the
+loop. GPU clocks varied considerably. At 48 m and 32 rays the two view times
+differed by 0.023 ms, too little to establish a speed advantage here.
+
+Building four bottom-level acceleration structures and one top-level structure
+once took a median 19.2 ms at that setting. None rebuilt during timing. The
+default 32 MiB native arena ran 100,000 triangles but exhausted its budget at
+one million. At one million, 144 MiB still failed and 160 MiB was the smallest
+tested reservation that passed. The renderer reported 405.6 MiB of GPU payload
+against 309.7 MiB for voxels. These counts include the reservation and exclude
+driver overhead.
+
+The next comparison should move through a grid boundary with textured,
+alpha-tested geometry and track flicker, coverage and rebuild cost. The local
+comparison is in `out/runs/renderer-q6/index.html`. The adjacent
+`measurements.zip` contains the harness, settings, captures and raw timings.
+
+## Q6.1 moving textured cutouts
+
+**Shorten history near the moving light.** In this experiment, doing so cut
+settling time from 119 to 56 frames at the same ray budget. It also raised
+the largest frame-to-frame change after stopping from 0.69 to 1.53 RGB
+levels. Fixed history still gave the steadiest image.
+
+The Q6 Vulkan prototype rejects textured and masked materials. This test
+extended a private build of `0728ee6d` for one two-sided, emissive quad.
+An 8 × 8 nearest-filtered RGBA texture and six UVs share the existing
+per-recording upload buffer. Only the cutout instance requires candidate
+checks. Both the primary probe ray and its sun visibility ray reject hits
+below 0.5 alpha. The accepted hit uses the linearised texel for diffuse
+colour and emission. With the texture unregistered, all 456 captured
+frames of the fallback matched ordinary voxel GI pixel for pixel.
+
+The 384 × 240 view uses Q6's million triangles, 48 m grid and 1,024 probe
+updates of 32 rays. The camera travels 1.6 m and back in frames 256–351.
+The sign then slides 3.6 m in frames 384–431. Cycles uses coloured faces
+for the opaque texels and open space for the holes. RGB error averages
+eight poses against two 256-sample renders per pose, averaged in linear
+light. Forcing the sign solid for ray queries raised error from 14.34 to
+15.56, ignoring it raised error to 16.78, and using grey raised it to 14.82.
+The visible raster material stayed the same in these controls.
+
+| Gather and history weight | RGB error ↓ | Frames to settle ↓ | Mean step ↓ | Worst step ↓ |
+|---|---:|---:|---:|---:|
+| Voxel, fixed 0.9 | 21.19 | 218 | 0.141 | 1.16 |
+| Hardware, fixed 0.9 | 14.34 | 119 | 0.098 | 0.69 |
+| Hardware, global 0.5 | 14.77 | 110 | 0.288 | 3.33 |
+| Hardware, global 0.7 | 14.50 | 65 | 0.186 | 2.00 |
+| Hardware, local 0.7 | 14.37 | 56 | 0.138 | 1.53 |
+| Hardware, local 0.7 for light only | 14.37 | 56 | 0.138 | 1.53 |
+
+Settling counts from frame 431 until full-image mean absolute difference
+stays under one RGB level through frame 695. Each path uses a fixed 0.9
+control with the sign at its destination throughout. Steps measure mean
+absolute RGB change between consecutive frames over the first 64 frames
+after stopping. They include recovery and noise. The local trial follows
+the last 27 frames of sign travel. It uses a sphere around the midpoint
+with radius 5 m plus half the distance travelled. The weight returns to
+0.9 between half and full radius. Both reduced weights stay in effect
+for 18 frames after the slide and return to 0.9 over the next 18.
+
+### Cost of motion
+
+On the RTX 4080 Laptop GPU the two camera crossings at frames 287 and 320
+each rebuilt 96 voxel blocks and no acceleration structures. Across 48
+matched outward and return poses, the mean image difference was 1.64 RGB
+levels for voxels and 1.41 for hardware. The moving sign required one
+top-level build each frame, with all five mesh structures reused.
+
+Three interleaved runs per path without readback gave median slide times
+of 3.19 ms for voxels and 3.02 ms for fixed hardware GI. The hardware
+gather took 91 µs and the top-level build 79 µs. Raster sun shadows took
+1.63 ms. In a separate interleaved comparison fixed and local hardware
+history took 2.80 and 2.82 ms. Clock variation limits speed comparisons.
+
+Open `out/runs/renderer-q6/motion.html` locally for the views, traces and
+downloadable experiment. The trial uses a known rigid emitter and one
+registered texture. General material import, filtering, deformation and
+automatic detection of changed lights remain open.
+
+## Q6.2 textured Bistro
+
+**Hardware queries reduced mean RGB error by 28% across the three views.**
+The largest visual change was in the shaded street. The purple spill on the
+paving diminished, though the hardware result was still too dark under the
+awnings. The camera also returned to a more consistent image.
+
+The implementation is on `experiment/renderer3d-ray-materials` at `b249abc7`
+in the native Vulkan experiment. It uses Kin's asset loader and raster texture
+samplers, interpolates UVs and vertex normals, and estimates a mip level from
+the ray footprint. Both primary and sun rays can pass through holes in an
+alpha-tested surface. Direct sun shadows still use four raster cascades.
+The benchmark checks native admission on every frame.
+
+| View | Voxel RGB ↓ | Hardware RGB ↓ | Voxel FLIP ↓ | Hardware FLIP ↓ | Voxel return Δ ↓ | Hardware return Δ ↓ |
+|---|---:|---:|---:|---:|---:|---:|
+| Café | 14.85 | 10.04 | 0.181 | 0.124 | 1.19 | 0.38 |
+| Street | 15.19 | 11.01 | 0.196 | 0.143 | 1.30 | 0.39 |
+| Terrace | 9.36 | 7.28 | 0.134 | 0.105 | 1.06 | 0.61 |
+| Mean | 13.13 | 9.44 | 0.170 | 0.124 | 1.18 | 0.46 |
+
+RGB is the full-image mean absolute difference from Cycles in 0–255 levels.
+With GI disabled it averaged 14.00. The two 128-sample Cycles seeds differed
+by 2.77–3.15 levels. Both individually favoured hardware queries in each view.
+The reference averages the seeds before tone mapping. Shadows, raster material
+response and antialiasing also affect the scores. Among pixels with all three
+channels at or below 5 in the GI-off control, hardware GI undershot Cycles by
+3.77 levels on average, while voxels overshot by 2.41.
+
+The daytime workload submits 3,078,481 triangles in 1,030 draws with 107
+distinct base or emissive textures, 103 masked draws and 96 emissive-map draws.
+The cameras share a 512 × 320 view. Kin and Cycles use a black environment,
+one sun and a 0.02 multiplier on baked emission. Both omit additive and blended
+surfaces. The 48 m grid updates 1,024 of 9,216 probes per frame with 32 rays
+each and 0.9 history. For each shot the camera moves 1.6 m and back after
+256 stationary frames. Return Δ compares 12 matching pairs per shot from
+separate readback runs. It includes history and sampling noise. The still
+images use frame 383, after 32 more stationary frames.
+
+### Textured scene cost and limits
+
+| Whole-view measurements | Voxel | Hardware |
+|---|---:|---:|
+| Stationary GPU median, ms (range of run medians) | 11.93 (10.71–11.95) | 13.07 (9.49–13.14) |
+| Moving GPU median, ms (range of run medians) | 19.38 (15.13–19.38) | 20.21 (15.74–20.33) |
+| Stationary CPU render call, ms | 2.01 | 3.65 |
+| Moving CPU render call, ms | 2.52 | 4.21 |
+| Largest sampled Kin GPU allocation total, MiB | 1,324 | 2,795 |
+
+These are medians of three interleaved runs per path on the RTX 4080 Laptop
+GPU. Each run pools frames 128–255 and 256–351 separately across all shots.
+The timing windows exclude capture readbacks. Final images matched exactly
+between repeats and the separate motion captures for each path. A concurrent
+GPU workload kept the GPU busy and sampled clocks ranged from 210 to 675 MHz.
+The higher hardware medians warrant an idle-GPU retest before drawing a
+speed conclusion. The CPU measurement covers elapsed time inside the render call
+and can include waiting.
+
+The first frame built 960 mesh acceleration structures and one scene structure.
+All were reused through camera motion. The native run requests a 1,536 MiB
+arena per view, included in the allocation total above. Kin tracks buffers,
+textures and transfers. Driver overhead and actual residency can differ.
+The default stays at 32 MiB for small scenes. CPU copies of UVs
+and normals add 60 bytes per retained static triangle on mapped-capable devices.
+The hardware path shares the existing texture images and allows 128 distinct
+texture/sampler pairs. Unsupported scenes fall back to voxel GI.
+
+The prototype still approximates metals as diffuse for bounce lighting.
+Normal, roughness and occlusion maps affect raster shading. Deforming meshes,
+blended surfaces, local lights and environment maps remain outside the native
+profile. The local comparison and raw measurements are in
+`out/runs/renderer-q62/index.html` and `measurements.zip` in the native worktree.
+
+## Q6.3 native memory and CPU cost
+
+**The same Bistro frames used 983 MiB less native memory.** Median CPU
+render time fell 41% at rest and 29% during the sweep. GPU time changed
+little. The 81 hardware captures, including all matched camera positions,
+were byte-identical to Q6.2. The [Q6.2 image scores](#q62-textured-bistro)
+still apply.
+
+| Bistro path | Native MiB | Tracked peak MiB | CPU still / moving, ms | GPU still / moving, ms |
+|---|---:|---:|---:|---:|
+| Q6.2 hardware | 1,536 | 2,795 | 4.40 / 4.57 | 2.28 / 3.15 |
+| Size buffers from scene | 553 | 1,812 | 4.60 / 5.19 | 2.29 / 3.11 |
+| Also index meshes | 553 | 1,812 | 2.58 / 3.24 | 2.28 / 3.12 |
+| Voxel control | 0 | 1,324 | 1.89 / 2.30 | 1.26 / 1.95 |
+
+The implementation is on `experiment/renderer3d-ray-cost`. With the same
+1,536 MiB ceiling as Q6.2, `611f1587` sizes two buffers from unique geometry,
+hit attributes, queued snapshots and Vulkan build requirements. Large probe
+scenes use exact triangle counts and leave bounded spare space. The native
+allocation fell 64% and the largest sampled Kin allocation total fell 35%.
+The total includes the native buffers. CPU geometry copies and GPU driver
+overhead are separate. The default 32 MiB pool and camera shadows keep their
+previous policy. A later scene that outgrows the fitted buffers can fall back
+to voxels for a frame while Kin retires the cache.
+
+At `19fb7f49` a persistent mesh lookup replaces repeated scans of the mesh
+list. Each instance and its material share the lookup result. Moving the
+camera still required no additional builds after the first frame's 960 mesh
+structures and one scene structure. In separate Linux instruction profiles,
+samples inside `prepare_scene` fell from 4,865 to 189 at the same sampling
+period. These counts cover that function alone.
+
+### Measurement conditions
+
+On 14 December 2026 the RTX 4080 Laptop GPU and Core i9-13900HX ran six
+interleaved rounds. One-second GPU process samples showed no competing
+compute process in rounds 1, 5 and 6. The table uses only those complete
+rounds. Each path used the same set of CPU performance cores. Other CPU
+work and thermal clock changes remained possible. The Q6.2 row here is a
+fresh run of `b249abc7` alongside the new builds.
+
+Each cell takes the median of three run medians over the same Q6.2 shots
+and frame windows. CPU time measures the elapsed render call. Within each
+round the combined changes reduced CPU time by 19–59% at rest and 11–54%
+in motion. GPU differences went both ways, from −2.8% to +2.2% at rest
+and −1.6% to +5.3% in motion. Voxel GI remains cheaper on this workload.
+
+The Vulkan integration test and four GI tests passed. The native worktree's
+`out/runs/renderer-q63/measurements.zip` contains the CSVs, profiles, checks,
+capture hashes and analysis scripts, including runs excluded for contention.
+
+## Q6.4 GPU memory for probe hits
+
+**Hardware gathering took 25% less GPU time both at rest and in motion.**
+The full GPU view took 13% less time at rest and 10% less in motion.
+All 81 captures matched Q6.3 byte for byte. The
+[Q6.2 quality comparison](#q62-textured-bistro) still applies.
+Voxel gathering remains faster on these views.
+
+| Bistro path | Gather still / moving, ms | Full view still / moving, ms | Sampled GPU memory, MiB |
+|---|---:|---:|---:|
+| Q6.3 hardware | 1.241 / 1.273 | 2.313 / 3.128 | 1,794 |
+| Q6.4 hardware | 0.927 / 0.951 | 2.008 / 2.829 | 2,048 |
+| Voxel control | 0.084 / 0.085 | 1.262 / 1.948 | 1,500 |
+
+On this RTX 4080 Laptop GPU, the first available coherent CPU mapping put
+geometry in system memory. The GPU reads positions, UVs and normals for
+masked candidates and surface shading every frame. In `fbcac205` on
+`experiment/renderer3d-ray-gather`, probe budgets over 32 MiB reserve
+acceleration structures and scratch space first. The input buffer then
+prefers CPU-writable video memory. It can still use coherent system memory
+if the local type is unavailable or runs out of space. The default pool,
+camera shadows, shader code and ray schedule are unchanged.
+
+Both hardware builds allocated 553 MiB in the two native buffers and
+peaked at 1,812 MiB tracked by Kin. The last column is the median of
+per-run peaks sampled once a second by `nvidia-smi` for the whole process.
+It includes other GPU resources and can miss brief peaks.
+
+### Measuring the change
+
+The final comparison used three interleaved rounds on 14 December 2026,
+including fresh Q6.3 runs at `19fb7f49`. Each timing is the median of the
+three run medians over the [same views and frame windows](#q62-textured-bistro).
+The full view includes the gather. Each update scheduled 32,768 rays.
+Each hardware run built 960 mesh structures and one scene structure on
+the first frame and reused them throughout. One-second samples showed
+no competing compute process. GPU clocks and CPU load varied. Median
+CPU render time changed from 2.49 to 2.50 ms at rest and from 3.02 to
+3.08 ms in motion. The paired CPU changes went both ways.
+
+Earlier trials grouped rays by direction, checked opaque blockers first
+or cached texture dimensions. None gave a consistent improvement across
+both camera conditions. Forcing all hits opaque greatly reduced gather
+time but filled holes in cutouts. That diagnostic points to alpha testing
+as the next cost to investigate.
+
+The native Vulkan test passed on NVIDIA and lavapipe. Four GI tests passed
+on NVIDIA. The native worktree's
+`out/runs/renderer-q64/measurements.zip` contains both sets of timings,
+GPU samples, scripts, checks and final captures.
+
+## Q6.5 distant cutouts
+
+**Hardware gathering took 58% less GPU time at rest and 59% less in motion.**
+The full GPU view took 30% less time at rest and 21% less in motion at
+the median. All 81 captures matched Q6.4 byte for byte, including the
+paired camera positions. The [Q6.2 scores](#q62-textured-bistro) still apply.
+
+| Bistro path | Gather still / moving, ms | Full view still / moving, ms | Moving view p95, ms |
+|---|---:|---:|---:|
+| Q6.4 hardware | 0.768 / 0.850 | 1.718 / 2.505 | 3.144 |
+| Q6.5 hardware | 0.324 / 0.349 | 1.199 / 1.986 | 5.131 |
+| Voxel control | 0.072 / 0.084 | 1.132 / 1.844 | 2.766 |
+
+### Why the cypresses cost so much
+
+On Q6.4 a primary ray tested up to 481 masked candidates and a sun ray
+up to 300. Dense cypress meshes accounted for most of the longest rays.
+When the ray footprint covers a large patch of foliage, the texture
+sampler reads a coarse mip where the whole patch may already be below
+the alpha cutoff. Limiting the number of layers changed all three views.
+
+In `5a6ec398` on `experiment/renderer3d-ray-cutouts`, Kin checks whether
+every texel in the last two mips of a square power-of-two BC3 texture falls
+below the cutoff. It bounds the corresponding distance from triangle UVs,
+instance scale, material tiling and the ray budget. A first query checks all
+surfaces up to that distance. On a miss, the second checks the full range
+while excluding only the proven transparent group. Nearby leaves still
+block light and opaque geometry behind the cutouts remains visible.
+
+The optimization requires a complete mip chain. Other formats keep their
+normal alpha tests. Unsupported sampling, anisotropy and nonzero texture
+LOD bias disable the split. No new GPU buffers were required. Both native
+paths used 553 MiB and scheduled 32,768 ray slots per update.
+
+### Timing and verification
+
+On 14 December 2026 the RTX 4080 Laptop GPU ran five interleaved rounds
+using the [Q6.2 views and frame windows](#q62-textured-bistro). The table
+reports the median of five run medians or five run percentiles. The
+full view includes gather. Q6.4 was rerun alongside Q6.5. One-second
+process samples showed no competing GPU compute job.
+
+**The slowest moving frames remain a concern.** The full-view p95
+increased from 3.14 to 5.13 ms. Three of five Q6.5 runs and one voxel
+run had a stretch of slow frames on the street. The extra two rounds
+sampled GPU clocks every 100 ms. In one slow Q6.5 run the clock fell from
+1,455 MHz to 510 MHz during the street shot. Sun, geometry and main
+pass times rose together. The measurements do not establish the cause.
+Gather alone improved at p95 from 1.29 to 0.91 ms in motion. CPU medians
+changed from 1.81 to 1.82 ms at rest and from 2.29 to 2.24 ms in motion.
+
+The native Vulkan test passed on NVIDIA and lavapipe. Four GI tests passed
+on NVIDIA. The 2D backend passed a syntax check with the experiment disabled.
+The native worktree's `out/runs/renderer-q65/measurements.zip` contains
+the timing CSVs, diagnostic counts, captures, comparison scripts and checks.
+
+## Q6.6 filtered cutouts and frame timing
+
+**Median GPU gather time fell 36% at rest and 39% in motion.**
+The full view took 18% less GPU time at rest and 19% less in motion.
+The remaining gap to voxel GI was 0.115 ms at rest and 0.100 ms in
+motion. All 81 [Bistro captures](#q62-textured-bistro) matched Q6.5
+byte for byte. The full view includes the gather.
+
+| Bistro path | Gather still / moving, ms | Full view still / moving, ms | Moving view p95, ms |
+|---|---:|---:|---:|
+| Q6.5 hardware | 0.344 / 0.328 | 1.343 / 1.995 | 3.090 |
+| Q6.6 hardware | 0.220 / 0.202 | 1.106 / 1.619 | 2.329 |
+| Voxel control | 0.064 / 0.069 | 0.991 / 1.518 | 2.078 |
+
+### How much foliage can a ray skip?
+
+On Q6.5, the longest primary and sun rays encountered 168 and 177
+cutout candidates in the near query. In the second query the maxima
+were 30 and 29. Reducing the overlap between queries made little
+difference in a shader trial. Kin keeps that overlap.
+
+In `4e91f680` on `experiment/renderer3d-ray-stability`, the CPU also
+checks the 4 × 4 BC3 mip. For linear mip filtering it calculates how much
+of this level can still mix with the 2 × 2 level before a leaf can pass
+the alpha test. Nearest mip filtering switches halfway between levels.
+Both paths keep the two-code alpha allowance, 12.5% distance margin
+and [Q6.5 fallback rules](#q65-distant-cutouts). The ray budget remains
+32,768 slots per update. Native storage remains 553 MiB.
+
+### What happens on the street?
+
+The moving view p95 improved in four of five rounds. **The cost of
+updating GI blocks still shows up in individual frames.** Each hardware
+version had 11 of 1,440 moving frames above 4.5 ms. All 11 coincided with
+96 blocks updating together, ten of them on the street. Q6.6 spent
+a median 4.77 ms on the 20 moving views with block updates, including
+just 0.14 ms in gather. Profiling those updates separately is the next
+step.
+
+The sustained [Q6.5 slowdown](#q65-distant-cutouts) did not recur on
+either hardware version in these rounds. It did recur in one voxel run.
+There, 39 street frames with no block updates exceeded 4.5 ms. The GPU
+clock fell from 1,710 to 1,050 MHz. Sun, geometry and main pass times rose
+together. The power cap flag was active during both fast and slow frames.
+
+Clocks also differed between hardware runs. Excluding block updates,
+the median sampled street clock in motion was 1,080 MHz for Q6.5 and
+1,260 MHz for Q6.6. Some of the full-view gain may reflect that difference.
+To check, we paired frames by round, camera position, frame number and
+equal sampled clock. For the 437 moving pairs, 428 of them in the café,
+the median saving was 0.077 ms in gather and 0.063 ms in the full view.
+Telemetry sampled every 50 ms only approximates the clock during a frame.
+
+### Reproducing the comparison
+
+On 14 December 2026 the RTX 4080 Laptop GPU ran five interleaved rounds
+using the Q6.2 cameras and frame windows. The table reports medians of
+run medians and run p95s. The Q6.5 baseline includes the same timing
+columns as Q6.6 (`49b43cd5`). All paths used the same CPU affinity.
+Other work occupied sibling threads, so compare within this table.
+One-second samples found no competing GPU compute job.
+
+The Vulkan test passed on NVIDIA and lavapipe, including nearest versus
+linear coverage and the last texel of a 4 × 4 BC3 block. Four GI tests
+passed on NVIDIA. The 2D backend passed a syntax check with the experiment
+disabled. The native worktree's `out/runs/renderer-q66/measurements.zip`
+contains the CSVs, captures, scripts, checks and telemetry.
+
+## Q6.7 voxel block updates
+
+**Rebuilding a 96-block slab cost 28% less GPU time in a repeated
+crossing test.** Both hardware and voxel GI use the same distance field
+to position probes. Even a hardware ray query view pays to rebuild that
+field when the camera moves into a new slab.
+
+### Measuring the two passes
+
+The [Q6.6 camera sweep](#q66-filtered-cutouts-and-frame-timing) updates
+blocks on just four of 288 moving frames per run. A separate diagnostic
+alternated the camera between the two ends of the 1.6 m sweep every
+frame in the café and on the street. Every measured frame updated
+96 blocks. Three paired runs used the same executable with either set
+of shaders, measuring the middle 64 of 96 frames in each view.
+
+| GPU time, ms | Q6.6 | Q6.7 |
+|---|---:|---:|
+| Clear, voxel coverage and materials | 2.101 | 1.540 |
+| Distance field | 0.379 | 0.236 |
+| Combined, measured per frame | 2.479 | 1.773 |
+| Full view | 4.347 | 3.733 |
+| Full view p95 | 4.812 | 4.012 |
+| Main shading pass | 0.545 | 0.550 |
+
+The table shows medians of the three run medians or run p95s. The diagnostic
+reused the two acceleration structure timing slots after the initial
+build. All 384 measured frames per version had zero acceleration builds.
+
+In `ffa1c066` on `experiment/renderer3d-ray-blocks`, up to four wide
+triangles share a workgroup. One wide triangle can still use all 64
+threads. The material pass relies on the winning triangle recorded during
+coverage, saving a second overlap test. Jump flooding uses window-local
+scratch indices and skips the margin in the final round. The stored
+textures still wrap at the window edges.
+
+### Normal Bistro sweep
+
+In five interleaved rounds, **19 of 20 block-update frames were faster
+on each path** when paired by round and source frame. The median paired
+saving was 0.94 ms for hardware and 1.32 ms for voxel GI. Both paths went
+from 15 to 9 such frames above 4.5 ms.
+
+| Bistro path | Update frames, ms | All motion, ms | Motion p95, ms |
+|---|---:|---:|---:|
+| Q6.6 hardware | 5.466 | 1.990 | 2.543 |
+| Q6.7 hardware | 4.399 | 1.958 | 2.949 |
+| Q6.6 voxel | 6.938 | 1.958 | 3.127 |
+| Q6.7 voxel | 4.454 | 1.881 | 3.016 |
+
+All times measure the full GPU view. The first column takes the median
+of frames 287, 320, 640 and 735 in each run, then the median across runs.
+The other columns use the same method for the median and p95 of all
+288 moving frames. The paired savings above use individual frame
+differences.
+
+**Hardware p95 rose across the whole sweep.** Even excluding the four
+updates, it went from 2.54 to 2.90 ms. The two changed shaders run only
+when blocks update. Other passes varied substantially on the street,
+including long runs of slow frames on both versions. The laptop reported
+thermal and power limits during the comparison. The repeated crossings
+give a clearer estimate of the shader savings than the whole sweep.
+
+The RTX 4080 Laptop GPU ran the tests on 14 December 2026. All paths
+scheduled 32,768 ray slots per update. Native storage stayed at 553 MiB.
+One-second samples found no competing GPU compute job.
+
+### Validation
+
+The 81 hardware captures and 81 voxel captures each matched their own
+Q6.6 references byte for byte. The renderer GI tests now compare scrolling
+one 96-block slab in both directions with fresh builds, checking distance,
+albedo, normals and emission. All 16 renderer GI cases and the four GI
+suites passed on NVIDIA. The scrolling test and native Vulkan test passed
+on both NVIDIA and lavapipe.
+
+The native worktree's `out/runs/renderer-q67/measurements.zip` contains
+the normal runs, repeated crossings, GPU telemetry, image comparisons,
+analysis scripts and test results.
+
+## Q6.8 frame pacing and sustained street slowdowns
+
+**The Q6.7 hardware p95 increase did not repeat.** Across five interleaved
+rounds, the full moving view took 3.80 ms at p95 on both versions uncapped.
+At the same 240 fps limit the difference was 0.07 ms in Q6.7's favor.
+The [Q6.7 block-update improvement](#q67-voxel-block-updates) held in both
+comparisons.
+
+| Path | Limit, fps | Motion p95, ms | Block updates, ms | Street GPU, ms | Street frame spacing, ms |
+|---|---:|---:|---:|---:|---:|
+| Q6.6 hardware | None | 3.798 | 4.803 | 3.405 | 3.390 |
+| Q6.7 hardware | None | 3.801 | 4.049 | 3.499 | 3.496 |
+| Q6.6 hardware | 240 | 2.041 | 4.031 | 1.899 | 4.280 |
+| Q6.7 hardware | 240 | 1.975 | 3.163 | 1.831 | 4.277 |
+| Q6.7 voxel | None | 2.385 | 3.871 | 2.246 | 2.241 |
+| Q6.7 voxel | 240 | 1.919 | 3.642 | 1.806 | 4.295 |
+
+Each column reports the median of five run statistics. Motion p95 includes
+all 288 moving frames per run. Block updates are median full-view GPU times
+for the four 96-block updates. The street columns use the 94 frames between
+the two updates. GPU time measures the full view. Frame spacing measures
+the interval between CPU render starts, including presentation and waiting.
+
+### What the cap changed
+
+Q6.7 hardware used less GPU time per street view with pacing, but frames
+started farther apart. The cap trades throughput for a steadier load. It
+is a benchmark control. Games keep their existing frame pacing.
+
+In the standard street window, the GPU reported a power cap in every
+nearby uncapped sample and in none of the paced samples. Sun, geometry,
+gather and main shading all took longer uncapped. The reported power
+state and clock rates are
+approximate. The runs do not establish which device limit caused an
+individual slow frame. In the 111 paired paced street frames with equal
+memory clocks and core clocks within 3%, the median GPU time difference
+between shader versions was 0.008 ms. Those pairs came from two rounds.
+
+### Repeating the street motion
+
+A separate Q6.7 diagnostic repeated the same street sweep eight times
+after the usual warm-up. Two uncapped runs spent 3.49–3.56 ms per view
+on the first sweep and 3.81–3.83 ms on the second at the median. On
+sweeps three through eight those medians settled at 2.17–2.39 ms.
+All 16 street frames above 4.5 ms outside block updates occurred on
+the first two sweeps. Both paced runs stayed near 1.8 ms, even when
+the power cap flag became active on later sweeps.
+
+The pattern suggests recent load matters. Camera position alone did
+not predict the slowdown. The long 5–6 ms stretches in the earlier, hotter
+Q6.7 runs did not recur here. For future comparisons, keep the first
+sweep and the sustained motion results separate and report both
+uncapped throughput and paced GPU times.
+
+### Reproducing the measurements
+
+On 14 December 2026 the RTX 4080 Laptop GPU ran 30 timed processes with
+the same cameras, CPU affinity and 32,768 ray slots per update. The two
+hardware builds differed only in the three Q6.7 shaders. We sampled GPU
+telemetry every 25 ms and compute processes every second. No competing
+compute process appeared. Clock, power and cooling settings were unchanged.
+
+The optional Bistro benchmark in `94db8c01` on
+`experiment/renderer3d-ray-pacing` accepts `--fps 240`. Omit the option for
+uncapped measurements. Run `--track` separately. All 90 final captures and
+81 tracking images matched the Q6.7 reference hashes. The native worktree's
+`out/runs/renderer-q68/measurements.zip` contains the results, scripts,
+telemetry, image checks and repeated-sweep diagnostic.
+
+## Q6.9 Bistro GI in motion
+
+**Hardware GI cut mean RGB error by 30% and FLIP by 28% across the sweep.**
+It scored better than voxel GI on both measures in all 72 views. When the
+camera returned to the same position, the image changed 61% less on average.
+Both paths used the [Q6.2 settings](#q62-textured-bistro) and 32,768 rays
+per update. In the [Q6.8 timing runs](#q68-frame-pacing-and-sustained-street-slowdowns),
+the 95th percentile GPU time during motion was 3.801 ms with hardware GI
+and 2.385 ms with voxels uncapped. At the 240 fps limit the gap narrowed
+to 0.056 ms.
+
+| View | GI off RGB | Voxel RGB | Hardware RGB | Voxel FLIP | Hardware FLIP | Voxel return Δ | Hardware return Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Café | 14.44 | 15.04 | 9.84 | 0.179 | 0.121 | 1.19 | 0.38 |
+| Street | 13.02 | 14.41 | 9.65 | 0.186 | 0.129 | 1.30 | 0.39 |
+| Terrace | 16.68 | 12.53 | 9.82 | 0.171 | 0.133 | 1.06 | 0.61 |
+| Mean | 14.71 | 14.00 | 9.77 | 0.179 | 0.128 | 1.18 | 0.46 |
+
+RGB is the full-frame mean absolute error against Cycles in 0–255 levels.
+Each shot averages frames `i` and `606 - i` for `i = 255, 259, …, 299`.
+Return Δ compares the two Kin images in each pair. It includes probe history
+and sampling noise. The GI-off images were byte-identical in all 36 pairs.
+Cycles used two 128-sample seeds per position, averaged in linear light
+before tone mapping. The seeds differed by 2.77–3.37 levels. Either seed
+alone gave the same RGB ranking of hardware and voxel GI in every view.
+
+### Where the error changed
+
+Pixels with all GI-off channels at or below 5 covered 79% of the image
+and accounted for 97% of the reduction in total absolute error. That set
+includes the black sky. For a closer look at shaded surfaces, we required
+a whole 5 × 5 neighbourhood to pass the same test and both Cycles seeds
+to average 8–64 across RGB at the centre. This retained 24% of pixels.
+Mean error there fell from 14.87 to 9.82, but hardware GI averaged 5.47
+levels too dark. The street alone was 9.84 levels too dark in this subset.
+
+The following crops use the settled image at frame 383, separate from the
+sweep averages. Coordinates are x, y, width and height from the top left.
+
+| Crop | Rectangle | Voxel RGB error | Hardware RGB error |
+|---|---|---:|---:|
+| Street paving in shade | 270, 228, 116, 82 | 21.82 | 1.60 |
+| Street far façade | 266, 65, 56, 108 | 26.59 | 27.41 |
+| Street hedge | 431, 238, 77, 79 | 25.91 | 25.52 |
+| Terrace awning | 110, 48, 145, 54 | 5.36 | 2.64 |
+| Terrace flowers | 356, 234, 105, 66 | 20.87 | 16.63 |
+
+Hardware GI removed most of the purple spill on the road. Both paths
+left the far façade nearly black. Its mean level was 28.63 in Cycles,
+2.62 with voxels and 1.41 with hardware queries. Check probe coverage and
+visibility on that wall before changing overall intensity. The hedge still
+differs substantially from Cycles. Both Kin paths share raster shadows,
+material shading and sampling, which also contribute to the error.
+
+In the native worktree, `5121b567` on `experiment/renderer3d-ray-quality`
+extends `off --track` to the full 384 frames per shot. Without tracking,
+the GI-off run still takes 16 frames. All 162 hardware and voxel captures
+matched the earlier runs byte for byte. Open `out/runs/renderer-q69/index.html`
+to inspect the pairs and crops. The adjacent `measurements.zip` contains
+the captures, linear references, scores and reproduction scripts.
+
+## Q6.10 probe coverage on the street
+
+**Use a second level for the hardware GI quality comparison.** Keeping the
+48 m grid and adding a 96 m outer grid cut mean RGB error by 11.8% and FLIP
+by 10.7% across the [Q6.9 sweep](#q69-bistro-gi-in-motion). Both improved
+in all 72 views. The two levels share the original 32,768 rays per frame
+and used 37.6 MiB more tracked GPU memory. Renderer defaults are unchanged.
+
+### Why the far façade went dark
+
+The [street crop](#where-the-error-changed) sits near the positive X edge
+of the grid. The median surface was 20.03 m along X from the camera.
+In the original grid, the probe lookup starts fading at 14 m in that
+direction and reaches zero at 20 m. This leaves room for the grid to
+scroll without a visible jump. The environment supplying the rest of the
+light is black in this test.
+
+A diagnostic build recorded the probe weights before the main pass at
+frame 383. Of 1,511 half-resolution samples with a surface in the crop,
+71.87% had a lookup inside the stored grid. After the edge fade, mean
+coverage was only 10.69%. Probe readiness and visibility confidence left
+that mean unchanged. With two levels, final coverage reached 99.98%.
+The near wall went from 79.99% to 100%. These are blend weights.
+Visibility still affects how much light each neighbour contributes.
+
+| Hardware grid | Far coverage | Far mean | Far RGB error | Sweep RGB error | FLIP | Return Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Base, 48 m | 10.69% | 1.41 | 27.41 | 9.77 | 0.128 | 0.46 |
+| Coarse, 72 m | 99.91% | 27.90 | 7.60 | 8.88 | 0.117 | 0.59 |
+| Wide, 64 m | 91.79% | 25.41 | 9.10 | 9.14 | 0.120 | 0.37 |
+| Two levels, 48 and 96 m | 99.98% | 28.42 | 7.81 | 8.62 | 0.114 | 0.41 |
+
+Cycles averaged 28.63 levels on the far façade. The coarse grid kept
+9,216 probes but increased spacing from 2 to 3 m. It helped the wall
+and hurt the terrace. The wide grid kept 2 m spacing and had the best
+repeatability. The two-level grid kept the same near spacing with 4 m
+between outer probes. Its mean error on the shaded subset fell from
+9.82 to 6.40. The street hedge barely changed, from 25.52 to 25.44.
+
+**Keep the voxel comparison separate.** A two-level voxel control raised
+the far wall to 44.77 levels and increased full-sweep RGB error from
+14.00 to 14.17. Hardware GI still scored better on RGB and FLIP in all
+72 views when both paths used two levels.
+
+### Cost at the same ray budget
+
+| Hardware grid | Cap, fps | GPU still, ms | Motion median, ms | Motion p95, ms | Frame spacing, ms | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 240 | 1.096 | 1.602 | 2.168 | 4.298 | 1,812.3 |
+| Coarse | 240 | 1.063 | 1.703 | 1.971 | 4.288 | 1,812.4 |
+| Wide | 240 | 1.041 | 1.560 | 2.171 | 4.283 | 1,841.3 |
+| Two levels | 240 | 1.075 | 1.592 | 2.157 | 4.245 | 1,850.0 |
+| Base | None | 1.071 | 1.898 | 4.058 | 2.361 | 1,812.3 |
+| Two levels | None | 1.087 | 1.814 | 4.178 | 2.263 | 1,850.0 |
+
+Each row reports medians of three interleaved runs on the RTX 4080 Laptop
+GPU. Full-view GPU timings use frames 128–255 and 256–351 of each shot,
+including all block updates. Frame spacing measures render starts in
+motion. Peak memory is Kin's tracked GPU payload. Clocks varied and the
+GPU reported power limits in every uncapped run. The p95 ranges overlap
+at both rates, so these runs establish no speed advantage. This short
+sweep never scrolled the outer grid. Check longer travel and changes
+in lighting before choosing a game preset.
+
+The native benchmark at `5e3d749a` on `experiment/renderer3d-ray-coverage`
+accepts `--grid base|coarse|wide|two-level`. Omit it for the original
+grid. Run `--track` separately from timing. All 324 tracking images
+matched the corresponding experiments byte for byte. The native worktree's
+`out/runs/renderer-q610/index.html` compares the images, crops and coverage
+maps. The adjacent `measurements.zip` contains the data and scripts.
+
+## Q6.11 outer grid motion and sunlight changes
+
+**The second level kept the distant wall lit but responded slowly when
+the sun changed.** Across the shaded surfaces, the two-level setup took
+480 frames to complete 90% of the change after dimming and 512 after
+brightening. The [single grid](#q610-probe-coverage-on-the-street)
+took 192 and 224. Keep the two-level setup as a static lighting reference.
+For changing light, test a temporary reduction in irradiance history and
+check how much noise it adds once the light stops changing.
+
+### Returning to the same street positions
+
+The street camera moved 12 m along X and back in 5 cm steps. Both hardware
+GI configurations updated 1,024 probes per frame with 32 rays each. The
+inner window scrolled six times and the outer window four times. Each
+move rebuilt 96 voxel blocks. Both runs reused all 960 mesh acceleration
+structures and the scene structure throughout travel and lighting changes.
+
+| Grid | Mean return Δ | Worst return Δ | Inner step / nearby | Outer step / nearby |
+|---|---:|---:|---:|---:|
+| 48 m | 0.83 | 1.14 | 1.74 / 1.74 | 1.82 / 1.80 |
+| 48 and 96 m | 0.81 | 1.04 | 2.36 / 2.36 | 2.39 / 2.41 |
+
+Return Δ compares 24 matching positions at 0.5 m intervals, in mean
+absolute RGB levels. All GI-off pairs matched exactly. For each step,
+we subtracted the matching GI-off image from each GI image before
+measuring the difference across consecutive frames. This includes
+parallax and shading changes. The single grid serves as a control at
+the four positions where only the two-level run moved its outer window.
+
+The two-level run showed no clear jump at the outer crossings. Each
+step was within 2% of the mean of the two steps on either side. The
+95th percentile of mean changes in 16 × 16 pixel tiles was within 3%.
+This checks the sampled crossings on this street. It can miss flicker
+on small objects. The inner crossings at the start and end use only
+the two adjacent moving steps.
+
+### Dimming the sun and restoring it
+
+After returning to the starting pose, the camera stayed still. The sun
+dropped to 10% at frame 1280 and returned to full strength at frame 2560.
+Each grid also ran the same path under constant full and constant dim sun.
+GI-off lighting switched immediately. All step images captured before
+dimming matched their constant bright controls.
+
+| Region | One level, dim / restore | Two levels, dim / restore |
+|---|---:|---:|
+| Whole image | 80 / 64 | 208 / 192 |
+| Shaded surfaces | 192 / 224 | 480 / 512 |
+| Near façade | 192 / 224 | 400 / 432 |
+| Far façade | 176 / 224 | 592 / 592 |
+
+Each entry is the first frame offset where mean absolute RGB error
+against the new constant-light control fell to 10% of the difference
+between controls and stayed below that threshold at all later samples
+in the hold. Offset zero is the first frame with the new sun. We
+sampled the first 16 frames, then every 16 frames and the last frame
+of each 1,280-frame hold. At 60 renders per second, 480–512 frames
+would take 8.0–8.5 seconds.
+
+The [Q6.9 shaded subset](#where-the-error-changed) contained 35,672
+pixels at this pose. The two façade crops retained only pixels with
+all GI-off channels at or below 5. The single grid's far wall barely
+reacted at all, changing just 1.08 levels against 26–27 for two levels.
+Its shorter settling time there reflects a much smaller signal.
+
+With 90% history, a mature probe keeps about 10% of its old value after
+22 updates. The single grid refreshes each probe every nine frames.
+After new probes have been serviced, two levels divide the same budget
+roughly 2 to 1, stretching that interval to about 13.5 and 27 frames.
+This accounts for much of the delay on the distant wall.
+
+### What a scroll costs
+
+| Grid | Cap, fps | Motion median | Motion p95 | Inner | Outer | Near outer | Frame spacing |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 48 m | 240 | 1.529 | 2.089 | 3.615 | 1.631 | 1.417 | 4.233 |
+| 48 and 96 m | 240 | 1.519 | 1.924 | 3.620 | 2.280 | 1.393 | 4.231 |
+| 48 m | None | 1.549 | 2.063 | 3.720 | 1.615 | 1.391 | 3.962 |
+| 48 and 96 m | None | 1.565 | 2.110 | 3.803 | 2.260 | 1.400 | 3.601 |
+
+Times are milliseconds for the full GPU view during frames 384–863,
+except frame spacing, which measures CPU render starts. Inner and outer
+are the median times at the six inner and four outer crossing positions.
+Near outer pools two frames on either side of each outer crossing.
+Four updates among 480 moving frames can be invisible in p95.
+
+On the RTX 4080 Laptop GPU, another compute process appeared during
+three of the first four motion windows. The table uses medians of the
+next three interleaved rounds. The other process returned intermittently
+during six of those twelve windows. In the one round with no observed
+overlap during motion, two levels took 2.28 ms at outer crossings versus
+1.39 ms nearby at the cap, and 2.26 versus 1.40 ms uncapped. The extra
+work at crossings is clear. Clock and load variation prevent a reliable
+overall speed ranking.
+
+In the native worktree, `1694ed0a` on `experiment/renderer3d-ray-response`
+adds `--response step|bright|dim` to `kin_vulkan_scene_bench --gi-bistro`.
+Use `--grid base` or `--grid two-level`. Capture with `--track` and time
+separately. Open `out/runs/renderer-q611/index.html` for the street views
+and interactive light curves. The adjacent `measurements.zip` contains
+the controls, raw timings, analysis and checks.
+
+## Q6.12 adaptive sunlight history
+
+On the [Q6.11 street](#q611-outer-grid-motion-and-sunlight-changes), two
+levels of probes now reached 90% of the change in shaded areas in **32
+frames after dimming and 80 after brightening**, down from 480 and 512.
+At 60 renders per second that is about 0.53 and 1.33 seconds. The cost
+in image quality was a short burst of variation when the sun returned.
+Keep this option off by default while evaluating other lighting setups.
+
+### Keeping visibility stable
+
+With native ray queries, `probes.native_adaptive_history` temporarily
+reduces the weight of old irradiance. A change in one linear sun RGB
+channel must exceed 10% of the larger peak channel in the two renders.
+For the 100% to 10% switch and its reverse, mature probes initially
+retain 10% of their old lighting. Each level returns to the benchmark's
+90% ceiling over nine sweeps of its round-robin slots. New probes still
+go first. Probe age and distance moments keep their usual update rules.
+The option works independently of `native_adaptive_updates`, which was
+off in these measurements.
+
+| Region | One level, fixed | One level, adaptive | Two levels, fixed | Two levels, adaptive |
+|---|---:|---:|---:|---:|
+| Whole image | 80 / 64 | 3 / 1 | 208 / 192 | 12 / 32 |
+| Shaded surfaces | 192 / 224 | 11 / 64 | 480 / 512 | 32 / 80 |
+| Near façade | 192 / 224 | 12 / 80 | 400 / 432 | 32 / 80 |
+| Far façade | 176 / 224 | 11 / 64 | 592 / 592 | 48 / 80 |
+
+Entries give the first sampled frame offset for dimming / brightening
+at which the RGB error stayed within 10% of the bright-to-dim change
+for the rest of the hold. The reference is the same frame and grid
+under constant destination lighting. Samples after the first 16 frames
+are up to 16 frames apart. The single grid still misses most of the
+far wall's indirect light, with only 1.08 levels of change. Shorter
+history cannot correct that coverage loss.
+
+### Variation during recovery
+
+For each channel of each of the 35,672 shaded pixels, sum absolute
+changes between samples, subtract the absolute change from first to
+last, then divide by the number of intervals. This gives zero for a
+steady rise or fall. The table averages this measure in encoded RGB
+levels per 16-frame interval after restoring full sun on two levels.
+
+| Frame offsets | Fixed | Adaptive | Held bright |
+|---|---:|---:|---:|
+| 32–160 | 0.029 | 0.716 | 0.371 |
+| 80–256 | 0.080 | 0.410 | 0.349 |
+| 256–512 | 0.299 | 0.369 | 0.372 |
+| 1024–1264 | 0.366 | 0.370 | 0.370 |
+
+Fixed history is still catching up in the first two intervals. The
+adaptive result briefly fluctuates about twice as much as the held
+bright control. Late in each hold, the mean absolute change between
+16-frame samples was 0.070 levels when dim and 0.478 when bright,
+within 0.001 of each held control. The sampling can miss faster flicker.
+The same build with history adaptation off reproduced every one of
+Q6.11's 319 two-level step images exactly. With it on, all 319 two-level
+constant-dim images and all 127 pre-step images on each grid matched.
+
+### Cost and scope
+
+Both grids still scheduled 1,024 probes × 32 rays per render. Peak
+reported GPU payload stayed at 1,812.37 MiB for one level and
+1,850.02 MiB for two. The change adds one four-float update uniform
+and a small amount of per-view CPU state. The benchmark counts scheduled
+ray slots. It does not instrument the actual number of intersections.
+
+| Two levels | Fixed median / p95 | Adaptive median / p95 |
+|---|---:|---:|
+| 240 fps cap | 1.418 / 1.703 ms | 1.444 / 1.767 ms |
+| Uncapped | 1.293 / 1.547 ms | 1.315 / 1.642 ms |
+
+These are full GPU view times on the RTX 4080 Laptop GPU. Each run
+combines the first 256 renders of each switch without capture readbacks.
+The table takes medians across three interleaved rounds per setting
+using the same binary. One interrupted timed run was repeated in full.
+No other compute process was sampled during the measured windows.
+The medians rose by 0.022–0.026 ms and p95 also rose. The differences
+are small relative to run-to-run variation, and the GPU reached its
+power limit in every uncapped run. These figures cannot isolate the
+cost of the history calculation.
+
+This tests two isolated intensity steps with a stationary camera and
+one sun. Changing only its direction, slowly fading it or changing only
+emission does not trigger this response. The whole volume shares the
+trigger, including surfaces lit chiefly by emission. Check local
+variation under mixed lighting and repeated changes before broadening
+the default.
+
+In the native worktree, `98d71674` on `experiment/renderer3d-ray-history`
+adds `--adaptive-history` to `kin_vulkan_scene_bench --gi-bistro` in
+`rt` mode. Repeat the Q6.11 command with `--response step` with and
+without that flag. Open `out/runs/renderer-q612/index.html` to compare
+the two-level images and curves. The adjacent `measurements.zip` contains
+the new captures, checks and timings. It reuses Q6.11's archived controls.
+
+## Q6.13 moving sun and repeated lighting changes
+
+The Q6.13 version of `probes.native_adaptive_history` worked well for
+moving sunlight on the daytime Bistro street. Where steady emission
+dominates, see [Q6.14](#q614-separate-sunlight-history).
+The moving sun settled about three times faster in one direction
+and 2.4 times faster on the way back. Bright signs and lamps exposed a
+limit of applying the same history weight to every light source.
+
+### Following the sun
+
+The sun travelled between two directions over 128 frames, stopped, then
+retraced its path in another 128 frames. The camera stayed still. The
+test retained 9,597 [shaded pixels](#where-the-error-changed) that were
+also dark with GI off at the opposite endpoint. It measures recovery
+**after** each sweep against a run held at the destination direction.
+
+| Direction | Q6.12 frames to 90% | Q6.13 frames to 90% | Error left at +64 frames, Q6.12 / Q6.13 |
+|---|---:|---:|---:|
+| Westward | 400 | 128 | 54.9% / 15.0% |
+| Return | 384 | 160 | 52.1% / 16.6% |
+
+As in [Q6.12](#q612-adaptive-sunlight-history), the threshold must hold
+at all later samples. Offset zero is the frame after the last direction
+change. The chart samples every 16 frames and the end of each hold.
+It does not establish accuracy during the moving shadow itself.
+
+The new trigger compares the normalized direction to its value when
+history last changed. Turns accumulate until they exceed about 5.7°.
+That limits old irradiance to 50% on the next sweep of each grid.
+The probe scheduler, age and visibility history are unchanged.
+
+### Response and variation
+
+The first trial returned to normal history more quickly after the first
+three probe visits. That reduced [variation](#variation-during-recovery)
+after brightening, but one repeated switch needed 112 frames. The chosen
+version also applies a smoothstep curve to the initial colour change.
+A 90% change retains 2.8% of the old irradiance on the first visit.
+
+| Daytime street | Q6.12 | First trial | Q6.13 |
+|---|---:|---:|---:|
+| Isolated dim / restore, frames to 90% | 32 / 80 | 32 / 80 | 14 / 80 |
+| Variation after restoring light, offsets 32–160 | 0.716 | 0.583 | 0.621 |
+| Five dimmings, frames to 90% | 32–48 | 32 | 16–32 |
+| Five restorations, frames to 90% | 64–80 | 64–112 | 64–80 |
+| Variation after restoring light, offsets 32–112 | 0.628 | 0.517 | 0.539 |
+
+The repeated test switched between 10% and full sun every 128 frames.
+For each interval, compare offsets 0 through 112 every 16 frames with
+the corresponding held control. The variation rows measure reversals
+of per-channel movement in encoded levels per 16 frames, averaged over
+35,672 shaded pixels. Q6.13 reduced these by 13% for the isolated
+restoration and 14% over five restorations. The held-bright values
+were 0.371 and 0.284. Both transitions still fluctuated more than the control.
+
+### Strong emission
+
+Repeating the five cycles with the original baked emission instead of
+the daytime 0.02 scale left 20,712 shaded pixels strongly affected by
+emission. They stayed dark with GI off and gained at least eight mean
+RGB levels in the full-emission dim control relative to the daytime
+dim control. Selection used 20 matched frames from the controls.
+
+| History | Mean error while dim / bright | Variation while dim / bright |
+|---|---:|---:|
+| Fixed | 13.88 / 9.71 | 1.03 / 0.55 |
+| Q6.12 adaptive | 14.59 / 15.61 | 2.15 / 1.45 |
+| Q6.13 adaptive | 15.29 / 16.03 | 1.73 / 1.15 |
+
+Mean absolute RGB error uses the eight samples per interval. Variation
+uses offsets 32–112. None of the three reached the 90% threshold in
+these intervals. Q6.13 reduced reversals compared with Q6.12, but the
+error grew. Fixed history gave the lowest error and variation. Short
+history lets bright, infrequently sampled emitters change a probe's
+answer even when only the sun changed. Test separate accumulation of
+sunlight and steady emission before making this a default.
+
+### GPU cost
+
+Both versions scheduled 32,768 ray slots per render across two levels.
+The sweep runs peaked at 1,850.02 MiB of reported GPU payload in both
+versions. On the RTX 4080 Laptop GPU the median full view during motion
+went from 4.446 to 4.463 ms. During the first 256 renders of each hold
+it went from 1.197 to 1.205 ms. The shadow cache hit on 510 of 512
+held frames and none of the 256 moving frames in every run.
+
+These are medians of three interleaved uncapped runs per version without
+tracking readbacks. All six hit the GPU power limit. Run-to-run variation
+exceeded the measured differences. The main cost observed here was
+moving the sun, with little evidence of a separate history cost.
+
+On `experiment/renderer3d-ray-transitions` in the native worktree,
+`14b73ce8` adds `--response pulse|sweep|west` and `--baked-emission`
+to the street benchmark. `0dd89827` updates the opt-in history. Open
+`out/runs/renderer-q613/index.html` to compare frames, cycles and
+curves. The adjacent `measurements.zip` includes the controls, trial
+patch, timings, checks and analysis scripts.
+
+## Q6.14 separate sunlight history
+
+Use `probes.native_adaptive_history` when sunlight changes around
+steady lamps and signs. On the [same 20,712 shaded pixels](#strong-emission),
+the new version reached 90% recovery in **all ten switches**. With the
+shared history in Q6.13, none reached that threshold before the next
+switch. The option remains off by default.
+
+### Mixed illumination
+
+Each native lighting ray supplies combined radiance and the contribution
+from emission, sky light and their diffuse bounces. Both estimates use
+the same hit, material and visibility. Store the second estimate with
+the usual history in another 8 × 8 tile. During a response, subtract
+it from combined light in both the current sample and the previous
+history, apply the shorter history to sunlight, then add the normally
+filtered contribution back. Surface shading still reads a single tile.
+
+| Five cycles with full emission | Fixed | Q6.13 | Q6.14 |
+|---|---:|---:|---:|
+| Mean error, dim / bright | 13.88 / 9.71 | 15.29 / 16.03 | 4.23 / 5.43 |
+| Variation, dim / bright | 1.03 / 0.55 | 1.73 / 1.15 | 0.94 / 0.89 |
+| Error remaining at +112 frames | 46.54% / 31.26% | 50.32% / 44.52% | 2.76% / 6.95% |
+| Frames to 90%, dim / bright | Unreached | Unreached | 16–32 / 64–96 |
+
+The mean absolute RGB error fell by 72% on dimming and 66% on
+restoration relative to Q6.13. The [variation measure](#variation-during-recovery)
+fell by 45% and 23%. After restoration the image still fluctuated
+more than fixed history (0.89 versus 0.55). The held-bright control
+measured 0.67. The experiment keeps emission steady throughout.
+For changes to the emitters themselves, see [Q6.15](#q615-changing-emission).
+
+### Daytime controls
+
+On the daytime street, both versions took 14 frames to dim and 80
+to brighten after isolated switches. Over five cycles, both took
+16–32 frames to dim and 64–80 to brighten. The moving sun took 128
+frames to settle westward and 160 on return in both versions.
+
+Each transition run matched its own held-bright control byte for byte
+over the 127 camera travel samples before the sun changed. Across builds,
+individual channels differed by at most one encoded level, with mean
+absolute error below 0.001. Each build therefore uses its own held
+controls. These tests measure temporal response against steady lighting.
+They do not measure physical accuracy or faster flicker between captures.
+
+### Cost and reproducibility
+
+The two grids held 18,432 probes. The extra RGBA16F tiles cost **9 MiB**
+and the second answer per lighting slot cost **0.5 MiB**. During the sweeps,
+peak reported GPU payload went from 1,850.02 to 1,859.52 MiB. All 32,768 lighting slots
+were preserved. The extra work consists of feedback texture reads,
+buffer writes and filtering. It adds no rays.
+
+On the RTX 4080 Laptop GPU the median full view went from 1.222 to
+1.231 ms during the first 256 frames of each hold. During the two
+128-frame sweeps it went from 2.641 to 4.343 ms. These are medians
+of three interleaved uncapped runs per build without tracking readbacks.
+
+**The timing comparison is inconclusive.** All six runs hit the power
+limit. Other GPU compute processes appeared in all three Q6.13 runs
+and one Q6.14 run. Even the sun shadow pass, which was unchanged,
+ranged from 1.03 to 2.15 ms across the six moving medians. A dedicated
+GPU run is needed to isolate the cost of the second history.
+
+The native change is `330084b7` on
+`experiment/renderer3d-ray-split-history`, based on `0dd89827`.
+Open `out/runs/renderer-q614/index.html` in that worktree to compare
+frames and curves. The adjacent `measurements.zip` contains the new
+captures, controls, timings and analysis scripts. The scripts read
+the prior captures and masks from the Q6.13 archive.
+
+## Q6.15 changing emission
+
+On the Bistro street, indirect light reached 90% of the change in
+**13 frames after switch-off and 32 after switch-on**, down from
+640 and 576 with Q6.14. The test switched all 96 emitting draws
+together under steady sunlight, with black ambient light. The result
+applies to a previously lit group returning at its original strength.
+
+### Keeping a lamp estimate while the lamps are off
+
+The first trial used the [sunlight recovery curve](#following-the-sun)
+independently for emission and sky light. It removed old light quickly,
+but the probes rarely sampled small, bright emitters. Throwing away the
+previous estimate on every switch increased the error on restoration.
+
+Q6.15 keeps sampling the previous group while it is off. As probes
+update, only sunlight goes into the visible tile. The second tile keeps
+the estimated emission and its bounces. When the same group returns,
+probes can add its contribution back on their next visit. This uses
+the existing rays and both Q6.14 tiles. A change to the material
+snapshot or geometry invalidates the hidden estimate.
+
+With ambient lighting, a partial switch or a cold start, the renderer
+uses the independent filter. Large emission changes shorten history for
+the whole non-solar tile, including steady neighbouring lamps and sky
+light. These cases do not have the same rapid restoration guarantee.
+The option remains disabled by default.
+
+### Lighting response on the street
+
+The isolated switch held each state for 1,280 frames. The repeated test
+alternated every 128 frames for five cycles. Both use the same
+[20,712 shaded pixels](#strong-emission) as Q6.14. Each sample compares
+the image with a run held at its destination lighting. Recovery requires
+all later samples in the interval to remain within 10% of the difference
+between controls.
+
+| Metric, off / on | Q6.14 | Filter only | Q6.15 |
+|---|---:|---:|---:|
+| Isolated switch, frames to 90% | 640 / 576 | 14 / 560 | 13 / 32 |
+| Repeated switches reaching 90%, out of five | 0 / 0 | 5 / 0 | 5 / 5 |
+| Repeated switches, mean absolute RGB error | 8.37 / 7.13 | 2.00 / 13.40 | 2.03 / 2.24 |
+| Error remaining at +112 frames | 40.53% / 35.95% | 1.37% / 66.42% | 0.06% / 0.07% |
+
+All ten repeated switches reached the threshold at the first or second
+16-frame sample. Mean error uses offsets 0 through 112 every 16 frames.
+[Variation](#variation-during-recovery) over offsets 32–112 matched
+the respective held controls to three decimals at 0.273 / 0.672.
+Both held controls and the previous sun-switch test with steady lamps
+matched Q6.14 byte for byte across 319 captures each.
+
+### GPU cost of lamp switching
+
+Both versions peaked at 1,859.52 MiB of reported GPU payload and
+scheduled 32,768 lighting slots per frame. Zeroing emission changed voxel
+emitter membership. Both versions rebuilt 185 blocks at each switch
+and 47 two frames later, with no extra acceleration structure builds.
+
+| RTX 4080 Laptop GPU, full view | Q6.14 | Q6.15 |
+|---|---:|---:|
+| Median with lamps off | 1.330 ms | 1.301 ms |
+| Median with lamps on | 1.406 ms | 1.360 ms |
+| Median over the first 32 frames after each switch | 1.120 ms | 1.159 ms |
+| 95th percentile over those frames | 8.931 ms | 10.315 ms |
+
+These are medians across three interleaved uncapped runs per version,
+without tracking readbacks. Each steady interval covers 1,024 frames
+starting 128 frames after the switch. All six runs hit the power limit
+and shared the GPU with other processes. The higher transition spikes
+warrant a dedicated timing run. The data cannot isolate a speedup or
+regression from the history change.
+
+On `experiment/renderer3d-ray-emission-history`, `b7259818` adds the
+benchmark to Q6.14 and `0348f285` implements the response. Open
+`out/runs/renderer-q615/index.html` in the native worktree to compare
+the cycles. The adjacent `measurements.zip` contains the captures,
+measurements, trial patch and reproduction scripts.
+
+## Q6.16 independent lamp groups
+
+On the Bistro street, **all ten switches reached 90% recovery within
+16–32 frames**. Q6.15 reached that threshold once. Both direct swaps
+between the two groups recovered by the first 16-frame sample. Mean
+absolute RGB error fell by 87% across the ten transitions.
+
+### Keeping other lights steady
+
+The [Q6.15](#q615-changing-emission) fast path needed all the lamps
+to go dark together under black ambient light. With a partial switch,
+the filter discarded much of the estimate for the lamps left on.
+Sparse samples of a bright emitter could make the image drift further
+from the destination even after the switch.
+
+Q6.16 lets the caller label two groups before the first switch.
+Set `Material3D::native_emission_group` to `Material3D::EmissionGroup::A`
+or `B` with native adaptive history enabled. The native gather estimates
+each group's direct emission and bounces separately using the same rays.
+Switch every emitter in the group between its original strength and
+zero. The displayed light changes on each probe's next visit. The
+hidden group continues to accumulate while the other group, untagged
+lamps, sky and sun keep contributing.
+
+The tags are optional. A cold lamp has no earlier estimate to restore.
+Changing only part of a tagged group, editing its strength or replacing
+the material snapshot invalidates reuse. Changing between tagged and
+untagged layouts restarts the volume.
+
+### Response under ambient light
+
+The street test splits 96 emitting draws into two groups of 48 in
+alternating submission order. Sunlight stays fixed and ambient RGB is
+`(0.04, 0.05, 0.06)` in linear space. Starting with both groups on,
+the active groups change every 128 frames from frame 1280 through 2432.
+Each version has four matching controls held for the full run.
+
+| Active groups after switch | B | Both | A | Both | B | Neither | A | B | A | Both |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Q6.15 frames to 90% | — | — | — | — | — | 32 | — | — | — | — |
+| Q6.16 frames to 90% | 16 | 32 | 32 | 16 | 16 | 32 | 32 | 16 | 16 | 32 |
+
+Use the [strong emission region](#strong-emission) of 20,712 shaded
+pixels and the destination control at the same frame. Sample every 16
+frames from offset 0 to 112. Recovery requires every subsequent sample
+in the interval to stay within 10% of the difference between controls.
+A dash means no such sample. The same recovery times held across all
+35,672 shaded pixels.
+
+| Mean across the ten switches | Q6.15 | Q6.16 |
+|---|---:|---:|
+| Absolute RGB error, 8-bit levels | 7.973 | 1.063 |
+| Error remaining at +32 frames | 144.22% | 0.19% |
+| Error remaining at +112 frames | 86.72% | 0.15% |
+| [Variation](#variation-during-recovery) over offsets 32–112 | 0.720 | 0.537 |
+| Held destination variation | 0.537 | 0.537 |
+
+Across all 319 captures of each held control, the two versions differed
+by at most one 8-bit channel value. The untagged whole-street lamp
+and sunlight cycles matched Q6.15 byte for byte in all 638 captures.
+The controls measure temporal response to lighting changes, with no
+independent reference for physical accuracy.
+
+### Cost of the two groups
+
+Two extra 8×8 RGBA16F tiles for each of 18,432 probes cost 18 MiB.
+Two extra answers for each of 32,768 scheduled lighting slots cost
+1 MiB. Peak reported GPU payload rose from 1,859.52 to 1,878.52 MiB.
+The ray budget and voxel rebuild schedule stayed the same. Each run
+built 960 bottom-level acceleration structures and one top-level
+structure.
+
+| RTX 4080 Laptop GPU | Q6.15 | Q6.16 |
+|---|---:|---:|
+| Gather, offsets 64–127 | 0.246 ms | 0.273 ms |
+| Full view, offsets 64–127 | 1.381 ms | 1.405 ms |
+| Full view, both on after the sequence | 1.441 ms | 1.488 ms |
+| Full view, offsets 0–31 | 1.393 ms | 1.408 ms |
+| Full view 95th percentile, offsets 0–31 | 11.740 ms | 11.650 ms |
+
+Each cell is the median of three interleaved uncapped runs without
+tracking readbacks. The final steady window covers frames 2688–3711.
+The GPU was shared throughout and hit its power limit in one run per
+version. The small differences in whole-view time need an isolated
+measurement before drawing a conclusion about cost.
+
+See `4b664e6d` on `experiment/renderer3d-ray-emission-groups`. Open
+`out/runs/renderer-q616/index.html` in the native worktree to compare
+the captures. The adjacent `measurements.zip` contains the response
+images, all capture hashes, timings, checks and reproduction scripts.
+Apply its `benchmark.patch` to `0348f285` for the Q6.15 baseline.
+
+## Q6.17 dimming and tinting lamps
+
+On the Bistro street, **mean absolute RGB error dropped from 2.945 to
+0.006** across five fades. All 41 sampled frames matched the Q6.17
+held lighting controls to within one 8-bit value per channel. All ten
+[Q6.16 switches](#q616-independent-lamp-groups) reached 90% recovery
+on the first rendered frame, down from 16–32 frames.
+
+### Applying colour at the surface
+
+The [two groups](#keeping-other-lights-steady) already have independent
+estimates of indirect light. Diffuse transport in the native gather is
+linear per colour channel until saturation. Multiplying the red channel
+of every emitter in a group by half also halves the red light it
+contributes after bouncing.
+
+Q6.17 keeps gathering the original light. Surface shading adds the
+two groups using their current RGB multipliers. This works even for
+probes skipped by the adaptive scheduler. When the multipliers change,
+the renderer drops the previous resolved GI for that frame so temporal
+filtering cannot bring back the old colour. The probe histories remain
+intact.
+
+Keep the material tags fixed and apply a common multiplier per channel
+within each group. A cold channel cannot supply light it has never
+sampled. Non-proportional edits or changes to geometry, maps or other
+material inputs require a new reference. Retiring a scaled reference
+discards the previous estimates of both groups until probes refresh.
+
+### Five fades on the street
+
+The benchmark uses the same 96 emitting draws, ambient light and steady
+sunlight as Q6.16. Over 128 frames, group A dims to 12.5% and group B
+moves from unit RGB multipliers to `(0.25, 0.5, 1.5)`. The next 128
+frames reverse the fade. Five cycles span frames 1280–2560.
+
+Every 32 frames, compare the image with a run held at the matching
+point on the ramp. Each renderer has five controls. Error is measured
+in 8-bit channels over the same [20,712 shaded pixels](#strong-emission).
+The relative error divides by the difference between the two held
+endpoints at the same frame.
+
+| Metric | Q6.16 | Q6.17 |
+|---|---:|---:|
+| Mean absolute RGB error | 2.945 | 0.006 |
+| Worst sampled frame, mean absolute error | 7.474 | 0.010 |
+| Mean error relative to a full fade | 33.58% | 0.068% |
+| Mean error across all 35,672 shaded pixels | 2.076 | 0.005 |
+| Largest channel error anywhere in the 41 images | 83 | 1 |
+
+Using the Q6.16 controls for both renderers gives Q6.17 a mean error
+of 0.013. The two versions' held images differ by more than one level
+at eight of 33,587,200 pixel samples, with a maximum difference of 14.
+These controls measure response to animation. They provide no independent
+reference for physical accuracy.
+
+The ten abrupt switches had a mean error of 0.011 against the Q6.16
+controls, down from 1.063. Every sample stayed within 0.42% of the
+change. The untagged lamp and sunlight tests differed from Q6.16 at
+106 pixel samples across 638 images. Every changed channel differed
+by one level.
+
+### Cost of animated emission
+
+The grouped surface lookup reads three irradiance tiles per direction,
+up from one. Both renderers peaked at 1,878.52 MiB of reported GPU
+payload and scheduled 32,768 lighting slots per frame. Neither rebuilt
+the acceleration structures during the animation. Both rebuilt 56,674
+voxel blocks across 482 frames including the final deferred update.
+
+| RTX 4080 Laptop GPU, frames 1281–2560 | Q6.16 | Q6.17 |
+|---|---:|---:|
+| Median gather | 0.281 ms | 0.278 ms |
+| Median full view | 1.593 ms | 1.610 ms |
+| Median full view without voxel rebuilds | 1.474 ms | 1.494 ms |
+| Full view 95th percentile | 13.872 ms | 13.870 ms |
+
+These are medians across three interleaved uncapped runs per version
+without tracking readbacks. All six reported thermal throttling.
+The median graphics clock during each fade sequence was 1,290 MHz.
+In the final steady window the medians ranged from 285 to 705 MHz,
+making that window unsuitable for comparing cost. The observed 0.017 ms
+increase during fades is specific to this 512×320 run on a throttled
+GPU. Higher resolutions need a separate measurement.
+
+See `ae4ec108` on `experiment/renderer3d-ray-emission-animation`.
+Open `out/runs/renderer-q617/index.html` in the native worktree to
+compare all 41 samples. The adjacent `measurements.zip` contains
+the measured images, capture hashes, timings, tests and analysis
+scripts. Apply its `benchmark.patch` to `4b664e6d` for the baseline.
+
+## Q6.18 voxel reuse during lamp animation
+
+**The five fades went from 56,674 extra voxel blocks to zero.** All
+319 sampled PNGs matched Q6.17 byte for byte. The change removed the
+periodic cost of voxelization while the lights were changing colour.
+
+Q6.17 already applied the two groups' gains at the surface. Its voxel
+cache still treated a lamp's tint as a change to the material it had
+to rasterize. A tagged draw with independent emission now keeps the
+map sample in the voxel and supplies the current linear RGB times
+strength in the emitter buffer. Separate slots let two lamps start
+identical and then diverge. The emission and radiance debug views
+and CPU readback use the same gains. A fill light forced a switch
+to voxel GI in the proof. The first fallback frame and the return
+to native GI both preserved the two lamps' colours.
+
+The draw list must stay stable. An unnumbered emitter still bakes
+its colour. Fully switching a lamp off changes which triangle gets
+priority in a shared voxel, so that edit still rebuilds blocks.
+Half-precision rounding of mapped emission occurs before applying
+the tint, which can slightly change voxel readback.
+
+### Images and block updates
+
+The [Q6.17 sequence](#q617-dimming-and-tinting-lamps) ran again
+at 512×320 with the same two-level grid, 96 lamps and 32,768 rays
+per frame. Each of the four 3,840-frame runs matched all 319 stored
+Q6.17 image hashes. The table excludes the 2,304 blocks of initial
+construction and 960 from camera scrolling in each run.
+
+| Blocks from frame 1280 through the final hold | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Two groups fading and changing colour | 56,674 | 0 |
+| Two groups switching fully off and on | 1,800 | 1,800 |
+| Untagged lamps switching | 2,320 | 2,320 |
+| Sunlight changing | 0 | 0 |
+
+The wider emitter entries added 3 KiB of reported GPU payload here.
+Each slot now uses 16 bytes, up from four, including in ordinary GI.
+The fourth component keeps the scalar strength for exact area lights.
+Both versions built 960 bottom-level acceleration structures and
+one top-level structure, all before the animation.
+
+### Frame times during the fades
+
+Three interleaved uncapped runs per version used GPU timestamps
+without tracking readbacks. Each number below is the median across
+the three runs of the indicated statistic for frames 1281–2560.
+The two frame subsets use the Q6.17 schedule for both renderers.
+The final deferred rebuild at frame 2562 is included in the block
+total and falls outside this timing interval.
+
+| RTX 4080 Laptop GPU | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Full view, 95th percentile | 10.220 ms | 2.186 ms |
+| Full view, mean | 4.252 ms | 1.714 ms |
+| Full view, median | 1.223 ms | 1.682 ms |
+| Median on 481 frames that rebuilt blocks in Q6.17 | 9.559 ms | 1.677 ms |
+| Median on the other 799 frames | 1.064 ms | 1.684 ms |
+| Median probe gather | 0.196 ms | 0.297 ms |
+| Median graphics clock | 1,920 MHz | 1,110 MHz |
+
+The 95th percentile fell by 79% while the median increased by 38%.
+The runs shared the machine with other jobs and two baseline runs
+reported thermal throttling. The graphics clocks differed substantially,
+so these timings cannot establish a change in steady-state cost.
+
+To isolate the periodic spikes, compare each of 478 isolated rebuild
+frames with the mean of its two immediate neighbours. The first two
+rebuilds were consecutive and the last frame lacked a neighbour in
+the window. The median extra time was 8.485 ms in Q6.17 and −0.005 ms
+in Q6.18. Each of the three Q6.18 runs was within 0.01 ms of zero.
+
+See `ed859c30` on `experiment/renderer3d-ray-voxel-invalidation`.
+Open `out/runs/renderer-q618/index.html` in the native worktree to
+inspect individual frames. The adjacent `measurements.zip` contains
+timings, capture hashes, final images, test logs and analysis scripts.
+
+## Q6.19 a 1080p walk with TAA and animated lamps
+
+**Q6.18 removed 20,370 voxel block updates during the walk.**
+Its 960 remaining updates were the same ten 96-block camera scrolls
+as with steady lighting. All 134 sampled PNGs matched Q6.17 byte
+for byte during the animated run. All 134 steady-lamp controls
+matched too.
+
+### Moving and changing the light together
+
+[Q6.18](#q618-voxel-reuse-during-lamp-animation) measured lamp edits
+while the camera stood still. Here the camera travelled 12 m along
+the Bistro street and back with default temporal anti-aliasing at
+1920×1080. The street had 3,078,481 triangles, four 2048² sun cascades,
+two probe levels and a budget of 32,768 rays per frame. The native
+gather used adaptive history. This was the restricted native GI
+scene with a black sky, opaque and masked surfaces and 96 emitting
+draws.
+
+The view warmed for 384 frames. The camera took 480 steps of 5 cm
+on frames 384–863. Two [Q6.17 fades](#q617-dimming-and-tinting-lamps)
+started with the walk and ended at frame 895. A further 128 frames
+held the original light. The benchmark checked TAA dispatches every
+frame and allowed a history reset only at frame zero. The fading and
+steady captures agreed before the walk and differed at both peaks,
+frames 511 and 767. Comparing the same light across revisions tests
+parity. Measuring ghosting would require an independent reference.
+
+Against the steady-lamp control, mean absolute differences across
+all 8-bit RGB channels were 3.87 levels at frame 511 and 5.28 at
+767. At frame 1023 the difference was 0.0046 levels. Just four of
+2,073,600 pixels differed by more than eight levels in any channel.
+These are differences between lighting conditions within Q6.18.
+
+| Voxel blocks with fading lamps | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Initial construction | 2,304 | 2,304 |
+| Ten frames with grid crossings | 1,721 | 960 |
+| Other moving frames | 19,609 | 0 |
+| Last 32 fade frames after the walk | 1,412 | 0 |
+| Final hold | 194 | 0 |
+| Total | 25,240 | 3,264 |
+
+Peak reported GPU payload rose by 3 KiB to 2,031.21 MiB. Both
+versions built 960 bottom-level acceleration structures and one
+top-level structure before the walk. Neither rebuilt them on the
+move. No moving frame reused the raster sun shadows.
+
+### Cost on the moving camera
+
+Six interleaved uncapped runs omitted tracking readbacks. GPU times
+use source frame numbers. The table gives the median of three runs
+per version for the 480 moving frames. Both columns use identical
+frame sets, including the 175 frames that only Q6.17 rebuilt and
+the 295 that neither version rebuilt.
+
+| RTX 4080 Laptop GPU | Q6.17 | Q6.18 |
+|---|---:|---:|
+| Full view, 95th percentile | 14.821 ms | 6.051 ms |
+| Full view, mean | 7.533 ms | 4.960 ms |
+| Full view, median | 4.108 ms | 4.857 ms |
+| Median on 175 lamp-only rebuild frames | 13.647 ms | 4.845 ms |
+| Median on 295 frames with no rebuild | 3.743 ms | 4.856 ms |
+| Median on ten grid crossings | 9.593 ms | 6.925 ms |
+| Median probe gather | 0.231 ms | 0.298 ms |
+| Median render call on the CPU | 3.433 ms | 2.922 ms |
+| Median graphics clock | 1,455 MHz | 1,050 MHz |
+
+The 95th percentile fell by 59% and the mean by 34%. Q6.17 exceeded
+16.67 ms on four, four and five moving frames. Q6.18 stayed below
+that GPU duration in all three runs. These are GPU view times only.
+
+The median increased by 18%. The laptop ran at lower graphics clocks
+with Q6.18. All six runs hit a power limit during the walk, with no
+sampled thermal slowdown. The results leave steady-state performance
+at matched clocks open. To check for periodic stalls within each run,
+we compared 171 isolated lamp rebuild frames with the average of their
+two neighbours. The median difference fell from 9.741 ms to −0.024 ms.
+The smaller spikes at grid crossings remain.
+
+See `a3609c00` on `experiment/renderer3d-ray-walk-1080p`. The benchmark
+adds `--walk-1080p` for `groups-fade` and `groups-on`. Without it,
+the original 3,840-frame fade matched Q6.18's block schedule and final
+512×320 image. The native worktree's `out/runs/renderer-q619/index.html`
+compares frame times and shows both peak tints beside their controls.
+The adjacent `measurements.zip` contains the benchmark patch for
+`ae4ec108`, timings, capture hashes, selected images and analysis scripts.
+
+## Q6.20 voxel grid crossings
+
+**The extra time at a crossing fell in all three pairs of runs.
+The full view took longer overall.** This comparison uses fresh
+timings of both builds on a shared RTX 4080 Laptop GPU. Every run
+hit a thermal limit and overlapped other compute work. The
+[Q6.19 walk](#q619-a-1080p-walk-with-taa-and-animated-lamps) ran
+under different conditions.
+
+### Moving through the grid
+
+Both versions rebuilt the same 96 blocks at each of ten crossings
+during the 480 moving frames. All 134 sampled PNGs with animated
+lamps and all 134 steady controls matched byte for byte. The ray
+budget stayed at 32,768 and native storage stayed at 553 MiB.
+
+| 1080p walk, GPU ms | Q6.19 | Q6.20 |
+|---|---:|---:|
+| Extra time at crossings | 6.362 | 6.214 |
+| Full view at crossings | 22.807 | 24.694 |
+| Full view without a rebuild | 16.475 | 18.785 |
+| Full view over all motion | 16.499 | 18.803 |
+| Full view p95 over all motion | 19.856 | 26.243 |
+
+For each crossing, subtract the mean time of the two neighbouring
+frames. The first and last crossings include one stationary neighbour
+each. Median overhead went from 9.31 to 7.46 ms, 6.09 to 5.73 ms and
+6.36 to 6.21 ms in successive pairs. The table takes the median of
+the three run medians or p95s per version. Runs alternated in pairs
+with the order reversed for the middle pair. Capture runs were separate.
+
+Even the 470 moving frames without a rebuild slowed by 14%. Neither
+changed pass runs on those frames. Median GPU clocks differed by
+75 MHz and competing work varied during the walk. These runs leave
+the effect on whole-frame time at matched load open.
+
+### Repeating the crossings
+
+We reused the [Q6.7 diagnostic](#q67-voxel-block-updates)
+at 512×320 with one level. The camera moves 1.6 m back and forth
+in the café and on the street. Every measured frame updates 96
+blocks. Separate runs gave mixed results. The median combined time
+fell from 6.229 to 6.125 ms, but the heavier café crossing rose
+from 7.117 to 8.032 ms. Even the unchanged main shading pass took
+22% longer with Q6.20.
+
+To bring the samples closer together in time, a second diagnostic
+switched between both sets of shaders in the same process. Each
+visit covers both camera positions. In each group of four visits
+the outer two used one version and the middle two used the other.
+Two of four runs reversed that order. The middle 64 of 96 frames
+in each view gave **256 measured frames per version** with no
+acceleration structure builds.
+
+| GPU time, pooled median in ms | Q6.19 | Q6.20 |
+|---|---:|---:|
+| Clear, coverage and materials | 9.805 | 6.063 |
+| Distance field | 0.724 | 0.503 |
+| Combined per frame | 11.716 | 7.858 |
+| Main shading | 2.996 | 3.025 |
+| Full view | 25.550 | 21.399 |
+
+**Combined time fell by 33%** when alternating shaders. It fell
+in all four runs and at both positions in each view, including
+a 14% drop at the heavier café crossing. The combined row sums the
+passes on each frame before taking the median. Under shared GPU
+load, these timings include time lost to other jobs. The repeated
+crossings exaggerate how often this work runs during normal play.
+
+### Shader changes and validation
+
+The old voxelizer assigned one thread per triangle, then queued
+wide triangles in shared memory and loaded them again. Four teams
+of 16 threads now handle four triangles at once. Each team walks
+its triangle's columns in strides of 16. The CPU still culls runs
+of 64 triangles. The ownership, cutout and shading tests are unchanged.
+
+Each step of the distance flood writes a smaller margin. With jumps
+of 8, 4, 2, 1 and 1 voxels, the remaining jumps can carry a seed
+at most 8, 4, 2, 1 and 0 voxels respectively along each axis.
+The first step also wraps just three texture coordinates per axis
+and combines them for the 27 samples.
+
+On the repeated café and street crossings, all four readbacks
+matched Q6.19 byte for byte across albedo, normal, emission and
+distance. The scroll regression also compared intersecting X and Z
+slabs on a 96 × 64 × 96 grid against a fresh build on NVIDIA and
+lavapipe. The native Vulkan checks passed on both. All 16 stock GI
+tests and four focused GI suites passed on NVIDIA.
+
+See `f91b427d` on `experiment/renderer3d-ray-grid-crossings`.
+The native worktree's `out/runs/renderer-q620/index.html` lets you
+inspect each crossing. The adjacent `measurements.zip` contains
+the timings, image and voxel hashes, selected captures, test logs
+and analysis scripts.
+
+## Q6.21 preparing voxel coverage before a crossing
+
+**The busiest frame spent 36% less GPU time rebuilding voxels**
+in the repeated crossing test. Total GPU time for the same voxel
+work rose 3%. The aim is to spread out the cost as the camera moves.
+
+### What can safely run early
+
+On an unchanged frame the renderer extrapolates two camera steps
+when the last step was at most one base cell. If that would bring
+in a single slab, it selects the owning triangles and records which
+directions their faces point. The view already has two scratch
+buffers for these results. The old slab is still visible.
+
+At the actual crossing, Kin clears and writes the surface textures,
+then updates distances, lighting and probes. It uses the prepared
+coverage only if all window origins and the ordered voxel inputs
+still match. A different crossing, edits or pending changes cause
+a normal rebuild. The benchmark CSV separates coverage prepared
+early (`prepared`), visible blocks (`blocks`) and the subset of
+visible blocks that used prepared owners (`reused`).
+
+### Repeated café and street crossings
+
+The 512×320 single-level diagnostic moves in 10 cm steps. Each
+eight-frame segment crosses one boundary on frame five. With
+preparation enabled, coverage runs on frame three. The diagnostic
+alternates preparation on and off every round trip, reversing the
+order in two of four runs. GPU timestamps isolate the voxel passes.
+Each mode contributed 96 crossings.
+
+| Median per eight-frame segment, ms | Off | On |
+|---|---:|---:|
+| Peak voxel work on one frame | 1.610 | 1.026 |
+| Total voxel work | 1.610 | 1.659 |
+| Peak full GPU view | 3.926 | 3.343 |
+| Mean full GPU view | 2.518 | 2.540 |
+| CPU render time on frames three and five combined | 7.383 | 7.611 |
+
+Peak voxel work fell in each run, by 37–40%. The pooled comparison
+above takes the median across all approaches. Splitting the work
+requires a second visit to the scene and a second clear dispatch.
+A reversal can waste a preparation.
+
+### The two-level 1080p walk
+
+Both lighting modes on the [Q6.19 route](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+rebuilt the same ten 96-block slabs. Seven crossings used prepared
+coverage. Motion started with an immediate crossing at 384. The
+outer slabs at 424 and 584 had no candidate triangles. The CPU
+checked those empty slabs on both leading frames and skipped GPU
+preparation. The turnaround left one unused prediction at 622,
+covering 11,625 candidate triangles.
+
+| GPU time, ms | Q6.20 | Q6.21 |
+|---|---:|---:|
+| Peak across the crossing and two leading frames | 8.063 | 7.458 |
+| Peak above the local baseline | 2.237 | 1.153 |
+| Three-frame sum above the local baseline | 2.714 | 2.156 |
+| Median over all motion | 5.493 | 5.636 |
+| Mean over all motion | 6.031 | 6.769 |
+| p95 over all motion | 8.630 | 11.369 |
+
+The first three rows compare the same seven events where Q6.21
+reused coverage. For each event, use the median of the five frames
+immediately before the three-frame window as a local baseline.
+The sum subtracts that baseline from each of the three frames.
+Whole-walk statistics include all 480 moving frames. Each row
+reports the median of three run statistics per build, alternating
+builds in pairs and reversing the middle pair.
+
+**The whole walk showed no consistent speedup.** Other compute
+work shared the RTX 4080 Laptop GPU on every run. The first Q6.21
+run hit a thermal limit and had a 20.50 ms median even on frames
+with no grid work. The next two gave 5.61 and 4.37 ms on those
+same frames. Peak time above the local baseline improved in two of
+three pairs. The repeated test gives a clearer estimate of the
+change in voxel work.
+
+All 134 animated-lamp captures and 134 steady controls matched
+Q6.20 byte for byte. The ray budget stayed at 32,768 and measured
+native storage stayed at 553 MiB. All eight comparisons of the raw
+voxel fields matched with preparation on and off, covering both
+directions and both views before and at the crossing.
+
+The scroll regression checks a hit, a wrong prediction and a new
+pillar in a prepared slab against fresh builds. It passed on NVIDIA
+and lavapipe, as did the Vulkan access checks. All 16 stock GI tests
+and four focused GI suites passed on NVIDIA.
+
+See `1a1fe198` on `experiment/renderer3d-ray-slab-prefetch`.
+The native worktree's `out/runs/renderer-q621/index.html` marks
+preparations and crossings. The adjacent `measurements.zip` contains
+the frame data, image and voxel hashes, selected captures, test logs
+and diagnostic scripts.
+
+## Q6.22 reusing triangle selections
+
+**The moving grid needed 11 geometry searches instead of 22.**
+Selection took 46% less CPU time across a preparation and crossing
+in the repeated test. On the 1080p walk the two full render calls
+together still took about 6.71 ms.
+
+### What the view keeps
+
+[Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) keeps the
+GPU coverage of one predicted slab. The CPU used to find the same
+instances and triangle runs again when the camera crossed. The view
+now keeps the instance indices, ordered jobs and packed work list.
+It checks the window origins, ordered voxel inputs and draw grouping
+before reuse. A change to roughness can split a draw even when every
+voxel input is identical. In that case Kin selects the work again.
+On a hit it still reads the current materials and joint offsets and
+uploads the records, since another view can use the upload buffers
+between frames.
+
+On the [1080p route](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+seven crossings reused triangle runs. The empty slabs at 424 and
+584 each needed one search instead of three. Both crossings still
+cleared the old surfaces and updated distances. The initial step
+at 384 had no prediction and the turn at 622 left one unused.
+The largest selection held 23,096 bytes of CPU vector capacity on
+this route. Measured native GPU storage stayed at 553 MiB.
+
+### Repeated café and street crossings
+
+Both modes in the 512×320 diagnostic prepare GPU coverage on frame
+three of each eight-frame approach and use it on frame five. Every
+round trip switches between searching again and keeping the CPU
+selection. Two of four runs reverse the order. The table gives
+medians over 96 approaches per mode.
+
+| CPU work | Search again | Reuse |
+|---|---:|---:|
+| Selection at preparation, µs | 66.99 | 68.22 |
+| Selection at crossing, µs | 64.66 | 3.38 |
+| Selection on both frames, µs | 132.63 | 71.30 |
+| Full render call at preparation, ms | 2.702 | 2.685 |
+| Full render call at crossing, ms | 2.824 | 2.757 |
+| Both render calls, ms | 5.568 | 5.436 |
+
+Selection includes checking the draw indices and making the current
+instance records. It excludes scene hashing, sorting, uploads and
+dispatch. Combined times sum each pair before taking the median.
+Selection on both frames fell by 45–50% in individual runs. The
+full calls include diagnostic logging and varied more, with one
+run 0.5% slower and three 2–4% faster.
+
+### Two-level walk at 1920×1080
+
+Three uncapped runs per build alternated in pairs, reversing the
+middle pair. Each row gives the median of the three run statistics.
+The first three rows cover the same seven predicted crossings.
+
+| Median time, ms | Q6.21 | Q6.22 |
+|---|---:|---:|
+| CPU render call at preparation | 3.212 | 3.382 |
+| CPU render call at crossing | 3.483 | 3.325 |
+| Both CPU render calls | 6.711 | 6.707 |
+| Empty crossing and two preceding CPU calls | 8.828 | 9.091 |
+| CPU render call across all 480 moving frames | 2.950 | 2.982 |
+| GPU view across all 480 moving frames | 5.275 | 5.143 |
+
+There was **no consistent whole-walk speedup**. The second pair
+shared the RTX 4080 Laptop GPU with other compute work, as did the
+third baseline run. All six runs hit a power limit. The isolated
+selection saving affects only a few frames of the walk.
+
+All 134 animated-lamp captures and 134 steady controls matched
+Q6.21 byte for byte. Each frame retained 32,768 ray slots. All
+eight pairs of raw voxel fields matched before and at the crossing
+in both directions. The scroll regression now compares a split
+draw and an empty wrapped slab against fresh builds. It passed on
+NVIDIA and lavapipe, as did the Vulkan access checks. All 16 stock
+GI tests and four focused GI suites passed on NVIDIA.
+
+See `a84b377a` on `experiment/renderer3d-ray-slab-selection`.
+The native worktree's `out/runs/renderer-q622/index.html` shows
+the CPU time at each frame and the lamp comparison. The adjacent
+`measurements.zip` contains the timings, search traces, image
+and voxel hashes, selected captures, test logs and scripts.
+
+## Q6.23 reusing static draws during lamp fades
+
+**Kin reused 932 of 1,028 draws on every frame after startup.**
+The other 96 draws are the lamps. Draw extraction took 39.9%
+less CPU time during motion on the [1080p Bistro walk](#q619-a-1080p-walk-with-taa-and-animated-lamps).
+
+### What stays the same when a lamp changes
+
+Each material edit advances the scene revision. A fade edits every
+lamp each frame. Previously the renderer hashed all the materials,
+transforms and tints and recomputed every instance's bounds to learn
+that the voxel inputs were unchanged.
+
+Each draw now records the scene revision when it was submitted,
+extended or given a new material. A view can reuse the previous
+hashes and boxes of a static draw when the scene identity, draw
+revision, GI settings and both maps' versions and scale modes match.
+The view still takes the instances and bindings from this submission.
+It updates each range's start when an earlier draw enters or leaves.
+
+The full check handles partial ranges, emitters, skinned or dynamic
+meshes, surface shaders, render targets, shared batches and scenes
+with exposed instance spans. The extra CPU storage on this walk was
+65,840 bytes per view for the two vectors, plus eight bytes per draw
+in the scene. The native GPU allocation remained 553 MiB.
+
+### Render times at 1920×1080
+
+| Time | Q6.22 | Q6.23 |
+|---|---:|---:|
+| Extraction during motion, µs | 189.4 | 113.8 |
+| Extraction before motion, µs | 190.0 | 114.6 |
+| Extraction after motion, µs | 188.9 | 122.6 |
+| CPU render call during motion, ms | 3.057 | 2.857 |
+| CPU render call during motion, 95th percentile, ms | 3.861 | 3.454 |
+| CPU render call without a crossing or preparation, ms | 3.045 | 2.848 |
+| CPU render call before motion, ms | 2.615 | 2.492 |
+| CPU render call after motion, ms | 2.766 | 2.460 |
+| GPU view during motion, ms | 4.679 | 4.708 |
+
+The extraction profiles time the draw loop and its setup separately
+from the later comparison, grid update and GPU uploads. We ran each
+build twice, switching the order for the second pair. The timings
+for full render calls come from six separate runs without diagnostic
+logging or tracking readbacks. Each row gives the median of per-run
+statistics. Within each run we used the median unless marked otherwise.
+Motion covers frames 384–863, with stationary windows at 256–383
+and 928–991. The render call excludes the game's material edits.
+
+The median CPU render call during motion fell by **6.5%**. The
+three paired reductions were 4.3%, 8.1% and 4.2%. The profiles
+measure extraction directly. Timing the whole call adds other
+renderer work and scheduling noise, so the two savings need not
+be equal. There was no consistent GPU improvement. Other compute
+work shared the RTX 4080 Laptop GPU on three of the six production
+runs and all six reached a power limit.
+
+### Validation
+
+All 134 animated-lamp images and 134 steady controls matched Q6.22
+byte for byte with TAA enabled. Shadow-cache decisions, all ten grid
+crossings, eight preparations and seven uses of prepared coverage
+matched. Each frame retained 32,768 ray slots.
+
+The edit regression compared all four voxel fields against fresh
+builds after draw removal and restoration, merging, partial culling,
+texture writes, pose edits, shared batch changes and unannounced
+instance writes. It passed on NVIDIA and lavapipe, as did the Vulkan
+access checks. The 16 stock GI tests, four GI suites, CPU draw tests,
+direct cache, geometry and prepared-scene lifetime checks passed.
+The foreign-device case ran on lavapipe.
+
+See `898c9772` on `experiment/renderer3d-ray-scene-extraction`.
+The native worktree's `out/runs/renderer-q623/index.html` switches
+between full CPU render times and draw extraction. Its adjacent
+`measurements.zip` contains the frame data, profiles, test logs,
+image hashes, selected captures and replay scripts.
+
+## Q6.24 CPU cost of native ray preparation
+
+On the [1080p Bistro walk](#q619-a-1080p-walk-with-taa-and-animated-lamps),
+Kin spent **28.4% less** CPU time preparing the native ray scene.
+The same 960 mesh acceleration structures and one top-level
+structure served the entire walk. No rebuilds occurred during motion.
+
+### What changed
+
+The renderer used to check every draw twice per frame. It now
+checks the scene before allocating native resources and lets
+`prepare_probes` validate each frame on an existing scene.
+Changing a material or light can still switch that frame to voxel GI
+before the renderer plans sun shadows.
+
+The current draw keeps its mesh alive. Validation and geometry
+collection now borrow the mesh and the cache retains its weak
+reference. Probe materials use the renderer's existing table to
+convert the six colour channels of each material and instance tint
+from sRGB. Standalone calls without a renderer keep the direct
+conversion.
+
+### CPU profile during motion
+
+| CPU time, µs | Q6.23 | Q6.24 |
+|---|---:|---:|
+| Native ray preparation | 430.7 | 308.5 |
+| Scene validation | 75.5 | 35.1 |
+| Geometry preparation | 157.2 | 149.9 |
+| Material packing | 173.8 | 102.2 |
+| Culling and instance upload | 694.1 | 701.4 |
+| Matching instances for TAA | 311.6 | 316.6 |
+| Frame graph recording | 1498.1 | 1462.6 |
+| Main pass | 552.2 | 542.2 |
+| Sun shadow pass | 476.8 | 471.6 |
+| Depth prepass | 226.3 | 223.7 |
+
+The table shows medians across two diagnostic runs per build,
+reversing the run order for the second pair. The rows overlap.
+Native preparation includes validation, geometry and material packing.
+Culling and upload includes matching instances for temporal
+anti-aliasing. Graph recording includes the three draw passes
+shown and other work such as GI. These times measure CPU work.
+GPU timestamps measure device execution separately.
+
+Material packing saved 71.6 µs and validation saved 40.4 µs. The
+main and sun shadow passes took the most CPU time of the individual
+graph passes. Matching instances across frames cost about as much
+as preparing the native ray scene after this change.
+
+### Full render calls and GPU views
+
+| Time, ms | Q6.23 | Q6.24 |
+|---|---:|---:|
+| CPU render call during motion | 2.803 | 2.700 |
+| CPU render call during motion, 95th percentile | 3.322 | 3.232 |
+| CPU render call without a crossing or preparation | 2.797 | 2.693 |
+| CPU render call before motion | 2.424 | 2.309 |
+| CPU render call after motion | 2.439 | 2.314 |
+| GPU view during motion | 4.610 | 4.624 |
+| GPU view during motion, 95th percentile | 5.734 | 5.838 |
+
+We timed six pairs without diagnostic logging or tracking readbacks.
+The first three pairs gave inconsistent changes in the CPU 95th
+percentile, so we added three more and kept all twelve runs. Each
+build went first three times. Each row gives the median of the
+per-run statistic, using the median within a run unless labelled.
+Motion covers frames 384–863. Stationary windows cover 256–383
+and 928–991. The render call excludes the game's lamp edits.
+
+Median CPU render time fell **3.7%**. Five pairs improved by
+1.0–9.9% and one slowed by 3.0%. The CPU 95th percentile fell
+2.7% overall but varied from 26.0% faster to 22.3% slower by pair.
+
+The GPU view took 0.3% longer at the median and 1.8% longer at
+the 95th percentile. We saw no GPU speedup. All twelve runs hit
+a power limit on the RTX 4080 Laptop GPU. Four runs shared it with
+other compute jobs, including three on Q6.24. The impact on frame
+time in a GPU-bound game remains uncertain.
+
+### Validation
+
+Each of the 134 sampled images with animated lamps and 134 with
+steady lamps matched Q6.23 byte for byte with TAA enabled. The
+shadow-cache decisions, ten grid crossings, eight early preparations
+and seven uses of prepared coverage matched. Native allocation
+remained 553 MiB and the ray budget stayed at 32,768 slots per frame.
+
+The live-view regression turned shadow reception off on a material
+and then restored it. Both the voxel fallback and the return to
+native probes matched fresh views. The Vulkan access suite passed
+on NVIDIA and lavapipe. The four GI suites and 16 stock GPU GI tests
+passed on NVIDIA.
+
+See `18d3f346` on `experiment/renderer3d-ray-cpu-profile`.
+The native worktree's `out/runs/renderer-q624/index.html` compares
+individual frames. Its adjacent `measurements.zip` contains the
+data, temporary profiling script, image hashes, selected captures,
+test logs and replay instructions.
+
+## Q6.25 Hardware ray-traced reflections
+
+A polished wall can now reflect a sculpture that stands entirely behind
+the camera. In the 1280×720 mirror test, [screen-space reflections](#q3-reflections)
+(SSR) leave the environment visible there. Vulkan ray queries show the
+lit rings, columns and tiled floor. A separate automated test checks a
+lamp on the first frame after a resize. It also moves the lamp out of
+the reflection, changes its colour, switches it off and checks both
+texels of a masked material.
+
+Enable `scene.ssr.enabled` and `scene.ssr.native_ray_query` in a native
+Vulkan build with ray queries enabled on the device. The path is opt-in.
+It traces one mirror bounce from the depth and normal prepass. A hit
+receives emission, ambient light and shadowed sunlight. A miss leaves
+probes or the environment visible. Explicit planar reflections still
+take precedence. Unsupported scenes, including those with local lights
+or transparent surfaces, keep SSR where available.
+
+### Cost on the Bistro walk
+
+| Time in motion, ms | SSR | Ray queries | Change |
+|---|---:|---:|---:|
+| GPU view, median | 8.070 | 8.461 | +0.391 |
+| GPU view, 95th percentile | 10.107 | 10.903 | +0.796 |
+| CPU render call, median | 2.922 | 2.898 | −0.024 |
+
+We ran the [1080p walk](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+on the RTX 4080 Laptop GPU with TAA, 96 animated lamps and native GI
+in both modes. Each row gives the median of the two per-run statistics
+over frames 384–863 of 1,024. Ray queries went first in one pair and
+second in the other. The median GPU cost of the whole view rose by
+0.55 ms and 0.24 ms respectively. GPU clocks and background load
+varied between runs. The CPU changes went in opposite directions.
+
+Both modes built 960 mesh acceleration structures and one top-level
+structure once per walk. Reflections reused the GI scene, including
+on the initial frame. The native arena peaked at 553 MiB in both
+modes. These times exclude the initial build and do not estimate the
+cost of adding a ray scene to a game without native GI.
+
+### Image quality and checks
+
+The two final captures within each mode matched byte for byte. The
+first filter duplicated bright lamps into clusters on the cobbles.
+The new filter reads a pyramid of reflected colours and weights
+samples by receiver depth. It removed those clusters, though small
+highlights can stay too sharp near misses. The hit shader omits
+indirect diffuse light and further reflections. It uses the prepass
+normal for the ray direction, so normal maps can lose detail.
+
+The Vulkan access suite passed on NVIDIA and lavapipe, including
+resize, TAA, device and memory fallback, and sharing with GI. The
+four GI suites, 16 stock GPU GI tests, planar and reflection-probe
+tests passed on NVIDIA.
+
+See `504fe974` on `experiment/renderer3d-ray-reflections`. The native
+worktree's `out/runs/renderer-ray-reflections/index.html` compares the
+mirror, street and pavement. Its adjacent `measurements.zip` contains
+the captures, frame data, test logs and reproduction instructions.
+
+## Q6.26 Glossy reflections through the Atrium portal
+
+Through the west opening, the blue ring stays sharp in the wall mirror
+while the floor softens reflections of the columns. Raising the mirror
+roughness from its authored 0.045 to 0.11 also softens the ring and
+distant arch. The new mode samples one visible GGX microfacet normal per
+pixel and filters the result across nearby pixels and previous frames.
+Surfaces at or below 0.06 roughness keep a sharp mirror ray.
+
+Enable `scene.ssr.native_glossy` with TAA and the
+[native reflection settings](#q625-hardware-ray-traced-reflections).
+Each portal camera needs a separate view. Call `view.reset_history()`
+on a cut. Without TAA the renderer keeps the deterministic mirror path
+when available.
+
+### What the Atrium test covers
+
+The original gallery ran with its material graphs, lighting, fog,
+character and 4× MSAA. The main view fell back to SSR as expected.
+For the hardware test we used the gallery camera, both linked poses and
+the 58 rigid models with their scene transforms. We used stock materials,
+an opaque pool, sun and ambient light, and omitted the character. The
+destination camera rendered a single-sample 960×540 picture with TAA.
+The parent showed it through the portal using the planar window shader.
+Only the destination view traced rays. Rays stop at the first hit and
+do not travel through further links.
+
+Each 168-frame pass held the camera still, stepped sideways and back,
+cut to the pool on frame 112 and switched off both emissive trims on
+frame 144. The table shows mean absolute RGB change between consecutive
+frames on a 0–255 scale. We used frames 36–47 for the floor and mirror,
+and 136–143 for the pool. Fresh GGX kept TAA and the spatial filter but
+invalidated reflection history each frame.
+
+| Region | Q6.25 mirror | Fresh GGX | Filtered GGX |
+|---|---:|---:|---:|
+| Floor | 0.018 | 0.190 | 0.033 |
+| Wall mirror | 0.096 | 0.115 | 0.095 |
+| Pool | 0.096 | 0.588 | 0.185 |
+
+Temporal filtering reduced frame-to-frame variation by 82.5% on the
+floor and 68.6% on the pool. Both still vary more than the deterministic
+mirror. These figures measure stability with a stationary camera.
+
+The pool exposed a trail when the portal went dark. On the first frame
+after switch-off, the reflected strips retained 92.7% of the colour
+change relative to their final four-frame mean. Resetting that view's
+reflection history when an emitter switches on or off reduced the
+residual to 4.2%. The first fresh frame is noisier. Continuous fades
+keep history and can still lag.
+
+### Cost of glossy reflections on Bistro
+
+| Time in motion, ms | Q6.25 mirror | Glossy | Change |
+|---|---:|---:|---:|
+| GPU view, median | 10.053 | 14.090 | +4.037 |
+| GPU view, 95th percentile | 12.677 | 16.769 | +4.092 |
+| CPU render call, median | 3.180 | 3.160 | −0.020 |
+
+We repeated the [1080p walk](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+on the RTX 4080 Laptop GPU with native GI, 96 animated lamps and TAA.
+Each value is the median of two run statistics over frames 384–863 of
+1,024. The first pair ran mirror then glossy and added 2.87 ms to the
+median GPU time. Reversing the order added 5.20 ms. Clocks and background
+load varied. The glossy runs exceeded 16.67 ms on 8 and 100 of the 480
+moving frames respectively. Both mirror runs stayed below that threshold.
+
+The guide and two histories added 71.2 MiB per 1080p view. All runs
+shared the 553 MiB native GI arena and built the 960 mesh structures and
+one top-level structure once. Final captures matched byte for byte within
+each mode. The mirror capture differed from the archived Q6.25 image at
+87 of 2,073,600 pixels. On glossy cobbles some small lamp highlights
+disappear. Keep this mode opt-in given the cost and remaining noise.
+
+The Vulkan access suite passed on NVIDIA and lavapipe, including the
+new spread, cut, resize, emitter and fallback checks. The four GI suites,
+16 stock GPU GI tests, planar, reflection-probe and GPU TAA checks passed
+on NVIDIA.
+
+See `ded26922` on `experiment/renderer3d-glossy-reflections`. Open the
+native worktree's `out/runs/renderer-q626/index.html` for the interactive
+comparisons. The adjacent `measurements.zip` contains the scene harness,
+captures, scripts, timing data, logs and replay instructions.
+
+## Q6.27 Adaptive sampling for glossy reflections
+
+The [glossy path](#q626-glossy-reflections-through-the-atrium-portal)
+now rotates the sampled positions in each 2×2 block. With valid history,
+a uniform block traces four rays below 0.18 roughness, two on a diagonal
+from 0.18 to below 0.32 and one from 0.32 up to the reflection cutoff.
+Each skipped pixel checks the selected corner's depth, normal and
+roughness. An absent or incompatible corner forces a local sample.
+Sharp mirrors and the first frame after a reset keep full sampling.
+The filter still resolves every pixel. A skipped pixel has zero weight,
+so it cannot dim the image by registering a miss.
+
+### Bistro at 1920×1080
+
+| Whole view, ms | Filtered mirror | Full GGX | Adaptive GGX |
+|---|---:|---:|---:|
+| GPU median | 8.53 | 10.49 | 9.10 |
+| GPU 95th percentile | 10.67 | 13.32 | 10.91 |
+
+We ran the same RTX 4080 Laptop GPU walk with TAA, 96 animated lamps
+and native GI. Each entry gives the median of two per-run statistics
+over frames 384–863 of 1,024. Full and adaptive GGX used identical
+GPU allocations, including 71.2 MiB per view above the mirror path.
+Final captures matched byte for byte within each mode.
+
+The separate walks saved 1.39 ms on the median GPU view time. The
+pairwise savings were 0.07 and 2.71 ms. Median GPU clocks ranged from
+930 to 1,335 MHz and background CPU load varied widely.
+
+To isolate the sampling change, two extra walks alternated the rate
+inside the new shader, keeping history active. Each adjacent pair
+contained one full and one adaptive frame. Reversing the pattern for
+the second walk covered every moving camera position at both rates.
+Adaptive sampling was faster in 479 of 480 pairs. Median savings were
+2.77 and 2.81 ms respectively, or **2.80 ms across all pairs**.
+The alternating shader exists only in the measurement harness.
+
+### Image checks
+
+We replayed the 168-frame Atrium portal test with the same rigid models
+and stock materials. Only the destination view traced rays. The original
+authored gallery still uses SSR. Mean absolute frame-to-frame change on
+the 0–255 RGB scale increased slightly with adaptive sampling.
+
+| Stationary region | Full GGX | Adaptive GGX |
+|---|---:|---:|
+| Floor | 0.033 | 0.039 |
+| Wall mirror | 0.095 | 0.096 |
+| Pool | 0.185 | 0.200 |
+
+The camera cut matched the full-rate capture exactly. After the trim
+switched off, the pool retained 4.9% of the colour change on the first
+frame compared with 4.2% previously. Bistro's final street image
+differed by 0.35 levels on average. Small highlights can change much
+more. At least one channel differed by over ten levels in 0.76% of
+pixels, with a peak of 138 near the awning.
+
+The Vulkan access suite passed on NVIDIA and lavapipe. It checks sharp
+mirror coverage and the brightness of a broad reflection over multiple
+rotations on an odd-sized view. The four GI suites, planar and reflection
+probe checks passed on NVIDIA.
+
+See `7f0e48d3` on `experiment/renderer3d-adaptive-glossy`. The native
+worktree's `out/runs/renderer-q627/index.html` compares the gallery,
+pool and street, including a zoom on the largest difference. The
+adjacent `measurements.zip` contains the captures, raw data, tests,
+scripts and instructions for both timing methods.
 
 ## What to improve and how to check it
 
