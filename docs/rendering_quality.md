@@ -36,6 +36,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.10](#q610-probe-coverage-on-the-street) measures why the far façade goes dark and compares four probe grids.
 [Q6.11](#q611-outer-grid-motion-and-sunlight-changes) follows the camera across grid boundaries and measures how long old light persists.
 [Q6.12](#q612-adaptive-sunlight-history) shortens probe history after sudden changes in sunlight and checks recovery noise.
+[Q6.13](#q613-moving-sun-and-repeated-lighting-changes) tests sun motion, repeated switches and full-strength emissive materials.
 
 ## What was measured
 
@@ -2608,6 +2609,104 @@ adds `--adaptive-history` to `kin_vulkan_scene_bench --gi-bistro` in
 without that flag. Open `out/runs/renderer-q612/index.html` to compare
 the two-level images and curves. The adjacent `measurements.zip` contains
 the new captures, checks and timings. It reuses Q6.11's archived controls.
+
+## Q6.13 moving sun and repeated lighting changes
+
+Use the revised `probes.native_adaptive_history` for moving sunlight on
+the daytime Bistro street. Leave it off where steady emissive surfaces
+dominate. The moving sun settled about three times faster in one direction
+and 2.4 times faster on the way back. Bright signs and lamps exposed a
+limit of applying the same history weight to every light source.
+
+### Following the sun
+
+The sun travelled between two directions over 128 frames, stopped, then
+retraced its path in another 128 frames. The camera stayed still. The
+test retained 9,597 [shaded pixels](#where-the-error-changed) that were
+also dark with GI off at the opposite endpoint. It measures recovery
+**after** each sweep against a run held at the destination direction.
+
+| Direction | Q6.12 frames to 90% | Q6.13 frames to 90% | Error left at +64 frames, Q6.12 / Q6.13 |
+|---|---:|---:|---:|
+| Westward | 400 | 128 | 54.9% / 15.0% |
+| Return | 384 | 160 | 52.1% / 16.6% |
+
+As in [Q6.12](#q612-adaptive-sunlight-history), the threshold must hold
+at all later samples. Offset zero is the frame after the last direction
+change. The chart samples every 16 frames and the end of each hold.
+It does not establish accuracy during the moving shadow itself.
+
+The new trigger compares the normalized direction to its value when
+history last changed. Turns accumulate until they exceed about 5.7°.
+That limits old irradiance to 50% on the next sweep of each grid.
+The probe scheduler, age and visibility history are unchanged.
+
+### Response and variation
+
+The first trial returned to normal history more quickly after the first
+three probe visits. That reduced [variation](#variation-during-recovery)
+after brightening, but one repeated switch needed 112 frames. The chosen
+version also applies a smoothstep curve to the initial colour change.
+A 90% change retains 2.8% of the old irradiance on the first visit.
+
+| Daytime street | Q6.12 | First trial | Q6.13 |
+|---|---:|---:|---:|
+| Isolated dim / restore, frames to 90% | 32 / 80 | 32 / 80 | 14 / 80 |
+| Variation after restoring light, offsets 32–160 | 0.716 | 0.583 | 0.621 |
+| Five dimmings, frames to 90% | 32–48 | 32 | 16–32 |
+| Five restorations, frames to 90% | 64–80 | 64–112 | 64–80 |
+| Variation after restoring light, offsets 32–112 | 0.628 | 0.517 | 0.539 |
+
+The repeated test switched between 10% and full sun every 128 frames.
+For each interval, compare offsets 0 through 112 every 16 frames with
+the corresponding held control. The variation rows measure reversals
+of per-channel movement in encoded levels per 16 frames, averaged over
+35,672 shaded pixels. Q6.13 reduced these by 13% for the isolated
+restoration and 14% over five restorations. The held-bright values
+were 0.371 and 0.284. Both transitions still fluctuated more than the control.
+
+### Strong emission
+
+Repeating the five cycles with the original baked emission instead of
+the daytime 0.02 scale left 20,712 shaded pixels strongly affected by
+emission. They stayed dark with GI off and gained at least eight mean
+RGB levels in the full-emission dim control relative to the daytime
+dim control. Selection used 20 matched frames from the controls.
+
+| History | Mean error while dim / bright | Variation while dim / bright |
+|---|---:|---:|
+| Fixed | 13.88 / 9.71 | 1.03 / 0.55 |
+| Q6.12 adaptive | 14.59 / 15.61 | 2.15 / 1.45 |
+| Q6.13 adaptive | 15.29 / 16.03 | 1.73 / 1.15 |
+
+Mean absolute RGB error uses the eight samples per interval. Variation
+uses offsets 32–112. None of the three reached the 90% threshold in
+these intervals. Q6.13 reduced reversals compared with Q6.12, but the
+error grew. Fixed history gave the lowest error and variation. Short
+history lets bright, infrequently sampled emitters change a probe's
+answer even when only the sun changed. Test separate accumulation of
+sunlight and steady emission before making this a default.
+
+### GPU cost
+
+Both versions scheduled 32,768 ray slots per render across two levels.
+The sweep runs peaked at 1,850.02 MiB of reported GPU payload in both
+versions. On the RTX 4080 Laptop GPU the median full view during motion
+went from 4.446 to 4.463 ms. During the first 256 renders of each hold
+it went from 1.197 to 1.205 ms. The shadow cache hit on 510 of 512
+held frames and none of the 256 moving frames in every run.
+
+These are medians of three interleaved uncapped runs per version without
+tracking readbacks. All six hit the GPU power limit. Run-to-run variation
+exceeded the measured differences. The main cost observed here was
+moving the sun, with little evidence of a separate history cost.
+
+On `experiment/renderer3d-ray-transitions` in the native worktree,
+`14b73ce8` adds `--response pulse|sweep|west` and `--baked-emission`
+to the street benchmark. `0dd89827` updates the opt-in history. Open
+`out/runs/renderer-q613/index.html` to compare frames, cycles and
+curves. The adjacent `measurements.zip` includes the controls, trial
+patch, timings, checks and analysis scripts.
 
 ## What to improve and how to check it
 
