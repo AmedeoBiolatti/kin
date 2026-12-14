@@ -2142,6 +2142,85 @@ void test_gpu_shadows_into_view() {
     });
 }
 
+void test_gpu_sun_shadow_angle() {
+    with_gpu("test_gpu_sun_shadow_angle", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        auto view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        auto floor = make_box(r3d, {20, .2f, 20});
+        auto plate = make_box(r3d, {2, .02f, 3});
+        kin::Scene3D scene;
+        scene.camera = kin::Camera3D::look_at({0, 15, 0}, {0, 0, 0}, 60, {0, 0, -1});
+        scene.camera.projection = kin::Projection3D::Orthographic;
+        scene.camera.height = .9f;
+        scene.camera.z_near = .1f;
+        scene.camera.z_far = 40;
+        scene.lights.sun = {.direction = {1, 1, 0}, .color = {1, 1, 1}};
+        scene.lights.ambient = {.1f, .1f, .1f};
+        scene.lights.shadow_area = {{-2, -.5f, -8}, {12, 9, 8}};
+        scene.lights.shadow_resolution = 2048;
+        scene.lights.cache_shadows = true;
+        scene.lights.shadow_distance = 40;
+        const auto shoot = [&](float angle) {
+            scene.lights.sun_shadow_angle = angle;
+            auto p = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+            return p;
+        };
+        // With a 45-degree sun, shifting the top edge by its height leaves its shadow at x = 0.
+        const auto place = [&](float h) {
+            scene.clear();
+            (void)scene.draw(floor, Mat4f::translation({0, -.1f, 0}), {.color = kin::colors::white});
+            (void)scene.draw(plate, Mat4f::translation({h + 1, h - .01f, 0}), {.color = kin::colors::black});
+        };
+        const auto width = [](const Pixels& p) {
+            const int lit = brightness(p.at(10, 60)), shade = brightness(p.at(145, 60));
+            assert(lit > 2 * shade && shade > 0);
+            int pixels = 0;
+            for (int x = 10; x <= 145; ++x) {
+                const int b = brightness(p.at(x, 60));
+                if (b > shade + (lit - shade) / 10 && b < shade + 9 * (lit - shade) / 10)
+                    ++pixels;
+            }
+            return pixels;
+        };
+
+        place(.7f);
+        const auto contact = shoot(0);
+        assert(shoot(.53f).rgba == contact.rgba);
+        place(4);
+        const int middle = width(shoot(.53f));
+        place(8);
+        const auto fixed = shoot(0);
+        shoot(0); // two identical renders arm the depth cache
+        const auto soft = shoot(.53f);
+        assert(r3d.debug_stats().shadow_cached && !r3d.debug_stats().shadow_draws);
+        assert(width(contact) < middle && middle < width(soft));
+        assert(width(fixed) == width(contact));
+        assert(shoot(0).rgba == fixed.rgba);
+        assert(shoot(-1).rgba == fixed.rgba);
+
+        // Move along the view axis. The orthographic picture is stationary
+        // while this receiver crosses the blend into the last cascade.
+        place(4);
+        scene.lights.shadow_cascades = 4;
+        const auto plan = kin::fit_shadow_cascades(scene.camera, 4.f / 3, kin::normalize(scene.lights.sun.direction),
+                                                   scene.lights.shadow_area, 4, scene.lights.shadow_distance,
+                                                   scene.lights.shadow_resolution);
+        const auto& c = plan.cascade[2];
+        Pixels previous;
+        for (int i = -1; i <= 11; ++i) {
+            scene.camera.position.y = c.blend_from + (c.slice_far - c.blend_from) * .1f * float(i);
+            auto p = shoot(.53f);
+            assert(width(p) > width(contact));
+            if (i >= 0) {
+                for (int x = 10; x <= 145; ++x)
+                    assert(std::abs(brightness(p.at(x, 60)) - brightness(previous.at(x, 60))) < 60);
+            }
+            previous = std::move(p);
+        }
+    });
+}
+
 // Cascaded shadows (G2a). A block 60 m from the camera, a narrow lens on its
 // shadow's far edge: one 2048 map over a 300 m area is coarse there, a cascade
 // fitted to that part of the view is not. The edge's width in pixels (the
@@ -25882,6 +25961,7 @@ int main(int argc, char** argv) {
     RUN(test_gpu_wireframe());
     RUN(test_gpu_fill_and_ambient());
     RUN(test_gpu_sun_receiver_plane_bias());
+    RUN(test_gpu_sun_shadow_angle());
     RUN(test_gpu_receives_no_shadow());
     RUN(test_gpu_large_mesh());
     RUN(test_gpu_shadow_faces());

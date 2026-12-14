@@ -561,6 +561,9 @@ struct Lights3D {
     f32 shadow_bias = 1.0f;
     f32 shadow_normal_offset = 1.5f;
     bool shadow_receiver_plane_bias = false;
+    // Full angular diameter of the sun for native shadow filtering, in degrees (0..5).
+    // Zero keeps the fixed 3x3 filter. A positive angle widens shadows away from contact.
+    f32 sun_shadow_angle = 0.0f;
 };
 
 // Ambient occlusion (GTAO) of the scene's own surfaces: how much of the
