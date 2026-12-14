@@ -3224,6 +3224,33 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
   ones (which fade to the probes). The stock lit shaders, material graphs and surfaces (the light variants: a scene
   with them draws with those); custom material shaders and WebGL2 have none.
 
+### Experimental Vulkan ray reflections
+
+With `KIN_EXPERIMENTAL_VULKAN_ACCESS` and a device created with native ray queries,
+a polished surface can show objects outside the camera view. Enable this in C++
+on a single-sample perspective view. It works with temporal anti-aliasing.
+
+```cpp
+scene.ssr.enabled = true;
+scene.ssr.native_ray_query = true;
+scene.ssr.max_distance = 40.0f;
+scene.ssr.max_roughness = 0.35f;
+```
+
+The renderer traces one mirror bounce from the prepass normal. It shades hits
+using the current material, emission, ambient light and shadowed sunlight.
+Misses keep the ordinary probe or environment contribution. The main pass
+applies the receiver's Fresnel response and roughness fade. Planar pictures
+still take precedence. Glossy surfaces read a filtered version of the
+current reflections. The approximation works best on smooth surfaces.
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+shares geometry with native GI when active. With no native GI, the view has
+its own budget in `scene.ssr.max_native_bytes` (32 MiB by default). Unsupported
+scenes and devices retain screen-space reflections where available. Check
+`debug_stats().ray_reflections_active` and `ray_reflections_fallback` for the
+selected path and reason. Both fields are experimental.
+
 ## Views
 
 `Renderer3D::create_view(size, {.samples, .background, .hdr, .exposure, .auto_exposure,

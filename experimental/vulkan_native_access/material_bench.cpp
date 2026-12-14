@@ -160,9 +160,9 @@ int run_material_bench(int argc, char** argv) {
                            "[--response step|bright|dim|pulse|sweep|west|lamps|lamps-pulse|lamps-off|"
                            "groups|groups-on|groups-a|groups-b|groups-off|groups-fade[25|50|75|100]] "
                            "[--baked-emission] [--walk-1080p] "
-                           "[--adaptive-history] [--track | --fps N]";
+                           "[--adaptive-history] [--reflections ssr|rt] [--track | --fps N]";
     require(argc >= 5, usage);
-    std::string_view grid, response;
+    std::string_view grid, response, reflections;
     bool track = false, adaptive_history = false, baked_emission = false, walk = false;
     unsigned fps = 0;
     for (int i = 5; i < argc; ++i) {
@@ -179,6 +179,9 @@ int run_material_bench(int argc, char** argv) {
                         response == "groups-off" || response == "groups-fade" || response == "groups-fade25" ||
                         response == "groups-fade50" || response == "groups-fade75" || response == "groups-fade100",
                     usage);
+        } else if (arg == "--reflections" && reflections.empty() && i + 1 < argc) {
+            reflections = argv[++i];
+            require(reflections == "ssr" || reflections == "rt", usage);
         } else if (arg == "--walk-1080p" && !walk) {
             walk = true;
         } else if (arg == "--baked-emission" && !baked_emission) {
@@ -243,6 +246,11 @@ int run_material_bench(int argc, char** argv) {
     if (adaptive_history)
         std::cout << "Bistro adaptive sun history enabled\n";
     gi.probes.max_native_bytes = 1536ull << 20;
+    scene.ssr.enabled = !reflections.empty();
+    scene.ssr.native_ray_query = reflections == "rt";
+    scene.ssr.max_native_bytes = gi.probes.max_native_bytes;
+    if (scene.ssr.enabled)
+        std::cout << "Bistro reflections " << reflections << '\n';
     if (gi.enabled)
         std::cout << "Bistro GI grid " << gi.side << " x " << gi.height << " x " << gi.side << " cells of "
                   << gi.cell << " m, levels " << gi.levels << '\n';
@@ -363,6 +371,10 @@ int run_material_bench(int argc, char** argv) {
             const auto& s = r3d.debug_stats();
             require(s.ray_gi_active == gi.probes.native_ray_query && s.ray_gi_fallback.empty(),
                     "unexpected GI selection " + s.ray_gi_fallback);
+            require(s.ray_reflections_active == scene.ssr.native_ray_query && s.ray_reflections_fallback.empty() &&
+                        s.ray_reflections_shared == (scene.ssr.native_ray_query && s.ray_gi_active) &&
+                        (reflections != "ssr" || !i || s.ssr_traces),
+                    "unexpected reflection selection " + s.ray_reflections_fallback);
             require(!gi.enabled || (s.gi_lit && s.gi_resolved && s.gi_levels == gi.levels && s.gi_rays == 32768),
                     "GI grid or probe budget changed");
             require(s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() &&

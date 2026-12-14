@@ -5066,6 +5066,7 @@ struct GpuRenderer3D::FrameCtx {
     bool prepass_ran = false;    // the depth and normal pre-pass began this render
     bool fog_sun_wanted = false; // Fog3D::sun_shadows asks for the fog's sunlit share (which needs the pre-pass)
     bool ssr_wanted = false;     // Scene3D::ssr asks for screen-space reflections (which need the pre-pass)
+    bool reflection_filtered = false;
     bool ssr = false;            // and this frame's trace is there for the main pass
     bool fog_sun = false;        // and it was walked this render (fog_sun): the main pass leaves the sun's out
     FogSunUniforms fog_sun_uniforms{}; // what fog_sun walked with, for fog_sun_apply
@@ -13075,6 +13076,15 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         f.ssr_pyramid[2] = static_cast<f32>(layout.pyramid_word);
         f.ssr_pyramid[3] = static_cast<f32>(view->_ssr_prior_grid.x + 4096 * view->_ssr_prior_grid.y);
         std::memcpy(f.ssr_previous, view->_ssr_prior.m, sizeof(f.ssr_previous));
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.stats.ray_reflections_active) {
+            // The pyramid now contains current hit radiance. Its grid always follows this view.
+            f.ssr[0] = 2.0f + std::clamp(ctx.scene.ssr.intensity, 0.f, 1.f);
+            f.ssr_pyramid[0] = ctx.reflection_filtered ? f32(layout.levels) : 0.f;
+            f.ssr_pyramid[1] = ctx.main_projection.at(1, 1);
+            f.ssr_pyramid[3] = 0.f;
+        }
+#endif
     }
     // The reflection probes too (prepare_reflections).
     if (s == 0 && ctx.probe_count > 0) {
@@ -13093,6 +13103,67 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     SDL_PushGPUFragmentUniformData(ctx.commands, slot, &f, sizeof(f));
 }
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    const auto& settings = scene.ssr;
+    auto& stats = ctx.stats;
+    auto& reason = stats.ray_reflections_fallback;
+    try {
+        if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
+            throw std::runtime_error("native ray queries were not enabled on this device");
+        if (view._samples != 1 || view.extent() != view._size || _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+            throw std::runtime_error("ray reflections require a full-size single-sample D32F view");
+        if (scene.fog.enabled || !scene.decals().empty() || _gi_borrowed)
+            throw std::runtime_error("ray reflections do not support fog, decals or borrowed GI");
+        if (!(settings.max_distance > .001f && settings.max_distance <= 65504.f) ||
+            !std::isfinite(settings.intensity) || !std::isfinite(settings.max_roughness))
+            throw std::runtime_error("invalid ray reflection distance, intensity or roughness");
+        const auto& lights = scene.lights;
+        const auto& sun = lights.sun;
+        const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
+        const auto up = lights.ambient;
+        const auto down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
+        const auto unproject = unproject_coefficients(ctx.main_projection);
+        NativeRayReflections params{};
+        params.to_world = scene.camera.view().inverse();
+        params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
+        params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};
+        params.sizes = {1.f / (ctx.main_projection.at(1, 1) * view._size.y), 0, f32(view._size.x), f32(view._size.y)};
+        params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
+        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
+        params.ambient = {up.r, up.g, up.b, 0};
+        params.ground = {down.r, down.g, down.b, 0};
+        params.tuning = {settings.max_distance, .002f, .001f, 0};
+        const bool shared = stats.ray_gi_active && view._gi.ray_scene;
+        if (shared) {
+            view._reflection_scene.reset();
+        } else if (!view._reflection_scene || view._reflection_budget != settings.max_native_bytes) {
+            view._reflection_scene = std::make_unique<NativeRayScene>(
+                *_device, native_ray_shader("shadow.comp.spv"),
+                NativeRaySceneLimits{.meshes = 2048, .instances = 2048, .bytes = settings.max_native_bytes});
+            view._reflection_budget = settings.max_native_bytes;
+        }
+        auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
+        const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
+        if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
+                                     scene, *this, params, shared, reason))
+            return false;
+        const auto native = rays.stats();
+        stats.ray_reflections_shared = shared;
+        stats.ray_reflections_active = true;
+        stats.ray_reflections_blas_builds = native.blas_builds;
+        stats.ray_reflections_tlas_builds = native.tlas_builds;
+        stats.ray_reflections_native_bytes = native.native_bytes;
+        return true;
+    } catch (const std::exception& e) {
+        reason = e.what();
+        return false;
+    }
+}
+#endif
+
 bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     GpuView3D& view = *ctx.view;
     const Scene3D& scene = ctx.scene;
@@ -13107,8 +13178,17 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
                        (LogFields{{.name = "reason", .value = e.what()}}));
         return false;
     }
+    if (!view._ao_depth || !view._ao_normals)
+        return false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Native hits supply their own colour, even on the first frame. Keep the pyramid warm for fallback.
+    if (settings.native_ray_query && trace_ray_reflections(ctx)) {
+        ssr_pyramid(ctx, true);
+        return true;
+    }
+#endif
     // The first frame has no picture to read: nothing this time (the end of the frame keeps one).
-    if (!view._ssr_seen || !view._ao_depth || !view._ao_normals)
+    if (!view._ssr_seen)
         return false;
     struct Uniforms {
         f32 view[16], projection[16];
@@ -13146,7 +13226,7 @@ bool GpuRenderer3D::ssr_trace(FrameCtx& ctx) {
     return true;
 }
 
-void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
+void GpuRenderer3D::ssr_pyramid(FrameCtx& ctx, bool reflection) {
     GpuView3D& view = *ctx.view;
     if (!view._ssr_buffer || !_ssr_pyramid_pipeline)
         return;
@@ -13154,7 +13234,11 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
     // output (sRGB-encoded where the shader encoded it).
     SDL_GPUTexture* source = nullptr;
     bool encoded = false;
-    if (ctx.taa && ctx.shown)
+    if (reflection) {
+        // The prepass reads the trace words in place. Keep a valid sampler bound for the picture variant.
+        source = view._ao_normals.handle();
+        view._ssr_seen = false; // only the completed post-resolve pyramid can become next frame's SSR history
+    } else if (ctx.taa && ctx.shown)
         source = ctx.shown->handle();
     else if (view._hdr && view._scene)
         source = view._scene.handle();
@@ -13171,9 +13255,13 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
     const f32 share_x = static_cast<f32>(view.extent().x) / static_cast<f32>(std::max(view._size.x, 1)),
               share_y = static_cast<f32>(view.extent().y) / static_cast<f32>(std::max(view._size.y, 1));
     SDL_GPUCommandBuffer* commands = ctx.commands;
-    const PassMarker marker{commands, _gpu_markers, "kin3d.ssr_picture"};
+    const PassMarker marker{commands, _gpu_markers, reflection ? "kin3d.reflection_filter" : "kin3d.ssr_picture"};
     // Level 0 from the picture, each level after from the one before: a pass each (each reads the one before's writes).
     u32 w = layout.pw, h = layout.ph, first = layout.pyramid_word, before = first, bw = w, bh = h;
+    if (reflection) {
+        bw = layout.w;
+        bh = layout.h;
+    }
     for (u32 level = 0; level < layout.levels; ++level) {
         const SDL_GPUStorageBufferReadWriteBinding output{.buffer = view._ssr_buffer->handle()};
         SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, &output, 1);
@@ -13193,7 +13281,7 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
                                 share_x,
                                 share_y,
                                 view._options.compress && !view._hdr && !ctx.taa ? 1.0f : 0.0f,
-                                0.0f};
+                                reflection ? 1.f : 0.f};
         SDL_PushGPUComputeUniformData(commands, 0, params, sizeof(params));
         SDL_DispatchGPUCompute(pass, (w + 7) / 8, (h + 7) / 8, 1);
         SDL_EndGPUComputePass(pass);
@@ -13203,6 +13291,10 @@ void GpuRenderer3D::ssr_keep_picture(FrameCtx& ctx) {
         first += w * h * 2;
         w = std::max(1u, w / 2);
         h = std::max(1u, h / 2);
+    }
+    if (reflection) {
+        ctx.reflection_filtered = true;
+        return;
     }
     view._ssr_prior = ctx.view_projections[0];
     view._ssr_prior_y = ctx.scene.camera.projection_matrix(ctx.aspect).at(1, 1);
@@ -14567,6 +14659,10 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
                 ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
             ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
             stats.ssr_traces = ctx.ssr ? 1 : 0;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+            if (stats.ray_reflections_active)
+                stats.ssr_traces = 0;
+#endif
             if (ctx.ssr)
                 ctx.lights_variant = true;
         }
@@ -16156,6 +16252,13 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     ++view->_gpu_render_serial;
     stats.native_gpu_timing_count = 0;
+    stats.ray_reflections_active = stats.ray_reflections_shared = false;
+    stats.ray_reflections_blas_builds = stats.ray_reflections_tlas_builds = stats.ray_reflections_native_bytes = 0;
+    stats.ray_reflections_fallback.clear();
+    if (!scene.ssr.enabled || !scene.ssr.native_ray_query)
+        view->_reflection_scene.reset();
+    else
+        stats.ray_reflections_fallback = "reflection prepass unavailable";
     stats.ray_gi_active = false;
     stats.ray_gi_counting_active = false;
     stats.ray_gi_adaptive_active = false;
@@ -16335,7 +16438,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
          [&] {
              resolve_history(ctx);
              if (ctx.ssr_wanted)
-                 ssr_keep_picture(ctx); // (the next frame's reflections read it)
+                 ssr_pyramid(ctx, false); // (the next frame's reflections read it)
              return true;
          },
          [&] {

@@ -72,6 +72,115 @@ struct Fixture {
         return pixels;
     }
 };
+void check_reflections(Fixture& f, bool native) {
+    // The camera looks straight at a polished wall. The lamp is entirely behind the eye.
+    f.scene.lights.ray_query_shadow.enabled = false;
+    f.scene.camera = Camera3D::look_at({0, 0, 6}, {}, 40);
+    f.scene.taa.enabled = false;
+    f.scene.lights.sun.color = f.scene.lights.fill.color = f.scene.lights.ambient = {0, 0, 0};
+    f.scene.ssr.enabled = true;
+    auto view = f.raster.create_view({160, 96}, {.samples = 1}).value_or({});
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    Material3D lamp;
+    lamp.double_sided = true;
+    lamp.native_emission_group = Material3D::EmissionGroup::A;
+    lamp.set_emission({1, 0, 0});
+    const auto submit = [&](float x = 0) {
+        f.scene.clear();
+        check(bool(f.scene.draw(f.receiver, f.face, mirror)), "mirror receiver");
+        check(bool(f.scene.draw(f.blocker, Mat4f::translation({x, 0, 8}) * f.face, lamp)), "offscreen lamp");
+    };
+    const auto center = [&](const auto& pixels, int c) {
+        return pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4 + c];
+    };
+    submit();
+    const auto ordinary = f.picture(view);
+    check(center(ordinary, 0) < 8, "SSR cannot see behind the eye");
+    f.scene.ssr.native_ray_query = true;
+    const auto reflected = f.picture(view);
+    const auto& stats = f.raster.debug_stats();
+    if (!native) {
+        check(!stats.ray_reflections_active && !stats.ray_reflections_fallback.empty() && stats.ssr_traces == 1 &&
+                  reflected == ordinary, "unavailable device keeps SSR");
+        return;
+    }
+    check(stats.ray_reflections_active && !stats.ray_reflections_shared && stats.ssr_traces == 0,
+          "native reflections selected: " + stats.ray_reflections_fallback);
+    check(center(reflected, 0) > 160 && center(reflected, 1) < 8, "mirror sees offscreen emission");
+    lamp.set_emission({0, 1, 0});
+    submit();
+    auto green = f.picture(view);
+    check(center(green, 1) > 160 && center(green, 0) < 8 && stats.ray_reflections_blas_builds == 2 &&
+              stats.ray_reflections_tlas_builds == 1, "current emission without rebuilding geometry");
+    f.scene.ssr.max_distance = 4;
+    check(center(f.picture(view), 1) < 8 && stats.ray_reflections_active, "distance-limited miss");
+    f.scene.ssr.max_distance = 40;
+    submit(3);
+    check(center(f.picture(view), 1) < 8, "moved lamp leaves the center");
+    submit();
+    check(bool(f.raster.resize(view, {161, 97})), "resize mirror view");
+    check(center(f.picture(view), 1) > 160 && stats.ray_reflections_active, "first frame after odd-sized resize");
+    lamp.receives_shadow = false;
+    submit();
+    const auto fallback = f.picture(view);
+    check(!stats.ray_reflections_active && stats.ssr_traces == 1 && !stats.ray_reflections_fallback.empty(),
+          "unsupported material uses warm SSR");
+    f.scene.ssr.native_ray_query = false;
+    check(f.picture(view) == fallback, "ordinary SSR matches fallback");
+    lamp.receives_shadow = true;
+    submit();
+    f.scene.ssr.native_ray_query = true;
+    f.scene.ssr.max_native_bytes = 1;
+    check(f.picture(view) == fallback && !stats.ray_reflections_active && !stats.ray_reflections_fallback.empty(),
+          "exhausted native budget keeps SSR");
+
+    // A native gather and reflection dispatch can consume the same build before the frame is submitted.
+    auto& gi = f.scene.global_illumination;
+    gi.enabled = true;
+    gi.area = {{-3, -2, -1}, {3, 2, 9}};
+    gi.cell = .5f;
+    gi.levels = 1;
+    gi.side = gi.height = 32;
+    gi.emitters = GiEmitters3D::Probes;
+    gi.probes.rays = 16;
+    gi.probes.per_render = 128;
+    gi.probes.native_ray_query = gi.probes.native_adaptive_history = true;
+    check(center(f.picture(view), 1) > 160 && stats.ray_reflections_shared && stats.ray_gi_active,
+          "native GI and reflections share a first build: " + stats.ray_reflections_fallback);
+    lamp.emissive = 0;
+    submit();
+    check(center(f.picture(view), 1) < 8 && stats.ray_reflections_shared && stats.ray_gi_tlas_builds == 1 &&
+              stats.ray_reflections_native_bytes == stats.ray_gi_native_bytes,
+          "mirror reflects the current lamp while GI keeps a reference");
+    gi.enabled = false;
+    f.scene.ssr.max_native_bytes = 32ull << 20;
+    f.scene.taa.enabled = true;
+    lamp.set_emission({1, 0, 0});
+    submit();
+    for (int i = 0; i < 3; ++i) {
+        const auto jittered = f.picture(view);
+        check(stats.ray_reflections_active && !stats.ray_reflections_shared && stats.taa_dispatches &&
+                  center(jittered, 0) > 160, "mirror uses jittered depth and velocity prepass normals");
+    }
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps", false)) {
+        f.scene.taa.enabled = false;
+        const u8 texels[] = {0, 0, 255, 255, 0, 0, 255, 0};
+        auto tex = f.renderer.create_texture_from_rgba(texels, {2, 1});
+        f.renderer.set_scale_mode(tex, ScaleMode::Nearest);
+        lamp = {.emissive = 1, .texture = tex};
+        lamp.double_sided = true;
+        lamp.blend = Blend3D::Mask;
+        lamp.uv_scale = {0, 0};
+        lamp.uv_offset = {.25f, .5f};
+        submit();
+        check(center(f.picture(view), 2) > 160 && stats.ray_reflections_active, "mapped offscreen reflection");
+        lamp.uv_offset.x = .75f;
+        submit();
+        check(center(f.picture(view), 2) < 8 && stats.ray_reflections_active, "transparent cutout rejects mirror hit");
+    }
+    std::cout << "PASS native reflections, offscreen hits, misses, resize, SSR fallback and shared GI geometry\n";
+}
 void check_stock(Fixture& f, bool native) {
     auto view = f.raster.create_view({160, 96}, {.samples = 1}).value_or({});
     check(bool(view), "stock view");
@@ -268,12 +377,15 @@ void check_native_stock(App& app, bool bench) {
         Fixture f(app, true);
         if (bench)
             benchmark(f);
-        else
+        else {
             check_stock(f, true);
+            check_reflections(f, true);
+        }
     }
     if (!bench) {
         Fixture f(app, false);
         check_stock(f, false);
+        check_reflections(f, false);
         std::cout << "PASS stock ray shadows: sun replacement, raster parity fallback, AS reuse, resize, empty scene "
                      "and unavailable device\n";
     }
