@@ -366,6 +366,26 @@ void authored_settings_and_animation() {
     check(world.components().patch_field(environment, "SceneEnvironment3D", "samples", u32{64}), "sample edit failed");
     check(apply_scene3d_settings(world, scene, &view).diagnostics.size() == 2 && view.samples == 4,
           "invalid environment partially applied");
+    {
+        // What is wrong is said by name, with what it may be; what the renderer takes is taken.
+        check(world.components().patch_field(environment, "SceneEnvironment3D", "local_shadow_resolution", u32{8192}) &&
+                  world.components().patch_field(environment, "SceneEnvironment3D", "fog_density", f32{-1}),
+              "range edits failed");
+        const auto said = diagnostics3d_text(apply_scene3d_settings(world, scene, &view, environment).diagnostics);
+        check(said.find("samples") != std::string::npos &&
+                  said.find("local_shadow_resolution is 8192 (64 to 4096)") != std::string::npos &&
+                  said.find("fog_density is -1 (0 or more)") != std::string::npos,
+              "an invalid setting is not named");
+        check(world.components().patch_field(environment, "SceneEnvironment3D", "samples", u32{4}) &&
+                  world.components().patch_field(environment, "SceneEnvironment3D", "local_shadow_resolution", u32{4096}) &&
+                  world.components().patch_field(environment, "SceneEnvironment3D", "fog_density", f32{.02f}) &&
+                  world.components().patch_field(environment, "SceneEnvironment3D", "max_shadowed_points", u32{8}),
+              "range edits failed");
+        check(apply_scene3d_settings(world, scene, &view, environment).diagnostics.empty() &&
+                  scene.lights.max_shadowed_points == 8,
+              "eight shadowed point lights refused");
+        check(world.components().patch_field(environment, "SceneEnvironment3D", "samples", u32{64}), "sample edit failed");
+    }
     camera.get_mut<SceneCamera3D>()->enabled = false;
     environment.get_mut<SceneEnvironment3D>()->enabled = false;
     check(apply_scene3d_settings(world, scene).diagnostics.empty(), "disabled settings still applied");

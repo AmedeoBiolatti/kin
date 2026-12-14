@@ -60,6 +60,18 @@ struct Scratch {
     Scratch(){std::filesystem::create_directories(path);}
     ~Scratch(){std::error_code error;std::filesystem::remove_all(path,error);}
 };
+// Two instances of one prefab have an animator each: one step moves each by that step, and what one plays is not what
+// the other plays.
+void prefab_instances() {
+    kin::EcsWorld world;register_render3d_components(world);WorldRenderState3D rendering{world};
+    auto model=std::make_shared<Model3D>();model->skeletons.push_back(skeleton());model->clips.push_back(clip("a"));
+    const auto prefab=world.raw().prefab().set(Transform3D{}).set(SkinnedMeshRenderer3D{.model=model}).set(Animator3D{.clip="a"});
+    const auto first=world.raw().entity().is_a(prefab),second=world.raw().entity().is_a(prefab);
+    rendering.animate(.125f);
+    check(first.owns<Animator3D>()&&second.owns<Animator3D>(),"prefab instances share an animator");
+    check(std::abs(first.get<Animator3D>()->player.time()-.125f)<1e-5f&&std::abs(second.get<Animator3D>()->player.time()-.125f)<1e-5f,"a shared animator was stepped twice");
+    check(prefab.get<Animator3D>()->player.time()==0,"the prefab's own animator was stepped");
+}
 void ecs_assets() {
     Scratch temp;const auto file=temp.path/"actor.kinanimator";
     const auto write=[&](const std::string& events){std::ofstream(file)<<"{\"schema\":\"kin.animator3d/1\",\"events\":"<<events<<"}";};
@@ -108,6 +120,6 @@ void ecs_assets() {
 }
 }
 int main() {
-    try{player_events();ecs_assets();std::cout<<"animation marker crossing, blending, bounded output, dispatch and assets passed; batch_bytes="<<sizeof(kin::AnimationEventBatch3D)<<" per_animator_event_bytes="<<(sizeof(kin::AnimationEventBatch3D)+sizeof(std::shared_ptr<const kin::AnimationEventTracks3D>))<<'\n';}
+    try{player_events();prefab_instances();ecs_assets();std::cout<<"animation marker crossing, blending, bounded output, dispatch and assets passed; batch_bytes="<<sizeof(kin::AnimationEventBatch3D)<<" per_animator_event_bytes="<<(sizeof(kin::AnimationEventBatch3D)+sizeof(std::shared_ptr<const kin::AnimationEventTracks3D>))<<'\n';}
     catch(const std::exception& error){std::cerr<<error.what()<<'\n';return 1;}
 }

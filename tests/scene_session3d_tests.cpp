@@ -13,9 +13,13 @@
 #include <kin/ecs/animator.hpp>
 #include <kin/ecs/audio.hpp>
 #include <kin/ecs/system.hpp>
+#include <kin/physics3d/world3d.hpp>
 #include <kin/platform/app.hpp>
+#include <kin/render3d/terrain3d.hpp>
 #include <kin/renderer/backend.hpp>
+#include <kin/renderer/color_grading.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <kin/scene/baked_lighting_scene3d.hpp>
 #include <kin/scene/planar_views3d.hpp>
 #include <kin/scene/reflection_probes3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
@@ -90,6 +94,161 @@ void cpu() {
     check(!root.alive(), "shared runtime clear failed");
     std::filesystem::remove(scratch.path / "test.kinscene");
     check(runtime.poll_changes() == SceneAssetRuntimeChange::SceneAsset, "deleted scene not detected");
+}
+
+// Environment options can change through the ordinary world API as well as editor field edits. A cached
+// session view must follow both shading scale and history density, even when every other option is unchanged.
+void gpu_temporal_view_options(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().temporal_upscaling)
+        return;
+    Scratch scratch;
+    write(scratch.path / "temporal.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1}}}]})");
+    Assets3D assets{r3d, scratch.path};
+    SceneSession3DOptions options;
+    options.viewport = {160, 120};
+    options.view.samples = 1;
+    options.warm_up = false;
+    SceneSession3D session{r3d, assets, options};
+    check(session.load("temporal.kinscene"), "temporal view fixture failed");
+    const auto environment = session.entity("environment");
+    auto settings = *environment.get<SceneEnvironment3D>();
+    settings.taa.enabled = true;
+    for (const Vec2f scales : {Vec2f{2.f / 3.f, 1.f}, Vec2f{2.f / 3.f, 1.5f}, Vec2f{2.f / 3.f, 2.f}, Vec2f{1.f, 1.f}}) {
+        const auto previous = session.view()->backend();
+        settings.view.render_scale = scales.x;
+        settings.view.temporal_history_scale = scales.y;
+        environment.raw().set<SceneEnvironment3D>(settings);
+        check(session.collect(), "temporal environment update failed");
+        check(session.view()->backend() != previous, "temporal environment update reused stale view");
+        const Vec2i shading{int(std::ceil(160 * scales.x)), int(std::ceil(120 * scales.x))};
+        check(session.view()->render_resolution() == shading, "temporal environment shading resolution is stale");
+        check(session.view_options()->render_scale == scales.x &&
+                  session.view_options()->temporal_history_scale == scales.y,
+              "temporal environment view options are stale");
+        check(session.render(), "temporal environment render failed");
+        check(r3d.debug_stats().taa_dispatches == (scales.y > 1.f ? 2u : 1u),
+              "temporal environment history density is stale");
+        renderer.present();
+    }
+}
+
+// Motion blur and depth of field authored in a scene (SceneEnvironment3D's motion_blur* and depth_of_field, dof_*):
+// applied to the scene; the blur runs from the second frame (the first has no history), also over a view shading at a
+// lower resolution, the depth of field from the first; out-of-range values are rejected.
+void gpu_camera_effect_settings(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    if (!r3d.capabilities().motion_blur)
+        return;
+    Scratch scratch;
+    // A two-point look that swaps red and blue, and a lens-dirt picture.
+    write(scratch.path / "swap.cube", "LUT_3D_SIZE 2\n0 0 0\n0 0 1\n0 1 0\n0 1 1\n1 0 0\n1 0 1\n1 1 0\n1 1 1\n");
+    std::filesystem::copy_file(std::filesystem::path(KIN_TEST_MODELS) / "shared pixel.png", scratch.path / "dirt.png");
+    write(scratch.path / "blur.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1,"taa_enabled":true,"motion_blur":true,
+        "motion_blur_shutter_angle":90,"motion_blur_samples":8,"motion_blur_camera_scale":0.5,
+        "depth_of_field":true,"dof_focus_distance":3,"dof_aperture":1.4,"dof_autofocus":true,
+        "dof_focus_point":[0.25,0.75],"lens_vignette":0.4,"lens_chromatic_aberration":0.005,"film_grain":0.2,
+        "grade_tone_curve":"agx","grade_temperature":0.3,"grade_contrast":1.2,"grade_saturation":0.8,
+        "glow_wide":true,"grade_lut":"swap.cube","glow_dirt":"dirt.png","glow_ghosts":0.5,"glow_ghost_count":3,"glow_streaks":2,"glow_streak_tint":[1,0.5,0.25]}}}]})");
+    Assets3D assets{r3d, scratch.path};
+    SceneSession3DOptions options;
+    options.viewport = {160, 120};
+    options.view.samples = 1;
+    options.warm_up = false;
+    SceneSession3D session{r3d, assets, options};
+    check(session.load("blur.kinscene"), "motion blur scene failed");
+    const MotionBlur3D& blur = session.scene()->camera_effects.motion_blur;
+    check(blur.enabled && blur.shutter_angle == 90 && blur.samples == 8 && blur.camera_scale == 0.5f,
+          "motion blur settings were not applied");
+    const DepthOfField3D& dof = session.scene()->camera_effects.depth_of_field;
+    check(dof.enabled && dof.focus_distance == 3 && dof.aperture == 1.4f && dof.autofocus &&
+              dof.focus_point == Vec2f{0.25f, 0.75f},
+          "depth of field settings were not applied");
+    const CameraEffects3D& effects = session.scene()->camera_effects;
+    check(effects.lens.vignette == 0.4f && effects.lens.chromatic_aberration == 0.005f && effects.film.grain == 0.2f &&
+              effects.grade.tone_curve == ToneCurve3D::Agx && effects.grade.temperature == 0.3f &&
+              effects.grade.contrast == 1.2f && effects.grade.saturation == 0.8f,
+          "lens, film and grade settings were not applied");
+    check(effects.glow.wide && effects.glow.ghosts == 0.5f && effects.glow.ghost_count == 3 &&
+              effects.glow.streaks == 2.0f && effects.glow.streak_tint.g == 0.5f,
+          "glow settings were not applied");
+    check(effects.grade.lut && effects.grade.lut->size() == 2 && effects.glow.dirt,
+          "the look and the lens dirt named in the scene were not loaded");
+    const auto dispatches = [&] {
+        check(session.render(), "motion blur render failed");
+        renderer.present();
+        return r3d.debug_stats().motion_blur_dispatches;
+    };
+    check(dispatches() == 0 && r3d.debug_stats().dof_dispatches == (r3d.capabilities().depth_of_field ? 6u : 0u) &&
+              r3d.debug_stats().camera_effect_draws == 1 && dispatches() == 4,
+          "motion blur did not run from the second frame, or the depth of field from the first");
+    if (r3d.capabilities().temporal_upscaling) {
+        const auto environment = session.entity("environment");
+        auto settings = *environment.get<SceneEnvironment3D>();
+        settings.view.render_scale = 2.f / 3.f;
+        settings.view.temporal_history_scale = 1.5f;
+        environment.raw().set<SceneEnvironment3D>(settings);
+        check(session.collect(), "scaled environment update failed");
+        check(dispatches() == 0 && dispatches() == 4, "motion blur did not run over a scaled view");
+    }
+    write(scratch.path / "bad.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"motion_blur_samples":64}}}]})");
+    check(!session.load("bad.kinscene"), "out-of-range motion blur samples accepted");
+    write(scratch.path / "bad.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"dof_aperture":0.1}}}]})");
+    check(!session.load("bad.kinscene"), "out-of-range depth of field aperture accepted");
+    write(scratch.path / "bad.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"grade_tone_curve":"filmic"}}}]})");
+    check(!session.load("bad.kinscene"), "an unknown tone curve accepted");
+    write(scratch.path / "bad.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"glow_ghost_count":0}}}]})");
+    check(!session.load("bad.kinscene"), "no ghosts' count accepted");
+    write(scratch.path / "bad.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"grade_lut":"missing.cube"}}}]})");
+    check(!session.load("bad.kinscene"), "a missing look accepted");
+}
+
+// Volumetric clouds authored in a scene (SceneEnvironment3D's clouds_* and clouds_weather): applied to the scene with
+// the coverage map loaded as a data image, drawn; out-of-range values and a missing map are rejected.
+void gpu_cloud_settings(Renderer2D& renderer) {
+    Renderer3D r3d{renderer};
+    Scratch scratch;
+    std::filesystem::copy_file(std::filesystem::path(KIN_TEST_MODELS) / "shared pixel.png", scratch.path / "cover.png");
+    write(scratch.path / "clouds.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1,"sky_enabled":true,"clouds_enabled":true,
+        "clouds_coverage":0.8,"clouds_kind":0.3,"clouds_bottom":1200,"clouds_top":3500,"clouds_density":0.08,
+        "clouds_wind":[4,0,-2],"clouds_shadows":false,"clouds_steps":48,"clouds_resolution":0.75,
+        "clouds_weather":"cover.png","clouds_weather_scale":20000}}},
+      {"id":"camera","components":{"Transform3D":{"position":[0,2,0]},"SceneCamera3D":{}}}]})");
+    Assets3D assets{r3d, scratch.path};
+    SceneSession3DOptions options;
+    options.viewport = {160, 120};
+    options.view.samples = 1;
+    options.warm_up = false;
+    SceneSession3D session{r3d, assets, options};
+    check(session.load("clouds.kinscene"), "clouds scene failed");
+    const Clouds3D& clouds = session.scene()->clouds;
+    check(clouds.enabled && clouds.coverage == 0.8f && clouds.kind == 0.3f && clouds.bottom == 1200 &&
+              clouds.top == 3500 && clouds.density == 0.08f && clouds.wind == Vec3f{4, 0, -2} && !clouds.shadows &&
+              clouds.steps == 48 && clouds.resolution == 0.75f && clouds.weather_scale == 20000,
+          "cloud settings were not applied");
+    check(static_cast<bool>(clouds.weather_map), "the clouds' coverage map named in the scene was not loaded");
+    check(session.render(), "clouds render failed");
+    check(r3d.debug_stats().clouds, "the clouds were not drawn");
+    renderer.present();
+    for (const char* bad : {R"("clouds_coverage":1.5)", R"("clouds_bottom":4000,"clouds_top":3000)",
+                            R"("clouds_steps":8)", R"("clouds_resolution":0.1)", R"("clouds_forward":1)"}) {
+        write(scratch.path / "bad.kinscene", std::string(R"({"entities":[
+          {"id":"environment","components":{"SceneEnvironment3D":{)") +
+                                                 bad + "}}}]}");
+        const std::string what = std::string("out-of-range cloud setting accepted: ") + bad;
+        check(!session.load("bad.kinscene"), what.c_str());
+    }
+    write(scratch.path / "bad.kinscene", R"({"entities":[
+      {"id":"environment","components":{"SceneEnvironment3D":{"clouds_weather":"missing.png"}}}]})");
+    check(!session.load("bad.kinscene"), "a missing coverage map accepted");
 }
 
 void gpu_live_edits(Renderer2D& renderer) {
@@ -1094,6 +1253,79 @@ void gpu_pick(Renderer2D& renderer) {
           "pick without a pick pass did not say why");
     renderer.present();
 }
+// A terrain authored in a scene (TerrainRenderer3D; Terrains3D through the session): a .kinterrain of a bump on flat
+// ground, its entity 100 m along x. Drawn there (a pick at the middle names the entity, at the bump's height); a
+// static height field of it in the scene's physics (a ray down meets the bump); sculpting it through the session's
+// Terrains3D and asking for its collision again moves both.
+void gpu_terrain(Renderer2D& renderer) {
+    Scratch scratch;
+    Renderer3D r3d{renderer};
+    const auto surface = compile_terrain_surface(r3d);
+    if (!surface) {
+        std::cout << "terrain session checks skipped (no glslc for the terrain surface)\n";
+        return;
+    }
+    std::vector<u16> heights(65 * 65);
+    for (int z = 0; z < 65; ++z)
+        for (int x = 0; x < 65; ++x) {
+            const float d = std::hypot(float(x - 32), float(z - 32));
+            heights[size_t(z * 65 + x)] = u16(std::lround(std::max(0.0f, 1.0f - d / 12.0f) * 32767.0f));
+        }
+    auto made = Terrain3D::create(r3d, *surface, {.samples = {65, 65}, .spacing = 1.0f, .max_height = 10.0f}, heights);
+    check(bool(made), "the terrain was not made");
+    check(bool(made->save(scratch.path / "land.kinterrain")), "the terrain was not saved");
+    write(scratch.path / "terrain.kinscene", R"({"schema":"kin.scene/1","entities":[
+      {"id":"camera","components":{"Transform3D":{"position":[132,20,32],"rotation":[-0.7071068,0,0,0.7071068]},
+        "SceneCamera3D":{"fov":40}}},
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1}}},
+      {"id":"land","components":{"Transform3D":{"position":[100,0,0]},
+        "TerrainRenderer3D":{"terrain":"land.kinterrain"}}}]})");
+    Assets3D assets{r3d, scratch.path};
+    SceneSession3DOptions options;
+    options.viewport = {160, 120};
+    options.view.samples = 1;
+    options.view.pick = true;
+    options.warm_up = false;
+    options.terrain_surface = *surface;
+    options.physics = World3DConfig{};
+    SceneSession3D session{r3d, assets, options};
+    if (auto loaded = session.load("terrain.kinscene"); !loaded)
+        for (const auto& e : loaded.diagnostics)
+            std::cerr << "terrain scene: " << e << '\n';
+    check(session.active(), "the terrain scene failed");
+    renderer.clear();
+    if (!session.render())
+        for (const auto& e : session.diagnostics())
+            std::cerr << e << '\n';
+    renderer.present();
+    check(session.terrains() && session.terrains()->size() == 1, "the terrain was not loaded");
+    const auto picked = session.pick({80, 60}).value_or(std::nullopt);
+    check(picked && picked->entity && picked->entity.id() == session.entity("land").id(),
+          "a pick on the terrain did not name its entity");
+    check(std::abs(picked->position.x - 132.0f) < 0.5f && std::abs(picked->position.y - 5.0f) < 0.1f,
+          "the terrain is not drawn at its entity's place");
+    World3D* physics = session.physics();
+    check(physics != nullptr, "the scene has no physics");
+    physics->step(1.0f / 60.0f);
+    const auto ray = physics->raycast({132, 30, 32}, {132, -10, 32});
+    check(ray && std::abs(ray->point.y - 5.0f) < 0.1f, "the terrain's collision is not at its place");
+    // Sculpted through the session: the drawn surface and, asked again, the collision follow.
+    Terrain3D* land = session.terrains()->terrain(session.entity("land"));
+    check(land != nullptr, "no terrain for the entity");
+    const auto changed = land->brush(
+        {.mode = TerrainBrushMode3D::Raise, .radius = 4.0f, .strength = 2.0f, .falloff = 0.0f}, {132.0f, 32.0f});
+    session.terrains()->heights_changed(session.entity("land"), changed); // (in place: World3D::set_heights)
+    renderer.clear();
+    check(bool(session.render()), "the sculpted terrain did not render");
+    renderer.present();
+    physics->step(1.0f / 60.0f);
+    const auto raised = session.pick({80, 60}).value_or(std::nullopt);
+    const auto again = physics->raycast({132, 30, 32}, {132, -10, 32});
+    check(raised && std::abs(raised->position.y - 7.0f) < 0.1f && again && std::abs(again->point.y - 7.0f) < 0.1f,
+          "sculpting did not move the surface and its collision");
+    std::cout << "terrain session: drawn, picked, collided and sculpted at its entity's place\n";
+}
+
 // Mirrors and portals authored in a scene (Mirror3D, Portal3D; PlanarViews3D through render()): through the portal
 // the view shows what a camera standing where the portals take the eye sees; without the planar surfaces the portal
 // is its stand-in colour; portal_step goes through it; a mirror's scene renders.
@@ -1354,6 +1586,57 @@ void gpu_probes(Renderer2D& renderer) {
     session.entity("room").get_mut<Transform3D>()->position = {0, 1.5f, 0};
     frame();
     check(captures({0, 1.5f, 0}) == 3, "moving the room's probe did not capture it again");
+    {
+        // A budget: one probe captured an update, the others in the next ones.
+        ReflectionProbes3D few{r3d, scratch.path};
+        few.max_captures = 1;
+        session.entity("shiny").get_mut<ReflectionProbe3D>()->every_frame = false;
+        u32 made[3]{};
+        for (u32& n : made) {
+            renderer.clear();
+            check(few.update(*session.world(), *session.scene()), "a budgeted update failed");
+            n = few.captures();
+            renderer.present();
+        }
+        check(made[0] == 1 && made[1] == 1 && made[2] == 0, "the capture budget was not kept");
+        session.entity("shiny").get_mut<ReflectionProbe3D>()->every_frame = true;
+    }
+    {
+        // A budget with live probes that render some of their faces an update: the faces of a capture the budget
+        // leaves for later are not skipped, so each probe renders all six in turn and publishes once a round.
+        ReflectionProbes3D few{r3d, scratch.path};
+        few.max_captures = 1;
+        for (const char* id : {"room", "shiny"}) {
+            auto* c = session.entity(id).get_mut<ReflectionProbe3D>();
+            c->every_frame = true;
+            c->faces_per_frame = 3;
+        }
+        std::vector<ReflectionProbeSource3D>& placed_now = session.scene()->lights.reflection_probes;
+        const auto update = [&] {
+            session.scene()->time += 0.1f; // (as a session's steps do: the oldest capture goes first)
+            placed_now.clear();
+            renderer.clear();
+            check(few.update(*session.world(), *session.scene()), "a budgeted update failed");
+            renderer.present();
+        };
+        const auto published = [&](Vec3f at) {
+            const auto found = std::find_if(placed_now.begin(), placed_now.end(),
+                                            [&](const ReflectionProbeSource3D& p) { return p.position == at; });
+            check(found != placed_now.end() && found->capture, "a budgeted probe was not placed");
+            return found->capture.backend()->generation();
+        };
+        update(); // (the first captures, whole: one an update)
+        update();
+        const Vec3f room = session.entity("room").get<Transform3D>()->position, shiny{2, 1, 0};
+        const u64 room_before = published(room), shiny_before = published(shiny);
+        for (u32 i = 0; i < 8; ++i) // four renders of three faces each probe: two rounds
+            update();
+        check(published(room) == room_before + 2 && published(shiny) == shiny_before + 2,
+              "a budget skipped live probes' faces");
+        session.entity("room").get_mut<ReflectionProbe3D>()->every_frame = false;
+        for (const char* id : {"room", "shiny"})
+            session.entity(id).get_mut<ReflectionProbe3D>()->faces_per_frame = 6;
+    }
     // Baked: every probe captured and written to the content (probes/<authored id>.hdr), its `baked` set; a scene
     // naming that picture loads it instead of capturing it, and moving it does not capture it again.
     ReflectionProbes3D baker{r3d, scratch.path};
@@ -1565,6 +1848,119 @@ void gpu_frame_cost(Renderer2D& renderer) {
 }
 } // namespace
 
+// Baked lighting on entities: a model standing still (StaticLighting3D, its lightmap UVs laid out at load) under a
+// Baked lamp. bake_scene_lighting writes the bake into the content and sets the entity's lightmap and the
+// environment's `baked_lighting`; the session then draws it, so that the lamp (not drawn any more) still lights the box
+// from its lightmap, switched off or not. Without the bake, the switched-off lamp lights nothing.
+void gpu_baked_lighting(Renderer2D& renderer) {
+    Scratch scratch;
+    std::filesystem::copy_file(std::filesystem::path(KIN_TEST_MODELS) / "parts.glb", scratch.path / "parts.glb");
+    write(scratch.path / "baked_lighting.kinscene", R"({"schema":"kin.scene/1","entities":[
+      {"id":"camera","components":{"Transform3D":{"position":[0,0,5]},"SceneCamera3D":{"fov":50}}},
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1,"ambient":[0,0,0],"sun_color":[0,0,0],
+        "bake_samples":32,"bake_bounces":1,"bake_probe_samples":64}}},
+      {"id":"box","components":{"Transform3D":{"position":[0,0,0]},"ModelRenderer3D":{"asset":"parts.glb"},
+        "StaticLighting3D":{}}},
+      {"id":"lamp","components":{"Transform3D":{"position":[0,0,2.5]},
+        "PointLight3D":{"color":[8,8,8],"radius":10,"bake":"baked"}}}]})");
+    Renderer3D r3d{renderer};
+    Assets3D assets{r3d, scratch.path};
+    SceneSession3DOptions options;
+    options.viewport = {160, 120};
+    options.view.samples = 1;
+    options.warm_up = false;
+    SceneSession3D session{r3d, assets, options};
+    check(session.load("baked_lighting.kinscene"), "baked lighting scene failed");
+    const auto lit = [&] {
+        renderer.clear();
+        if (!session.render())
+            for (const auto& e : session.diagnostics())
+                std::cerr << e << '\n';
+        renderer.draw_texture(session.view()->texture(), {0, 0, 160, 120});
+        std::vector<u8> pixels;
+        Vec2i size;
+        check(renderer.read_rgba({0, 0, 160, 120}, pixels, size), "baked lighting read failed");
+        renderer.present();
+        const auto at = session.scene()->camera.project({0, 0, 0.5f}, {0, 0, 160, 120});
+        check(bool(at), "the box is off screen");
+        // (The box is red: the lamp's light on it, red.)
+        return int(pixels[(std::size_t(at->pos.y) * 160 + std::size_t(at->pos.x)) * 4]);
+    };
+    const int drawn = lit();
+    check(session.scene()->lights.points.size() == 1 && session.scene()->lights.points[0].bake == LightBake3D::Baked,
+          "the lamp's bake mode was not collected");
+    auto stats = bake_scene_lighting(*session.world(), r3d, scratch.path, "lighting");
+    if (!stats)
+        for (const auto& e : stats.diagnostics)
+            std::cerr << e << '\n';
+    check(stats.ok() && stats->lightmapped > 0, "bake_scene_lighting failed");
+    check(std::filesystem::exists(scratch.path / "lighting" / "lighting.json") &&
+              std::filesystem::exists(scratch.path / "lighting" / "lightmap_0.hdr"),
+          "the bake was not written");
+    check(session.entity("box").get<StaticLighting3D>()->lightmap == 1, "the box's lightmap was not set");
+    check(session.entity("environment").get<SceneEnvironment3D>()->baked_lighting == "lighting",
+          "the environment does not name the bake");
+    session.entity("lamp").get_mut<PointLight3D>()->enabled = false;
+    const int baked = lit();
+    check(bool(session.scene()->baked_lighting), "the session did not draw the bake");
+    session.entity("environment").get_mut<SceneEnvironment3D>()->baked_lighting.clear();
+    const int dark = lit();
+    std::cerr << "baked lighting: lamp drawn " << drawn << ", baked (lamp off) " << baked << ", unbaked (lamp off) "
+              << dark << '\n';
+    check(drawn > 100 && baked > 100 && dark < 10, "the bake does not light the box as the lamp did");
+    // Baked again into the same folder: the running session draws the new bake. What is not baked this time loses the
+    // place it had (it would read another copy's).
+    const auto bake = [&] {
+        const auto made = bake_scene_lighting(*session.world(), r3d, scratch.path, "lighting");
+        if (!made)
+            for (const auto& e : made.diagnostics)
+                std::cerr << e << '\n';
+        check(made.ok(), "baking again failed");
+    };
+    auto lamp = session.entity("lamp");
+    const auto lamp_on = [&](bool on) { lamp.get_mut<PointLight3D>()->enabled = on; };
+    const auto look = [&](const char* what) {
+        lamp_on(false);
+        const int at = lit();
+        std::cerr << "baked lighting, " << what << ": " << at << '\n';
+        return at;
+    };
+    lamp_on(true);
+    lamp.get_mut<PointLight3D>()->color = {0.05f, 0.05f, 0.05f};
+    bake();
+    check(look("the lamp dimmed, baked again") < baked / 2, "the session kept the bake before");
+    lamp_on(true);
+    lamp.get_mut<PointLight3D>()->color = {8, 8, 8};
+    auto away = session.world()->entity();
+    away.set(Transform3D{.position = {50, 0, 0}})
+        .set(ModelRenderer3D{.model = session.entity("box").get<ModelRenderer3D>()->model, .visible = false})
+        .set(StaticLighting3D{.lightmap = 7});
+    bake();
+    check(look("bright, baked again") > baked - 6, "the session kept the bake before");
+    check(away.get<StaticLighting3D>()->lightmap == 0, "a copy that was not baked kept a place in the bake");
+    // Between the lamp and the box: a pane of clear glass and a cut-out with nothing left in it let the light through;
+    // the same card solid hides it.
+    const auto card_mesh = r3d.create_mesh(meshes::plane({6, 6})).value_or({});
+    auto card = session.world()->entity();
+    const auto with_card = [&](const Material3D& material, const char* what) {
+        card.set(Transform3D{.position = {0, 0, 1.2f}, .rotation = Quatf::axis_angle({1, 0, 0}, 90)})
+            .set(MeshRenderer3D{.mesh = card_mesh, .material = material})
+            .set(StaticLighting3D{.lightmapped = false});
+        lamp_on(true);
+        (void)lit();
+        bake();
+        card.remove<MeshRenderer3D>();
+        return look(what);
+    };
+    const int solid = with_card({.double_sided = true}, "behind a solid card");
+    const int glass =
+        with_card({.color = Color::rgba(255, 255, 255, 20), .double_sided = true, .blend = Blend3D::Alpha}, "glass");
+    const int cut = with_card({.color = Color::rgba(255, 255, 255, 0), .double_sided = true, .blend = Blend3D::Mask},
+                              "a cut-out, cut away");
+    check(solid < 20 && glass > baked - 30 && cut > baked - 12, "the bake takes glass or a cut-out as solid");
+    std::cout << "baked lighting: baked from entities, drawn by the session\n";
+}
+
 int main(int argc, char** argv) {
     // The CPU and headless checks run everywhere (CI's jobs without a GPU too); only the GPU checks are skipped there.
     try {
@@ -1588,12 +1984,17 @@ int main(int argc, char** argv) {
             throw std::runtime_error("GPU backend required for lifecycle checks");
         ready = true;
         Renderer2D renderer{std::move(backend)};
+        gpu_temporal_view_options(renderer);
+        gpu_camera_effect_settings(renderer);
+        gpu_cloud_settings(renderer);
         gpu_live_edits(renderer);
         gpu_session(renderer);
         gpu_prepared_requests(renderer);
         gpu_pick(renderer);
         gpu_planar(renderer);
+        gpu_terrain(renderer);
         gpu_probes(renderer);
+        gpu_baked_lighting(renderer);
         gpu_frame_pick(renderer);
         gpu_frame_cost(renderer);
         std::cout << "Transactional scene lifecycle, reload, budgets and ownership checks passed\n";

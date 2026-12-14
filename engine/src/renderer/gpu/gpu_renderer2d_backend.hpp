@@ -14,9 +14,6 @@
 #include <kin/platform/window.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/texture.hpp>
-#if defined(KIN_EXPERIMENTAL_3D)
-#include "gpu_renderer3d.hpp"
-#endif
 #include "gpu_shader.hpp"
 #include "gpu_texture.hpp"
 
@@ -30,8 +27,12 @@
 #include <vector>
 
 namespace kin {
+class IGpuParticleBackend3D;
+struct GeometryTargets3D;
 
 namespace gpu {
+class GpuRenderer3D;
+class GpuPost3D;
 #if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
 class NativeRayScene;
 struct NativeRayShadow;
@@ -253,6 +254,11 @@ public:
 
 private:
 #if defined(KIN_EXPERIMENTAL_3D)
+    friend class gpu::GpuPost3D;
+    const gpu::GpuTexture* sampled_texture(const Texture& texture) const {
+        const auto* t = dynamic_cast<const gpu::GpuTextureBackend*>(texture.backend().get());
+        return t && t->texture() && t->texture().belongs_to(_device.handle()) ? &t->texture() : nullptr;
+    }
     friend class gpu::GpuRenderer3D; // records views into this frame, with its device and pipelines
 #endif
     // The blend a draw uses: its own (`natural`) under BlendMode::Alpha, else
@@ -367,6 +373,7 @@ private:
     gpu::GpuGeometryBatch _batch;
     std::optional<gpu::GpuFrame> _frame;
     std::vector<std::shared_ptr<ITextureBackend>> _retained;            // textures the frame's draws use
+    std::vector<std::shared_ptr<IGpuParticleBackend3D>> _retained_particles;
     std::vector<std::shared_ptr<IDataBufferBackend>> _retained_buffers; // and data buffers
     std::vector<gpu::GpuTexture> _retired_textures; // replaced this frame (made mipmapped), kept till submit
     SDL_GPUSampler* _sampler_mipmapped = nullptr;   // trilinear, for ScaleMode::Mipmapped

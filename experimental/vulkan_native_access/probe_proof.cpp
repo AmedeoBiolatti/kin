@@ -786,6 +786,9 @@ void check_native_probes(App& app) {
         return pixels;
     };
     const auto native_picture = picture(true);
+    stock.portals.push_back({{.position = {-1, 0, 0}, .size = {1, 2}}, {.position = {1, 0, 0}, .size = {1, 2}}});
+    const auto linked = picture(false);
+    need(picture(true, false) == linked, "linked portal fallback preserves voxel GI pixels");
     stock.clear();
     auto glass = glow;
     glass.blend = Blend3D::Alpha;

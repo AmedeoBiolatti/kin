@@ -123,6 +123,12 @@ void assign_shadow_slots(ShadowSlots3D& slots, std::span<const ShadowRequest3D> 
                          std::vector<i32>& slot_of) {
     const std::size_t count = slots.held.size();
     slot_of.assign(requests.size(), -1);
+    slots.asked.resize(count, 0);
+    ++slots.calls;
+    const u64 call = slots.now != 0 ? slots.now : slots.calls;
+    for (std::size_t slot = 0; slot < count; ++slot)
+        if (slots.held[slot] != 0 && call - std::min(slots.asked[slot], call) > slots.keep)
+            slots.held[slot] = 0; // (chosen by no call for `keep`)
     // Importance, times the hysteresis for a light that holds a slot already; the first request wins a tie.
     std::vector<std::pair<f32, std::size_t>> order;
     order.reserve(requests.size());
@@ -137,29 +143,40 @@ void assign_shadow_slots(ShadowSlots3D& slots, std::span<const ShadowRequest3D> 
     if (order.size() > count) {
         order.resize(count);
     }
-    // Those that held a slot keep it; the slots of the others are freed.
-    std::vector<u64> next(count, 0);
+    // Those chosen that hold a slot keep it; the others' holders keep theirs until a newcomer needs one.
+    std::vector<bool> taken(count, false);
     std::vector<std::size_t> unplaced;
     for (const auto& [score, i] : order) {
         const auto held = std::find(slots.held.begin(), slots.held.end(), requests[i].key);
         if (held != slots.held.end()) {
             const std::size_t slot = static_cast<std::size_t>(held - slots.held.begin());
-            next[slot] = requests[i].key;
+            taken[slot] = true;
+            slots.asked[slot] = call;
             slot_of[i] = static_cast<i32>(slot);
         } else {
             unplaced.push_back(i);
         }
     }
+    // A newcomer: a free slot, else the one whose holder was chosen longest ago (the lowest slot on a tie).
     for (const std::size_t i : unplaced) {
+        std::size_t best = count;
         for (std::size_t slot = 0; slot < count; ++slot) {
-            if (next[slot] == 0) {
-                next[slot] = requests[i].key;
-                slot_of[i] = static_cast<i32>(slot);
+            if (taken[slot])
+                continue;
+            if (slots.held[slot] == 0) {
+                best = slot;
                 break;
             }
+            if (best == count || slots.asked[slot] < slots.asked[best])
+                best = slot;
         }
+        if (best == count)
+            break; // (never: no more chosen than slots)
+        slots.held[best] = requests[i].key;
+        slots.asked[best] = call;
+        taken[best] = true;
+        slot_of[i] = static_cast<i32>(best);
     }
-    slots.held = std::move(next);
 }
 
 } // namespace kin

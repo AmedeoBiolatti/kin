@@ -3,6 +3,7 @@
 #include <kin/ecs/render3d.hpp>
 #include <kin/render3d/assets3d.hpp>
 #include <kin/render3d/backend3d.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/material_asset3d.hpp>
 
 namespace kin {
@@ -22,18 +23,37 @@ struct SceneEnvironment3D {
     Lights3D lights;
     Sky3D sky;
     Fog3D fog;
+    Clouds3D clouds; // Scene3D::clouds (its weather_map from `clouds_weather`)
     AmbientOcclusion3D ambient_occlusion;
     ContactShadows3D contact_shadows;
     TemporalAA3D taa;
-    ScreenSpaceReflections3D ssr; // Scene3D::ssr
-    u32 anisotropy = 1;           // Scene3D::anisotropy (1 to 16)
-    f32 texture_lod_bias = 0.0f;  // Scene3D::texture_lod_bias (-2 to 2)
-    f32 specular_aa = 0.0f;       // Scene3D::specular_aa (0 to 1)
+    ScreenSpaceReflections3D ssr;   // Scene3D::ssr
+    CameraEffects3D camera_effects; // Scene3D::camera_effects
+    // The camera effects' pictures by content path, loaded into camera_effects by resolve_render3d_assets: the looks
+    // (Grade3D::lut, lut_to: a .cube or a LUT image) and the lens dirt (Glow3D::dirt, an sRGB image). Empty: whatever
+    // code set there stays. The bound_* are what they were loaded from (not authored).
+    ComponentAssetRef grade_lut;
+    ComponentAssetRef grade_lut_to;
+    ComponentAssetRef glow_dirt;
+    // The clouds' coverage map (Clouds3D::weather_map: a data image, r coverage, g kind), by content path.
+    ComponentAssetRef clouds_weather;
+    std::string bound_grade_lut, bound_grade_lut_to, bound_glow_dirt, bound_clouds_weather;
+    u32 anisotropy = 1;          // Scene3D::anisotropy (1 to 16)
+    f32 texture_lod_bias = 0.0f; // Scene3D::texture_lod_bias (-2 to 2)
+    f32 specular_aa = 0.0f;      // Scene3D::specular_aa (0 to 1)
     Lod3D lod;
+    // With lod.enabled: the levels the scene's static models are loaded with (MeshOptions3D::levels), or their clusters
+    // (which lod.occlusion needs, and has made). Read as the scene's assets are resolved.
+    u32 lod_levels = 4;
+    bool lod_clusters = false;
     GlobalIllumination3D global_illumination; // Scene3D::global_illumination
     // The picture (samples, background, hdr, exposure, bloom). `pick` is not
     // authored and never applied: picking is the game's (see scene3d_view_options).
     ViewOptions3D view;
+    // Baked lighting (kin/scene/baked_lighting_scene3d.hpp): the content folder of the bake that lights the scene
+    // (empty: none), and how bake_scene_lighting makes it.
+    std::string baked_lighting;
+    LightBakeSettings3D bake{};
     bool enabled = true;
     i32 priority = 0;
 };

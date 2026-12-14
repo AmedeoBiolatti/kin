@@ -222,8 +222,14 @@ private:
         ~Inside() { --depth; }
     };
 
+    // Objects and arrays nested deeper than this are refused: each is a call, and the text may be anyone's.
+    static constexpr i32 max_depth = 512;
+
     bool parse_object(JsonValue& out) {
         const Inside inside{_depth};
+        if (_depth > max_depth) {
+            return fail("nested too deep");
+        }
         ++_pos; // consume '{'
         JsonValue::Object object;
         skip_ws();
@@ -328,6 +334,9 @@ private:
 
     bool parse_array(JsonValue& out) {
         const Inside inside{_depth};
+        if (_depth > max_depth) {
+            return fail("nested too deep");
+        }
         ++_pos; // consume '['
         JsonValue::Array array;
         skip_ws();

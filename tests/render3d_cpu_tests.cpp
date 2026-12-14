@@ -3,9 +3,12 @@
 // with thousands of edits a frame), and the layout revision's counting of groups gaining or losing bounds.
 // ParticleSystem3D: the wind a system's particles feel is Wind3D::velocity's field, whatever the number of particles.
 
+#include "../engine/src/render3d/frame_recipe3d.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
 #include <iostream>
 #include <kin/render3d/mesh_clusters3d.hpp>
@@ -16,11 +19,74 @@
 #include <limits>
 #include <memory>
 #include <set>
+#include <string_view>
 #include <vector>
 
 using namespace kin;
 
 namespace {
+
+void test_frame_plans() {
+    detail::FramePlan3D plan;
+    const Vec2i size{160, 120};
+    const detail::FrameConfig3D stock{.size = size, .linear = true, .bloom = true, .shading = size};
+    auto custom = stock;
+    custom.custom_bloom = true;
+    auto third = stock;
+    third.exposure = true;
+    assert(plan.prepare(stock) && !plan.reused);
+    std::weak_ptr<const CompiledResourceGraph> original = plan.current().graph;
+    const auto scratch = plan.current().bloom_scratch_slot;
+    assert(scratch != graph_no_slot);
+    assert(plan.prepare(custom) && !plan.reused && plan.current().bloom_scratch_slot == graph_no_slot);
+    std::weak_ptr<const CompiledResourceGraph> replacement = plan.current().graph;
+    assert(plan.prepare(stock) && plan.reused && plan.compile_ms == 0);
+    assert(plan.current().graph == original.lock() && plan.current().bloom_scratch_slot == scratch);
+    assert(plan.current().operations.size() == plan.current().graph->order.size());
+    assert(plan.prepare(third) && !plan.reused && replacement.expired() && !original.expired());
+    auto resized = stock;
+    resized.size = resized.shading = {129, 97};
+    assert(plan.prepare(resized) && !plan.reused && original.expired());
+    assert(plan.prepare(third) && !plan.reused);
+    assert(plan.prepare(stock, true) && !plan.reused);
+    assert(plan.prepare(third, true) && !plan.reused);
+    assert(plan.prepare(third, true) && plan.reused);
+}
+
+// Isolate CPU plan selection from rendering, GPU work, timing instrumentation and presentation.
+void benchmark_frame_plans() {
+    constexpr u32 iterations = 3000;
+    for (const Vec2i size : {Vec2i{1280, 720}, Vec2i{2560, 1440}}) {
+        const detail::FrameConfig3D hdr{.size = size,
+                                        .linear = true,
+                                        .bloom = true,
+                                        .exposure = true,
+                                        .geometry = true,
+                                        .shading = size,
+                                        .velocity = true,
+                                        .shadow_cache = true};
+        std::array configs{hdr, hdr, hdr};
+        configs[1].ssr = true;
+        configs[2].fog_volume = true;
+        for (u32 period : {1u, 2u, 3u}) {
+            for (const bool reference : {true, false}) {
+                detail::FramePlan3D plan;
+                u32 compiles = 0;
+                for (u32 i = 0; i < period; ++i)
+                    assert(plan.prepare(configs[i], reference));
+                const auto start = std::chrono::steady_clock::now();
+                for (u32 i = 0; i < iterations; ++i) {
+                    assert(plan.prepare(configs[i % period], reference));
+                    compiles += !plan.reused;
+                }
+                const auto ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - start);
+                std::cout << size.y << "p period=" << period << " slots=" << (reference ? 1 : 2)
+                          << " compiles=" << compiles << '/' << iterations << " ns/prepare=" << ns.count() / iterations
+                          << '\n';
+            }
+        }
+    }
+}
 
 struct Lcg {
     u32 s = 99;
@@ -35,6 +101,23 @@ struct Lcg {
 Mesh3D test_mesh() {
     struct Fake final : IMeshBackend3D {};
     return Mesh3D{std::make_shared<Fake>(), 24, 36, {{-0.5f, -1.0f, -0.25f}, {0.5f, 1.0f, 0.25f}}};
+}
+
+// The depth of field's blur radius (kin::depth_of_field_radius) for a 50 mm lens on a full-frame sensor at f/2,
+// focused at 5 m, over 1000 pixels: f^2 / (N (s - f)) = 0.0025 / 9.9 m on the 24 mm sensor, so 5.26 pixels at
+// infinity, half that at 10 m, as much in front at 2.5 m, none at the focus or for an orthographic camera.
+void test_dof_radius() {
+    kin::Camera3D camera;
+    camera.fov = 2.0f * std::atan(12.0f / 50.0f) * (180.0f / 3.14159265f);
+    const kin::DepthOfField3D dof{.enabled = true, .focus_distance = 5.0f, .aperture = 2.0f, .sensor_height = 24.0f};
+    const auto near = [](float a, float b) { return std::abs(a - b) < 1e-3f * std::max(1.0f, std::abs(b)); };
+    const float infinity = 1000.0f * 0.05f * 0.05f / (2.0f * 2.0f * 4.95f * 0.024f);
+    assert(near(kin::depth_of_field_radius(dof, camera, 1000.0f, std::numeric_limits<float>::infinity()), infinity));
+    assert(near(kin::depth_of_field_radius(dof, camera, 1000.0f, 10.0f), infinity * 0.5f));
+    assert(near(kin::depth_of_field_radius(dof, camera, 1000.0f, 2.5f), -infinity));
+    assert(kin::depth_of_field_radius(dof, camera, 1000.0f, 5.0f) == 0.0f);
+    camera.projection = kin::Projection3D::Orthographic;
+    assert(kin::depth_of_field_radius(dof, camera, 1000.0f, 10.0f) == 0.0f);
 }
 
 void test_draw_revisions() {
@@ -748,10 +831,109 @@ void test_sun_times_at_the_poles() {
     assert(!london.polar_day && !london.polar_night && london.sunrise > 3.5f && london.sunrise < 3.9f);
 }
 
+// Scene3D::clouds' layer (cloud_model::layer_span, kin_cloud_span's arithmetic): straight up from the ground it is the
+// layer's own heights; a little over the level, it is met where the ray reaches the curved base, and cut at
+// `distance`; level or down, never (the sky's ground); from inside, from the eye; from above, down to the base. And its
+// noise tiles: a texel on one edge is as like the opposite edge's as its own neighbours are like it.
+void test_cloud_layer_and_noise() {
+    using namespace kin;
+    Clouds3D clouds{.bottom = 1500.0f, .top = 4000.0f};
+    const auto near = [](f32 a, f32 b, f32 tolerance) { return std::abs(a - b) <= tolerance; };
+    auto s = cloud_model::layer_span(clouds, {0.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    assert(near(s[0], 1499.0f, 0.05f) && near(s[1], 3999.0f, 0.05f));
+    // A ray a thousandth over the level: where y0 + t dy + t^2 (1 - dy^2) / 2R reaches the base.
+    const Vec3f low = normalize(Vec3f{1.0f, 0.001f, 0.0f});
+    s = cloud_model::layer_span(clouds, {0.0f, 1.0f, 0.0f}, low);
+    const double a = (1.0 - double(low.y) * low.y) / (2.0 * clouds.planet_radius);
+    const double level = (-double(low.y) + std::sqrt(double(low.y) * low.y + 4.0 * a * 1499.0)) / (2.0 * a);
+    assert(near(s[0], f32(level), f32(0.002 * level)) && near(s[1], clouds.distance, 1.0f));
+    clouds.distance = 100000.0f; // nearer than the base's crossing: nothing
+    s = cloud_model::layer_span(clouds, {0.0f, 1.0f, 0.0f}, low);
+    assert(s[0] > s[1]);
+    // Level or a hair under it, none (the sky's ground is there), though the curved shell would have some.
+    s = cloud_model::layer_span(clouds, {0.0f, 1.0f, 0.0f}, {1.0f, 0.0f, 0.0f});
+    assert(s[0] > s[1]);
+    clouds.distance = 150000.0f;
+    s = cloud_model::layer_span(clouds, {0.0f, 1.0f, 0.0f}, normalize(Vec3f{1.0f, -0.05f, 0.0f}));
+    assert(s[0] > s[1]);
+    s = cloud_model::layer_span(clouds, {0.0f, 2000.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    assert(s[0] == 0.0f && near(s[1], 2000.0f, 0.05f));
+    s = cloud_model::layer_span(clouds, {0.0f, 2000.0f, 0.0f}, {0.0f, -1.0f, 0.0f});
+    assert(s[0] == 0.0f && near(s[1], 500.0f, 0.05f));
+    s = cloud_model::layer_span(clouds, {30.0f, 5000.0f, 40.0f}, {0.0f, -1.0f, 0.0f});
+    assert(near(s[0], 1000.0f, 0.05f) && near(s[1], 3500.0f, 0.05f));
+    // An eye under the ground sees none; nor one above the layer looking up.
+    s = cloud_model::layer_span(clouds, {0.0f, -1.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    assert(s[0] > s[1]);
+    s = cloud_model::layer_span(clouds, {0.0f, 5000.0f, 0.0f}, {0.0f, 1.0f, 0.0f});
+    assert(s[0] > s[1]);
+
+    // How much of the sky they cover round a point: none without coverage, all of it overcast, some in between.
+    Clouds3D covering{.enabled = true, .coverage = 0.0f};
+    assert(cloud_model::cover_share(covering, {}, 0.0f) == 0.0f);
+    covering.coverage = 1.0f;
+    assert(cloud_model::cover_share(covering, {}, 0.0f) == 1.0f);
+    covering.coverage = 0.5f;
+    const f32 half = cloud_model::cover_share(covering, {}, 0.0f);
+    assert(half > 0.15f && half < 0.85f);
+
+    using cloud_model::Noise;
+    for (const Noise noise : {Noise::Shape, Noise::Detail, Noise::Weather}) {
+        const u32 size = noise == Noise::Shape    ? cloud_model::shape_size
+                         : noise == Noise::Detail ? cloud_model::detail_size
+                                                  : cloud_model::weather_size;
+        const u32 deep = noise == Noise::Weather ? 1u : size;
+        const u32 channels = noise == Noise::Weather ? 2u : 3u;
+        double across = 0.0, within = 0.0;
+        std::array<f32, 4> least{1, 1, 1, 1}, most{0, 0, 0, 0};
+        u32 count = 0;
+        for (u32 z = 0; z < deep; z += std::max(1u, deep / 8)) {
+            for (u32 y = 0; y < size; y += size / 16) {
+                const auto first = cloud_model::noise_texel(noise, 0, y, z);
+                const auto second = cloud_model::noise_texel(noise, 1, y, z);
+                const auto last = cloud_model::noise_texel(noise, size - 1, y, z);
+                for (u32 c = 0; c < 4; ++c) {
+                    assert(first[c] >= 0.0f && first[c] <= 1.0f && std::isfinite(first[c]));
+                    least[c] = std::min(least[c], first[c]);
+                    most[c] = std::max(most[c], first[c]);
+                }
+                for (u32 c = 0; c < channels; ++c) {
+                    across += std::abs(first[c] - last[c]);
+                    within += std::abs(first[c] - second[c]);
+                }
+                ++count;
+            }
+        }
+        assert(count > 0 && across < 1.6 * within + 0.01 * count);
+        for (u32 c = 0; c < channels; ++c) {
+            assert(most[c] - least[c] > 0.3f); // each channel spans much of its range
+        }
+    }
+}
+
 } // namespace
 
-int main() {
+// A copy drawn again (Scene3D::draw_again) is the same copy: its lightmap too.
+void test_draw_again_lightmap() {
+    struct Fake final : IMeshBackend3D {};
+    const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
+    Scene3D scene;
+    const MeshInstance3D copy{.tint = Color::rgb(1, 2, 3), .id = 9, .lightmap = 5};
+    assert(scene.draw_instanced(mesh, std::span(&copy, 1), {}));
+    assert(scene.draw_again(0, 0, Mat4f::translation({4, 0, 0}), DrawClip3D::whole, 11));
+    const MeshInstance3D& again = scene.instances()[scene.draws()[1].first];
+    assert(again.lightmap == 5 && again.id == 9 && again.history_id == 11 && again.tint == copy.tint);
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--frame-plans") {
+        benchmark_frame_plans();
+        return 0;
+    }
+    test_frame_plans();
+    test_draw_again_lightmap();
     test_unbounded_skin_pose();
+    test_dof_radius();
     test_draw_revisions();
     test_scene_instance_exposure();
     test_affine_bounds();
@@ -764,8 +946,10 @@ int main() {
     test_time_of_day_clock_exact();
     test_sun_times_at_the_poles();
     test_renderer_owned_sky_lighting();
-    std::cout << "render3d on the CPU: instance batch bounds exact after scattered, spanning and broken edits, a tight "
-                 "change history past 16 edits, "
-                 "particle wind within 1e-3 m/s of Wind3D::velocity, particle catch-up capped at 30 steps, the game "
-                 "clock exact over an hour of frames, polar day and night at the poles\n";
+    test_cloud_layer_and_noise();
+    std::cout
+        << "render3d on the CPU: instance batch bounds exact after scattered, spanning and broken edits, a tight "
+           "change history past 16 edits, "
+           "particle wind within 1e-3 m/s of Wind3D::velocity, particle catch-up capped at 30 steps, the game "
+           "clock exact over an hour of frames, polar day and night at the poles, the clouds' layer and tiling noise\n";
 }

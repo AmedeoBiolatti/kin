@@ -30,12 +30,12 @@ void main() {
     if (alpha < material.params.w) {
         discard;
     }
-    if (material.params.w > 0.0) {
-        alpha = 1.0;
+    if (material.params.w != 0.0) {
+        alpha = 1.0; // a cut-out where it stays, or opaque: its alpha means nothing
     }
     vec3 c = material.params.y > 0.5
                  ? s.base_color + s.emission
-                 : kin_lit_surface(s) + s.emission;
+                 : kin_lit_surface(s) + s.emission * kin_subsurface_keep(s.subsurface).y; // (as below)
     if (frame.time.z > 0.5) {
         c = kin_surface_channel(int(frame.time.z + 0.5), s.base_color, s.normal, s.occlusion, s.roughness, s.metallic,
                                 s.emission, material.params.y > 0.5, alpha);
@@ -48,11 +48,11 @@ void main() {
     if (alpha < material.params.w) {
         discard;
     }
-    // A cut-out is opaque where it stays.
-    if (material.params.w > 0.0) {
+#endif
+    // A cut-out is opaque where it stays; an opaque material (negative), whatever its alpha.
+    if (material.params.w != 0.0) {
         alpha = 1.0;
     }
-#endif
     vec3 c;
     if (material.params.y > 0.5) {
         // Keep the legacy no-map operation order identical to the minimal unlit shader.
@@ -61,7 +61,9 @@ void main() {
                 : color.rgb + kin_emissive(color.rgb);
     } else {
         const vec2 mr = kin_metallic_roughness();
-        c = kin_lit(color.rgb, kin_normal(), mr.x, mr.y, kin_occlusion()) + kin_emissive(color.rgb);
+        // (The subsurface pass leaves the emission out: kin_subsurface_keep's y.)
+        c = kin_lit(color.rgb, kin_normal(), mr.x, mr.y, kin_occlusion()) +
+            kin_emissive(color.rgb) * kin_subsurface_keep(kin_subsurface_share).y;
     }
     if (frame.time.z > 0.5) {
         const vec2 mr = kin_metallic_roughness();

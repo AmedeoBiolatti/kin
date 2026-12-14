@@ -9,6 +9,176 @@ releases may change APIs.
 
 ### Added
 
+- The opt-in [Vulkan experiment](../experimental/vulkan_native_access/README.md)
+  adds hardware ray queries for sun shadows, diffuse GI and glossy reflections.
+  Standard builds keep the existing rendering paths.
+- Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
+  with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
+  The default of zero keeps the fixed filter.
+- Point and spot lights can shine through [one linked portal](rendering_3d.md#mirrors-and-portals)
+  onto surfaces, into diffuse GI and through volumetric fog. Rebuild cooked materials
+  and custom surface shaders to include the new lighting path.
+- `kin_import_material godot --graphs` preserves [backlighting](rendering_quality.md#q4-materials)
+  from lit Standard and ORM materials and the VisualShader Backlight output.
+- Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
+  with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
+  before or after temporal resolve and reuse the view's depth and normals.
+- `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
+  graph with per-operation CPU timings. The stock template remains available before rendering.
+
+### Changed
+
+- Native 3D views batch compatible meshes submitted individually each frame and do less work
+  for cascaded shadows and temporal anti-aliasing. See the [performance measurements](rendering_measurements.md#cascades-temporal-resolve-and-dynamic-submissions-2026-12-12)
+  for the tested scenes and the cost of the new index uploads.
+- Native 3D views reuse the last two frame plans at the same resolution. Glow reuses one
+  half-size RGBA16F texture. [Reference mode](rendering_validation.md#comparing-stock-frame-plans)
+  keeps a single plan, separate glow output and unfused screen-space blurs for comparisons.
+
+### Fixed
+
+- [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
+  crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
+  moving lamps more closely where their beams overlap.
+- 3D [screen-space reflections](rendering_quality.md#q3-reflections) fall back to local probes or the
+  environment when a newly visible surface would otherwise reflect the previous frame's blocker.
+- 3D GI probes now trace through empty parts of partially covered voxels on both sides of surfaces.
+  Local one-sided back hits no longer dim the irradiance of an active probe. See the
+  [quality and cost measurements](rendering_quality.md#q2-indirect-light).
+- 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
+  targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
+  was added or removed. The same held in reflection captures of a scene drawn with TAA.
+- 3D: a scene with more than about 12,500 copies drawn with surface-shader materials no longer uploads its material
+  table again on every render: the surface parameters sit beside the `debug.draw_command_budget` cap, which covers the
+  material records (`draw_material_gpu_bytes` counts both).
+- 3D: a glTF node that mirrors keeps the lightmap UVs its file gives (`TEXCOORD_1`), as its other nodes do.
+- 3D: a glTF whose `byteStride` or accessor count makes a range wrap round is refused instead of read outside its
+  buffer, and a picture too large to copy (tens of thousands of pixels a side) decodes as an empty image instead of
+  throwing or writing past its buffer.
+- 3D: with `ReflectionProbes3D::max_captures`, live probes that render `faces_per_frame` faces at a time no longer skip
+  the faces of captures the budget leaves for later, so each renders all six in turn and is published once a round;
+  a probe that moves while it waits is captured whole.
+- 3D: a probe whose `baked` picture cannot be read fails one update and is then left out (it was read again, and failed
+  the session's render, every frame). Where reflection captures or baked lighting cannot be made (a back end without
+  them), the probes or the bake are left out with one line in the log, instead of failing the render.
+- 3D: 2D draws made after `Renderer3D::update_gpu_particles` (or `create_gpu_particles`) or a reflection capture, in
+  the same frame, are drawn instead of dropped; a capture asked to publish with no face to render no longer reads a
+  frame that may not exist.
+- 3D: in a content folder (not a pack), a material graph whose source is newer than its cooked file is no longer
+  refused where the source cannot be compiled (no glslc): the cooked file is used, with a warning.
+
+## [0.4.0] — 2026-12-02
+
+A release for 3D lighting, cameras and speed, and the first networking. The native 3D renderer bakes lighting
+(lightmaps and light probes, from a CPU path tracer), draws heightmap terrain, subsurface scattering, volumetric clouds,
+GPU particles and temporal upscaling, and gains a camera's effects: depth of field, motion blur, glow and lens flares,
+lens, film and grade (see [3D rendering](rendering_3d.md)). The browser's 3D comes closer to the native renderer: HDR,
+material graphs, volumetric fog, decals and local lights' shadows. A review of the 3D renderer fixed what it found
+(shadow caches, mirrors and portals, baked lighting, loaders) and made rendering faster: retained instances and merged
+draws under temporal anti-aliasing and with baked lighting, shadow caches shared by a frame's views, the bake's probes
+once a copy ([measured](rendering_measurements.md)); `Renderer3D::explain` says what a scene asks for and does not get.
+Replays and networked games get maths and seeds that give the same bits everywhere, and experimental networking
+arrives: input sync with lockstep and rollback ([networking](networking.md)).
+
+### Upgrading from 0.3.0
+
+- `Blend3D::Opaque` ignores alpha: a surface that relied on its alpha to darken or to cut it needs `Mask` or `Alpha`.
+- A draw whose material cannot be drawn (a shader of another device, inputs made for another shader) is left out of the
+  render instead of failing it.
+- With `Lights3D::cache_shadows` and one sun cascade (levels of detail off), every caster in the shadow area is drawn
+  into the sun's map, not only those whose shadow reaches the view: the map is kept as the camera moves and across a
+  frame's views.
+- `Scene3D::baked_probes_per_copy` is 1: copies no larger than a probe spacing take the bake's probes once a copy (their
+  light no longer varies across them but for their normal); 0 gives every pixel its own, as before.
+- `KinSurface::specular` 0 reflects nothing at grazing angles either.
+- Scene files refuse a `local_shadow_resolution` above 4096 and accept up to 8 `max_shadowed_points`.
+- The stock 3D frame graph has 15 passes (`frame_graph_passes3d`: depth of field and motion blur).
+- Lua's string hashing has a fixed seed: `pairs` walks string and number keys in one order everywhere.
+- The browser renders material graphs from the GLSL that cooked graphs carry from version 5: cook graphs again for
+  WebGL2 (older ones still load natively).
+
+### Added
+
+- Baked lighting ([3D rendering](rendering_3d.md#baked-lighting)): a deterministic, multithreaded CPU path tracer
+  (`bake_lighting`) bakes lightmaps for static meshes (`MeshData3D::lightmap_uv`, imported from glTF `TEXCOORD_1` or
+  laid out with xatlas: `generate_lightmap_uv`, `MeshOptions3D::lightmap_uv`) and a grid of light probes for what
+  moves, from the sky, emissive surfaces and lights by their `LightBake3D` (Realtime, Mixed: bounce baked, Baked: all
+  baked and no longer drawn). `Renderer3D::create_baked_lighting` and `Scene3D::baked_lighting` draw it through new
+  light variants; `MeshInstance3D::lightmap` picks a copy's lightmap. Entities: `StaticLighting3D`, lights' and the
+  environment's `bake` modes, `SceneEnvironment3D::baked_lighting`, `bake_scene_lighting` and
+  `SceneBakedLighting3D` (`SceneSession3D` applies it): the bake samples materials' base colour and emission maps
+  (`Renderer3D::read_texture_colors`) and the sky as drawn (`read_sky_environment`, `read_environment`). Probes keep
+  their light from leaking through walls (per-axis visibility, as DDGI's); surface shaders (material graphs) read the
+  bake through four new `SurfaceVariant3D` baked variants (cooked or built where asked: `--baked-lighting`, `BAKED_LIGHTING`, also on `kin_compile_surface_shader` and `kin_terrain_surface`; the terrain reads the probes), custom shaders through `KIN_BAKED_LIGHT` (`kin_lit`,
+  `kin_baked_light`); lightmapped meshes can have levels of detail. Files:
+  `save_baked_lighting`/`load_baked_lighting`. Native SDL_GPU only so far (not WebGL2).
+
+- 3D heightmap terrain ([3D rendering](rendering_3d.md#terrain)): `Terrain3D` with CDLOD level of detail (one
+  instanced grid, heights and morphing in kin's terrain surface, every pass culled by the nodes' boxes), up to 16
+  weight-mapped layers with height blending, sculpting brushes (raise, lower, smooth, flatten, noise, paint) with
+  stroke undo/redo, `.kinterrain` files, raw/8-bit height map loading and a Jolt height field
+  (`terrain_shape3d`, updated in place by `update_terrain_collision` / `World3D::set_heights`); 16-bit PNG height
+  maps; `TerrainRenderer3D` in scene files and the ECS (drawn, picked and collided by `SceneSession3D`, `Terrains3D`);
+  `terrain_mesh3d` for navigation meshes; global illumination sees it (`SurfaceGi3D::Terrain`: the voxelizer shapes
+  the grid by the height map). `kin_terrain_surface(<target>)` and `kin_compile_surface_shader(...
+  OFFSET)` build surfaces with vertex offsets. Sample: `examples/terrain_editor`. Native renderer only.
+- 3D subsurface scattering ([3D rendering](rendering_3d.md#subsurface-scattering)): `Material3D::subsurface`,
+  `subsurface_radius` (presets for skin, marble, wax, jade, milk, leaf) and light through thick parts
+  (`subsurface_transmission`, thickness from the shadow maps or `subsurface_thickness`); disc-sampled Burley as Unity
+  HDRP and Unreal 5, fitted to kin's forward renderer (a subsurface pass, a compute spread, an add-back inside the
+  main pass). Material files: `subsurface*`; surface shaders and material graphs (`subsurface`,
+  `subsurface_thickness` outputs: a mask, a thickness map); imported from Unreal's Subsurface Profile, Unity HDRP's
+  diffusion profiles, Godot's `subsurf_scatter_*` and glTF diffuse transmission through a volume. Checked against
+  Cycles' Christensen-Burley (`tools/cycles/subsurface.py`, the `subsurface` reference scene). Native renderer only;
+  HDR or TAA views.
+- 3D volumetric clouds ([3D rendering](rendering_3d.md#volumetric-clouds)): `Scene3D::clouds` (`Clouds3D`) draws a
+  layer of ray-marched clouds as Unreal's Volumetric Cloud and Unity's Volumetric Clouds do: a procedural coverage map,
+  Perlin-Worley shapes worn by Worley detail, drifting with the wind; lit by the sun through the procedural sky at
+  their height (red after sunset), two scattering lobes with multiple-scattering octaves and the sky's ambient; the
+  sky's air and the fog in front. Walked at half resolution and blended over frames; drawn over the sky and behind
+  nearer meshes. Their shadow (`Clouds3D::shadows`, on by default) darkens the sun on the meshes the depth pre-pass
+  draws (which it turns on) and in the volumetric fog, whose sun comes down through their gaps. With
+  `Lights3D::sky_lights_scene` they are in the sky's ambient light and reflections: an overcast greys and dims them.
+  The fog under them takes their colour (far hills fade into grey under an overcast). A game's coverage map
+  (`Clouds3D::weather_map`) replaces the default noise. Authored as `SceneEnvironment3D`'s `clouds_*` (the map as
+  `clouds_weather`, by path). WebGL2 draws them too (without their shadows or sky light). Geometry inside the layer
+  (a mountain in the clouds, a plane flying through them) takes the cloud in front of it: the walk stops at the depth
+  pre-pass's surfaces; the stock 3D frame graph's clouds work is two passes, `clouds` and `clouds_trace`.
+- 3D volumetric clouds under orthographic cameras ([3D rendering](rendering_3d.md#volumetric-clouds)): isometric and
+  top-down views draw them (parallel rays from the near plane) and their shadow, natively and in the browser.
+- 3D glow and lens flares ([3D rendering](rendering_3d.md#glow-and-lens-flares)): `Scene3D::camera_effects.glow`
+  makes the view's bloom wide (an energy-conserving mip chain, as Unreal's and Unity's) and adds lens dirt, ghosts, a
+  halo and anamorphic streaks; authored as `SceneEnvironment3D`'s `glow_*` (the dirt picture as `glow_dirt`, by path). With every
+  value at its default the bloom is unchanged. Native renderer only.
+- 3D lens, film and grade ([3D rendering](rendering_3d.md#lens-film-and-grade)): `Scene3D::camera_effects` gains a
+  vignette, chromatic aberration, film grain, a choice of tone curve (ACES, AgX, Khronos PBR Neutral), white balance,
+  contrast, saturation and a LUT look cross-faded between two, in the view's output pass; authored as
+  `SceneEnvironment3D`'s `lens_*`, `film_*` and `grade_*` (LUTs as `grade_lut`, `grade_lut_to`, by path). With them all at their defaults the
+  output is unchanged, byte for byte. Native renderer only.
+- 3D depth of field ([3D rendering](rendering_3d.md#depth-of-field)): `Scene3D::camera_effects.depth_of_field`, a
+  physical lens (focus distance, f-number, sensor height with the camera's fov) with round bokeh, the near blur
+  spreading over what is in focus, aperture blades for polygonal bokeh, and GPU autofocus on a point of the view
+  (checked against Cycles' thin lens: the same blur to half a pixel, `tools/cycles/defocus.py`); `kin::depth_of_field_radius` gives the
+  blur at a distance. Authored as `SceneEnvironment3D`'s `depth_of_field` and `dof_*`. Runs in HDR or temporally
+  anti-aliased views (without TAA it turns the depth pre-pass on); native renderer only. The stock 3D frame graph
+  gains a `depth_of_field` pass.
+- 3D motion blur ([3D rendering](rendering_3d.md#motion-blur)): `Scene3D::camera_effects.motion_blur` smears what
+  moves across the picture, the camera's motion and each object's, after the temporal resolve and before bloom
+  (shutter angle, longest smear, samples, how much of the camera's own motion, a frame-rate-independent mode); authored
+  as `SceneEnvironment3D`'s `motion_blur*`. Reads TAA's velocity (without TAA it runs TAA's passes with no jitter or history, one sample); native renderer only (WebGL2 says once it is
+  off). Mirrors, portals and reflection captures render without it. The stock 3D frame graph gains a `motion_blur`
+  pass (`frame_graph_passes3d` is 15 with depth of field's).
+- Experimental native GPU particles ([3D rendering](rendering_3d.md#particles-and-weather)):
+  persistent compute simulation, GPU-only sorting with CPU sprites and transparent meshes,
+  per-view TAA history, soft intersections and stock shadow casting and reception.
+  `GpuParticleSystem3D` uses explicit updates; rendering never advances simulation.
+  GPU results are visual rather than deterministic; use CPU particles for save/restore and rollback.
+- Experimental native temporal upscaling ([3D rendering](rendering_3d.md#temporal-upscaling)):
+  `ViewOptions3D::render_scale` shades at a lower resolution while retaining display-size output, picking and LOD;
+  `View3D::render_resolution()` reports the shading size. Requires temporal AA and backend support.
+  History warms up per pixel, with motion and transparent/particle rejection. Optional
+  `temporal_history_scale` keeps denser history at additional memory and resolve cost. Both scales default to 1,
+  preserving native rendering; cached portal and scene-session views follow changed temporal settings.
 - Determinism for replayed and networked games ([determinism](determinism.md)):
   - `kin::dmath` (sin, cos, sincos, tan, asin, acos, atan, atan2 in f32) gives
     the same bits with every compiler and CPU, checked by a golden hash on x64.
@@ -30,6 +200,74 @@ releases may change APIs.
   sync model, deterministic input sync, with lockstep and rollback, clock sync
   between peers, desync detection by state hashes and a rollback sync test.
   See [networking](networking.md).
+- Browser (WebGL2) 3D closer to native ([web](web.md#first-3d-view)): HDR views with native's bloom, auto exposure
+  and ACES output (they were refused, so a scene asking for HDR drew no 3D); material graphs and surface shaders, from
+  their GLSL (cooked graphs carry it from version 5; older ones still load); volumetric fog; spot lights; the 16 most
+  important point and spot lights in view instead of the first 16; `Material3D::uv_scale`/`uv_offset`; particles
+  (soft ones too, casting and receiving shadows) and weather, sorted with transparent meshes; decals, one draw
+  per picture; point, spot and moon shadows (on surfaces, particles and in volumetric fog). A custom
+  `Material3D::shader` draws as the stock material instead of refusing the view, and each feature the browser leaves
+  out is logged once. `IRendererBackend3D::create_surface_source` lets a backend make a surface from its source.
+- `Renderer3D::explain(view, scene)`, `Renderer3D::inactive()` and `RenderStats3D::inactive(Feature3D)`: what a scene
+  asks for that a render leaves out, and why ([3D rendering](rendering_3d.md#what-a-scene-asks-for-and-does-not-get)).
+- Scene files: `lod_levels` and `lod_clusters` on `SceneEnvironment3D`; with `lod_enabled` the scene's static models are
+  loaded with levels or clusters (the `lod_*` settings did nothing before). An invalid setting is named with its range.
+- `ReflectionProbes3D::max_captures` and `PlanarViews3D::max_views`: budgets for captures and planar pictures a frame.
+- `BakeSurface3D::blend`, `alpha` and `alpha_cutoff`: light passes cut-outs and blended surfaces in a bake.
+  `lightmap_uv_overlaps`, `read_terrain_mesh3d`, `SurfaceTraits3D::time`, `kin_render3d_bench frames`.
+
+### Changed
+
+- `Blend3D::Opaque` ignores alpha: it no longer darkens the surface nor makes holes in the view. Use `Mask` or `Alpha`
+  for those. (Not on WebGL2 yet.)
+- `KinSurface::specular` 0 reflects nothing at grazing angles either (its F90 fades below 2% reflectance, as Unreal's).
+- A draw whose material cannot be drawn with no longer fails the whole render: it is left out.
+- Scene files accept up to 8 `max_shadowed_points` and refuse a `local_shadow_resolution` above 4096, as the renderer.
+- ECS Tracked mode keeps its collected meshes in worlds with lights, emitters, decals and characters, and through edits
+  of components the meshes do not read.
+- A glTF mesh placed by several nodes is one mesh on the GPU; a node that mirrors no longer imports inside out, and a
+  second UV set whose islands overlap is not taken for lightmap UVs.
+- Laid-out lightmap UVs are kept in the bake cache. Sorted GPU emitters cost by their live particles, not their capacity.
+- A view's multisampled targets are made only by renders that draw into them (not under temporal anti-aliasing).
+- Less CPU a render ([measured](rendering_measurements.md#work-done-for-nothing-each-render-2026-12-02)): scenes drawn in
+  turn keep their draw layouts; sun-shadow casters that follow on are one draw (in every cascade); a cached sun map is found by the scenes'
+  revisions instead of comparing every caster, and its key is not made while the camera moves; what the materials ask
+  for is looked through once a draw revision, not every render; a batch's bounds are remade for the copies edited only.
+- `Lights3D::cache_shadows` works across views: a single sun map is camera-independent (every caster in the area is
+  drawn into it), so a moving camera and a frame's other views keep it; lamps keep their shadow slots and their places
+  in the map array while another view uses others (two cameras seeing different lamps redrew all their maps every
+  render: 24 maps to 0, 0.81 to 0.08 ms).
+- `Scene3D::baked_probes_per_copy` (default 1): copies no larger than a probe spacing take the bake's probes once a
+  copy, in a compute pass, instead of 48 texel fetches at every pixel; their light no longer varies across them but for
+  their normal. 0 keeps every pixel's own.
+- Baked lighting keeps merged draws (it drew every draw apart): discard-free opaque runs merge with the bake's variants
+  (lightmapped copies too). 8,000 probe-lit boxes a colour each: about 3,900 draws to 2.
+- Temporal anti-aliasing keeps retained instance tables and merged draws (it streamed every copy, one draw each): each
+  table has its rows' matrices of the frame before. 8,000 still boxes under TAA: 7,937 draws to 2, CPU 2.33 to 0.70 ms
+  ([measured](rendering_measurements.md#retained-tables-under-temporal-anti-aliasing-2026-12-02)).
+- Rigid opaque and alpha-masked meshes use a cheaper sun-shadow vertex shader when their draw needs no clipping.
+- The GPU renderer reorders full-detail triangles for stock sun shadows when doing so improves vertex reuse.
+  Qualifying meshes share the extra index buffer across all their instances.
+
+### Fixed
+
+- Unlit 3D meshes were speckled with the background where the main pass starts from the depth pre-pass's depth
+  (ambient occlusion, contact shadows, the clouds' shadow): their vertex shader's position is now invariant, as the
+  lit ones' is.
+- `Lights3D::cache_shadows`: a local light could be drawn with another light's shadow map; cut-outs kept shadows of what
+  they had been (alpha, UV offset, tint, surface parameters, maps rewritten in place).
+- A glTF whose `.bin` is shorter than declared crashed the loader; non-finite key times, deep JSON, wrapping offsets in
+  cooked graphs and OpenEXR files, and lightmap padding that fills a page are refused.
+- Mirrors and portals: decals, the clouds' depth bound and the clouds' shadow were misplaced in part-rendered views;
+  clustered meshes lost the half beyond a portal's plane.
+- Mirrored double-sided copies were lit inside out; decals were washed out on scattering materials and took no Baked
+  light; the fog's shafts were added over the overlay; motion blur without temporal anti-aliasing left grain and
+  flicker; `reset_history()` kept the reflections' last picture; composed particles were fogged as under a clear sky;
+  box emitters' directions followed their particles' places; a Baked sun shone through scattering materials.
+- Baked lighting: a re-bake into the same folder was not loaded; new lightmap places did not reach retained batches nor
+  `draw_again`; the denoiser carried light under walls; the bake took the models' own materials for the bound ones.
+- An animated emission colour used up the GI's emitters; prefab instances shared one animator and one set of morph
+  weights; a raw flecs world crashed in `animate`; terrain files could not be read from packs.
 
 ## [0.3.0] — 2026-11-10
 
@@ -3071,7 +3309,8 @@ First public release.
 - Demos (`games/`), the Signal Siege and Run Observatory examples, `kin_bench`,
   and the engine test suite.
 
-[Unreleased]: https://github.com/AmedeoBiolatti/kin/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/AmedeoBiolatti/kin/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/AmedeoBiolatti/kin/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/AmedeoBiolatti/kin/compare/v0.2.6...v0.3.0
 [0.2.6]: https://github.com/AmedeoBiolatti/kin/compare/v0.2.5...v0.2.6
 [0.2.5]: https://github.com/AmedeoBiolatti/kin/compare/v0.2.4...v0.2.5

@@ -443,7 +443,7 @@ Image decode_hdr(std::span<const u8> b, ImageRange* range) {
 Image decode_exr(std::span<const u8> b, ImageRange* range) {
     const auto fail = [](const std::string& why) { throw std::runtime_error("OpenEXR: " + why); };
     const auto u32_at = [&](size_t at) {
-        if (at + 4 > b.size())
+        if (at > b.size() || b.size() - at < 4)
             fail("cut short");
         u32 v;
         std::memcpy(&v, b.data() + at, 4);
@@ -518,11 +518,11 @@ Image decode_exr(std::span<const u8> b, ImageRange* range) {
         if (at + 8 * size_t(k) + 8 > b.size())
             fail("cut short");
         std::memcpy(&offset, b.data() + at + 8 * size_t(k), 8);
-        if (offset + 8 > b.size())
+        if (offset > b.size() || b.size() - offset < 8)
             fail("a block past the end");
         const i32 y = i32(u32_at(size_t(offset))) - window[1];
         const u32 bytes = u32_at(size_t(offset) + 4);
-        if (offset + 8 + bytes > b.size() || y < 0 || y >= height)
+        if (bytes > b.size() - offset - 8 || y < 0 || y >= height)
             fail("a broken block");
         const i64 rows = std::min<i64>(lines, height - y);
         size_t expected = 0;

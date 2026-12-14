@@ -23,6 +23,10 @@ void main() {
         discard;
     }
     alpha = 1.0;
+#else
+    if (material.params.w < 0.0) { // opaque: its alpha means nothing
+        alpha = 1.0;
+    }
 #endif
     vec3 c = color.rgb * (vec3(1.0) + vec3(material.params.x));
     if (frame.flags.x > 1.5) // (ViewOptions3D::compress)

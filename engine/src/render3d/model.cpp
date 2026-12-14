@@ -1,11 +1,14 @@
 #include "history3d.hpp"
 #include "model_bounds3d.hpp"
 
+#include <kin/assets/bake_cache.hpp>
 #include <kin/assets/content.hpp>
 #include <kin/assets/image.hpp>
 #include <kin/assets/texture_file.hpp>
+#include <kin/core/json_value.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/render3d/assets3d.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/model3d.hpp>
 #include <kin/render3d/model_geometry3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
@@ -40,6 +43,10 @@ cgltf_result read_file(const cgltf_memory_options*, const cgltf_file_options* op
     auto& files = *static_cast<GltfFiles*>(options->user_data);
     files.contents.push_back(std::move(*bytes));
     const auto view = files.contents.back().bytes;
+    // `*size` asks for that many bytes (a buffer's declared byteLength; 0: the whole file). cgltf_validate checks the
+    // accessors against what was declared, so a shorter file must not pass.
+    if (*size != 0 && view.size() < *size)
+        return cgltf_result_data_too_short;
     *size = view.size();
     *data = const_cast<std::byte*>(view.data());
     return cgltf_result_success;
@@ -214,6 +221,43 @@ const char* unreadable(const cgltf_accessor* accessor) {
         return "an accessor has no data";
     }
     return nullptr;
+}
+
+// Whether `count` elements of `size` bytes, `stride` apart from `offset`, lie inside `available` bytes, worked out
+// with no sum or product that can wrap.
+bool range_fits(cgltf_size available, cgltf_size offset, cgltf_size stride, cgltf_size size, cgltf_size count) {
+    if (count == 0)
+        return offset <= available;
+    if (offset > available || size > available - offset)
+        return false;
+    return count == 1 || stride == 0 || count - 1 <= (available - offset - size) / stride;
+}
+
+// cgltf_validate works out each range as offset + stride * (count - 1) + size in size_t: a byteStride or count from
+// the file can wrap that past its check, and a wrapped index count makes it scan far outside the buffer itself. So
+// buffer views, accessors and sparse ranges are checked here first, without wrapping.
+bool ranges_fit(const cgltf_data* data) {
+    for (cgltf_size i = 0; i < data->buffer_views_count; ++i) {
+        const cgltf_buffer_view& view = data->buffer_views[i];
+        if (view.buffer && !range_fits(view.buffer->size, view.offset, 0, view.size, 1))
+            return false;
+    }
+    for (cgltf_size i = 0; i < data->accessors_count; ++i) {
+        const cgltf_accessor& accessor = data->accessors[i];
+        const cgltf_size element = cgltf_calc_size(accessor.type, accessor.component_type);
+        if (accessor.buffer_view &&
+            !range_fits(accessor.buffer_view->size, accessor.offset, accessor.stride, element, accessor.count))
+            return false;
+        if (accessor.is_sparse) {
+            const cgltf_accessor_sparse& sparse = accessor.sparse;
+            const cgltf_size index = cgltf_component_size(sparse.indices_component_type);
+            if (!sparse.indices_buffer_view || !sparse.values_buffer_view ||
+                !range_fits(sparse.indices_buffer_view->size, sparse.indices_byte_offset, index, index, sparse.count) ||
+                !range_fits(sparse.values_buffer_view->size, sparse.values_byte_offset, element, element, sparse.count))
+                return false;
+        }
+    }
+    return true;
 }
 
 // Reads a glTF's nodes, meshes, skins and animations into ModelData3D (no GPU): the loader for a renderer (Loader,
@@ -581,10 +625,23 @@ private:
                     part.transform = Mat4f{};
                     part.skin = static_cast<i32>(info.skeleton);
                 } else {
-                    part.mesh = std::move(data);
+                    // A node that mirrors: the mirror made in the mesh (its triangles turned back to face out), so that
+                    // the part's transform does not and its faces are culled and lit as any other's.
+                    const bool mirrored = world.determinant() < 0.0f;
+                    const Mat4f flip = mirrored ? Mat4f::scaling({-1.0f, 1.0f, 1.0f}) : Mat4f{};
+                    if (mirrored) {
+                        part.mesh.append(data, flip);
+                        part.mesh.morph_weights = data.morph_weights;
+                        // append drops lightmap UVs (charts of several meshes would overlap); this part is the one
+                        // primitive, its vertices in the same order, so the authored charts still hold.
+                        part.mesh.lightmap_uv = std::move(data.lightmap_uv);
+                        part.transform = world * flip;
+                    } else {
+                        part.mesh = std::move(data);
+                    }
                     if (hang >= 0) {
                         part.node = hang;
-                        part.node_offset = below;
+                        part.node_offset = mirrored ? below * flip : below;
                         ++_node_parts;
                     }
                 }
@@ -903,11 +960,30 @@ private:
             data.morph_targets.clear();
             data.morph_weights.clear();
         }
+        // A second set of texture coordinates is where lightmaps are read (MeshData3D::lightmap_uv: Blender's second
+        // UV map, Unity's and Unreal's lightmap UVs), for a mesh that neither bends nor morphs, all of it in [0, 1].
+        if (const cgltf_accessor* second = attribute_index(primitive, cgltf_attribute_type_texcoord, 1);
+            second && second != uvs && second->type == cgltf_type_vec2 && second->count == positions->count && !skin &&
+            data.morph_targets.empty()) {
+            data.lightmap_uv.resize(positions->count);
+            bool inside = true;
+            for (cgltf_size i = 0; i < second->count && inside; ++i) {
+                Vec2f& uv = data.lightmap_uv[i];
+                inside = cgltf_accessor_read_float(second, i, &uv.x, 2) && std::isfinite(uv.x) && std::isfinite(uv.y) &&
+                         uv.x >= -1e-4f && uv.y >= -1e-4f && uv.x <= 1.0001f && uv.y <= 1.0001f;
+                uv = {std::clamp(uv.x, 0.0f, 1.0f), std::clamp(uv.y, 0.0f, 1.0f)};
+            }
+            // (A set whose islands overlap is another map's: light baked into it would show across unrelated
+            // triangles.)
+            if (!inside || lightmap_uv_overlaps(data))
+                data.lightmap_uv.clear();
+        }
         if (!normals) {
             // Flat: each triangle its own vertices, facing its own way. Morph targets move the same corners (their
             // normals stay the triangle's at rest).
             MeshData3D flat;
             flat.morph_weights = data.morph_weights;
+            const bool lightmapped = data.lightmapped();
             for (const MorphTarget3D& target : data.morph_targets)
                 flat.morph_targets.push_back({target.name, {}, {}});
             const std::size_t count = data.indices.empty() ? data.vertices.size() : data.indices.size();
@@ -925,6 +1001,8 @@ private:
                     flat.vertices.push_back(v[k]);
                     if (skin)
                         flat.skin.push_back(data.skin[at[k]]);
+                    if (lightmapped)
+                        flat.lightmap_uv.push_back(data.lightmap_uv[at[k]]);
                     for (std::size_t t = 0; t < data.morph_targets.size(); ++t)
                         flat.morph_targets[t].positions.push_back(data.morph_targets[t].positions[at[k]]);
                 }
@@ -1090,6 +1168,10 @@ private:
         for (std::size_t k = 0; k < keys; ++k) {
             cgltf_accessor_read_float(sampler.input, k, &times[k], 1);
         }
+        if (!std::ranges::all_of(times, [](f32 t) { return std::isfinite(t); })) {
+            unsupported("animation key times are not finite numbers", _label);
+            return;
+        }
         const std::size_t values = keys * per_key;
         if (channel.target_path == cgltf_animation_path_type_rotation) {
             Track3D<Quatf>& track = out.rotation;
@@ -1182,7 +1264,7 @@ GltfData parse_gltf(std::string_view bytes, const std::filesystem::path& path, s
         result = cgltf_load_buffers(&options, data, path.string().c_str());
     }
     if (result == cgltf_result_success && refused.empty()) {
-        result = cgltf_validate(data);
+        result = ranges_fit(data) ? cgltf_validate(data) : cgltf_result_data_too_short;
     }
     if (result != cgltf_result_success || !refused.empty()) {
         error = path.string() + ": " + (refused.empty() ? describe(result) : refused);
@@ -1261,14 +1343,29 @@ public:
             error = diagnostics3d_text(_issues);
             return {};
         }
+        // A mesh that several nodes place is one mesh on the GPU (known by its bytes), whose copies are drawn together.
+        std::map<std::pair<u64, u64>, Mesh3D> made;
         for (std::size_t i = 0; i < pending.size(); ++i) {
             auto& item = pending[i];
             auto& part = item.part;
-            auto mesh = upload(part.mesh);
+            const bool shared = !part.mesh.skinned() && !part.mesh.morphed();
+            std::pair<u64, u64> key{0xcbf29ce484222325ull, 0x9e3779b97f4a7c15ull};
+            if (shared)
+                for (u64* half : {&key.first, &key.second}) {
+                    *half =
+                        bake_hash(part.mesh.vertices.data(), part.mesh.vertices.size() * sizeof(MeshVertex3D), *half);
+                    *half = bake_hash(part.mesh.indices.data(), part.mesh.indices.size() * sizeof(u32), *half);
+                    *half =
+                        bake_hash(part.mesh.lightmap_uv.data(), part.mesh.lightmap_uv.size() * sizeof(Vec2f), *half);
+                }
+            const auto known = shared ? made.find(key) : made.end();
+            Result3D<Mesh3D> mesh = known != made.end() ? result3d(Mesh3D{known->second}) : upload(part.mesh);
             if (!mesh) {
                 error = _path.string() + ": " + part.name + ": " + diagnostics3d_text(mesh.diagnostics);
                 return {};
             }
+            if (shared && known == made.end())
+                made.emplace(key, *mesh);
             model.parts.push_back({std::move(part.name), std::move(*mesh), std::move(materials[i]), part.transform,
                                    part.skin, part.node, part.node_offset});
             part.mesh = {};
@@ -1286,6 +1383,39 @@ public:
     }
 
 private:
+    // KHR_materials_diffuse_transmission through a KHR_materials_volume (thickness above 0: a medium light goes
+    // through diffusely; skin, wax, a thick leaf) as kin's subsurface scattering (Material3D::subsurface): its diffuse
+    // transmission factor the share, light through thin parts on, the volume's thickness factor the thickness where no
+    // shadow map says, and the radius Burley's d for the mean free path the volume's attenuation says, distance /
+    // -ln(colour) a channel, over 3.5 (as subsurface_radius3d's presets; kin's skin radius without attenuation). A thin
+    // one (no volume) is not shown. (Not on blended or unlit materials, which do not scatter.) The diffuse transmission
+    // extension is read from its JSON (cgltf keeps it so).
+    static void gltf_subsurface(const cgltf_material& m, Material3D& out) {
+        if (!m.has_volume || m.volume.thickness_factor <= 0.0f || out.unlit || out.blend == Blend3D::Alpha ||
+            out.blend == Blend3D::Additive)
+            return;
+        f32 factor = 0.0f;
+        for (cgltf_size i = 0; i < m.extensions_count; ++i)
+            if (m.extensions[i].name && m.extensions[i].data &&
+                std::strcmp(m.extensions[i].name, "KHR_materials_diffuse_transmission") == 0)
+                if (const auto parsed = parse_json(m.extensions[i].data); parsed.ok())
+                    factor = static_cast<f32>(parsed.value->number_at("diffuseTransmissionFactor", 0.0));
+        if (factor <= 0.0f)
+            return;
+        out.subsurface = std::min(factor, 1.0f);
+        out.subsurface_transmission = true;
+        out.subsurface_thickness = m.volume.thickness_factor;
+        const f32 distance = m.volume.attenuation_distance;
+        if (distance > 0.0f && distance < 1e30f) {
+            const auto path = [&](f32 colour) {
+                const f32 absorbed = -std::log(std::clamp(colour, 1e-4f, 0.9999f));
+                return std::min(distance / absorbed, 100.0f * distance) / 3.5f;
+            };
+            out.subsurface_radius = {path(m.volume.attenuation_color[0]), path(m.volume.attenuation_color[1]),
+                                     path(m.volume.attenuation_color[2])};
+        }
+    }
+
     Material3D material(const cgltf_material* m) {
         Material3D out;
         out.wrap_u = out.wrap_v = Wrap3D::Repeat;
@@ -1316,6 +1446,7 @@ private:
                     : m->alpha_mode == cgltf_alpha_mode_mask ? Blend3D::Mask
                                                              : Blend3D::Opaque;
         out.alpha_cutoff = m->alpha_cutoff;
+        gltf_subsurface(*m, out);
         const auto sampler = [](const cgltf_texture* texture) -> std::optional<TextureSampler3D> {
             if (!texture)
                 return {};
@@ -1566,7 +1697,7 @@ static bool read_model_geometry3d_impl(const std::filesystem::path& path, ModelG
         check(parts && vertices && triangles, "collision model contains no triangles");
         check(cgltf_load_buffers(&options, data, path.string().c_str()) == cgltf_result_success,
               "collision buffers missing or exceed byte budget");
-        check(cgltf_validate(data) == cgltf_result_success, "invalid collision geometry accessors");
+        check(ranges_fit(data) && cgltf_validate(data) == cgltf_result_success, "invalid collision geometry accessors");
         ModelGeometry3D geometry;
         geometry.vertices.reserve(vertices);
         geometry.indices.reserve(triangles * 3);

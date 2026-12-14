@@ -11,7 +11,14 @@
 //                 [--ao] [--ao-radius R] [--ao-intensity I] [--ao-half]
 //                 [--contact-shadows] [--contact-distance D] [--contact-steps N]
 //                 [--contact-thickness T]
-//                 [--taa] [--taa-blend B] [--taa-sharpness S] [--taa-frames N]
+//                 [--taa] [--taa-blend B] [--taa-sharpness S] [--taa-frames N] [--motion-blur]
+//                 [--dof DISTANCE] [--dof-aperture N] [--dof-sensor MM] [--dof-autofocus] [--dof-blades N]
+//                 [--tone-curve aces|agx|neutral] [--vignette V] [--aberration A] [--grain G] [--temperature T]
+//                 [--glow-wide] [--ghosts G] [--halo H] [--streaks S] [--snapshot DIR]
+//                 [--subsurface skin|marble|wax|jade|milk|leaf] [--subsurface-scale S] [--transmission]
+//
+// --snapshot DIR writes each camera's scene as rendered for Blender's Cycles (write_scene_snapshot) into
+// DIR/<scene>_<camera>/, with kin's picture as kin.png: tools/cycles/compare.py renders and compares it.
 //                 [--supersample N] [--samples N]
 //                 [--lod] [--lod-error PX] [--lod-bias B] [--lod-force N] [--lod-levels N] [--lod-clusters]
 //                 [--lod-gpu | --lod-cpu] [--readback] [--gpu-pass-markers] [--lod-room TRIANGLES] [--lod-occlusion]
@@ -69,12 +76,14 @@
 // turbidity, sun_intensity, intensity, ground_color, sun_size, sun_disc, stars, star_brightness, moon: {enabled,
 // direction, size, light, color}, night_color, light_threshold, light_interval}`, `fog: {enabled, density,
 // height_density, height_falloff, base_height, start, max_opacity, color, color_from_sky, sun_scatter,
-// sun_anisotropy}`, `lights.sky_lights_scene`, and `time_of_day: {hours, day_of_year, latitude, axial_tilt,
-// moon_phase}` (applied to the sun, the moon's fill light, the ambient light, the moon of the sky and the fog's
-// colour); a camera may say `hours` (its own time of day: tod_sweep). `procedural: "landscape"` builds a 6 km valley: a
-// height-field, 2500 cone trees and six red pillars at 50 m to 4 km. --sky, --no-sky, --fog D, --no-fog, --sky-light
-// and --time H set or remove them for every scene. Spot lights and local shadows (P3b): `lights.spots: [{position,
-// direction | target, color, radius, size, inner, outer, shadow, attach}]`
+// sun_anisotropy, sun_shadows, volumetric: {enabled, intensity, anisotropy, distance, sun_and_moon}}`, `clouds:
+// {enabled, coverage, kind, bottom, top, density, ... every Clouds3D field}`, `lights.sky_lights_scene`, and
+// `time_of_day: {hours, day_of_year, latitude, axial_tilt, moon_phase}` (applied to the sun, the moon's fill light, the
+// ambient light, the moon of the sky and the fog's colour); a camera may say `hours` (its own time of day: tod_sweep).
+// `procedural: "landscape"` builds a 6 km valley: a height-field, 2500 cone trees and six red pillars at 50 m to 4 km.
+// --sky, --no-sky, --fog D, --no-fog, --sky-light and --time H set or remove them for every scene. Spot lights and
+// local shadows (P3b): `lights.spots: [{position, direction | target, color, radius, size, inner, outer, shadow,
+// attach}]`
 // (`shadow: true` or `{enabled, resolution, bias, normal_offset, near, distance, softness}`; `attach: {offset: [right,
 // up, forward], yaw, pitch}` carries the light with each camera: a flashlight), `lights.points[].shadow_enabled` and
 // `.size`, `lights.max_shadowed_spots`, `max_shadowed_points`, `local_shadow_resolution`, `fill_shadow: {enabled,
@@ -114,7 +123,9 @@
 #include <kin/platform/app.hpp>
 #include <kin/platform/process.hpp>
 #include <kin/render3d/renderer3d.hpp>
+#include <kin/render3d/snapshot3d.hpp>
 #include <kin/render3d/taa3d.hpp>
+#include <kin/render3d/terrain3d.hpp>
 #include <kin/render3d/timeofday3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
@@ -569,6 +580,134 @@ struct Motion {
 // valley's walls and mountains at the far end (vertices spaced finer near the camera), 2500 cone trees on its floor and
 // slopes, and six red pillars 40 m tall at 50, 200, 500, 1000, 2000 and 4000 m down the valley (their colour against
 // the fog tells the distance). The ground is coloured by height and slope: grass, rock, snow.
+// `procedural: "terrain"` (docs/rendering_3d.md, Terrain): a heightmap terrain (kin/render3d/terrain3d.hpp) of fractal
+// hills, centred on the origin: `terrain: {samples, spacing, height, node_quads, lod_distance, seed}`. Its surface
+// is compiled now (glslc).
+struct TerrainScene {
+    kin::Terrain3D terrain;
+    kin::Bounds3D bounds{};
+
+    static float hash(int x, int z, int seed) {
+        uint32_t h = static_cast<uint32_t>(x) * 374761393u + static_cast<uint32_t>(z) * 668265263u +
+                     static_cast<uint32_t>(seed) * 2246822519u;
+        h = (h ^ (h >> 13)) * 1274126177u;
+        return static_cast<float>((h ^ (h >> 16)) & 0xffffffu) / 16777215.0f;
+    }
+    static float noise(float x, float z, int seed) {
+        const int ix = static_cast<int>(std::floor(x)), iz = static_cast<int>(std::floor(z));
+        const float fx = x - static_cast<float>(ix), fz = z - static_cast<float>(iz);
+        const float ux = fx * fx * (3.0f - 2.0f * fx), uz = fz * fz * (3.0f - 2.0f * fz);
+        const float a = hash(ix, iz, seed), b = hash(ix + 1, iz, seed), c = hash(ix, iz + 1, seed),
+                    d = hash(ix + 1, iz + 1, seed);
+        return (a + (b - a) * ux) + ((c + (d - c) * ux) - (a + (b - a) * ux)) * uz;
+    }
+
+    bool make(kin::Renderer3D& r3d, const kin::JsonValue& doc) {
+        static const kin::JsonValue none;
+        const kin::JsonValue* t = doc.find("terrain");
+        const kin::JsonValue& d = t ? *t : none;
+        const int samples = static_cast<int>(d.number_at("samples", 1025));
+        const float spacing = static_cast<float>(d.number_at("spacing", 1.0));
+        const float height = static_cast<float>(d.number_at("height", 200.0));
+        const int seed = static_cast<int>(d.number_at("seed", 1));
+        auto surface = kin::compile_terrain_surface(r3d);
+        if (!surface) {
+            std::fprintf(stderr, "terrain: %s\n", kin::diagnostics3d_text(surface.diagnostics).c_str());
+            return false;
+        }
+        std::vector<kin::u16> heights(static_cast<std::size_t>(samples) * static_cast<std::size_t>(samples));
+        const float feature = 600.0f / spacing; // the largest hills' width, in samples
+        for (int z = 0; z < samples; ++z)
+            for (int x = 0; x < samples; ++x) {
+                float sum = 0.0f, amplitude = 0.5f, frequency = 1.0f / feature;
+                for (int o = 0; o < 8; ++o) {
+                    sum += amplitude *
+                           noise(static_cast<float>(x) * frequency, static_cast<float>(z) * frequency, seed + o);
+                    amplitude *= 0.5f;
+                    frequency *= 2.0f;
+                }
+                const float ridged = std::pow(std::clamp(sum, 0.0f, 1.0f), 1.6f);
+                heights[static_cast<std::size_t>(z) * static_cast<std::size_t>(samples) + static_cast<std::size_t>(x)] =
+                    static_cast<kin::u16>(std::lround(ridged * 65535.0f));
+            }
+        const float half = 0.5f * static_cast<float>(samples - 1) * spacing;
+        kin::TerrainDesc3D desc{.samples = {samples, samples},
+                                .spacing = spacing,
+                                .origin = {-half, 0.0f, -half},
+                                .max_height = height,
+                                .node_quads = static_cast<kin::u32>(d.number_at("node_quads", 32)),
+                                .lod_distance = static_cast<float>(d.number_at("lod_distance", 3.0))};
+        auto made = kin::Terrain3D::create(r3d, std::move(*surface), desc, heights);
+        if (!made) {
+            std::fprintf(stderr, "terrain: %s\n", kin::diagnostics3d_text(made.diagnostics).c_str());
+            return false;
+        }
+        terrain = std::move(*made);
+        bounds = {{-half, 0.0f, -half}, {half, height, half}};
+        if (d.bool_at("layers", true)) {
+            // Grass, rock where it is steep, snow high up: small noise pictures (their alpha the height), weights
+            // from the slope and the height.
+            const auto picture = [&](std::array<float, 3> a, std::array<float, 3> b, float scale, int s) {
+                kin::Image image{{128, 128}, std::vector<kin::u8>(128 * 128 * 4)};
+                for (int y = 0; y < 128; ++y)
+                    for (int x = 0; x < 128; ++x) {
+                        // (A noise repeating every picture: it tiles.)
+                        float v = 0.0f, amp = 0.5f;
+                        for (int o = 0, n = static_cast<int>(scale * 128.0f); o < 4; ++o, n *= 2, amp *= 0.5f) {
+                            const float px = static_cast<float>(x) * static_cast<float>(n) / 128.0f,
+                                        py = static_cast<float>(y) * static_cast<float>(n) / 128.0f;
+                            const int ix = static_cast<int>(px), iy = static_cast<int>(py);
+                            const float fx = px - static_cast<float>(ix), fy = py - static_cast<float>(iy);
+                            const float ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+                            const auto at = [&](int cx, int cy) { return hash(cx % n, cy % n, s + o); };
+                            const float top = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * ux;
+                            const float bottom = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * ux;
+                            v += amp * (top + (bottom - top) * uy);
+                        }
+                        kin::u8* px = &image.rgba[static_cast<std::size_t>(y * 128 + x) * 4];
+                        for (int c = 0; c < 3; ++c)
+                            px[c] = static_cast<kin::u8>(
+                                std::lround(255.0f * std::clamp(a[c] + (b[c] - a[c]) * v, 0.0f, 1.0f)));
+                        px[3] = static_cast<kin::u8>(std::lround(255.0f * std::clamp(v, 0.0f, 1.0f)));
+                    }
+                return image;
+            };
+            std::array<kin::TerrainLayer3D, 3> layers{};
+            layers[0] = {.albedo = picture({0.25f, 0.38f, 0.14f}, {0.42f, 0.5f, 0.2f}, 1.0f / 16.0f, 11),
+                         .roughness = 0.9f,
+                         .tile = 6.0f};
+            layers[1] = {.albedo = picture({0.35f, 0.33f, 0.3f}, {0.6f, 0.57f, 0.52f}, 1.0f / 8.0f, 21),
+                         .roughness = 0.8f,
+                         .tile = 9.0f};
+            layers[2] = {.albedo = picture({0.85f, 0.87f, 0.9f}, {0.98f, 0.98f, 1.0f}, 1.0f / 32.0f, 31),
+                         .roughness = 0.6f,
+                         .tile = 12.0f};
+            (void)terrain.set_layers(layers, {128, 128});
+            std::array<std::vector<kin::u8>, 3> w;
+            for (auto& v : w)
+                v.resize(heights.size());
+            for (int z = 0; z < samples; ++z)
+                for (int x = 0; x < samples; ++x) {
+                    const kin::Vec2f p{-half + static_cast<float>(x) * spacing,
+                                       -half + static_cast<float>(z) * spacing};
+                    const float slope = 1.0f - terrain.normal(p).value_or(kin::Vec3f{0, 1, 0}).y;
+                    const float h = (terrain.height(p).value_or(0.0f)) / height;
+                    const float rock = std::clamp((slope - 0.12f) * 8.0f, 0.0f, 1.0f);
+                    const float snow = std::clamp((h - 0.6f) * 6.0f, 0.0f, 1.0f) * (1.0f - rock);
+                    const std::size_t i =
+                        static_cast<std::size_t>(z) * static_cast<std::size_t>(samples) + static_cast<std::size_t>(x);
+                    w[1][i] = static_cast<kin::u8>(std::lround(rock * 255.0f));
+                    w[2][i] = static_cast<kin::u8>(std::lround(snow * 255.0f));
+                    w[0][i] = static_cast<kin::u8>(std::lround((1.0f - rock) * (1.0f - snow) * 255.0f));
+                }
+            for (kin::u32 l = 0; l < 3; ++l)
+                (void)terrain.set_weights(l, {0, 0}, {samples, samples}, w[l]);
+        }
+        return true;
+    }
+    kin::Status3D draw(kin::Scene3D& scene) { return terrain.draw(scene, 1); }
+};
+
 struct Landscape {
     kin::Mesh3D terrain, tree, pillar;
     std::vector<kin::MeshInstance3D> trees;
@@ -1898,6 +2037,18 @@ struct Overrides {
     bool graph_reference = false;
     bool taa = false;
     double taa_blend = 0.0, taa_sharpness = -1.0;
+    bool motion_blur = false;  // CameraEffects3D::motion_blur with its defaults (and --taa, whose velocity it reads)
+    kin::DepthOfField3D dof{}; // CameraEffects3D::depth_of_field (--dof DISTANCE turns it on)
+    kin::Lens3D lens{};        // and the lens, film and grade (--vignette, --aberration, --grain, --tone-curve, ...)
+    kin::Film3D film{};
+    kin::Grade3D grade{};
+    kin::Glow3D glow{};   // the glow's shape and the lens' flares (a scene's view needs bloom)
+    std::string snapshot; // --snapshot DIR
+    // --subsurface PRESET: every lit opaque material scatters (Material3D::subsurface 1), its radius the preset's times
+    // --subsurface-scale; --transmission lets light through too.
+    std::optional<kin::LinearRgb> subsurface;
+    float subsurface_scale = 1.0f;
+    bool transmission = false;
     bool lod = false;
     double lod_error = 0.0, lod_bias = 0.0;
     int lod_force = -2; // -2: the scene's own
@@ -2091,6 +2242,42 @@ void merge_sky(kin::Sky3D& sky, const kin::JsonValue* doc, const Overrides& over
     }
 }
 
+// Volumetric clouds: the scene file's `clouds` (every Clouds3D field by name; `wind` an [x, y, z]).
+void merge_clouds(kin::Clouds3D& clouds, const kin::JsonValue* doc) {
+    if (!doc) {
+        return;
+    }
+    clouds.enabled = doc->bool_at("enabled", true);
+    const auto number = [&](const char* name, float& value) {
+        value = static_cast<float>(doc->number_at(name, value));
+    };
+    number("coverage", clouds.coverage);
+    number("kind", clouds.kind);
+    number("bottom", clouds.bottom);
+    number("top", clouds.top);
+    number("density", clouds.density);
+    number("shape_scale", clouds.shape_scale);
+    number("detail_scale", clouds.detail_scale);
+    number("erosion", clouds.erosion);
+    number("weather_scale", clouds.weather_scale);
+    number("forward", clouds.forward);
+    number("backward", clouds.backward);
+    number("backward_share", clouds.backward_share);
+    number("multiple_scattering", clouds.multiple_scattering);
+    number("ambient", clouds.ambient);
+    number("planet_radius", clouds.planet_radius);
+    number("distance", clouds.distance);
+    number("resolution", clouds.resolution);
+    number("history", clouds.history);
+    number("shadow_strength", clouds.shadow_strength);
+    number("shadow_extent", clouds.shadow_extent);
+    clouds.shadows = doc->bool_at("shadows", clouds.shadows);
+    clouds.shadow_resolution = static_cast<kin::u32>(doc->number_at("shadow_resolution", clouds.shadow_resolution));
+    clouds.steps = static_cast<kin::u32>(doc->number_at("steps", clouds.steps));
+    clouds.light_steps = static_cast<kin::u32>(doc->number_at("light_steps", clouds.light_steps));
+    clouds.wind = vec3(doc->find("wind"), clouds.wind);
+}
+
 void merge_fog(kin::Fog3D& fog, const kin::JsonValue* doc, const Overrides& over) {
     if (doc) {
         fog.enabled = doc->bool_at("enabled", true);
@@ -2104,6 +2291,14 @@ void merge_fog(kin::Fog3D& fog, const kin::JsonValue* doc, const Overrides& over
         fog.colour_from_sky = doc->bool_at("color_from_sky", false);
         fog.sun_scatter = static_cast<float>(doc->number_at("sun_scatter", fog.sun_scatter));
         fog.sun_anisotropy = static_cast<float>(doc->number_at("sun_anisotropy", fog.sun_anisotropy));
+        fog.sun_shadows = doc->bool_at("sun_shadows", fog.sun_shadows);
+        if (const kin::JsonValue* v = doc->find("volumetric")) {
+            fog.volumetric.enabled = v->bool_at("enabled", true);
+            fog.volumetric.intensity = static_cast<float>(v->number_at("intensity", fog.volumetric.intensity));
+            fog.volumetric.anisotropy = static_cast<float>(v->number_at("anisotropy", fog.volumetric.anisotropy));
+            fog.volumetric.distance = static_cast<float>(v->number_at("distance", fog.volumetric.distance));
+            fog.volumetric.sun_and_moon = v->bool_at("sun_and_moon", fog.volumetric.sun_and_moon);
+        }
     }
     if (over.fog > 0.0) {
         fog.enabled = true;
@@ -2605,6 +2800,57 @@ int main(int argc, char** argv) {
             over.graph_reference = true;
         } else if (a == "--taa") {
             over.taa = true;
+        } else if (a == "--dof") {
+            over.dof.enabled = true;
+            over.dof.focus_distance = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--dof-aperture") {
+            over.dof.aperture = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--dof-sensor") {
+            over.dof.sensor_height = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--dof-blades") {
+            over.dof.blades = static_cast<kin::u32>(std::atoi(next().c_str()));
+        } else if (a == "--dof-autofocus") {
+            over.dof.enabled = true;
+            over.dof.autofocus = true;
+        } else if (a == "--tone-curve") {
+            const std::string curve = next();
+            over.grade.tone_curve = curve == "agx"       ? kin::ToneCurve3D::Agx
+                                    : curve == "neutral" ? kin::ToneCurve3D::Neutral
+                                                         : kin::ToneCurve3D::Aces;
+        } else if (a == "--vignette") {
+            over.lens.vignette = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--aberration") {
+            over.lens.chromatic_aberration = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--grain") {
+            over.film.grain = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--temperature") {
+            over.grade.temperature = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--subsurface") {
+            const std::string name = next();
+            const kin::SubsurfacePreset3D preset = name == "marble" ? kin::SubsurfacePreset3D::Marble
+                                                   : name == "wax"  ? kin::SubsurfacePreset3D::Wax
+                                                   : name == "jade" ? kin::SubsurfacePreset3D::Jade
+                                                   : name == "milk" ? kin::SubsurfacePreset3D::Milk
+                                                   : name == "leaf" ? kin::SubsurfacePreset3D::Leaf
+                                                                    : kin::SubsurfacePreset3D::Skin;
+            over.subsurface = kin::subsurface_radius3d(preset);
+        } else if (a == "--subsurface-scale") {
+            over.subsurface_scale = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--transmission") {
+            over.transmission = true;
+        } else if (a == "--snapshot") {
+            over.snapshot = next();
+        } else if (a == "--glow-wide") {
+            over.glow.wide = true;
+        } else if (a == "--ghosts") {
+            over.glow.ghosts = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--halo") {
+            over.glow.halo = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--streaks") {
+            over.glow.streaks = static_cast<float>(std::atof(next().c_str()));
+        } else if (a == "--motion-blur") {
+            over.taa = true;
+            over.motion_blur = true;
         } else if (a == "--taa-blend") {
             over.taa = true;
             over.taa_blend = std::atof(next().c_str());
@@ -2924,6 +3170,12 @@ int main(int argc, char** argv) {
         if (is_motion) {
             motion.make(r3d, levels_of(doc));
         }
+        TerrainScene terrain_scene;
+        const bool is_terrain = doc.string_at("procedural") == "terrain";
+        if (is_terrain && !terrain_scene.make(r3d, doc)) {
+            ++failures;
+            continue;
+        }
         Landscape landscape;
         const bool is_landscape = doc.string_at("procedural") == "landscape";
         if (is_landscape) {
@@ -3048,6 +3300,7 @@ int main(int argc, char** argv) {
             is_crowd       ? kin::Bounds3D{{0.0f, -1.0f, 0.0f}, {48.0f, 3.0f, 32.0f}}
             : is_motion    ? kin::Bounds3D{{-8.0f, -0.2f, -6.0f}, {8.0f, 4.0f, 6.0f}}
             : is_landscape ? kin::Bounds3D{{-3000.0f, -60.0f, -6000.0f}, {3000.0f, 1000.0f, 120.0f}}
+            : is_terrain   ? terrain_scene.bounds
             : is_stage     ? kin::Bounds3D{{-12.0f, -0.2f, -14.0f}, {12.0f, 7.0f, 8.0f}}
             : is_hidden
                 ? kin::Bounds3D{{-hidden.extent.x, -0.2f, -8.0f}, {hidden.extent.x, hidden.extent.y, hidden.extent.z}}
@@ -3148,6 +3401,12 @@ int main(int argc, char** argv) {
             merge_contact_shadows(scene.contact_shadows, doc.find("contact_shadows"), over);
             scene.taa = {};
             merge_taa(scene.taa, doc.find("taa"), over);
+            scene.camera_effects.motion_blur.enabled = over.motion_blur;
+            scene.camera_effects.depth_of_field = over.dof;
+            scene.camera_effects.lens = over.lens;
+            scene.camera_effects.film = over.film;
+            scene.camera_effects.grade = over.grade;
+            scene.camera_effects.glow = over.glow;
             scene.lod = {};
             merge_lod(scene.lod, scene.debug, doc.find("lod"), over);
             scene.debug.gpu_pass_markers = over.gpu_pass_markers;
@@ -3400,6 +3659,9 @@ int main(int argc, char** argv) {
             if (is_landscape) {
                 (void)landscape.draw(scene);
             }
+            if (is_terrain) {
+                (void)terrain_scene.draw(scene);
+            }
             if (is_stage) {
                 (void)stage.draw(scene);
             }
@@ -3409,6 +3671,8 @@ int main(int argc, char** argv) {
             merge_sky(scene.sky, doc.find("sky"), over);
             scene.fog = {};
             merge_fog(scene.fog, doc.find("fog"), over);
+            scene.clouds = {};
+            merge_clouds(scene.clouds, doc.find("clouds"));
             scene.lights.sky_lights_scene = lights.bool_at("sky_lights_scene") || over.sky_light;
             kin::TimeOfDay3D day;
             if (merge_time_of_day(day, doc.find("time_of_day"), camera_hours >= 0.0 ? camera_hours : over.time_hours)) {
@@ -3487,6 +3751,18 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("evaluation sequence requires frames, capture indices and capture log");
             const auto pose = [&](int time) {
                 fill_scene(eval_frames ? std::max(0, time) : time);
+                if (over.subsurface)
+                    for (std::size_t d = 0; d < scene.draws().size(); ++d) {
+                        kin::Material3D m = scene.draws()[d].material;
+                        if (m.unlit || (m.blend != kin::Blend3D::Opaque && m.blend != kin::Blend3D::Mask))
+                            continue;
+                        m.subsurface = 1.0f;
+                        m.subsurface_radius = {over.subsurface->r * over.subsurface_scale,
+                                               over.subsurface->g * over.subsurface_scale,
+                                               over.subsurface->b * over.subsurface_scale};
+                        m.subsurface_transmission = over.transmission;
+                        (void)scene.set_draw_material(d, m);
+                    }
                 if (eval_frames) {
                     const auto& step =
                         eval_frames->items()[std::clamp<int>(time, 0, int(eval_frames->items().size()) - 1)];
@@ -3525,6 +3801,11 @@ int main(int argc, char** argv) {
                 }
                 scene.camera = kin::Camera3D::look_at(eye + moved, target + moved, fov);
                 scene.camera.z_near = static_cast<float>(c.number_at("near", 0.05));
+                // `orthographic: H`: an orthographic camera H units tall (an isometric view).
+                if (const kin::JsonValue* height = c.find("orthographic")) {
+                    scene.camera.projection = kin::Projection3D::Orthographic;
+                    scene.camera.height = static_cast<float>(height->as_number());
+                }
                 attach();
             };
             if (!over.hitch.empty()) {
@@ -3704,6 +3985,23 @@ int main(int argc, char** argv) {
                 }
 
                 kin::save_image(image, png);
+                if (!over.snapshot.empty()) {
+                    const fs::path folder = fs::path(over.snapshot) / (name + "_" + camera_name);
+                    kin::SnapshotOptions3D written_with;
+                    written_with.view = {.background = colour(view_doc.find("background"), kin::Color::rgb(0, 0, 0)),
+                                         .hdr = view_doc.bool_at("hdr"),
+                                         .exposure = static_cast<float>(view_doc.number_at("exposure", 1.0)),
+                                         .bloom = static_cast<float>(view_doc.number_at("bloom", 0.0))};
+                    if (auto written = kin::write_scene_snapshot(r3d, scene, {width, height}, folder, written_with)) {
+                        kin::save_image(image, folder / "kin.png");
+                        std::printf("  snapshot %s: %u objects, %u baked\n", folder.string().c_str(),
+                                    written.value->objects, written.value->baked);
+                    } else {
+                        std::fprintf(stderr, "  %s: snapshot not written: %s\n", camera_name.c_str(),
+                                     kin::diagnostics3d_text(written.diagnostics).c_str());
+                        ++failures;
+                    }
+                }
                 if (over.flicker > 0) {
                     // Consecutive frames from here on (the animation, if any, goes on): how much does a pixel change
                     // from one to the next?

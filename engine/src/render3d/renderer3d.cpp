@@ -1,9 +1,13 @@
+#include "explain3d.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <kin/assets/bake_cache.hpp>
 #include <kin/core/jobs.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
 #include <limits>
@@ -35,6 +39,60 @@ Renderer3D::Renderer3D(Renderer2D& renderer) : _renderer(&renderer), _backend(re
 
 RendererCapabilities3D Renderer3D::capabilities() const {
     return _backend ? _backend->capabilities() : RendererCapabilities3D{};
+}
+
+Result3D<GpuParticleSystem3D> Renderer3D::create_gpu_particles(const ParticleDesc3D& d, u32 seed) {
+    _errors.clear();
+    const auto fail = [&](const char* reason) {
+        fail3d(_errors, "Renderer3D::create_gpu_particles", reason);
+        return Result3D<GpuParticleSystem3D>{std::nullopt, _errors};
+    };
+    const auto finite3 = [](Vec3f v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+    const auto range = [](ParticleRange3D r) { return std::isfinite(r.min) && std::isfinite(r.max) && r.min <= r.max; };
+    const auto colour = [](LinearRgb c) { return std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b); };
+    if (!d.max_particles || d.max_particles > 1048576 || !std::isfinite(d.rate) || d.rate < 0 ||
+        d.rate > 1048576 * 120.0f || !range(d.lifetime) || d.lifetime.min <= 0 || !range(d.speed) || !range(d.size) ||
+        d.size.min < 0 || !range(d.rotation) || !range(d.spin) || !finite3(d.extent) || d.extent.x < 0 ||
+        d.extent.y < 0 || d.extent.z < 0 || !finite3(d.velocity_min) || !finite3(d.velocity_max) ||
+        !finite3(d.gravity) || !std::isfinite(d.drag) || d.drag < 0 || !std::isfinite(d.wind_influence) ||
+        !colour(d.colour_start) || !colour(d.colour_end) ||
+        static_cast<u32>(d.shape) > static_cast<u32>(ParticleShape3D::Disc))
+        return fail("invalid capacity, emission, ranges or forces");
+    for (f32 f : {d.cone_angle,    d.spread,           d.size_start,    d.size_mid,         d.size_end,
+                  d.alpha_start,   d.alpha_end,        d.fade_in,       d.colour_variation, d.frames_per_life,
+                  d.ground_height, d.bounce,           d.look.axis.x,   d.look.axis.y,      d.look.axis.z,
+                  d.look.stretch,  d.look.stretch_min, d.look.softness, d.look.ring,        d.look.soft_distance,
+                  d.look.lit})
+        if (!std::isfinite(f))
+            return fail("non-finite lifetime curve or appearance");
+    const u64 frames = u64(std::max(d.look.atlas_columns, 1u)) * std::max(d.look.atlas_rows, 1u);
+    if (frames > std::numeric_limits<u32>::max() ||
+        static_cast<u32>(d.look.blend) > static_cast<u32>(ParticleBlend3D::Premultiplied) ||
+        static_cast<u32>(d.look.facing) > static_cast<u32>(ParticleFacing3D::Flat))
+        return fail("invalid atlas or particle appearance enum");
+    if (d.look.casts_shadow && (!std::isfinite(d.look.shadow_cutoff) || d.look.shadow_cutoff < 0 ||
+                                d.look.shadow_cutoff > 1 || !capabilities().particle_shadows))
+        return fail("invalid shadow cutoff or particle shadows unavailable");
+    if (!_backend || !_backend->capabilities().gpu_particles)
+        return fail("GPU particles are unavailable");
+    auto value = _backend->create_gpu_particles(d, seed);
+    if (!value)
+        return fail("device refused particle resources or texture");
+    return result3d(GpuParticleSystem3D{std::move(value)});
+}
+
+Status3D Renderer3D::update_gpu_particles(const GpuParticleSystem3D& system, const GpuParticleUpdate3D& u) {
+    _errors.clear();
+    bool finite = std::isfinite(u.dt) && u.dt >= 0 && u.dt <= ParticleSystem3D::max_catch_up &&
+                  std::isfinite(u.wind.x) && std::isfinite(u.wind.y) && std::isfinite(u.wind.z);
+    for (float f : u.transform.m)
+        finite = finite && std::isfinite(f);
+    if (!finite || !system || !_backend || !_backend->update_gpu_particles(system.backend(), u)) {
+        fail3d(_errors, "Renderer3D::update_gpu_particles",
+               "invalid update, foreign emitter or device recording failure");
+        return status3d(false, _errors);
+    }
+    return status3d(true);
 }
 
 // A bake that passed the cache's checksum but is not a build of this kind (a format changed without its version): built
@@ -72,14 +130,102 @@ Mesh3D Renderer3D::create_mesh_operation(const MeshData3D& data, const MeshOptio
     return upload_validated_mesh(data, requested);
 }
 
-Mesh3D Renderer3D::upload_validated_mesh(const MeshData3D& data, const MeshOptions3D& requested) {
+namespace {
+
+// Lightmap UVs laid out for a mesh, in the bake cache: its vertices (split at the charts' seams), triangles and UVs.
+constexpr u32 lightmap_uv_version = 1;
+
+u64 lightmap_uv_key(const MeshData3D& mesh, u32 resolution) {
+    BakeKey key{"lightmap-uv3d", lightmap_uv_version};
+    key.bytes(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D));
+    key.bytes(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+    key.value(resolution);
+    return key.hash();
+}
+
+std::vector<u8> save_lightmap_uv(const MeshData3D& mesh) {
+    const u64 counts[2] = {mesh.vertices.size(), mesh.indices.size()};
+    std::vector<u8> out;
+    const auto put = [&](const void* data, std::size_t size) {
+        const auto* p = static_cast<const u8*>(data);
+        out.insert(out.end(), p, p + size);
+    };
+    put(counts, sizeof(counts));
+    put(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D));
+    put(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+    put(mesh.lightmap_uv.data(), mesh.lightmap_uv.size() * sizeof(Vec2f));
+    return out;
+}
+
+bool restore_lightmap_uv(std::span<const u8> bytes, MeshData3D& mesh) {
+    u64 counts[2];
+    if (bytes.size() < sizeof(counts))
+        return false;
+    std::memcpy(counts, bytes.data(), sizeof(counts));
+    const u64 room = bytes.size() - sizeof(counts);
+    constexpr u64 each = sizeof(MeshVertex3D) + sizeof(Vec2f);
+    if (counts[0] > room / each || counts[1] > room / sizeof(u32) ||
+        counts[0] * each + counts[1] * sizeof(u32) != room || counts[1] != mesh.triangle_count() * 3)
+        return false;
+    MeshData3D out;
+    out.vertices.resize(counts[0]);
+    out.indices.resize(counts[1]);
+    out.lightmap_uv.resize(counts[0]);
+    const u8* p = bytes.data() + sizeof(counts);
+    const auto take = [&](void* to, std::size_t size) {
+        std::memcpy(to, p, size);
+        p += size;
+    };
+    take(out.vertices.data(), out.vertices.size() * sizeof(MeshVertex3D));
+    take(out.indices.data(), out.indices.size() * sizeof(u32));
+    take(out.lightmap_uv.data(), out.lightmap_uv.size() * sizeof(Vec2f));
+    if (!out.validate())
+        return false;
+    mesh = std::move(out);
+    return true;
+}
+
+} // namespace
+
+Mesh3D Renderer3D::upload_validated_mesh(const MeshData3D& given, const MeshOptions3D& requested) {
     _errors.clear();
     MeshOptions3D options = requested;
+    // Lightmap UVs laid out where asked for and missing (a static mesh drawn with its lightmap).
+    std::optional<MeshData3D> unwrapped;
+    if (options.lightmap_uv && !given.lightmapped() && !given.skinned() && !given.morphed()) {
+        unwrapped = given;
+        BakeCache* bake = _bake_cache && _bake_cache->enabled() ? _bake_cache : nullptr;
+        const u64 key = bake ? lightmap_uv_key(given, options.lightmap_resolution) : 0;
+        bool restored = false;
+        if (bake)
+            if (const std::optional<std::vector<u8>> baked = bake->read(key)) {
+                restored = restore_lightmap_uv(*baked, *unwrapped);
+                warn_refused_bake(restored);
+            }
+        Status3D laid = status3d(true);
+        if (!restored)
+            laid = generate_lightmap_uv(*unwrapped, {.resolution = options.lightmap_resolution});
+        if (!restored && laid && bake)
+            bake->write(key, save_lightmap_uv(*unwrapped));
+        if (!laid) {
+            KIN_LOG_WARN_F("render", "3D: lightmap UVs not made",
+                           (LogFields{{.name = "reason", .value = laid.diagnostics.front()}}));
+            unwrapped.reset();
+        }
+    }
+    const MeshData3D& data = unwrapped ? *unwrapped : given;
     if (data.morphed() && (options.clusters || options.levels > 1)) {
         // Morph targets move the vertices: levels and clusters are built from one shape and would not follow.
         KIN_LOG_WARN("render", "3D: a mesh with morph targets cannot have levels of detail or clusters: made without");
         options.clusters = false;
         options.levels = 1;
+    }
+    if (data.lightmapped() && options.clusters) {
+        // A cluster hierarchy welds the vertices anew: the lightmap UVs would not follow. Levels of detail keep them
+        // (a level is another list of the mesh's own triangles' vertices).
+        KIN_LOG_WARN("render", "3D: a mesh with lightmap UVs cannot have clusters: made with levels instead");
+        options.clusters = false;
+        options.levels = std::max(options.levels, 4u);
     }
     if (data.skinned() && (options.clusters || options.levels > 1)) {
         // A skinned mesh moves with its joints: levels and clusters are built from the mesh at rest and would not
@@ -298,6 +444,19 @@ Result3D<View3D> Renderer3D::create_view(Vec2i size, const ViewOptions3D& option
 View3D Renderer3D::create_view_operation(Vec2i size, const ViewOptions3D& options) {
     _errors.clear();
     size = at_least_one(size);
+    if (!std::isfinite(options.render_scale) || options.render_scale < 0.5f || options.render_scale > 1.0f ||
+        (options.render_scale < 1.0f && (!_backend || !_backend->capabilities().temporal_upscaling))) {
+        fail3d(_errors, "Renderer3D::create_view",
+               "render_scale must be in [0.5, 1]; below 1 requires native temporal upscaling support");
+        return {};
+    }
+    if (!std::isfinite(options.temporal_history_scale) || options.temporal_history_scale < 1.0f ||
+        options.temporal_history_scale > 2.0f ||
+        (options.temporal_history_scale > 1.0f && options.render_scale == 1.0f)) {
+        fail3d(_errors, "Renderer3D::create_view",
+               "temporal_history_scale must be in [1, 2]; above 1 requires render_scale below 1");
+        return {};
+    }
     const AutoExposure3D& a = options.auto_exposure;
     if (a.enabled && !(std::isfinite(a.key) && a.key > 0 && std::isfinite(a.min_ev) && std::isfinite(a.max_ev) &&
                        a.min_ev <= a.max_ev && std::isfinite(a.compensation_ev) && std::isfinite(a.speed_up) &&
@@ -328,6 +487,15 @@ bool Renderer3D::can_render_part(const View3D& view, const Scene3D& scene) const
 bool Renderer3D::can_render_part(const View3D& view, const Scene3D& scene, const View3D& lit_by) const {
     return _backend && view.backend() && lit_by.backend() &&
            _backend->renders_part(*view.backend(), scene, lit_by.backend());
+}
+
+Status3D Renderer3D::set_view_effects(View3D& view, const ViewEffects3D& effects) {
+    _errors.clear();
+    const auto* error = _backend && view.backend() ? _backend->set_view_effects(*view.backend(), effects)
+                                                   : "missing backend or invalid view";
+    if (error)
+        fail3d(_errors, "Renderer3D::set_view_effects", error);
+    return status3d(!error, _errors);
 }
 
 Status3D Renderer3D::resize(View3D& view, Vec2i size) {
@@ -716,6 +884,13 @@ bool Renderer3D::render_operation(View3D& view, const Scene3D& scene, const View
         _errors = overlay->diagnostics();
         return false;
     }
+    if (!scene.gpu_particle_draws().empty() && !capabilities().gpu_particles)
+        return fail3d(_errors, "Renderer3D::render", "GPU particles are unavailable on this backend");
+    _notes = {};
+    if (_backend)
+        explain3d(scene, view.backend()->options(), capabilities(), _renderer->hdr(), _notes);
+    for (const FeatureNote3D& n : _notes.all())
+        _stats.inactive_features |= 1u << static_cast<u32>(n.feature);
     const auto start = std::chrono::steady_clock::now();
     bool drawn = false;
     if (auto* fallback = dynamic_cast<FallbackView*>(view.backend())) {
@@ -729,14 +904,33 @@ bool Renderer3D::render_operation(View3D& view, const Scene3D& scene, const View
         _renderer->pop_render_target();
         drawn = true;
     } else if (_backend) {
-        drawn = lit_by && lit_by->backend()
-                    ? _backend->render_lit_by(*view.backend(), scene, *lit_by->backend(), _stats)
-                    : _backend->render(*view.backend(), scene, _stats);
+        try {
+            drawn = lit_by && lit_by->backend()
+                        ? _backend->render_lit_by(*view.backend(), scene, *lit_by->backend(), _stats)
+                        : _backend->render(*view.backend(), scene, _stats);
+        } catch (const std::exception& error) { // a buffer or a texture the device had no memory for
+            return fail3d(_errors, "Renderer3D::render", error.what());
+        }
     }
     _stats.cpu_ms = std::chrono::duration<f64, std::milli>(std::chrono::steady_clock::now() - start).count();
-    if (!drawn)
-        fail3d(_errors, "Renderer3D::render", _backend ? "device refused scene rendering" : "3D is not available");
+    if (!drawn) {
+        const char* why = _backend ? _backend->refusal() : nullptr;
+        fail3d(_errors, "Renderer3D::render",
+               why        ? why
+               : _backend ? "device refused scene rendering"
+                          : "3D is not available");
+    }
     return drawn;
+}
+
+Diagnostics3D Renderer3D::explain(const View3D& view, const Scene3D& scene) const {
+    FeatureNotes3D notes;
+    if (view.valid())
+        explain3d(scene, view.backend()->options(), capabilities(), _renderer->hdr(), notes);
+    Diagnostics3D out;
+    for (const FeatureNote3D& n : notes.all())
+        out.push_back(std::string(feature_name3d(n.feature)) + ": " + n.why);
+    return out;
 }
 
 } // namespace kin

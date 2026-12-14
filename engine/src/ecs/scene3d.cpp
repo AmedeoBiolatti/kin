@@ -3,6 +3,7 @@
 #include <cmath>
 #include <kin/ecs/physics3d.hpp>
 #include <kin/ecs/scene3d.hpp>
+#include <kin/renderer/color_grading.hpp>
 
 namespace kin {
 
@@ -35,6 +36,14 @@ void register_render3d_components(EcsWorld& world) {
             .field("visible", &ModelRenderer3D::visible)
             .field("id", &ModelRenderer3D::id)
             .description("What picking answers for it; 0: the entity's own.");
+    if (!registry.find("StaticLighting3D"))
+        registry.native<StaticLighting3D>("StaticLighting3D")
+            .field("lightmapped", &StaticLighting3D::lightmapped)
+            .description("Baked with a lightmap (its meshes need lightmap UVs); else lit by the bake's probes.")
+            .field("texel_scale", &StaticLighting3D::texel_scale)
+            .description("Times the bake's lightmap texels a unit, for this entity.")
+            .field("lightmap", &StaticLighting3D::lightmap)
+            .description("Written by the bake: its first part's lightmap placement plus one; 0: none.");
     if (!registry.find("ModelMaterials3D"))
         registry.native<ModelMaterials3D>("ModelMaterials3D")
             .field("asset", &ModelMaterials3D::asset)
@@ -107,6 +116,16 @@ void register_render3d_components(EcsWorld& world) {
             .field("murk_depth", &Mirror3D::murk_depth)
             .units("m")
             .description("How deep the water is before what is below is mostly gone into its murk.");
+    if (!registry.find("TerrainRenderer3D"))
+        registry.native<TerrainRenderer3D>("TerrainRenderer3D")
+            .field("enabled", &TerrainRenderer3D::enabled)
+            .field("terrain", &TerrainRenderer3D::terrain)
+            .asset_type("Terrain3D")
+            .description("A .kinterrain file (Terrain3D::save; the terrain_editor sample writes them).")
+            .field("collision", &TerrainRenderer3D::collision)
+            .description("A static height field of it in the scene's physics.")
+            .field("id", &TerrainRenderer3D::id)
+            .description("Picking ID; 0: the entity's.");
     if (!registry.find("Portal3D"))
         registry.native<Portal3D>("Portal3D")
             .field("enabled", &Portal3D::enabled)
@@ -249,6 +268,16 @@ void register_render3d_components(EcsWorld& world) {
         scalar("shadow_distance", &T::shadow_distance);
         scalar("shadow_softness", &T::shadow_softness);
         scalar("volumetric", &T::volumetric);
+        b.template property<std::string>(
+             "bake", [](const T& v) { return std::string(light_bake_name(v.bake)); },
+             [](T& v, const std::string& name) {
+                 const auto mode = light_bake_from_name(name);
+                 if (mode)
+                     v.bake = *mode;
+                 return mode.has_value();
+             })
+            .description("Its part in baked lighting: \"realtime\" (drawn, not baked), \"mixed\" (drawn, its bounce "
+                         "baked) or \"baked\" (all baked; not drawn where the scene has its bake).");
         if constexpr (std::is_same_v<T, SpotLight3D>) {
             b.field("inner_angle", &T::inner_angle)
                 .units("degrees")
@@ -360,6 +389,23 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
     std::vector<std::string> diagnostics;
     // Gather before structural copy-on-write changes, so inherited prefab data
     // is never mutated while iterating a query or shared with another instance.
+    // The levels of detail the active environment asks for (the enabled one of the highest priority).
+    MeshOptions3D detail;
+    {
+        const SceneEnvironment3D* active = nullptr;
+        u64 active_id = 0;
+        world.each([&](flecs::entity entity, const SceneEnvironment3D& e) {
+            if (e.enabled && (!active || e.priority > active->priority ||
+                              (e.priority == active->priority && entity.id() < active_id))) {
+                active = &e;
+                active_id = entity.id();
+            }
+        });
+        if (active && active->lod.enabled) {
+            detail.levels = std::clamp(active->lod_levels, 1u, max_mesh_levels);
+            detail.clusters = active->lod_clusters || active->lod.occlusion.enabled;
+        }
+    }
     const auto bind = [&]<typename Renderer>(bool skinned) {
         std::vector<EcsEntity> entities;
         if (selected.empty())
@@ -375,7 +421,11 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
                 continue;
             const std::string path = original->asset.id;
             std::string error;
-            auto model = assets.load_model(path).value_or({}).shared();
+            // What stands still with a lightmap (StaticLighting3D) has lightmap UVs: its file's, else laid out.
+            MeshOptions3D options = skinned ? MeshOptions3D{} : detail;
+            if (const auto* baked = entity.get<StaticLighting3D>(); !skinned && baked && baked->lightmapped)
+                options.lightmap_uv = true;
+            auto model = assets.load_model(path, options).value_or({}).shared();
             error = diagnostics3d_text(assets.diagnostics());
             if (model) {
                 const bool has_skin = std::any_of(model->parts.begin(), model->parts.end(), [](const auto& part) {
@@ -456,6 +506,74 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
             mirror->normal = std::move(normal);
             mirror->bound_normal = path;
             entity.modified<Mirror3D>();
+        }
+    }
+    // The camera effects' pictures (SceneEnvironment3D's grade_lut, grade_lut_to, glow_dirt) and the clouds' coverage
+    // map (clouds_weather): loaded when their path changes; a failed load keeps the previous picture; an emptied path
+    // clears what a path had set.
+    {
+        std::vector<EcsEntity> environments;
+        if (selected.empty())
+            world.each([&](flecs::entity entity, const SceneEnvironment3D&) { environments.emplace_back(entity); });
+        else
+            for (auto id : selected)
+                if (auto e = world.entity_by_id(id); e && e.has<SceneEnvironment3D>())
+                    environments.push_back(e);
+        std::sort(environments.begin(), environments.end(), [](auto a, auto b) { return a.id() < b.id(); });
+        for (auto entity : environments) {
+            const SceneEnvironment3D& was = *entity.get<SceneEnvironment3D>();
+            if (was.grade_lut.id == was.bound_grade_lut && was.grade_lut_to.id == was.bound_grade_lut_to &&
+                was.glow_dirt.id == was.bound_glow_dirt && was.clouds_weather.id == was.bound_clouds_weather)
+                continue;
+            SceneEnvironment3D settings = was;
+            const auto fail = [&](const char* field, const std::string& path, const std::string& why) {
+                diagnostics.push_back("entity '" + entity.name() + "' (" + std::to_string(entity.id()) +
+                                      "), SceneEnvironment3D " + field + " '" + path + "': " + why);
+            };
+            const auto look = [&](const ComponentAssetRef& ref, std::string& bound,
+                                  std::shared_ptr<const ColorLut>& lut, const char* field) {
+                if (ref.id == bound)
+                    return;
+                if (ref.id.empty()) {
+                    lut.reset();
+                    bound.clear();
+                    return;
+                }
+                std::string error;
+                if (auto loaded = ColorLut::load(assets.root() / ref.id, &error)) {
+                    lut = std::make_shared<const ColorLut>(std::move(*loaded));
+                    bound = ref.id;
+                } else {
+                    fail(field, ref.id,
+                         error.empty() ? std::string("not a colour look (.cube, or a LUT image)") : error);
+                }
+            };
+            look(settings.grade_lut, settings.bound_grade_lut, settings.camera_effects.grade.lut, "grade_lut");
+            look(settings.grade_lut_to, settings.bound_grade_lut_to, settings.camera_effects.grade.lut_to,
+                 "grade_lut_to");
+            if (settings.glow_dirt.id != settings.bound_glow_dirt) {
+                if (settings.glow_dirt.id.empty()) {
+                    settings.camera_effects.glow.dirt = {};
+                    settings.bound_glow_dirt.clear();
+                } else if (Texture dirt = assets.load_texture(settings.glow_dirt.id, false, true).value_or({})) {
+                    settings.camera_effects.glow.dirt = std::move(dirt);
+                    settings.bound_glow_dirt = settings.glow_dirt.id;
+                } else {
+                    fail("glow_dirt", settings.glow_dirt.id, diagnostics3d_text(assets.diagnostics()));
+                }
+            }
+            if (settings.clouds_weather.id != settings.bound_clouds_weather) {
+                if (settings.clouds_weather.id.empty()) {
+                    settings.clouds.weather_map = {};
+                    settings.bound_clouds_weather.clear();
+                } else if (Texture map = assets.load_texture(settings.clouds_weather.id, false, false).value_or({})) {
+                    settings.clouds.weather_map = std::move(map);
+                    settings.bound_clouds_weather = settings.clouds_weather.id;
+                } else {
+                    fail("clouds_weather", settings.clouds_weather.id, diagnostics3d_text(assets.diagnostics()));
+                }
+            }
+            entity.raw().set<SceneEnvironment3D>(std::move(settings));
         }
     }
     auto material_errors = resolve_materials3d_assets(world, assets, selected).diagnostics;

@@ -50,6 +50,7 @@ layout(std430, set = 0, binding = 9) readonly buffer Sides {
 layout(set = 1, binding = 0, rgba8) uniform writeonly image3D uAlbedo;
 layout(set = 1, binding = 1, rgba8) uniform writeonly image3D uNormal;
 layout(set = 1, binding = 2, rgba16f) uniform writeonly image3D uEmission;
+layout(set = 1, binding = 3, r8) uniform writeonly image3D uSubcells;
 #else
 layout(std430, set = 1, binding = 0) buffer Owners {
     uint owners[]; // ~0: no surface
@@ -75,6 +76,12 @@ layout(std140, set = 2, binding = 0) uniform Params {
     vec4 emission; // xyz: linear factor, w: independent emission
     vec4 vertex;   // the vertex colour's share in the base colour (rgb) and alpha (a): 1, or 0 where a surface's
                    // stand-in's surface doesn't read it (SurfaceTraits3D)
+    // A heightmap terrain's draw (SurfaceGi3D::Terrain, terrain.surface.glsl's parameters 0 and 1): its grid's
+    // vertices lifted to the heights at their places, as its surface's offset lifts them (unmorphed), the base map
+    // its height map (RG: a 16-bit height; BA: the normal's x and z), its colour the copy's alone. terrain1.w: 1 for
+    // a terrain.
+    vec4 terrain0; // the corner x, z, the samples' spacing, the height map's width
+    vec4 terrain1; // its height, the lowest height, a step of the 16 bits, 1
 } p;
 
 #include "kin_srgb.inc.glsl"
@@ -122,6 +129,17 @@ void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 
     }
     position = (copies[copy].model * vec4(position, 1.0)).xyz;
     normal = mat3(copies[copy].normal0.xyz, copies[copy].normal1.xyz, copies[copy].normal2.xyz) * normal;
+    if (p.terrain1.w > 0.5) {
+        // The sample under the vertex (its grid's vertices sit on samples at every level), clamped to the terrain.
+        const ivec2 top = ivec2(int(p.terrain0.w) - 1, int(p.terrain1.x) - 1);
+        const ivec2 s = clamp(ivec2(round((position.xz - p.terrain0.xy) / p.terrain0.z)), ivec2(0), top);
+        position.xz = p.terrain0.xy + vec2(s) * p.terrain0.z;
+        const vec4 texel = texelFetch(uBase, s, 0);
+        const vec2 rg = texel.rg * 255.0 + 0.5;
+        position.y = p.terrain1.y + (floor(rg.r) * 256.0 + floor(rg.g)) * p.terrain1.z;
+        const vec2 n = texel.ba * 2.0 - 1.0;
+        normal = vec3(n.x, sqrt(max(1.0 - dot(n, n), 0.0)), n.y);
+    }
 }
 
 // Item `id` (of this draw): its triangle in voxels and its corners. False when it touches no voxel to make (no area,
@@ -195,6 +213,39 @@ bool needs_visit(Tri t, ivec3 voxel) {
 #endif
 }
 
+#ifndef KIN_GI_ATTRIBUTES
+// Conservative triangle coverage inside a coarse voxel. The same separating axes as touches(), applied to its
+// eight half-size boxes; keep a small geometric tolerance so a face on their boundary covers both neighbours.
+uint subcells_of(Tri t, ivec3 voxel) {
+    const vec3 lo = min(t.v0, min(t.v1, t.v2)), hi = max(t.v0, max(t.v1, t.v2));
+    const float radius = 0.25;
+    const float tolerance = 1e-3;
+    uint mask = 0u;
+    for (int b = 0; b < 8; ++b) {
+        const vec3 centre = vec3(voxel) + vec3(b & 1, (b >> 1) & 1, b >> 2) * 0.5 + radius;
+        if (any(greaterThan(lo, centre + radius + tolerance)) ||
+            any(lessThan(hi, centre - radius - tolerance)) ||
+            abs(dot(t.n, centre - t.v0)) > (radius + tolerance) * dot(abs(t.n), vec3(1.0))) {
+            continue;
+        }
+        bool covered = true;
+        for (int i = 0; i < 3; ++i) {
+            const vec3 from = i == 0 ? t.v0 : i == 1 ? t.v1 : t.v2;
+            if (dot(t.nxy[i], centre.xy - from.xy) < -(radius + tolerance) * dot(abs(t.nxy[i]), vec2(1.0)) ||
+                dot(t.nyz[i], centre.yz - from.yz) < -(radius + tolerance) * dot(abs(t.nyz[i]), vec2(1.0)) ||
+                dot(t.nzx[i], centre.zx - from.zx) < -(radius + tolerance) * dot(abs(t.nzx[i]), vec2(1.0))) {
+                covered = false;
+                break;
+            }
+        }
+        if (covered) {
+            mask |= 1u << uint(b);
+        }
+    }
+    return mask != 0u ? mask : 255u; // numerical uncertainty retains the coarse conservative hit
+}
+#endif
+
 // The barycentric weights of the triangle's point nearest `q` (Ericson, Real-Time Collision Detection, 5.1.5).
 vec3 nearest(vec3 q, vec3 a, vec3 b, vec3 c) {
     const vec3 ab = b - a, ac = c - a, aq = q - a;
@@ -248,6 +299,9 @@ float mip_for(Tri t, Corners k, vec2 texels) {
 // The base colour (linear) and alpha at the voxel's point.
 vec4 base_at(Tri t, Corners k, vec3 b, vec2 uv) {
     const vec4 vertex = mix(vec4(1.0), k.colour[0] * b.x + k.colour[1] * b.y + k.colour[2] * b.z, p.vertex);
+    if (p.terrain1.w > 0.5) {
+        return copies[k.copy].colour * vertex; // (its base map holds heights)
+    }
     vec4 tex = textureLod(uBase, uv, mip_for(t, k, vec2(textureSize(uBase, 0))));
     if (p.flags.z != 0u) {
         tex.rgb = decode(tex.rgb);
@@ -304,6 +358,7 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     const bool both_ways = ((ways & 0x15u) & ((ways >> 1u) & 0x15u)) != 0u;
     imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, p.material.z > 0.5 || both_ways ? 1.0 : 128.0 / 255.0));
     imageStore(uEmission, stored, vec4(min(emission, vec3(65000.0)), p.material.w));
+    imageStore(uSubcells, stored, vec4(float((ways >> 8u) & 255u) / 255.0));
 #else
     if (p.flags.y != 0u) {
         vec3 b;
@@ -318,7 +373,7 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     const vec3 face = dot(t.n, facing) < 0.0 ? -t.n : t.n;
     const vec3 a = abs(face);
     const uint axis = a.x >= a.y && a.x >= a.z ? 0u : a.y >= a.z ? 1u : 2u;
-    atomicOr(sides[at], 1u << (axis * 2u + (face[axis] < 0.0 ? 1u : 0u)));
+    atomicOr(sides[at], (1u << (axis * 2u + (face[axis] < 0.0 ? 1u : 0u))) | (subcells_of(t, voxel) << 8u));
 #endif
 }
 

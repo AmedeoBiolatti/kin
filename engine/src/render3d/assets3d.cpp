@@ -351,22 +351,27 @@ MaterialGraphShader3D Assets3D::load_material_graph_impl(const std::filesystem::
         use_cooked = a || b || cooked_time >= source_time;
     }
     MaterialGraphShader3D made;
-    if (use_cooked) {
+    const auto load_cooked = [&]() -> std::optional<std::string> { // the error, if it cannot be used
         const auto bytes = read_content_file(cooked_path);
         std::string why;
         const auto cooked =
             bytes ? unpack_cooked_material_graph3d({reinterpret_cast<const u8*>(bytes->data()), bytes->size()}, &why)
                   : std::nullopt;
         if (!cooked)
-            return fail(cooked_path.string() + ": " + (why.empty() ? "unreadable" : why));
+            return cooked_path.string() + ": " + (why.empty() ? "unreadable" : why);
         if (d.renderer->available()) {
             auto r = d.renderer->create_material_graph(*cooked);
             if (!r)
-                return fail(cooked_path.string() + ": the surface shader was refused");
+                return cooked_path.string() + ": the surface shader was refused";
             made = std::move(*r);
         } else {
             made = {SurfaceShader3D{std::make_shared<CpuSurfaceShader>(), cooked->graph.traits}, cooked->graph};
         }
+        return std::nullopt;
+    };
+    if (use_cooked) {
+        if (auto why = load_cooked())
+            return fail(std::move(*why));
     } else if (source_size) {
         const auto text = read_content_file(path);
         if (!text)
@@ -378,8 +383,28 @@ MaterialGraphShader3D Assets3D::load_material_graph_impl(const std::filesystem::
                             made.graph.errors.front().message);
             made.surface = SurfaceShader3D{std::make_shared<CpuSurfaceShader>(), made.graph.traits};
         } else if (!shader_compiler_available()) {
-            return fail(path.string() + ": not cooked (" + cooked_path.filename().string() +
-                        ": kin_material_graph cook, kin_cook_material_graph) and no glslc to compile it");
+            // A backend that compiles shaders itself (WebGL2) takes the graph's GLSL, compiled here on the CPU.
+            const std::string not_cooked = path.string() + ": not cooked (" + cooked_path.filename().string() +
+                                           ": kin_material_graph cook, kin_cook_material_graph) and no glslc to "
+                                           "compile it";
+            CookedMaterialGraph3D compiled{compile_material_graph3d(*text), {}};
+            if (!compiled.graph.ok())
+                return fail(not_cooked + " (" + compiled.graph.errors.front().node + ": " +
+                            compiled.graph.errors.front().message + ")");
+            auto r = d.renderer->create_material_graph(compiled);
+            if (!r && cooked_size) {
+                // A sound graph newer than its cooked file that cannot be made into a shader here (no glslc, a back
+                // end that takes SPIR-V): the cooked file, as a game without the source would load it (an installer
+                // or update that rewrote the graph alone leaves it older). A graph with errors says so, above.
+                KIN_LOG_WARN_F("render", "3D: a material graph is newer than its cooked file, which is used",
+                               (LogFields{{.name = "graph", .value = path.string()}}));
+                if (auto why = load_cooked())
+                    return fail(not_cooked + " (" + *why + ")");
+            } else if (!r) {
+                return fail(not_cooked);
+            } else {
+                made = std::move(*r);
+            }
         } else {
             auto r = d.renderer->compile_material_graph(path);
             if (!r)

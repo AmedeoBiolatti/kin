@@ -8,6 +8,9 @@ layout(location = 3) in vec4 aColor; // sRGB
 
 #include "kin_instance.inc.glsl"
 
+#if defined(KIN_SKIN) && defined(KIN_INDEXED)
+#error "skinned copies are never in a retained table"
+#endif
 #ifdef KIN_SKIN
 // The skinned variants (mesh_skinned.vert, mesh_skinned_velocity.vert): the joints' matrices and each copy's first one
 // follow the instances (binding 1 and 2). The velocity variant also has the Previous buffer at 1, so they start at 2,
@@ -25,10 +28,18 @@ layout(location = 3) in vec4 aColor; // sRGB
 // The velocity variant (mesh_velocity.vert): the same block with the two camera matrices after it, so a draw that
 // pushes the longer block to a pipeline with the plain mesh.vert (a custom shader's) is read right by both.
 // Each copy's matrix of the frame before is in a buffer of its own, indexed as the instances are; its [0][3]
-// (a zero in any placing) is 1 for a copy with no past: new, or matched to nothing believable.
+// (a zero in any placing) is 1 for a copy with no past: new, or matched to nothing believable. The indexed velocity
+// variants (a retained table's copies: mesh_velocity_indexed.vert, mesh_material_velocity.vert) have it by the table's
+// rows, after the visible rows' indices.
+#ifdef KIN_INDEXED
+layout(std430, set = 0, binding = 2 + KIN_VS_SHIFT) readonly buffer Previous {
+    mat4 previous[];
+};
+#else
 layout(std430, set = 0, binding = 1 + KIN_VS_SHIFT) readonly buffer Previous {
     mat4 previous[];
 };
+#endif
 layout(set = 1, binding = 0) uniform Draw {
     mat4 view_projection; // jittered: where the pixel is drawn
     uvec4 first;          // x: this draw's first instance
@@ -63,6 +74,24 @@ layout(location = 11) out vec3 vLocal; // the point in the copy's own space (a s
 #ifdef KIN_DRAW_MATERIALS
 layout(location = 9) flat out uint vMaterial;
 #endif
+#ifdef KIN_LIGHTMAP
+// Lightmapped copies (mesh_lightmap*.vert; Scene3D::baked_lighting): the mesh's lightmap UVs (MeshData3D::lightmap_uv),
+// a second vertex stream, and the baked lighting's placements after the instances (and the velocity variant's
+// Previous, or the indexed one's visible instances): two vec4 each, the scale (xy) and offset (zw) onto the page, then the page's layer. A
+// copy's is normal2.w's bits (MeshInstance3D::lightmap): its placement plus one, 0 none.
+layout(location = 4) in vec2 aLightmapUV;
+#if defined(KIN_VELOCITY) && defined(KIN_INDEXED)
+layout(std430, set = 0, binding = 3 + KIN_VS_SHIFT) readonly buffer KinLightmaps { vec4 kin_lightmaps[]; };
+#elif defined(KIN_VELOCITY) || defined(KIN_INDEXED)
+layout(std430, set = 0, binding = 2 + KIN_VS_SHIFT) readonly buffer KinLightmaps { vec4 kin_lightmaps[]; };
+#else
+layout(std430, set = 0, binding = 1 + KIN_VS_SHIFT) readonly buffer KinLightmaps { vec4 kin_lightmaps[]; };
+#endif
+#endif
+// The copy's place on its lightmap (baked lighting): written by every variant, none (layer -1) but the lightmapped
+// ones', so that any fragment shader reading the bake (custom ones too) meets them.
+layout(location = 12) out vec2 vLightmapUV;
+layout(location = 13) flat out float vLightmapLayer;
 
 #include "kin_srgb.inc.glsl"
 
@@ -89,7 +118,7 @@ void main() {
     vec4 world = instance.model * local;
 #ifdef KIN_SURFACE_VERTEX
     // A surface's World Position Offset (kin_surface_vertex.inc.glsl), at this frame's time.
-    world.xyz = kin_vertex_offset(world.xyz, mat3(instance.normal0.xyz, instance.normal1.xyz, instance.normal2.xyz) * aNormal,
+    world.xyz = kin_vertex_offset(world.xyz, kin_outward(instance) * aNormal,
                                   aUV, instance.color * vec4(decode(aColor.rgb), aColor.a), kin_vs.time.x,
                                   instance.model);
 #endif
@@ -116,6 +145,18 @@ void main() {
     }
     vId = floatBitsToUint(instance.normal0.w);
     vObject = instance.model[3].xyz;
+    vLightmapUV = vec2(0.0);
+    // No lightmap: -2 minus the copy's row in its instances (the stock baked variants find its probes' light there,
+    // probe_copies.comp's; every other reader takes any negative layer for none).
+    vLightmapLayer = -2.0 - float(at);
+#ifdef KIN_LIGHTMAP
+    const uint placed = floatBitsToUint(instance.normal2.w);
+    if (placed != 0u && 2u * placed <= uint(kin_lightmaps.length())) {
+        const vec4 at = kin_lightmaps[2u * (placed - 1u)];
+        vLightmapUV = aLightmapUV * at.xy + at.zw;
+        vLightmapLayer = kin_lightmaps[2u * placed - 1u].x;
+    }
+#endif
 #ifdef KIN_VELOCITY
 #ifdef KIN_SKIN
     // The copy's model matrix of the frame before times its pose of the frame before (the same expressions as

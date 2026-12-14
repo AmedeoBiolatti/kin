@@ -9,6 +9,7 @@
 #include <kin/ecs/audio.hpp>
 #include <kin/ecs/system.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/scene/baked_lighting_scene3d.hpp>
 #include <kin/scene/reflection_probes3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
 #include <kin/scene/scene_loader3d.hpp>
@@ -379,7 +380,8 @@ struct BoolScope {
 bool same_options(const ViewOptions3D& a, const ViewOptions3D& b) {
     return a.samples == b.samples && a.background == b.background && a.hdr == b.hdr && a.exposure == b.exposure &&
            a.bloom == b.bloom && a.bloom_threshold == b.bloom_threshold && a.pick == b.pick &&
-           a.auto_exposure == b.auto_exposure;
+           a.auto_exposure == b.auto_exposure && a.render_scale == b.render_scale &&
+           a.temporal_history_scale == b.temporal_history_scale;
 }
 bool runtime_script_field(std::string_view component, std::string_view field) {
     if (component == "Transform3D" && (field == "position" || field == "rotation"))
@@ -455,10 +457,12 @@ struct SceneSession3D::Data {
         Scene3D scene;
         View3D view;
         ViewOptions3D options;
-        std::unique_ptr<PlanarViews3D> planar;      // made for the first Mirror3D or Portal3D
-        std::unique_ptr<ReflectionProbes3D> probes; // made for the first ReflectionProbe3D
-        std::unique_ptr<PortalTravel3D> travel;     // made for the first PortalTraveller3D
-        f64 clock = 0;                              // seconds stepped: Scene3D::time (a material graph's `time`)
+        std::unique_ptr<PlanarViews3D> planar;       // made for the first Mirror3D or Portal3D
+        std::unique_ptr<ReflectionProbes3D> probes;  // made for the first ReflectionProbe3D
+        std::unique_ptr<SceneBakedLighting3D> baked; // made for the first SceneEnvironment3D naming a bake
+        std::unique_ptr<PortalTravel3D> travel;      // made for the first PortalTraveller3D
+        std::unique_ptr<Terrains3D> terrains;        // made for the first TerrainRenderer3D
+        f64 clock = 0;                               // seconds stepped: Scene3D::time (a material graph's `time`)
         std::vector<std::filesystem::path> dependencies;
         std::map<std::filesystem::path, SourceStamp> watches;
         std::map<u64, Spawned> spawned;
@@ -923,6 +927,14 @@ struct SceneSession3D::Data {
             auto context = state.context();
             options.compose(context, state.scene);
         }
+        if (renderer.available() && (state.terrains || state.world.raw().count<TerrainRenderer3D>() > 0)) {
+            if (!state.terrains)
+                state.terrains = std::make_unique<Terrains3D>(renderer, assets.root(), options.terrain_surface);
+            if (auto drawn = state.terrains->update(state.world, state.scene, state.physics.get()); !drawn) {
+                append(errors, drawn.diagnostics);
+                return false;
+            }
+        }
         if (!state.scene.diagnostics().empty()) {
             append(errors, state.scene.diagnostics());
             return false;
@@ -994,6 +1006,8 @@ struct SceneSession3D::Data {
             const auto own = [](const auto* r) { return r && r->visible && !r->id; };
             if (own(e.get<MeshRenderer3D>()) || own(e.get<ModelRenderer3D>()) || own(e.get<SkinnedMeshRenderer3D>()))
                 return EcsEntity{e};
+            if (const auto* terrain = e.get<TerrainRenderer3D>(); terrain && terrain->enabled && !terrain->id)
+                return EcsEntity{e};
         }
         flecs::entity found;
         const auto scan = [&]<class T>() {
@@ -1005,6 +1019,10 @@ struct SceneSession3D::Data {
         scan.template operator()<MeshRenderer3D>();
         scan.template operator()<ModelRenderer3D>();
         scan.template operator()<SkinnedMeshRenderer3D>();
+        state.world.each([&](flecs::entity e, const TerrainRenderer3D& r) {
+            if (r.enabled && r.id == id && (!found || e.id() < found.id()))
+                found = e;
+        });
         return found ? EcsEntity{found} : EcsEntity{};
     }
 };
@@ -2647,6 +2665,20 @@ bool SceneSession3D::render_operation(f32 alpha) {
     if (!collect_operation(alpha))
         return false;
     auto& state = *_data->current;
+    // The baked lighting the environment names (SceneEnvironment3D::baked_lighting), before anything renders the scene.
+    if (!state.baked) {
+        bool named = false;
+        state.world.each(
+            [&](flecs::entity, const SceneEnvironment3D& e) { named = named || !e.baked_lighting.empty(); });
+        if (named)
+            state.baked = std::make_unique<SceneBakedLighting3D>(_data->renderer, _data->assets.root());
+    }
+    if (state.baked) {
+        if (const auto baked = state.baked->update(state.world, state.scene); !baked) {
+            _data->errors = baked.diagnostics;
+            return false;
+        }
+    }
     // The reflection probes first: the mirrors' and portals' pictures reflect them too.
     if (state.probes || state.world.raw().count<ReflectionProbe3D>() > 0) {
         if (!state.probes)
@@ -2758,6 +2790,9 @@ WorldRenderState3D* SceneSession3D::rendering() {
 }
 World3D* SceneSession3D::physics() {
     return active() ? _data->current->physics.get() : nullptr;
+}
+Terrains3D* SceneSession3D::terrains() {
+    return active() ? _data->current->terrains.get() : nullptr;
 }
 WorldPhysicsState3D* SceneSession3D::bodies() {
     return active() ? _data->current->bodies.get() : nullptr;

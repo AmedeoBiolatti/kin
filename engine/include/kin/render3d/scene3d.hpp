@@ -13,6 +13,7 @@
 
 #include <array>
 #include <kin/core/math3d.hpp>
+#include <kin/render3d/baked_lighting_gpu3d.hpp>
 #include <kin/render3d/camera3d.hpp>
 #include <kin/render3d/environment3d.hpp>
 #include <kin/render3d/mesh3d.hpp>
@@ -30,6 +31,7 @@
 
 namespace kin {
 
+class ColorLut;
 class Model3D;
 class ModelBatch3D;
 
@@ -132,10 +134,23 @@ enum class SurfaceVariant3D : u8 {
     VertexPrepassVelocity,
     VertexShadow,
     VertexShadowMask,
+    // Baked lighting's (Scene3D::baked_lighting), optional: the light variants reading the bake (a lightmapped copy's
+    // lightmap, else the probes'): plain, fog, velocity, velocity and fog. Without them the surface's copies are lit as
+    // without the bake; a surface that moves its vertices reads the probes, not lightmaps. A cooked material graph has
+    // them where it was cooked for baked lighting (MaterialGraphCookOptions3D::baked_lighting).
+    Baked,
+    BakedFog,
+    VelocityBaked,
+    VelocityBakedFog,
     Count
 };
 inline constexpr u32 surface_required_variants3d = 8, surface_mask_variant3d = u32(SurfaceVariant3D::ShadowMask),
-                     surface_vertex_variant3d = u32(SurfaceVariant3D::VertexMesh);
+                     surface_vertex_variant3d = u32(SurfaceVariant3D::VertexMesh),
+                     surface_baked_variant3d = u32(SurfaceVariant3D::Baked);
+// Whether a variant is a vertex shader (World Position Offset's).
+constexpr bool surface_vertex_variant(u32 variant) {
+    return variant >= surface_vertex_variant3d && variant < surface_baked_variant3d;
+}
 inline constexpr u32 surface_variant_count3d = u32(SurfaceVariant3D::Count);
 
 // The backend's copy of a surface shader (Renderer3D::create_surface_shader).
@@ -153,7 +168,7 @@ public:
 // What the GI scene takes in of a surface material (SurfaceTraits3D::gi): a stand-in drawn from the surface (its
 // colour and emission over a square); the material without the surface (its colour and emission fields, not its maps,
 // as kin's stock material makes them); nothing (it neither shades nor lights the GI: see-through water).
-enum class SurfaceGi3D : u8 { StandIn, Fields, None };
+enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain };
 
 struct SurfaceTraits3D {
     // It makes its own emission: the GI scene takes in the stand-in's, whatever the material's emission fields say.
@@ -166,8 +181,17 @@ struct SurfaceTraits3D {
     // What the GI scene takes in of it (SurfaceGi3D): a stand-in; its material's fields alone, for a surface whose look
     // is a picture of the view or changes every frame (kin's planar surfaces: a mirror's, a portal's), which a stand-in
     // would neither hold nor keep up with (each frame's parameters a new one; its maps may be pictures of the view); or
-    // none, for one the GI should see through (water: else a dark lid over the pool, and the light round it wrong).
+    // none, for one the GI should see through (water: else a dark lid over the pool, and the light round it wrong);
+    // or kin's terrain surface's (kin/render3d/terrain3d.hpp): its grid lifted to the height map (the base map) as the
+    // surface lifts it, in its material's colour.
     SurfaceGi3D gi = SurfaceGi3D::StandIn;
+    // It writes KinSurface::subsurface (a material graph's subsurface output, not a constant 0): its material scatters
+    // under the surface (Material3D::subsurface_radius) where it says, even with Material3D::subsurface 0.
+    bool subsurface = false;
+    // What it casts its shadow by (its cut-out's alpha, its vertices' offset) reads the time: its shadow maps are drawn
+    // again every frame the clock moves, whatever Lights3D::cache_shadows says. Off: they are kept while its
+    // parameters and maps are the same (kin's terrain; a graph whose alpha and offset have no time in them).
+    bool time = true;
 
     friend bool operator==(const SurfaceTraits3D&, const SurfaceTraits3D&) = default;
 };
@@ -292,6 +316,21 @@ struct Material3D {
 
     LinearRgb emission_color{1, 1, 1}; // linear factor, times the decoded emissive map (white when absent)
     EmissionMode3D emission_mode = EmissionMode3D::BaseRelative;
+    // Subsurface scattering (docs/rendering_3d.md, Subsurface scattering): light that enters the material spreads
+    // under its surface before it leaves (skin, wax, marble, jade, milk). `subsurface` is the share of its diffuse
+    // light that spreads (0 none to 1); `subsurface_radius` how far red, green and blue spread, in world units
+    // (Burley's d a channel, his profile's (e^(-r/d) + e^(-r/3d)) / (8 pi d r), as HDRP's scattering distance:
+    // subsurface_radius3d's presets; skin's by default). With `subsurface_transmission` the light on
+    // its far side also comes through its thick parts (an ear, a finger, a candle), across the thickness the shadow
+    // maps see, else `subsurface_thickness` world units (0: only where a shadow map says). kin's stock lit material or
+    // a surface shader (whose KinSurface::subsurface and subsurface_thickness say it a pixel: a mask, a thickness map;
+    // one whose traits say it writes the share scatters with `subsurface` 0 too), opaque or cut out (not a custom
+    // shader), in a view with a float picture (HDR or temporal anti-aliasing): elsewhere drawn without the spread.
+    // Native renderer only.
+    f32 subsurface = 0.0f;
+    LinearRgb subsurface_radius{0.00106f, 0.00040f, 0.00020f};
+    bool subsurface_transmission = false;
+    f32 subsurface_thickness = 0.0f;
     // Independent of the image. Omitted entries inherit wrap_u/v and the Texture's legacy scale mode.
     std::array<std::optional<TextureSampler3D>, u32(MaterialMap3D::Count)> texture_samplers{};
     // A surface of its own (SurfaceShader3D: docs/rendering_3d.md, Surface shaders): a function that changes what
@@ -344,17 +383,33 @@ struct MeshInstance3D {
     // Stable per-copy identity for temporal history. Keep it for the object's lifetime;
     // use a new value on replacement. Zero retains legacy id/order/spatial matching.
     u64 history_id = 0;
+    // Its lightmap with Scene3D::baked_lighting: its placement in the bake (BakedLightingData3D::placements) plus one;
+    // 0: none (the bake's probes light it). Read only for a mesh with lightmap UVs.
+    u32 lightmap = 0;
+    // Zero: keeps the copy free of padding (the shadow caches compare copies byte by byte).
+    u32 reserved = 0;
 };
+static_assert(sizeof(MeshInstance3D) == 88, "a MeshInstance3D without padding (see `reserved`)");
 
 // World-space box enclosing the renderer's transformed mesh spheres. Cache it while transforms
 // stay unchanged; recompute after edits. These bounds also cover rotated and negative scales.
 Bounds3D instance_bounds(const Mesh3D& mesh, std::span<const Mat4f> transforms);
 Bounds3D instance_bounds(const Mesh3D& mesh, std::span<const MeshInstance3D> instances);
 
+// How a light takes part in baked lighting (kin/render3d/baked_lighting3d.hpp). Without baked lighting in the scene
+// (Scene3D::baked_lighting) every light is drawn as Realtime.
+// - Realtime: drawn each frame, left out of the bake (no bounced light from it in the lightmaps or the probes).
+// - Mixed: drawn each frame (its direct light and shadows, on everything); its bounced light is baked.
+// - Baked: all of its light is baked, direct and bounced; with baked lighting in the scene it is not drawn at all:
+//   lightmapped copies have it in their lightmap, others from the baked probes (no shadows of what moves, no
+//   highlight).
+enum class LightBake3D : u8 { Realtime, Mixed, Baked };
+
 // Light from far away, in one direction: the sun.
 struct DirectionalLight3D {
     Vec3f direction{-0.4f, 1.0f, 0.3f}; // toward the light (any length but zero)
     LinearRgb color{1.0f, 1.0f, 1.0f};  // linear; above 1 is brighter
+    LightBake3D bake = LightBake3D::Realtime;
 };
 
 // Light from a point: a muzzle flash, a lamp. It falls off with the square of
@@ -385,6 +440,7 @@ struct PointLightSource3D {
     // Names the light across frames, for the choice of which light has a shadow map (hysteresis) and for its place in a
     // cache; 0: its index in Lights3D::points.
     u32 id = 0;
+    LightBake3D bake = LightBake3D::Realtime; // see LightBake3D
 };
 
 // Light from a point in a cone: a torch, a lamp shade, a car's headlight (P3b). The same photometry as
@@ -404,13 +460,14 @@ struct SpotLightSource3D {
     f32 volumetric = 1.0f;   // times its light in the fog's air (Fog3D::volumetric): 0 lights no fog
     // A perspective shadow map over the cone, at most Lights3D::max_shadowed_spots a frame (the most important ones).
     bool shadow_enabled = false;
-    u32 shadow_resolution = 0;       // texels; 0 uses Lights3D::local_shadow_resolution
-    f32 shadow_bias = 1.0f;          // map texels
-    f32 shadow_normal_offset = 1.5f; // map texels
-    f32 shadow_near_plane = 0.05f;   // metres
-    f32 shadow_distance = 0.0f;      // metres; 0 uses radius
-    f32 shadow_softness = 1.0f;      // map texels
-    u32 id = 0;                      // as PointLightSource3D::id, over Lights3D::spots
+    u32 shadow_resolution = 0;                // texels; 0 uses Lights3D::local_shadow_resolution
+    f32 shadow_bias = 1.0f;                   // map texels
+    f32 shadow_normal_offset = 1.5f;          // map texels
+    f32 shadow_near_plane = 0.05f;            // metres
+    f32 shadow_distance = 0.0f;               // metres; 0 uses radius
+    f32 shadow_softness = 1.0f;               // map texels
+    u32 id = 0;                               // as PointLightSource3D::id, over Lights3D::spots
+    LightBake3D bake = LightBake3D::Realtime; // see LightBake3D
 };
 
 // A second directional light's shadow: the moon's, when the fill light is the moon (P3b). Its own cascade set, drawn
@@ -523,6 +580,9 @@ struct Lights3D {
     f32 shadow_bias = 1.0f;
     f32 shadow_normal_offset = 1.5f;
     bool shadow_receiver_plane_bias = false;
+    // Full angular diameter of the sun for native shadow filtering, in degrees (0..5).
+    // Zero keeps the fixed 3x3 filter. A positive angle widens shadows away from contact.
+    f32 sun_shadow_angle = 0.0f;
 };
 
 // Ambient occlusion (GTAO) of the scene's own surfaces: how much of the
@@ -537,7 +597,7 @@ struct AmbientOcclusion3D {
     f32 radius = 0.5f;    // how far from a surface something can still shut light off (units)
     f32 intensity = 1.0f; // the darkening's power: 1 is the plain answer, more is stronger
     // Compute and blur at half the view's size, then reconstruct using the
-    // full-size depth and normals (one extra dispatch and an R8 target).
+    // full-size depth and normals (one extra dispatch and an RG8 target).
     // Faster with less fine detail; falls back to linear upscaling when the
     // optional reconstruction shader is unavailable.
     bool half_resolution = false;
@@ -592,7 +652,7 @@ struct ScreenSpaceReflections3D {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // With SSR enabled, prefer one native mirror ray per covered pixel. Unsupported views keep SSR.
     bool native_ray_query = false;
-    bool native_glossy = false; // GGX samples and reflection history with TAA, mirror rays otherwise
+    bool native_glossy = false;                 // GGX samples and reflection history with TAA, mirror rays otherwise
     u64 max_native_bytes = 32ull * 1024 * 1024; // standalone scene only, native GI shares its own arena
 #endif
 };
@@ -606,6 +666,8 @@ struct TemporalAA3D {
     // shimmering with the jitter's period. Its clip is wider too (by the spread of the colours round it). After a
     // reset (a cut, the first frame) a still pixel takes the mean of the frames the history holds until that weighs
     // as much. At blend or below, still pixels are treated as moving ones.
+    // Below native shading resolution, this also caps sample-weighted reconstruction history during motion
+    // (when greater than blend); invalid motion and changing transparent coverage still reject it.
     f32 still_blend = 0.96f;
     // A local-contrast boost on the result, 0 (off) to 1, within surfaces: not at a silhouette or a crease (where the
     // depth bends), whose anti-aliased pixels it would push back into steps. Costs one more dispatch.
@@ -613,6 +675,166 @@ struct TemporalAA3D {
     f32 jitter_scale =
         1.0f; // the jitter's reach: 1 is a pixel; 0 turns the jitter off (no anti-aliasing, for looking at the rest)
     u32 jitter_samples = 8; // frames before the jitter sequence repeats (1 to 16)
+};
+
+// Motion blur (CameraEffects3D::motion_blur): what moves across the picture while the shutter is open is smeared along
+// its motion, the camera's own and each object's, as a film camera shows it. After the temporal resolve, at the view's
+// size, in linear light (so a bright light streaks), before bloom and the tonemap; the HUD drawn over the view stays
+// sharp. It reads the temporal anti-aliasing's velocity: without Scene3D::taa the view runs TAA's passes for the
+// velocity alone (no jitter, no history), drawing with one sample as TAA does (no MSAA). The first frame after
+// View3D::reset_history() (a cut) is not blurred. Native renderer only (WebGL2: off, said once).
+struct MotionBlur3D {
+    bool enabled = false;
+    // How long the shutter is open, in degrees of the frame (0 to 360): 180, half of each frame's motion (a film
+    // camera's usual); 360 the whole of it; 0 none.
+    f32 shutter_angle = 180.0f;
+    f32 max_length = 0.05f; // the longest smear, a fraction of the view's height (0 to 0.25)
+    u32 samples = 12;       // colour samples a pixel along its smear (4 to 32): fewer is faster, grainier
+    // How much of the camera's own motion smears (0 to 1): 0 leaves a turning or moving camera's view of still things
+    // sharp and blurs only what moves in the world (the overlay keeps its own motion).
+    f32 camera_scale = 1.0f;
+    // 0: each frame's motion, as rendered. Else the motion over 1 / target_fps seconds of Scene3D::time, so the smear
+    // is the same length at any frame rate (Scene3D::time must move forward between renders; else as 0).
+    f32 target_fps = 0.0f;
+};
+
+// Material3D::subsurface_radius for common materials, in metres (Burley's d in red, green and blue: Jensen et al.'s
+// measured diffuse mean free paths over 3.5, rounded): human skin, marble, candle wax, jade, whole milk, a leaf.
+enum class SubsurfacePreset3D : u8 { Skin, Marble, Wax, Jade, Milk, Leaf };
+LinearRgb subsurface_radius3d(SubsurfacePreset3D preset);
+
+// Depth of field (CameraEffects3D::depth_of_field): what is nearer or farther than the focus is blurred, as a real
+// lens of the camera's field of view blurs it: a disc as wide as the lens' circle of confusion there (bright lights
+// become round bokeh), the near blur spreading over what is in focus behind it. A physical lens: the focal length
+// follows from Camera3D::fov and `sensor_height` (a full-frame camera's 24 mm; a wide view blurs little, as a wide lens
+// does: bring the focus closer, open the aperture or use a longer lens, a narrower fov, for a shallow focus).
+// Perspective cameras only. It runs where the view keeps its picture in floating point: an HDR view, or one with
+// Scene3D::taa (else off, said once). Without temporal anti-aliasing it turns the depth pre-pass on (as ambient
+// occlusion does), whose depth has no overlay: the overlay is then blurred with what is behind it. Native renderer
+// only.
+struct DepthOfField3D {
+    bool enabled = false;
+    f32 focus_distance = 10.0f; // world units (metres) from the camera, along its view, that are sharp
+    f32 aperture = 2.8f;        // the f-number: lower blurs more (0.7 to 64)
+    f32 sensor_height = 24.0f;  // millimetres (1 to 100)
+    // The widest blur, as a radius and a fraction of the view's height (0 to 0.05): what is far from the focus stops
+    // blurring more there.
+    f32 max_blur = 0.02f;
+    u32 quality = 1; // 0 (fewer samples), 1 or 2 (more: smoother discs, slower)
+    // The aperture's blades: 0 a round opening (round bokeh), else 3 to 12 straight blades (polygonal bokeh, a
+    // hexagon with 6), turned `blade_rotation` degrees.
+    u32 blades = 0;
+    f32 blade_rotation = 0.0f;
+    // The focus follows what is at `focus_point` (0 to 1 across and down the view; the middle by default), measured on
+    // the GPU each render, eased toward over `focus_time` seconds of Scene3D::time (0: at once); focus_distance is then
+    // where it starts (and after View3D::reset_history()).
+    bool autofocus = false;
+    Vec2f focus_point{0.5f, 0.5f};
+    f32 focus_time = 0.25f;
+};
+
+// The blur's radius in pixels of a view `view_height` pixels high at `distance` along the view from `camera`, as
+// `dof` puts it: negative in front of the focus, positive behind it, 0 at it (and for an orthographic camera). Before
+// DepthOfField3D::max_blur, which the renderer then limits it to.
+f32 depth_of_field_radius(const DepthOfField3D& dof, const Camera3D& camera, f32 view_height, f32 distance);
+
+// The lens' own marks (CameraEffects3D::lens), in the view's light before its exposure.
+struct Lens3D {
+    // Darker toward the corners, as a lens' edges gather less light: how much at the corners (0 none to 1 black), how
+    // far in it starts (0.01: only the corners, 1: from the middle), and its shape (1 round, as wide as the view is
+    // high; 0 following the view's rectangle).
+    f32 vignette = 0.0f;
+    f32 vignette_smoothness = 0.5f;
+    f32 vignette_roundness = 1.0f;
+    // Red and blue pulled apart toward the edges, as a lens bends colours differently: the split at the corners, a
+    // fraction of the view's height (0 to 0.02); the bloom splits with the picture.
+    f32 chromatic_aberration = 0.0f;
+};
+
+// The film's own marks (CameraEffects3D::film), on the finished picture.
+struct Film3D {
+    // Noise in the brightness, strongest in the mid-tones and moving each render, as a film's grain (0 none to 1); its
+    // size in pixels (1 to 4).
+    f32 grain = 0.0f;
+    f32 grain_size = 1.0f;
+};
+
+// How the view's light becomes the picture's colours (CameraEffects3D::grade).
+enum class ToneCurve3D : u8 {
+    Aces,    // the ACES filmic fit (kin's default): contrasty, bright colours go toward white
+    Agx,     // AgX (Blender's): softer, keeps bright colours' hue as they go toward white
+    Neutral, // Khronos PBR Neutral: base colours as authored up to near white, then a gentle roll-off
+};
+struct Grade3D {
+    ToneCurve3D tone_curve = ToneCurve3D::Aces;
+    // White balance: -1 cooler (bluer) to 1 warmer (more orange); -1 greener to 1 more magenta.
+    f32 temperature = 0.0f;
+    f32 tint = 0.0f;
+    f32 contrast = 1.0f;   // round mid-grey, in stops (0 flat to 2)
+    f32 saturation = 1.0f; // 0 grey to 2
+    // Then a look from a lookup table (ColorLut: a .cube or a LUT image, as Renderer2D::set_color_output's; a scene
+    // file names it by SceneEnvironment3D's grade_lut), cross-faded toward `lut_to` by `lut_mix` (day to night),
+    // applied at `lut_strength`.
+    std::shared_ptr<const ColorLut> lut;
+    std::shared_ptr<const ColorLut> lut_to;
+    f32 lut_mix = 0.0f;
+    f32 lut_strength = 1.0f;
+};
+
+// The glow's shape and the lens' flares (CameraEffects3D::glow): ViewOptions3D::bloom's glow made wide, and what the
+// bright light it is made of draws on a lens. They need a view made with bloom (its strength and threshold are the
+// glow's); with every value at its default the glow is kin's own (two Gaussian rounds at half size), unchanged.
+struct Glow3D {
+    // A chain of ever smaller copies of the bright light, blurred back up (as Unreal's, Unity's and Godot's bloom): a
+    // wide glow falling off softly over many sizes instead of a narrow one. `radius` (0 to 1) is how much each larger
+    // size weighs against the one before: more is wider. Energy-conserving: the glow holds the light it was made of.
+    bool wide = false;
+    f32 radius = 0.7f;
+    // A picture of dust and smudges on the lens, stretched over the view, lit where bright light is near (a scene file
+    // names it by SceneEnvironment3D's glow_dirt), this strong (0 to 10).
+    Texture dirt;
+    f32 dirt_intensity = 0.0f;
+    // Ghosts: copies of the bright light mirrored through the middle of the view, `ghost_count` (1 to 8) of them
+    // `ghost_spacing` (0 to 1) of the way toward it each, this strong (0 to 10); and a halo, a ring of them
+    // `halo_width` (0 to 1) of the way out, this strong. With a little colour fringe, as a lens' own reflections.
+    f32 ghosts = 0.0f;
+    u32 ghost_count = 4;
+    f32 ghost_spacing = 0.35f;
+    f32 halo = 0.0f;
+    f32 halo_width = 0.45f;
+    // Anamorphic streaks: bright light drawn out sideways, `streak_length` (0 to 1) of the view's width each way, this
+    // strong (0 to 20), in this colour (an anamorphic lens' blue by default).
+    f32 streaks = 0.0f;
+    f32 streak_length = 0.3f;
+    LinearRgb streak_tint{0.5f, 0.7f, 1.0f};
+
+    // Whether any of it changes the glow (else the glow is kin's own).
+    bool shapes_glow() const {
+        return wide || (dirt && dirt_intensity > 0.0f) || ghosts > 0.0f || halo > 0.0f || streaks > 0.0f;
+    }
+};
+
+// What the camera adds to the picture (lens and film), after the scene is rendered and before the 2D drawn over the
+// view: off by default; off, the picture and its cost are those without it. Planar views (mirrors, portals) and
+// reflection captures are rendered without them: they belong to the eye, not to a picture inside the scene.
+struct CameraEffects3D {
+    DepthOfField3D depth_of_field{};
+    MotionBlur3D motion_blur{};
+    // Lens, film and grade go into the view's output (no pass of their own), in a view that keeps a float picture (an
+    // HDR view or one with Scene3D::taa; else off, said once). With an HDR 2D pipeline (which tonemaps the frame
+    // itself) the tone curve, the look and the grain are the 2D pipeline's: the view keeps the rest.
+    Lens3D lens{};
+    Film3D film{};
+    Grade3D grade{};
+    Glow3D glow{};
+
+    // Whether any of the lens, film and grade changes the picture (else the view's output is the plain one).
+    bool lens_film_or_grade() const {
+        return lens.vignette > 0.0f || lens.chromatic_aberration > 0.0f || film.grain > 0.0f ||
+               grade.tone_curve != ToneCurve3D::Aces || grade.temperature != 0.0f || grade.tint != 0.0f ||
+               grade.contrast != 1.0f || grade.saturation != 1.0f ||
+               ((grade.lut || grade.lut_to) && grade.lut_strength > 0.0f);
+    }
 };
 
 // Levels of detail: each copy of a mesh made with levels (MeshOptions3D::levels)
@@ -837,6 +1059,15 @@ struct Decal3D {
     i32 order = 0;
 };
 
+// A one-way viewing aperture: in through entry's front, out of exit's front, as portal_view does for a camera.
+// GI rays follow this direction; direct sunlight travels the reverse path, from exit into entry's world.
+// Both openings must have positive size. The smaller limits the light. At most eight links participate.
+// GI requires both ends inside its field; direct solar shadows use lights.shadow_area on both segments.
+// PlanarViews3D fills these from enabled Portal3D's, including openings off screen.
+struct PortalLink3D {
+    PortalPose3D entry, exit;
+};
+
 class Scene3D {
 public:
     Scene3D() = default;
@@ -853,6 +1084,7 @@ public:
     ContactShadows3D contact_shadows{};
     TemporalAA3D taa{};
     ScreenSpaceReflections3D ssr{};
+    CameraEffects3D camera_effects{};
     // Seconds, for materials that move with it (a material graph's time; kin_frame_uniforms' frame.time.x). The
     // application sets it (a game's clock, or a fixed value for a still); kin never advances it.
     f32 time = 0.0f;
@@ -885,11 +1117,27 @@ public:
     bool specular_multiscatter = true;
     Lod3D lod{};
     GlobalIllumination3D global_illumination{};
-    RenderDebugOptions3D debug{}; // diagnostic overrides; never GPU-read back by default
+    // Baked lighting (kin/render3d/baked_lighting3d.hpp; Renderer3D::create_baked_lighting): with it, lightmapped
+    // copies (MeshInstance3D::lightmap, of meshes with lightmap UVs) take their diffuse light from their lightmap, and
+    // other copies from its probes where they are, in place of the ambient light, the environment's, the reflection
+    // probes' and global illumination's (their reflections stay). Lights whose LightBake3D is Baked are then not drawn.
+    // The stock materials, surface shaders and custom shaders made with KIN_BAKED_LIGHT read it (not unlit materials),
+    // with the light variants. Empty: none.
+    BakedLighting3D baked_lighting{};
+    // The bake's probes taken once a copy for copies no larger than this many probe spacings (their bounding radius):
+    // at the copy's middle, three reads a pixel in place of the probes' 48 texel fetches. Such a copy's light is the
+    // same all over it but for its normal (no change across it, no probe on the far side of a wall weighed out at each
+    // pixel); larger copies, lightmapped ones, surface and custom shaders take the probes at every pixel as ever.
+    // 0: every pixel.
+    f32 baked_probes_per_copy = 1.0f;
+    std::vector<PortalLink3D> portals; // this frame's apertures; clear() drops them with the scene's draws
+    RenderDebugOptions3D debug{};      // diagnostic overrides; never GPU-read back by default
     // A sky behind the opaque meshes, and fog over them that agrees with it (render3d/sky3d.hpp, P3a). Off by default:
     // off, the picture and the cost are as without the features.
     Sky3D sky{};
     Fog3D fog{};
+    // A layer of volumetric clouds over the scene, lit by the sky and the sun (render3d/sky3d.hpp). Off by default.
+    Clouds3D clouds{};
     // Rain, snow, dust and mist round the camera (render3d/particles3d.hpp, P3c): a function of `weather.time` and the
     // camera, drawn as particles (fogged, soft, lit by the scene's light as the layers' looks say). Off by default
     // (every layer's intensity 0: nothing is built, uploaded or drawn). The overlay's weather is ignored.
@@ -990,14 +1238,18 @@ public:
     Status3D draw_particles(const ParticleLook3D& look, std::span<const ParticleSprite3D> sprites, u64 history_id = 0);
     // The system's live particles with its desc's look.
     Status3D draw_particles(const ParticleSystem3D& system, u64 history_id = 0);
+    // Retains a live GPU emitter; an update changes every scene that holds it.
+    Status3D draw_particles(const GpuParticleSystem3D& system);
+    std::span<const GpuParticleSystem3D> gpu_particle_draws() const { return _gpu_particle_draws; }
+
     // A decal (Decal3D), drawn by its `order`, then grouped by picture; clear() takes them away. The overlay's are not
     // drawn.
     Status3D draw_decal(const Decal3D& decal);
     std::span<const Decal3D> decals() const { return _decals; }
     void add_point_light(const PointLightSource3D& light) { lights.points.push_back(light); }
     void add_spot_light(const SpotLightSource3D& light) { lights.spots.push_back(light); }
-    // Takes the draws, point and spot lights, reflection probes and particles away, the overlay's too (cameras, the
-    // sun and the ambient light and the weather stay), keeping their room.
+    // Takes the draws, point and spot lights, reflection probes, portals and particles away, the overlay's too
+    // (cameras, the sun and the ambient light and the weather stay), keeping their room.
     void clear();
     // The copies of draws()[draw] drawn with `material` from the next render on, their mesh and placing as they are (a
     // mirror's surface drawn as a stand-in in another mirror's picture, then as itself). Failed for a draw out of
@@ -1022,6 +1274,11 @@ public:
         u32 group_first = 0, group_count = 0; // into instance_groups(); ungrouped gaps use per-copy culling
         InstanceBatch3D batch{};              // if set, first/count refer to batch.instances(), not instances()
         DrawClip3D clip = DrawClip3D::camera; // draw_instanced(..., clip)
+        // set_draw_material calls that changed it since it was added (up to 255): a draw whose material keeps changing
+        // (a mirror's, shown and stood in for within one frame) is drawn live, so that the scene's retained records do
+        // not change with it.
+        u8 material_edits = 0;
+        bool material_live() const { return material_edits > 8; }
         // Within draw_identity(), the draw_revision() at submission, extension or material replacement.
         // Poses, edits through exposed instance spans, batch contents and texture updates are independent.
         u64 revision = 0;
@@ -1041,6 +1298,9 @@ public:
     // A move gives its destination a fresh identity and invalidates the source revision.
     u64 draw_identity() const { return _draw_stamp.identity; }
     u64 draw_revision() const { return _draw_stamp.revision; }
+    // The same, but not for the materials of draws that keep changing theirs (Draw::material_live), while what kind of
+    // draw each is (its blend, facing, shadow and shader) stays: what is kept between renders of the other draws.
+    u64 draw_layout_revision() const { return _draw_stamp.layout; }
     u64 pose_revision() const { return _draw_stamp.pose; }
     // Weak identity token: becomes zero on destruction or move, even if a reader
     // holds it locked. Prepared submissions never keep a source scene alive.
@@ -1122,15 +1382,19 @@ private:
         }
         DrawStamp(DrawStamp&& other) noexcept;
         DrawStamp& operator=(DrawStamp&& other) noexcept;
-        u64 identity = 0, revision = 0, pose = 0;
+        u64 identity = 0, revision = 0, pose = 0, layout = 0;
         mutable std::shared_ptr<u64> lifetime;
     } _draw_stamp;
-    void touch_draws() { ++_draw_stamp.revision; }
+    void touch_draws() {
+        ++_draw_stamp.revision;
+        ++_draw_stamp.layout;
+    }
     std::vector<Draw> _draws;
     std::vector<MeshInstance3D> _instances;
     std::vector<InstanceGroup> _instance_groups;
     std::vector<Mat4f> _joints;
     std::vector<u32> _skin_offsets;
+    std::vector<GpuParticleSystem3D> _gpu_particle_draws;
     std::vector<ParticleDraw> _particle_draws;
     std::vector<ParticleSprite3D> _particle_sprites;
     std::vector<Decal3D> _decals;

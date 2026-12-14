@@ -69,11 +69,23 @@ u32 cube_face_of(Vec3f direction);
 // 1 from inside the sphere). For the choice of which lights get a shadow map.
 f32 shadow_importance(f32 intensity, f32 reach, Vec3f centre, f32 sphere_radius, Vec3f eye);
 
-// Which requests hold the slots, across frames. `key` names a light (0 is not a name); a light that held a slot last
-// frame keeps it while it is among the most important `slots.held.size()` (its importance counted `hysteresis` times
-// over), and the slots of lights that are not chosen are free again. Deterministic: ties go to the first request.
+// Which requests hold the slots, across frames. `key` names a light (0 is not a name); a light that holds a slot keeps
+// it while it is among the most important `slots.held.size()` (its importance counted `hysteresis` times over); a
+// light not chosen keeps its slot until a newcomer finds none free (ShadowSlots3D::asked), for at most `keep`.
+// Deterministic: ties go to the first request.
 struct ShadowSlots3D {
     std::vector<u64> held; // by slot, 0: free
+    // By slot, the call that last chose its holder (assign_shadow_slots' count, `calls`): a light no call asks for
+    // keeps its slot (and its cached map) until a newcomer finds no free slot and takes the one asked for longest ago,
+    // so that views taking turns that ask for different lights do not take each other's.
+    std::vector<u64> asked;
+    u64 calls = 0;
+    // The clock `asked` and `keep` count in: the caller's (a frame number, set before each call: every view of a frame
+    // asks within it), or with 0 the calls themselves.
+    u64 now = 0;
+    // A holder not chosen for this long frees its slot (a light gone from every view does not keep its map, and the
+    // array's place, for ever).
+    u32 keep = 60;
 };
 struct ShadowRequest3D {
     u64 key = 0;

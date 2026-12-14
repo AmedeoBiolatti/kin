@@ -17,36 +17,38 @@ layout(set = 0, binding = 4) uniform sampler3D uGiIrradiance;
 layout(set = 0, binding = 5) uniform sampler3D uGiMoments;
 layout(set = 0, binding = 6) uniform sampler3D uGiProbes;
 layout(set = 0, binding = 7) uniform sampler2DArrayShadow uSunMap; // the GI's sun map (layer 0), reverse Z
+layout(set = 0, binding = 8) uniform sampler2DArrayShadow uPortalSun;
+#include "kin_portal_sun.inc.glsl"
 struct Light {
     vec4 at;     // xyz: the light's place (world); w: its reach
     vec4 colour; // rgb: linear (irradiance over pi a unit away); w: the square of its size
     vec4 axis;   // xyz: a spot's way (unit); w: the cosine of its outer angle (a point light: -2, all round)
-    vec4 cone;   // x: 1 / (cos inner - cos outer)
+    vec4 cone;   // x: 1 / (cos inner - cos outer), z: one-based portal link (0: ordinary)
 };
-layout(std430, set = 0, binding = 8) readonly buffer Lights {
+layout(std430, set = 0, binding = 9) readonly buffer Lights {
     Light lights[];
 };
-layout(std430, set = 0, binding = 9) readonly buffer Blocks {
+layout(std430, set = 0, binding = 10) readonly buffer Blocks {
     uint blocks[]; // a stored block: x, y and z (8 bits each), and its level (the top 8)
 };
-layout(std430, set = 0, binding = 10) readonly buffer Emitters {
+layout(std430, set = 0, binding = 11) readonly buffer Emitters {
     vec4 strengths[]; // RGB multiplies the voxel sample, w scales exact area lights. Voxel alpha indexes from 1.
 };
 // Area lights (GlobalIllumination3D::area_lights): the emitters lit exactly (kin_area_light.inc.glsl), and for each
 // GI emitter whether it is one of them (its voxels' own glow then stays out: the light it gives is counted here).
-layout(std430, set = 0, binding = 11) readonly buffer AreaTriangles {
+layout(std430, set = 0, binding = 12) readonly buffer AreaTriangles {
     vec4 kin_area_triangles[];
 };
-layout(std430, set = 0, binding = 12) readonly buffer AreaNodes {
+layout(std430, set = 0, binding = 13) readonly buffer AreaNodes {
     vec4 kin_area_nodes[];
 };
-layout(std430, set = 0, binding = 13) readonly buffer AreaEmitters {
+layout(std430, set = 0, binding = 14) readonly buffer AreaEmitters {
     vec4 kin_area_emitters[];
 };
-layout(std430, set = 0, binding = 14) readonly buffer AreaExplicit {
+layout(std430, set = 0, binding = 15) readonly buffer AreaExplicit {
     uint explicit_emitters[]; // a GI emitter's (from its number - 1): 1 when lit as an area light
 };
-layout(std430, set = 0, binding = 15) readonly buffer AreaScene {
+layout(std430, set = 0, binding = 16) readonly buffer AreaScene {
     vec4 kin_area_scene[]; // the copies' hierarchy, then the copies
 };
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image3D uRadiance;     // the light leaving its front
@@ -74,7 +76,13 @@ layout(std140, set = 2, binding = 0) uniform Params {
                          // z: GI emitters in AreaExplicit, w: where
                          // the copies start in AreaScene
     vec4 area_scene;     // the same, then the settled hierarchy's first node and triangle, 1 when there is one
+    vec4 portal_sun;
+    KinPortalSun portal[8];
+    mat4 through[8];
 } p;
+
+#define KIN_LAMP_FRAME p
+#include "kin_portal_lamp.inc.glsl"
 
 float kin_area_strength(uint gi_emitter) {
     return strengths[gi_emitter - 1u].w;
@@ -98,24 +106,53 @@ float reaches(vec3 at, float cell, vec3 n, vec3 l) {
     return kin_gi_march(p.scene, at + n * (1.8 * cell), l, 1e30, 512, hit, level, t, steps) ? 0.0 : c;
 }
 
-// The same toward a light at `light` (world): the ray walks from its start to a voxel and a half short of the light,
-// which sits on or in the lamp that holds it.
-float reaches_point(vec3 at, float cell, vec3 n, vec3 light) {
-    const float c = dot(n, normalize(light - at));
-    if (c <= 0.0) {
+// Bias the receiver as usual. Only the segment ending at the physical lamp can stop a voxel and a
+// half early (the lamp may sit in a fixture). The two segments share one march budget.
+float reaches_point(vec3 at, float cell, vec3 n, vec3 light, int link) {
+    const vec3 to = light - at;
+    const float crossing = kin_lamp_path(at, to, link);
+    if (crossing < 0.0) {
         return 0.0;
     }
-    const vec3 start = at + n * (1.8 * cell);
-    const vec3 to = light - start;
-    const float d = length(to);
-    if (d <= 1.5 * cell) {
-        return c;
-    }
+    const float c = dot(n, normalize(to));
+    vec3 start = at + n * (1.8 * cell);
     ivec3 hit;
     int level;
     float t;
     int steps = 0;
-    return kin_gi_march(p.scene, start, to / d, d - 1.5 * cell, 512, hit, level, t, steps) ? 0.0 : c;
+    if (link != 0) {
+        // Test the footprint at the voxel centre, but split the same biased shadow ray an
+        // ordinary lamp would trace. Aiming it back at the unbiased crossing bends the ray.
+        vec3 entry = at + crossing * to;
+        const vec4 plane = p.portal[link - 1].plane;
+        const float side = dot(plane, vec4(start, 1.0));
+        if (side > 0.0) {
+            const vec3 ray = light - start;
+            const float fraction = -side / dot(plane.xyz, ray);
+            if (kin_gi_march(p.scene, start, normalize(ray), length(ray) * fraction, 512, hit, level, t, steps)) {
+                return 0.0;
+            }
+            entry = start + ray * fraction;
+        }
+        if (!kin_gi_inside(p.scene, entry)) {
+            return 0.0;
+        }
+        const mat4 through = p.through[link - 1];
+        start = (through * vec4(entry, 1.0)).xyz;
+        light = (through * vec4(light, 1.0)).xyz;
+        // Step clear of a reciprocal opening. Another crossing would need a second lamp image.
+        start += normalize(light - start) * 1e-3;
+        if (!kin_gi_inside(p.scene, start) || !kin_gi_inside(p.scene, light) ||
+            kin_lamp_path(start, light - start, 0) < 0.0) {
+            return 0.0;
+        }
+    }
+    const vec3 segment = light - start;
+    const float d = length(segment);
+    if (d > 1.5 * cell && kin_gi_march(p.scene, start, segment / d, d - 1.5 * cell, 512, hit, level, t, steps)) {
+        return 0.0;
+    }
+    return link != 0 && steps >= 512 ? 0.0 : c;
 }
 
 // How much of the sun's light reaches the side facing `n` of the voxel at `world` (its cosine times the share of it
@@ -154,7 +191,18 @@ vec3 reaching(vec3 world, float cell, vec3 n) {
         if (seen < 0.0) {
             seen = reaches(world, cell, n, p.sun_direction.xyz);
         }
-        light += p.sun_colour.rgb * mix(max(dot(n, p.sun_direction.xyz), 0.0), seen, p.sun_direction.w);
+        bool crossing = false;
+        for (int i = 0; i < int(p.portal_sun.x); ++i) {
+            crossing = crossing || kin_portal_crossing(p.portal[i], world, p.sun_direction.xyz, false);
+        }
+        if (!crossing) {
+            light += p.sun_colour.rgb * mix(max(dot(n, p.sun_direction.xyz), 0.0), seen, p.sun_direction.w);
+        }
+        for (int i = 0; i < int(p.portal_sun.x); ++i) {
+            const float visibility = kin_portal_sunlight(p.portal[i], world + n * cell, n, uPortalSun,
+                                                        p.portal_sun.y, p.portal_sun.z, true);
+            light += p.sun_colour.rgb * (max(dot(n, p.portal[i].direction.xyz), 0.0) * visibility);
+        }
     }
     if (p.fill_colour.w > 0.5) {
         light += p.fill_colour.rgb * reaches(world, cell, n, p.fill_direction.xyz);
@@ -179,7 +227,7 @@ vec3 reaching(vec3 world, float cell, vec3 n) {
                 continue;
             }
         }
-        light += s.colour.rgb * (k * reaches_point(world, cell, n, s.at.xyz));
+        light += s.colour.rgb * (k * reaches_point(world, cell, n, s.at.xyz, int(s.cone.z)));
     }
     if (p.probes.counts.w > 0.5) {
         vec3 around;

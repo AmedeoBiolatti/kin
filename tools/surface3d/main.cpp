@@ -26,17 +26,78 @@ int main(int argc, char** argv) {
             app.create_window({.title = "Kin shadow/surface graph", .width = size.x, .height = size.y, .hidden = test});
         Renderer2D renderer{make_render_backend(window, false, true)};
         Renderer3D r3d{renderer};
+        const auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
+        // --stock keeps Kin's scene, exposure and output and replaces just the bloom image.
+        if (test || (argc > 1 && std::string_view(argv[1]) == "--stock")) {
+            if (!r3d.capabilities().custom_bloom) {
+                std::cerr << "The stock view example requires a native bloom replacement shader\n";
+                return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
+            }
+            auto view =
+                r3d.create_view(size, {.samples = 1, .hdr = true, .auto_exposure = {.enabled = true}, .bloom = .8f})
+                    .value_or({});
+            Scene3D stock;
+            stock.camera = Camera3D::look_at({3, 2, 5}, {});
+            check(bool(stock.draw(cube, {}, {.color = colors::white, .emissive = 4, .unlit = true})), "stock mesh");
+            ViewEffects3D effects{.bloom = surface3d_shader("streak.frag.spv"), .bloom_params = {12, 1, 1, 0}};
+            const auto render = [&] {
+                renderer.clear(colors::black);
+                check(bool(r3d.render(view, stock)), "stock view render");
+                renderer.draw_texture(view.texture(), rect);
+            };
+            const auto shoot = [&] {
+                view.reset_history();
+                render();
+                std::vector<u8> pixels;
+                Vec2i actual;
+                check(renderer.read_rgba(rect, pixels, actual), "stock readback");
+                renderer.present();
+                return pixels;
+            };
+            const auto original = test ? shoot() : std::vector<u8>{};
+            check(bool(r3d.set_view_effects(view, effects)), "custom bloom refused");
+            if (!test) {
+                app.run([](f32) {},
+                        [&](f32) {
+                            render();
+                            renderer.present();
+                        });
+                return 0;
+            }
+            auto disabled = r3d.create_view(size, {.hdr = true}).value_or({});
+            check(disabled && !r3d.set_view_effects(disabled, effects), "replacement accepted without bloom");
+            const auto custom = shoot();
+            const auto& debug = r3d.debug_stats();
+            check(original != custom && debug.bloom_draws == 1 && debug.output_draws == 1 &&
+                      debug.exposure_dispatches && debug.graph_plan,
+                  "custom bloom did not replace the stock chain");
+            const auto plan = debug.graph_plan;
+            check(std::ranges::none_of(plan->source.resources, [](const auto& r) { return r.name == "bloom_scratch"; }),
+                  "custom bloom retained a graph scratch requirement");
+            check(!r3d.set_view_effects(view, {.bloom = surface3d_shader("field.comp.spv")}), "compute accepted");
+            check(shoot() == custom, "rejected change disturbed the previous shader");
+            effects.bloom_params[2] = .25f;
+            check(bool(r3d.set_view_effects(view, effects)) && shoot() != custom && debug.graph_plan == plan,
+                  "bloom uniforms should change pixels without recompiling");
+            check(bool(r3d.resize(view, {359, 203})) && bool(r3d.warm_up(view, stock)), "custom bloom resize");
+            shoot();
+            check(debug.graph_reused && debug.bloom_draws == 1, "custom bloom warm-up changed the plan");
+            check(bool(r3d.set_view_effects(view, {})) && bool(r3d.warm_up(view, stock)), "stock bloom warm-up");
+            shoot();
+            check(debug.graph_reused && debug.bloom_draws == 5, "stock bloom scratch was not restored");
+            check(bool(r3d.resize(view, size)) && shoot() == original, "stock bloom was not restored");
+        }
         const auto features = available_graph_features(renderer);
-        if (!r3d.capabilities().surface_stages || !r3d.capabilities().surface_particles ||
-            !r3d.capabilities().sun_shadow_pass || !r3d.capabilities().local_shadow_pass ||
-            !r3d.capabilities().material_inputs || !r3d.capabilities().bloom_pass || !r3d.capabilities().output_pass ||
+        if (!r3d.capabilities().gpu_particles || !r3d.capabilities().surface_stages ||
+            !r3d.capabilities().surface_particles || !r3d.capabilities().sun_shadow_pass ||
+            !r3d.capabilities().local_shadow_pass || !r3d.capabilities().material_inputs ||
+            !r3d.capabilities().bloom_pass || !r3d.capabilities().output_pass ||
             !(features & graph_feature::attachment_arrays) || !(features & graph_feature::compute) ||
             !(features & graph_feature::buffers)) {
             std::cerr
                 << "Surface graph requires native material inputs, shadows, attachment arrays and compute buffers\n";
             return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
         }
-        const auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
         const auto ground = r3d.create_mesh(meshes::box({12, .1f, 12})).value_or({});
         const auto ascii = renderer.builtin_shader(BuiltinShader::Ascii);
         const auto bytes = surface3d_shader("toon.frag.spv");
@@ -130,6 +191,21 @@ int main(int argc, char** argv) {
         MaterialInputs3D inputs;
         Texture bound_pattern;
         std::shared_ptr<IDataBufferBackend> bound_palette;
+        ParticleDesc3D sparks_desc;
+        sparks_desc.max_particles = 512;
+        sparks_desc.rate = 120;
+        sparks_desc.spread = 30;
+        sparks_desc.speed = {1, 3};
+        sparks_desc.lifetime = {.5f, 1.5f};
+        sparks_desc.size = {.04f, .08f};
+        sparks_desc.gravity = {0, -2, 0};
+        sparks_desc.colour_start = {3, .7f, .1f};
+        sparks_desc.colour_end = {1, .05f, 0};
+        sparks_desc.look.blend = ParticleBlend3D::Additive;
+        const auto sparks = r3d.create_gpu_particles(sparks_desc, 7).value_or({});
+        const auto emitter_transform = Mat4f::translation({1.5f, -.8f, 1});
+        check(bool(sparks) && bool(r3d.update_gpu_particles(sparks, {.transform = emitter_transform, .burst = 32})),
+              "GPU emitter creation failed");
         f32 angle = 20;
         const auto picture = [&](bool reference) {
             scene.clear();
@@ -161,6 +237,7 @@ int main(int argc, char** argv) {
             check(bool(scene.draw_particles({.softness = .25f, .lit = .5f, .receives_shadow = true}, sprites)),
                   "sprites rejected");
 
+            check(bool(scene.draw_particles(sparks)), "GPU sparks rejected");
             auto prepared = r3d.prepare(scene).value_or({});
             check(bool(prepared), "scene preparation failed");
             SunShadow3D shadow;
@@ -282,11 +359,17 @@ int main(int argc, char** argv) {
                          "bloom/output and ASCII; zero-copy attachment handoff saves "
                       << graph_resource_payload(graph.resources[11]) << " payload bytes\n";
         } else
-            app.run([&](f32 dt) { angle += dt * 20; },
-                    [&](f32) {
-                        picture(false);
-                        renderer.present();
-                    });
+            app.run(
+                [&](f32 dt) {
+                    angle += dt * 20;
+                    check(bool(r3d.update_gpu_particles(
+                              sparks, {.dt = std::min<f64>(dt, .25), .transform = emitter_transform})),
+                          "GPU spark update failed");
+                },
+                [&](f32) {
+                    picture(false);
+                    renderer.present();
+                });
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
         return 1;

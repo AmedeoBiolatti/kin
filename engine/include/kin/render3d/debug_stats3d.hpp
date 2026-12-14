@@ -1,12 +1,13 @@
 #pragma once
 
 #include <array>
-#include <string>
 #include <kin/core/math3d.hpp>
 #include <kin/render3d/frame_graph3d.hpp>
 #include <kin/render3d/mesh_lod3d.hpp>
 #include <kin/render3d/shadow_cascades3d.hpp>
 #include <kin/render3d/stats3d.hpp>
+#include <memory>
+#include <string>
 
 namespace kin {
 
@@ -66,8 +67,8 @@ struct RenderDebugStats3D : RenderStats3D {
     bool ray_gi_counting_active = false; // this render uses the instrumented shader
     bool ray_gi_adaptive_active = false;
     u32 ray_gi_wake_epoch = 0, ray_gi_classification_slots = 0; // current epoch; scheduled extra diagnostic slots
-    u32 ray_gi_query_count = 0;          // completed samples only, possibly from an earlier backend/flag setting
-    u64 ray_gi_query_dropped = 0;        // cumulative per view; bounded completed-sample queue overflow
+    u32 ray_gi_query_count = 0;   // completed samples only, possibly from an earlier backend/flag setting
+    u64 ray_gi_query_dropped = 0; // cumulative per view; bounded completed-sample queue overflow
     std::array<NativeGiQuerySample3D, 9> ray_gi_queries{};
 #endif
     // Explicit shared preparation: build counts belong to prepare(); reused
@@ -76,8 +77,9 @@ struct RenderDebugStats3D : RenderStats3D {
     u64 shared_records = 0, shared_instance_bytes = 0, shared_joint_bytes = 0;
     u64 joint_upload_bytes = 0, preparation_scratch_bytes = 0;
     u32 shared_uploads = 0, shared_joint_uploads = 0;
-    // Each stock frame pass's CPU recording time, by its index in stock_frame_graph3d() (0: not run this render).
-    std::array<f64, frame_graph_passes3d> graph_pass_ms{};
+    // Immutable plan and CPU recording times in its declaration order. Safe across view destruction.
+    std::shared_ptr<const CompiledResourceGraph> graph_plan;
+    std::array<f64, max_frame_graph_passes3d> graph_pass_ms{};
     bool graph_reused = false;
     u32 graph_passes = 0, graph_culled_passes = 0;
     f64 graph_compile_ms = 0, graph_record_ms = 0; // CPU, never GPU timestamps
@@ -99,6 +101,10 @@ struct RenderDebugStats3D : RenderStats3D {
     // Live bounded GPU tables; per-render upload bytes (records exclude index lists).
     u64 retained_gpu_bytes = 0, retained_upload_bytes = 0, retained_index_bytes = 0, instance_upload_bytes = 0;
     u32 retained_instances = 0;
+    // Temporal anti-aliasing over retained tables: their rows of the frame before (device bytes kept, bytes uploaded).
+    u64 retained_previous_bytes = 0, retained_previous_upload_bytes = 0;
+    // Baked probes once a copy (Scene3D::baked_probes_per_copy): probe_copies.comp's dispatches and the rows they made.
+    u32 probe_copy_dispatches = 0, probe_copy_rows = 0;
     // Tables given up this render for other batches (least recently drawn first), and draws that wanted one but found
     // no room.
     u32 retained_evictions = 0, retained_refused = 0;
@@ -158,6 +164,23 @@ struct RenderDebugStats3D : RenderStats3D {
                             // not in ao_dispatches), else 0
     u32 taa_dispatches =
         0; // compute dispatches of the temporal anti-aliasing (the resolve, and the sharpen): 0 when off
+    // Compute dispatches of the motion blur (CameraEffects3D::motion_blur): 4 when it ran, 0 when off or skipped (no
+    // velocity this frame, the first after a reset, a shutter of 0).
+    u32 motion_blur_dispatches = 0;
+    // Compute dispatches of the depth of field (CameraEffects3D::depth_of_field): 5 when it ran (6 with autofocus), 0
+    // when off or without a depth to read.
+    u32 dof_dispatches = 0;
+    // 1 when the view's output drew the lens, film and grade (CameraEffects3D), else 0.
+    u32 camera_effect_draws = 0;
+    // Compute dispatches of the glow's chain and the lens' flares (CameraEffects3D::glow): 0 for kin's own bloom.
+    u32 glow_dispatches = 0;
+    // Subsurface scattering (Material3D::subsurface): the subsurface pass's draws and the spread's dispatches (0 when
+    // no scattering material is drawn, or the view cannot: no float picture), its profiles this render, and 1 when the
+    // main pass added the spread light back.
+    u32 subsurface_draws = 0;
+    u32 subsurface_dispatches = 0;
+    u32 subsurface_profiles = 0;
+    u32 subsurface_combined = 0;
     bool taa_reset = false; // its history was not used this render: the first, after a resize or reset_history(), or
                             // the camera changed kind
     Vec2f taa_jitter{};     // this render's offset in pixels (0, 0 when off)
@@ -235,10 +258,18 @@ struct RenderDebugStats3D : RenderStats3D {
     // and the CPU time spent recording the last one.
     bool sky_drawn = false;
     bool fog_applied = false;
-    bool fog_sun_shadowed = false; // Fog3D::sun_shadows: the share of the fog's air the sun reaches was walked
-    bool fog_volume = false;       // Fog3D::volumetric: the lights' light in the fog's air was lit and added
-    u32 fog_volume_lights = 0;     // the lights it was lit by
-    u32 fog_volume_cells = 0;      // its cells (across x down x slices)
+    bool fog_sun_shadowed = false;     // Fog3D::sun_shadows: the share of the fog's air the sun reaches was walked
+    bool fog_volume = false;           // Fog3D::volumetric: the lights' light in the fog's air was lit and added
+    u32 fog_volume_lights = 0;         // the lights it was lit by
+    u32 fog_volume_cells = 0;          // its cells (across x down x slices)
+    bool clouds = false;               // Scene3D::clouds: the layer was walked and drawn
+    bool clouds_history = false;       // with the last frames' blend (not dropped: a jump, a reset, the first frame)
+    u32 clouds_texels = 0;             // the walk's rays (across x down)
+    bool clouds_noise_made = false;    // the clouds' noise was made this render (the first that drew them)
+    bool clouds_shadow_map = false;    // Clouds3D::shadows: their shadow map was made
+    bool clouds_shadowed = false;      // and laid on what the pre-pass drew
+    bool clouds_in_sky_light = false;  // Lights3D::sky_lights_scene: the sky's panorama was made again with the clouds
+    bool clouds_depth_bounded = false; // the walk stopped at the pre-pass's surfaces (it ran)
     bool sky_env_regenerated = false;
     u32 sky_env_generations = 0;
     f64 sky_env_cpu_ms = 0.0;
@@ -247,6 +278,10 @@ struct RenderDebugStats3D : RenderStats3D {
     // each), `particle_batches`: batches drawn (one instanced draw each), `particle_soft`: batches that read the depth,
     // `weather_particles`: of the submitted, the weather's. `particles_dropped`: past the frame's limit.
     // `particle_cpu_ms`: the weather's making, the culling, the sorting and the writing.
+    // GPU emitters count admitted capacity slots, including dead slots. No live
+    // count is read back. GPU bytes include state/sprites (96 per slot) and padded sort keys.
+    u32 gpu_particle_slots = 0, gpu_particle_batches = 0;
+    u64 gpu_particle_bytes = 0;
     u32 particles_submitted = 0;
     u32 particle_batches = 0;
     u32 particle_soft = 0;
@@ -267,9 +302,12 @@ struct RenderDebugStats3D : RenderStats3D {
     // passes), and the CPU time of the cuts (choosing, compacting, handing over the upload).
     u32 cluster_copies = 0;
     u64 clusters_tested = 0;
-    u32 transparent_draw_runs = 0;   // main colour runs after global mesh/sprite ordering
-    u64 composition_order_bytes = 0; // retained CPU capacity of the compact composition commands
-    f64 transparent_sort_ms = 0;     // CPU scheduling/sort/compaction, never GPU time
+    u32 light_grid_entries = 0; // lights listed over all the light grid's cells (a light counts once a cell it reaches)
+    u32 transparent_draw_runs = 0;         // main colour runs after global mesh/sprite ordering
+    u64 particle_composition_bytes = 0;    // shared GPU records, keys, atlas, metadata and indirect arguments
+    u32 particle_composition_segments = 0; // encoded intervals between CPU-owned transparent commands
+    u64 composition_order_bytes = 0;       // retained CPU capacity of the compact composition commands
+    f64 transparent_sort_ms = 0;           // CPU scheduling/sort/compaction, never GPU time
     u32 clusters_drawn = 0;
     u32 cluster_budget_fallbacks = 0;          // submitted copies conservatively using their complete level-zero mesh
     u64 cluster_budget_reserved_triangles = 0; // worst-case cut storage, including sun views; no readback

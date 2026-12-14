@@ -40,6 +40,7 @@ namespace kin {
 class Renderer2D;
 class Assets3D;
 class BakeCache;
+struct BakedLightingData3D;
 
 // A picture a 3D scene is drawn into (colour and depth), laid into the frame
 // with Renderer2D::draw_texture(view.texture(), rect). Cheap to copy (copies
@@ -67,6 +68,8 @@ public:
     // (0, 0) to render_size() / size(). A resize renders the whole again.
     bool set_render_size(Vec2i size) { return _backend && _backend->set_render_size(size); }
     Vec2i render_size() const { return _backend ? _backend->render_size() : Vec2i{}; }
+    // Shading resolution, before temporal upscaling. size()/texture() remain at output resolution.
+    Vec2i render_resolution() const { return _backend ? _backend->render_resolution() : Vec2i{}; }
     // Drops the history Scene3D::taa blends in, so that the next frame does
     // not show the one before: call it when the camera cuts to somewhere
     // else, or the scene is replaced. (A resize does it by itself.)
@@ -119,6 +122,11 @@ public:
     bool available() const { return _backend != nullptr; }
     // What views can have; all defaults where 3D isn't available.
     RendererCapabilities3D capabilities() const;
+    // Native compute simulation, immutable description. Sorted sources compose
+    // globally with CPU sprites and transparent meshes. Capacity <= 1,048,576.
+    Result3D<GpuParticleSystem3D> create_gpu_particles(const ParticleDesc3D& desc, u32 seed = 1);
+    Status3D update_gpu_particles(const GpuParticleSystem3D&, const GpuParticleUpdate3D&);
+
     Renderer2D& renderer() const { return *_renderer; }
 
     // `data` kept on the GPU. Empty when 3D isn't available or the data is
@@ -160,6 +168,10 @@ public:
     // One from a Radiance .hdr file, read through the content folder or pack.
     // A failed result explains why it could not be read.
     Result3D<Environment3D> load_environment(const std::filesystem::path& path);
+    // Baked lighting on the GPU (Scene3D::baked_lighting) from a bake (render3d/baked_lighting3d.hpp: bake_lighting or
+    // load_baked_lighting). A failed result explains why: 3D or the light variants not available, pages too large for
+    // the device. The bake can be let go after.
+    Result3D<BakedLighting3D> create_baked_lighting(const BakedLightingData3D& baked);
     // A reflection probe's picture (render3d/reflection_probes3d.hpp), `side` pixels a face of its six (16 to 1024),
     // empty until captured; empty where 3D or compute isn't available.
     Result3D<ReflectionCapture3D> create_reflection_capture(u32 side = 128);
@@ -177,6 +189,24 @@ public:
     // top). Each waits for the GPU (what is recorded so far is submitted first).
     Result3D<MeshData3D> read_mesh(const Mesh3D& mesh);
     Result3D<std::vector<f32>> read_linear_texture(const Texture& texture);
+    // A material's picture read back for tools (bake_scene_lighting's base colour and emission maps): RGBA8 texels as
+    // stored (a colour map's sRGB bytes), rows from the top, scaled (linear filtering) to at most `max_side` a side.
+    // Any 2D format, block-compressed ones too. Waits for the GPU.
+    struct TextureColors3D {
+        Vec2i size{};
+        std::vector<u8> rgba;
+    };
+    Result3D<TextureColors3D> read_texture_colors(const Texture& texture, u32 max_side = 256);
+    // An environment's picture (linear RGB floats, three a texel, rows from the top, 2:1: what create_environment
+    // takes), and the panorama the renderer last made of a scene's procedural sky (Lights3D::sky_lights_scene: world
+    // space, before Lights3D::environment_intensity; none until a render made it). For tools: baked lighting's sky.
+    // Wait for the GPU.
+    struct EnvironmentPicture3D {
+        Vec2i size{};
+        std::vector<f32> rgb;
+    };
+    Result3D<EnvironmentPicture3D> read_environment(const Environment3D& environment);
+    Result3D<EnvironmentPicture3D> read_sky_environment();
     // Whether `view`'s global illumination has light yet (what capture_reflection's global_illumination borrows).
     bool global_illumination_lit(const View3D& view) const;
     Result3D<ReflectionCapture3D> load_reflection_capture(const std::filesystem::path& path);
@@ -215,6 +245,9 @@ public:
                                                       std::span<const DataBuffer> buffers = {});
     // Gives `view` a new size (its texture changes); false when it can't.
     Status3D resize(View3D& view, Vec2i size);
+    // Replace both optional effects together. Failure keeps the previous configuration.
+    // The filter runs before temporal resolve or after the camera effects, before bloom and metering.
+    Status3D set_view_effects(View3D& view, const ViewEffects3D& effects);
     // Whether a render of `scene` into `view` can fill only part of it (View3D::set_render_size): the GPU backend's,
     // for a view that is not HDR and a scene without temporal anti-aliasing, global illumination, the fog's sun shafts,
     // occlusion culling, contact shadows or an overlay; and a view without picking. Otherwise renders fill the whole.
@@ -300,6 +333,12 @@ public:
     Result3D<bool> read_gi_scene(View3D& view, GiScene3D& out);
     // Compact, nonblocking summary of the last render().
     const RenderStats3D& stats() const { return _stats; }
+    // What rendering `scene` into `view` would leave out of what they ask for, and why ("glow: the view was made
+    // without bloom"), a line each; empty: nothing. Nothing is rendered: for an editor's inspector, a settings menu.
+    // What the last render left out is inactive().
+    Diagnostics3D explain(const View3D& view, const Scene3D& scene) const;
+    // What the last render (a failed one too) left out of what its scene and view asked for, and why; until the next.
+    std::span<const FeatureNote3D> inactive() const { return _notes.all(); }
     // Detailed implementation counters for profilers/tools. Reading this never
     // waits; GPU-only counts require Scene3D::debug.stats_readback during render.
     const RenderDebugStats3D& debug_stats() const { return _stats; }
@@ -339,6 +378,7 @@ private:
     bool apply_morph_weights(const Mesh3D& mesh, std::span<const f32> weights);
     Renderer2D* _renderer = nullptr;
     IRendererBackend3D* _backend = nullptr;
+    FeatureNotes3D _notes;
     RenderDebugStats3D _stats{};
     Diagnostics3D _errors;
     BakeCache* _bake_cache = nullptr;

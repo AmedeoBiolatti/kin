@@ -9,7 +9,9 @@
 
 #include "content_io.hpp"
 
+#include <algorithm>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -22,16 +24,34 @@ std::string path_string(const std::filesystem::path& path) {
     return path.string();
 }
 
-// The surface's pixels as tightly packed RGBA; frees it.
+// The surface's pixels as tightly packed RGBA; frees it. An empty image when the copy's size cannot be held (a
+// picture of tens of thousands of pixels a side, which a file of a few kilobytes can declare): sizes are counted in
+// size_t with no wrap, also where it is 32 bits (the browser).
 Image to_image(SDL_Surface* converted) {
     Image image;
+    const auto refuse = [&] {
+        KIN_LOG_ERROR_F("asset", "image too large",
+                        (LogFields{{.name = "width", .value = std::to_string(converted->w)},
+                                   {.name = "height", .value = std::to_string(converted->h)}}));
+        SDL_DestroySurface(converted);
+        return Image{};
+    };
+    const auto w = static_cast<std::size_t>(std::max(converted->w, 0));
+    const auto h = static_cast<std::size_t>(std::max(converted->h, 0));
+    const std::size_t row_bytes = w * 4; // (w < 2^31: no wrap where size_t has 64 bits; checked below where it has 32)
+    if (w > std::numeric_limits<std::size_t>::max() / 4 || (h && row_bytes > image.rgba.max_size() / h)) {
+        return refuse();
+    }
+    try {
+        image.rgba.resize(row_bytes * h);
+    } catch (const std::exception&) {
+        return refuse();
+    }
     image.size = {converted->w, converted->h};
-    image.rgba.resize(static_cast<std::size_t>(image.size.x * image.size.y * 4));
     const auto* src = static_cast<const u8*>(converted->pixels);
-    const std::size_t row_bytes = static_cast<std::size_t>(image.size.x * 4);
-    for (i32 row = 0; row < image.size.y; ++row) {
-        std::memcpy(image.rgba.data() + static_cast<std::size_t>(row) * row_bytes,
-                    src + static_cast<std::size_t>(row) * static_cast<std::size_t>(converted->pitch), row_bytes);
+    for (std::size_t row = 0; row < h; ++row) {
+        std::memcpy(image.rgba.data() + row * row_bytes, src + row * static_cast<std::size_t>(converted->pitch),
+                    row_bytes);
     }
     SDL_DestroySurface(converted);
     return image;

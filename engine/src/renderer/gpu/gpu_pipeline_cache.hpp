@@ -6,6 +6,7 @@
 #include "gpu_geometry_batch.hpp" // GpuBlendMode
 
 #include <SDL3/SDL.h>
+#include <unordered_map>
 #include <vector>
 
 namespace kin::gpu {
@@ -105,8 +106,16 @@ private:
         SDL_GPUGraphicsPipeline* pipeline = nullptr;
     };
 
+    struct Hash {
+        std::size_t operator()(const GpuPipelineKey& key) const;
+    };
+
     SDL_GPUDevice* _device = nullptr;
     std::vector<Entry> _entries;
+    std::unordered_map<GpuPipelineKey, std::size_t, Hash> _index; // into _entries
+    // Those that could not be made, and how many times more they are asked for before another try (a draw asks each
+    // frame: a driver that refused one is not asked again for each).
+    std::unordered_map<GpuPipelineKey, u32, Hash> _failed;
     u64 _revision = 1;
 };
 

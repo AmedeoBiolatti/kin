@@ -1,8 +1,239 @@
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <kin/ecs/scene3d.hpp>
+#include <kin/render3d/local_lights3d.hpp>
+#include <limits>
 
 namespace kin {
+
+namespace {
+
+// What a SceneEnvironment3D's numbers may be, by their authored names: the validator's checks and the registry's ranges
+// (what an inspector offers). The rest (colours, choices, what depends on two fields) is checked in field_errors.
+struct SettingRange {
+    const char* name;
+    f64 low, high;
+    f64 (*value)(const SceneEnvironment3D&);
+};
+constexpr f64 least = 1e-12, most = std::numeric_limits<f64>::infinity(); // above 0; no limit
+constexpr u32 max_local_shadow_resolution = 4096;
+constexpr SettingRange setting_ranges[] = {
+    {"sky_turbidity", 1, 20, [](const SceneEnvironment3D& s) { return f64(s.sky.turbidity); }},
+    {"sky_sun_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.sky.sun_intensity); }},
+    {"sky_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.sky.intensity); }},
+    {"sky_sun_size", 0, 180, [](const SceneEnvironment3D& s) { return f64(s.sky.sun_size); }},
+    {"sky_sun_disc", 0, most, [](const SceneEnvironment3D& s) { return f64(s.sky.sun_disc); }},
+    {"sky_star_brightness", 0, most, [](const SceneEnvironment3D& s) { return f64(s.sky.star_brightness); }},
+    {"sky_moon_size", 0, 180, [](const SceneEnvironment3D& s) { return f64(s.sky.moon_size); }},
+    {"sky_moon_light", 0, most, [](const SceneEnvironment3D& s) { return f64(s.sky.moon_light); }},
+    {"sky_light_threshold", 0, most, [](const SceneEnvironment3D& s) { return f64(s.sky.light_threshold); }},
+    {"fog_density", 0, most, [](const SceneEnvironment3D& s) { return f64(s.fog.density); }},
+    {"fog_height_density", 0, most, [](const SceneEnvironment3D& s) { return f64(s.fog.height_density); }},
+    {"fog_height_falloff", 0, most, [](const SceneEnvironment3D& s) { return f64(s.fog.height_falloff); }},
+    {"fog_start", 0, most, [](const SceneEnvironment3D& s) { return f64(s.fog.start); }},
+    {"fog_max_opacity", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.fog.max_opacity); }},
+    {"fog_sun_anisotropy", -0.999999, 0.999999, [](const SceneEnvironment3D& s) { return f64(s.fog.sun_anisotropy); }},
+    {"environment_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lights.environment_intensity); }},
+    {"shadow_cascades", 1, max_shadow_cascades,
+     [](const SceneEnvironment3D& s) { return f64(s.lights.shadow_cascades); }},
+    {"max_shadowed_spots", 0, max_spot_shadow_maps,
+     [](const SceneEnvironment3D& s) { return f64(s.lights.max_shadowed_spots); }},
+    {"max_shadowed_points", 0, max_point_shadow_maps,
+     [](const SceneEnvironment3D& s) { return f64(s.lights.max_shadowed_points); }},
+    {"shadow_resolution", 64, 8192, [](const SceneEnvironment3D& s) { return f64(s.lights.shadow_resolution); }},
+    {"local_shadow_resolution", 64, max_local_shadow_resolution,
+     [](const SceneEnvironment3D& s) { return f64(s.lights.local_shadow_resolution); }},
+    {"sun_shadow_strength", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.lights.sun_shadow_strength); }},
+    {"sun_shadow_angle", 0, 5, [](const SceneEnvironment3D& s) { return f64(s.lights.sun_shadow_angle); }},
+    {"shadow_bias", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lights.shadow_bias); }},
+    {"shadow_normal_offset", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lights.shadow_normal_offset); }},
+    {"fill_shadow_strength", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.lights.fill_shadow.strength); }},
+    {"fill_shadow_cascades", 1, max_shadow_cascades,
+     [](const SceneEnvironment3D& s) { return f64(s.lights.fill_shadow.cascades); }},
+    {"fill_shadow_distance", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lights.fill_shadow.distance); }},
+    {"lod_error_pixels", least, most, [](const SceneEnvironment3D& s) { return f64(s.lod.error_pixels); }},
+    {"lod_bias", least, most, [](const SceneEnvironment3D& s) { return f64(s.lod.bias); }},
+    {"lod_max_cluster_triangles", 1, most,
+     [](const SceneEnvironment3D& s) { return f64(s.lod.max_cluster_triangles); }},
+    {"occlusion_depth_margin", 0, most, [](const SceneEnvironment3D& s) { return f64(s.lod.occlusion.depth_margin); }},
+    {"exposure", 0, most, [](const SceneEnvironment3D& s) { return f64(s.view.exposure); }},
+    {"bloom", 0, most, [](const SceneEnvironment3D& s) { return f64(s.view.bloom); }},
+    {"bloom_threshold", 0, most, [](const SceneEnvironment3D& s) { return f64(s.view.bloom_threshold); }},
+    {"auto_exposure_key", least, most, [](const SceneEnvironment3D& s) { return f64(s.view.auto_exposure.key); }},
+    {"auto_exposure_speed_up", 0, most, [](const SceneEnvironment3D& s) { return f64(s.view.auto_exposure.speed_up); }},
+    {"auto_exposure_speed_down", 0, most,
+     [](const SceneEnvironment3D& s) { return f64(s.view.auto_exposure.speed_down); }},
+    {"auto_exposure_low", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.view.auto_exposure.low); }},
+    {"auto_exposure_high", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.view.auto_exposure.high); }},
+    {"auto_exposure_centre_weight", 0, 1,
+     [](const SceneEnvironment3D& s) { return f64(s.view.auto_exposure.centre_weight); }},
+    {"ao_radius", least, most, [](const SceneEnvironment3D& s) { return f64(s.ambient_occlusion.radius); }},
+    {"ao_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.ambient_occlusion.intensity); }},
+    {"contact_distance", 0, most, [](const SceneEnvironment3D& s) { return f64(s.contact_shadows.distance); }},
+    {"contact_thickness", least, most, [](const SceneEnvironment3D& s) { return f64(s.contact_shadows.thickness); }},
+    {"contact_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.contact_shadows.intensity); }},
+    {"taa_blend", 0, 0.98, [](const SceneEnvironment3D& s) { return f64(s.taa.blend); }},
+    {"taa_still_blend", 0, 0.98, [](const SceneEnvironment3D& s) { return f64(s.taa.still_blend); }},
+    {"taa_sharpness", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.taa.sharpness); }},
+    {"ssr_max_roughness", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.ssr.max_roughness); }},
+    {"ssr_thickness", least, most, [](const SceneEnvironment3D& s) { return f64(s.ssr.thickness); }},
+    {"ssr_max_distance", least, most, [](const SceneEnvironment3D& s) { return f64(s.ssr.max_distance); }},
+    {"ssr_steps", 8, 128, [](const SceneEnvironment3D& s) { return f64(s.ssr.steps); }},
+    {"ssr_intensity", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.ssr.intensity); }},
+    {"anisotropy", 1, 16, [](const SceneEnvironment3D& s) { return f64(s.anisotropy); }},
+    {"texture_lod_bias", -2, 2, [](const SceneEnvironment3D& s) { return f64(s.texture_lod_bias); }},
+    {"specular_aa", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.specular_aa); }},
+    {"gi_cell", least, most, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.cell); }},
+    {"gi_levels", 1, max_gi_levels, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.levels); }},
+    {"gi_side", 32, max_gi_side, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.side); }},
+    {"gi_height", 32, max_gi_side, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.height); }},
+    {"gi_probe_spacing", 2, most,
+     [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.spacing); }},
+    {"gi_probe_rays", 16, 256, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.rays); }},
+    {"gi_hysteresis", 0, 0.99,
+     [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.hysteresis); }},
+    {"gi_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.intensity); }},
+    {"gi_area_max_emitters", 1, most,
+     [](const SceneEnvironment3D& s) { return f64(s.global_illumination.area_lights.max_emitters); }},
+    {"gi_area_max_triangles", 1, most,
+     [](const SceneEnvironment3D& s) { return f64(s.global_illumination.area_lights.max_triangles); }},
+    {"gi_area_interleave", 1, 4,
+     [](const SceneEnvironment3D& s) { return f64(s.global_illumination.area_lights.interleave); }},
+    {"samples", 1, 8, [](const SceneEnvironment3D& s) { return f64(s.view.samples); }},
+    {"motion_blur_shutter_angle", 0, 360,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.motion_blur.shutter_angle); }},
+    {"motion_blur_max_length", 0, 0.25,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.motion_blur.max_length); }},
+    {"motion_blur_samples", 4, 32,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.motion_blur.samples); }},
+    {"motion_blur_camera_scale", 0, 1,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.motion_blur.camera_scale); }},
+    {"motion_blur_target_fps", 0, most,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.motion_blur.target_fps); }},
+    {"lens_vignette", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.lens.vignette); }},
+    {"lens_vignette_smoothness", 0.01, 1,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.lens.vignette_smoothness); }},
+    {"lens_vignette_roundness", 0, 1,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.lens.vignette_roundness); }},
+    {"lens_chromatic_aberration", 0, 0.02,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.lens.chromatic_aberration); }},
+    {"film_grain", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.film.grain); }},
+    {"film_grain_size", 1, 4, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.film.grain_size); }},
+    {"grade_temperature", -1, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.grade.temperature); }},
+    {"grade_tint", -1, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.grade.tint); }},
+    {"grade_contrast", 0, 2, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.grade.contrast); }},
+    {"grade_saturation", 0, 2, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.grade.saturation); }},
+    {"grade_lut_mix", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.grade.lut_mix); }},
+    {"grade_lut_strength", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.grade.lut_strength); }},
+    {"glow_radius", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.radius); }},
+    {"glow_dirt_intensity", 0, 10,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.dirt_intensity); }},
+    {"glow_ghosts", 0, 10, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.ghosts); }},
+    {"glow_ghost_count", 1, 8, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.ghost_count); }},
+    {"glow_ghost_spacing", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.ghost_spacing); }},
+    {"glow_halo", 0, 10, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.halo); }},
+    {"glow_halo_width", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.halo_width); }},
+    {"glow_streaks", 0, 20, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.streaks); }},
+    {"glow_streak_length", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.glow.streak_length); }},
+    {"dof_focus_distance", least, most,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.focus_distance); }},
+    {"dof_aperture", 0.7, 64,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.aperture); }},
+    {"dof_sensor_height", 1, 100,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.sensor_height); }},
+    {"dof_max_blur", 0, 0.05,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.max_blur); }},
+    {"dof_quality", 0, 2, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.quality); }},
+    {"dof_focus_time", 0, most,
+     [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.focus_time); }},
+    {"dof_blades", 0, 12, [](const SceneEnvironment3D& s) { return f64(s.camera_effects.depth_of_field.blades); }},
+    {"clouds_coverage", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.clouds.coverage); }},
+    {"clouds_kind", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.clouds.kind); }},
+    {"clouds_density", 0, 10, [](const SceneEnvironment3D& s) { return f64(s.clouds.density); }},
+    {"clouds_shape_scale", 1, 1e7, [](const SceneEnvironment3D& s) { return f64(s.clouds.shape_scale); }},
+    {"clouds_detail_scale", 1, 1e7, [](const SceneEnvironment3D& s) { return f64(s.clouds.detail_scale); }},
+    {"clouds_erosion", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.clouds.erosion); }},
+    {"clouds_weather_scale", 1, 1e8, [](const SceneEnvironment3D& s) { return f64(s.clouds.weather_scale); }},
+    {"clouds_forward", -0.95, 0.95, [](const SceneEnvironment3D& s) { return f64(s.clouds.forward); }},
+    {"clouds_backward", -0.95, 0.95, [](const SceneEnvironment3D& s) { return f64(s.clouds.backward); }},
+    {"clouds_backward_share", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.clouds.backward_share); }},
+    {"clouds_multiple_scattering", 0, 0.95,
+     [](const SceneEnvironment3D& s) { return f64(s.clouds.multiple_scattering); }},
+    {"clouds_ambient", 0, 10, [](const SceneEnvironment3D& s) { return f64(s.clouds.ambient); }},
+    {"clouds_planet_radius", 1000, 1e9, [](const SceneEnvironment3D& s) { return f64(s.clouds.planet_radius); }},
+    {"clouds_distance", 0, 1e7, [](const SceneEnvironment3D& s) { return f64(s.clouds.distance); }},
+    {"clouds_steps", 16, 256, [](const SceneEnvironment3D& s) { return f64(s.clouds.steps); }},
+    {"clouds_light_steps", 2, 16, [](const SceneEnvironment3D& s) { return f64(s.clouds.light_steps); }},
+    {"clouds_resolution", 0.25, 1, [](const SceneEnvironment3D& s) { return f64(s.clouds.resolution); }},
+    {"clouds_history", 0, 0.98, [](const SceneEnvironment3D& s) { return f64(s.clouds.history); }},
+    {"clouds_shadow_strength", 0, 1, [](const SceneEnvironment3D& s) { return f64(s.clouds.shadow_strength); }},
+    {"clouds_shadow_extent", 100, 1e7, [](const SceneEnvironment3D& s) { return f64(s.clouds.shadow_extent); }},
+    {"clouds_shadow_resolution", 64, 2048, [](const SceneEnvironment3D& s) { return f64(s.clouds.shadow_resolution); }},
+};
+
+std::string number(f64 v) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%g", v);
+    return text;
+}
+
+// Every setting of an environment that cannot be applied, by name: "fog_density is -1 (0 or more)".
+std::vector<std::string> setting_errors(const SceneEnvironment3D& settings) {
+    std::vector<std::string> out;
+    for (const SettingRange& r : setting_ranges) {
+        const f64 v = r.value(settings);
+        if (v >= r.low && v <= r.high && std::isfinite(v)) // (false for NaN)
+            continue;
+        const std::string range = r.low == least && r.high == most ? "above 0"
+                                  : r.high == most                 ? number(r.low) + " or more"
+                                                                   : number(r.low) + " to " + number(r.high);
+        out.push_back(std::string(r.name) + " is " + number(v) + " (" + range + ")");
+    }
+    const auto need = [&](bool ok, const char* name, const char* what) {
+        if (!ok)
+            out.push_back(std::string(name) + ": " + what);
+    };
+    const auto rgb = [&](LinearRgb c, const char* name) {
+        need(std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b) && c.r >= 0 && c.g >= 0 && c.b >= 0, name,
+             "a colour of finite parts, 0 or more");
+    };
+    rgb(settings.lights.sun.color, "sun_color");
+    rgb(settings.lights.fill.color, "fill_color");
+    rgb(settings.lights.ambient, "ambient");
+    rgb(settings.lights.ground_ambient.color, "ground_ambient");
+    rgb(settings.sky.ground_color, "sky_ground_color");
+    rgb(settings.sky.moon_color, "sky_moon_color");
+    rgb(settings.sky.night_color, "sky_night_color");
+    rgb(settings.fog.colour, "fog_color");
+    need(settings.sky.mode <= SkyMode3D::Image, "sky_mode", "\"procedural\" or \"image\"");
+    need(!settings.sky.moon || length_squared(settings.sky.moon_direction) > 1e-12f, "sky_moon_direction",
+         "a direction, not zero");
+    const u32 fill = settings.lights.fill_shadow.resolution;
+    need(fill == 0 || (fill >= 64 && fill <= 8192), "fill_shadow_resolution", "0 (the sun's), or 64 to 8192");
+    const AutoExposure3D& exposure = settings.view.auto_exposure;
+    need(exposure.min_ev <= exposure.max_ev, "auto_exposure_min_ev", "at most auto_exposure_max_ev");
+    need(exposure.low <= exposure.high, "auto_exposure_low", "at most auto_exposure_high");
+    const GlobalIllumination3D& gi = settings.global_illumination;
+    need(static_cast<u64>(gi.side) * gi.side * gi.height <= max_gi_voxels, "gi_side",
+         "gi_side x gi_side x gi_height is more voxels than a window may have");
+    const u32 interleave = gi.area_lights.interleave, samples = settings.view.samples;
+    need(interleave == 1 || interleave == 2 || interleave == 4, "gi_area_interleave", "1, 2 or 4");
+    need(samples == 1 || samples == 2 || samples == 4 || samples == 8, "samples", "1, 2, 4 or 8");
+    const DepthOfField3D& dof = settings.camera_effects.depth_of_field;
+    need(dof.focus_point.x >= 0 && dof.focus_point.x <= 1 && dof.focus_point.y >= 0 && dof.focus_point.y <= 1,
+         "dof_focus_point", "within the view (0 to 1)");
+    need(dof.blades == 0 || dof.blades >= 3, "dof_blades", "0 (round), or 3 to 12");
+    need(std::isfinite(dof.blade_rotation), "dof_blade_rotation", "a finite number");
+    const Clouds3D& clouds = settings.clouds;
+    need(std::isfinite(clouds.bottom) && std::isfinite(clouds.top) && clouds.bottom < clouds.top, "clouds_bottom",
+         "below clouds_top");
+    need(std::isfinite(clouds.wind.x) && std::isfinite(clouds.wind.y) && std::isfinite(clouds.wind.z), "clouds_wind",
+         "finite numbers");
+    return out;
+}
+
+} // namespace
 
 void register_scene3d_settings(EcsWorld& world) {
     auto& registry = world.components();
@@ -69,6 +300,19 @@ void register_scene3d_settings(EcsWorld& world) {
     if (!registry.find("SceneEnvironment3D")) {
         auto builder = registry.native<SceneEnvironment3D>("SceneEnvironment3D");
         builder.field("enabled", &SceneEnvironment3D::enabled).field("priority", &SceneEnvironment3D::priority);
+        builder.field("grade_lut", &SceneEnvironment3D::grade_lut)
+            .description("A look for the grade (a .cube or a LUT image), by content path.");
+        builder.field("grade_lut_to", &SceneEnvironment3D::grade_lut_to)
+            .description("A second look the grade cross-fades to by grade_lut_mix.");
+        builder.field("glow_dirt", &SceneEnvironment3D::glow_dirt)
+            .description("A picture of lens dirt the glow lights, by content path.");
+        builder.field("clouds_weather", &SceneEnvironment3D::clouds_weather)
+            .description("The clouds' coverage map (r coverage, g kind; a data image), by content path.");
+        const auto offer_range = [&](std::string_view name) {
+            for (const SettingRange& r : setting_ranges)
+                if (name == r.name && std::isfinite(r.high))
+                    builder.range(r.low, r.high);
+        };
         // These properties use exactly the same field codec/overrides as direct
         // members. Keep the authored names flat for ordinary inspector rows.
 #define SETTING(name, member)                                                                                          \
@@ -77,7 +321,8 @@ void register_scene3d_settings(EcsWorld& world) {
         [](auto& value, const auto& field) {                                                                           \
             value.member = field;                                                                                      \
             return true;                                                                                               \
-        })
+        });                                                                                                            \
+    offer_range(name)
 #define RGB_SETTING(name, member)                                                                                      \
     builder.property<Vec3f>(                                                                                           \
         name,                                                                                                          \
@@ -110,6 +355,7 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("shadow_bias", lights.shadow_bias);
         SETTING("shadow_normal_offset", lights.shadow_normal_offset);
         SETTING("shadow_receiver_plane_bias", lights.shadow_receiver_plane_bias);
+        SETTING("sun_shadow_angle", lights.sun_shadow_angle);
         SETTING("fill_shadow", lights.fill_shadow.enabled);
         SETTING("fill_shadow_strength", lights.fill_shadow.strength);
         SETTING("fill_shadow_cascades", lights.fill_shadow.cascades);
@@ -168,6 +414,32 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("fog_volumetric_slices", fog.volumetric.slices);
         SETTING("fog_volumetric_history", fog.volumetric.history);
         SETTING("fog_volumetric_sun_and_moon", fog.volumetric.sun_and_moon);
+        SETTING("clouds_enabled", clouds.enabled);
+        SETTING("clouds_coverage", clouds.coverage);
+        SETTING("clouds_kind", clouds.kind);
+        SETTING("clouds_bottom", clouds.bottom);
+        SETTING("clouds_top", clouds.top);
+        SETTING("clouds_density", clouds.density);
+        SETTING("clouds_shape_scale", clouds.shape_scale);
+        SETTING("clouds_detail_scale", clouds.detail_scale);
+        SETTING("clouds_erosion", clouds.erosion);
+        SETTING("clouds_weather_scale", clouds.weather_scale);
+        SETTING("clouds_wind", clouds.wind);
+        SETTING("clouds_forward", clouds.forward);
+        SETTING("clouds_backward", clouds.backward);
+        SETTING("clouds_backward_share", clouds.backward_share);
+        SETTING("clouds_multiple_scattering", clouds.multiple_scattering);
+        SETTING("clouds_ambient", clouds.ambient);
+        SETTING("clouds_planet_radius", clouds.planet_radius);
+        SETTING("clouds_distance", clouds.distance);
+        SETTING("clouds_steps", clouds.steps);
+        SETTING("clouds_light_steps", clouds.light_steps);
+        SETTING("clouds_resolution", clouds.resolution);
+        SETTING("clouds_history", clouds.history);
+        SETTING("clouds_shadows", clouds.shadows);
+        SETTING("clouds_shadow_strength", clouds.shadow_strength);
+        SETTING("clouds_shadow_extent", clouds.shadow_extent);
+        SETTING("clouds_shadow_resolution", clouds.shadow_resolution);
         SETTING("ao_enabled", ambient_occlusion.enabled);
         SETTING("ao_radius", ambient_occlusion.radius);
         SETTING("ao_intensity", ambient_occlusion.intensity);
@@ -181,6 +453,11 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("lod_error_pixels", lod.error_pixels);
         SETTING("lod_bias", lod.bias);
         SETTING("lod_max_cluster_triangles", lod.max_cluster_triangles);
+        SETTING("lod_levels", lod_levels);
+        builder.description("With lod_enabled: the levels of detail the scene's static models are loaded with.");
+        SETTING("lod_clusters", lod_clusters);
+        builder.description("With lod_enabled: they are loaded as clusters instead (occlusion_culling needs them, and "
+                            "has them made).");
         SETTING("occlusion_culling", lod.occlusion.enabled);
         SETTING("occlusion_depth_margin", lod.occlusion.depth_margin);
         SETTING("occlusion_pixel_margin", lod.occlusion.pixel_margin);
@@ -194,6 +471,67 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("ssr_max_distance", ssr.max_distance);
         SETTING("ssr_steps", ssr.steps);
         SETTING("ssr_intensity", ssr.intensity);
+        SETTING("depth_of_field", camera_effects.depth_of_field.enabled);
+        SETTING("dof_focus_distance", camera_effects.depth_of_field.focus_distance);
+        SETTING("dof_aperture", camera_effects.depth_of_field.aperture);
+        SETTING("dof_sensor_height", camera_effects.depth_of_field.sensor_height);
+        SETTING("dof_max_blur", camera_effects.depth_of_field.max_blur);
+        SETTING("dof_quality", camera_effects.depth_of_field.quality);
+        SETTING("dof_autofocus", camera_effects.depth_of_field.autofocus);
+        SETTING("dof_focus_point", camera_effects.depth_of_field.focus_point);
+        SETTING("dof_focus_time", camera_effects.depth_of_field.focus_time);
+        SETTING("dof_blades", camera_effects.depth_of_field.blades);
+        SETTING("dof_blade_rotation", camera_effects.depth_of_field.blade_rotation);
+        SETTING("motion_blur", camera_effects.motion_blur.enabled);
+        SETTING("lens_vignette", camera_effects.lens.vignette);
+        SETTING("lens_vignette_smoothness", camera_effects.lens.vignette_smoothness);
+        SETTING("lens_vignette_roundness", camera_effects.lens.vignette_roundness);
+        SETTING("lens_chromatic_aberration", camera_effects.lens.chromatic_aberration);
+        SETTING("film_grain", camera_effects.film.grain);
+        SETTING("film_grain_size", camera_effects.film.grain_size);
+        builder
+            .property<std::string>(
+                "grade_tone_curve",
+                [](const auto& v) {
+                    const ToneCurve3D curve = v.camera_effects.grade.tone_curve;
+                    return std::string(curve == ToneCurve3D::Agx       ? "agx"
+                                       : curve == ToneCurve3D::Neutral ? "neutral"
+                                                                       : "aces");
+                },
+                [](auto& v, const std::string& name) {
+                    if (name == "aces")
+                        v.camera_effects.grade.tone_curve = ToneCurve3D::Aces;
+                    else if (name == "agx")
+                        v.camera_effects.grade.tone_curve = ToneCurve3D::Agx;
+                    else if (name == "neutral")
+                        v.camera_effects.grade.tone_curve = ToneCurve3D::Neutral;
+                    else
+                        return false;
+                    return true;
+                })
+            .choices({"aces", "agx", "neutral"});
+        SETTING("glow_wide", camera_effects.glow.wide);
+        SETTING("glow_radius", camera_effects.glow.radius);
+        SETTING("glow_dirt_intensity", camera_effects.glow.dirt_intensity);
+        SETTING("glow_ghosts", camera_effects.glow.ghosts);
+        SETTING("glow_ghost_count", camera_effects.glow.ghost_count);
+        SETTING("glow_ghost_spacing", camera_effects.glow.ghost_spacing);
+        SETTING("glow_halo", camera_effects.glow.halo);
+        SETTING("glow_halo_width", camera_effects.glow.halo_width);
+        SETTING("glow_streaks", camera_effects.glow.streaks);
+        SETTING("glow_streak_length", camera_effects.glow.streak_length);
+        RGB_SETTING("glow_streak_tint", camera_effects.glow.streak_tint);
+        SETTING("grade_temperature", camera_effects.grade.temperature);
+        SETTING("grade_tint", camera_effects.grade.tint);
+        SETTING("grade_contrast", camera_effects.grade.contrast);
+        SETTING("grade_saturation", camera_effects.grade.saturation);
+        SETTING("grade_lut_mix", camera_effects.grade.lut_mix);
+        SETTING("grade_lut_strength", camera_effects.grade.lut_strength);
+        SETTING("motion_blur_shutter_angle", camera_effects.motion_blur.shutter_angle);
+        SETTING("motion_blur_max_length", camera_effects.motion_blur.max_length);
+        SETTING("motion_blur_samples", camera_effects.motion_blur.samples);
+        SETTING("motion_blur_camera_scale", camera_effects.motion_blur.camera_scale);
+        SETTING("motion_blur_target_fps", camera_effects.motion_blur.target_fps);
         SETTING("anisotropy", anisotropy);
         SETTING("texture_lod_bias", texture_lod_bias);
         SETTING("specular_aa", specular_aa);
@@ -244,6 +582,28 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("auto_exposure_low", view.auto_exposure.low);
         SETTING("auto_exposure_high", view.auto_exposure.high);
         SETTING("auto_exposure_centre_weight", view.auto_exposure.centre_weight);
+        // Baked lighting: the sun's and the fill's part in it, the bake's folder, and how it is made.
+        const auto bake_mode = [&](const char* name, DirectionalLight3D Lights3D::*light) {
+            builder.property<std::string>(
+                name, [light](const auto& v) { return std::string(light_bake_name((v.lights.*light).bake)); },
+                [light](auto& v, const std::string& word) {
+                    const auto mode = light_bake_from_name(word);
+                    if (mode)
+                        (v.lights.*light).bake = *mode;
+                    return mode.has_value();
+                });
+        };
+        bake_mode("sun_bake", &Lights3D::sun);
+        bake_mode("fill_bake", &Lights3D::fill);
+        builder.field("baked_lighting", &SceneEnvironment3D::baked_lighting);
+        SETTING("bake_texels_per_unit", bake.texels_per_unit);
+        SETTING("bake_samples", bake.samples);
+        SETTING("bake_bounces", bake.bounces);
+        SETTING("bake_page_size", bake.page_size);
+        SETTING("bake_denoise", bake.denoise);
+        SETTING("bake_probes", bake.probes);
+        SETTING("bake_probe_spacing", bake.probe_spacing);
+        SETTING("bake_probe_samples", bake.probe_samples);
 #undef SETTING
 #undef RGB_SETTING
     }
@@ -310,82 +670,24 @@ static std::vector<std::string> apply_scene3d_settings_impl(EcsWorld& world, Sce
         const auto& settings = *entity.get<SceneEnvironment3D>();
         // Validate cross-field ranges and direct C++ edits before applying.
         const auto snapshot = world.components().snapshot(entity, "SceneEnvironment3D");
-        bool valid = true;
+        auto wrong = setting_errors(settings);
         if (snapshot)
             for (const auto& field : snapshot->fields) {
-                if (const auto* scalar = std::get_if<f32>(&field.value))
-                    valid &= std::isfinite(*scalar);
-                if (const auto* vector = std::get_if<Vec3f>(&field.value))
-                    valid &= detail::field_value_matches_kind(*vector, ComponentFieldKind::Vec3f);
+                const auto* scalar = std::get_if<f32>(&field.value);
+                const auto* vector = std::get_if<Vec3f>(&field.value);
+                if ((scalar && !std::isfinite(*scalar)) ||
+                    (vector && !detail::field_value_matches_kind(*vector, ComponentFieldKind::Vec3f)))
+                    if (std::ranges::none_of(wrong,
+                                             [&](const std::string& w) { return w.starts_with(field.name + " "); }))
+                        wrong.push_back(field.name + ": not a finite number");
             }
-        const auto rgb_valid = [](LinearRgb c) {
-            return std::isfinite(c.r) && std::isfinite(c.g) && std::isfinite(c.b) && c.r >= 0 && c.g >= 0 && c.b >= 0;
-        };
-        valid &= rgb_valid(settings.lights.sun.color) && rgb_valid(settings.lights.fill.color) &&
-                 rgb_valid(settings.lights.ambient) && rgb_valid(settings.lights.ground_ambient.color) &&
-                 rgb_valid(settings.sky.ground_color) && rgb_valid(settings.sky.moon_color) &&
-                 rgb_valid(settings.sky.night_color) && rgb_valid(settings.fog.colour);
-        valid &= settings.sky.mode <= SkyMode3D::Image && settings.sky.turbidity >= 1 && settings.sky.turbidity <= 20 &&
-                 settings.sky.sun_intensity >= 0 && settings.sky.intensity >= 0 && settings.sky.sun_size >= 0 &&
-                 settings.sky.sun_size <= 180 && settings.sky.sun_disc >= 0 && settings.sky.star_brightness >= 0 &&
-                 settings.sky.moon_size >= 0 && settings.sky.moon_size <= 180 && settings.sky.moon_light >= 0 &&
-                 settings.sky.light_threshold >= 0 &&
-                 (!settings.sky.moon || length_squared(settings.sky.moon_direction) > 1e-12f);
-        valid &= settings.fog.density >= 0 && settings.fog.height_density >= 0 && settings.fog.height_falloff >= 0 &&
-                 settings.fog.start >= 0 && settings.fog.max_opacity >= 0 && settings.fog.max_opacity <= 1 &&
-                 std::abs(settings.fog.sun_anisotropy) < 1 && settings.lights.environment_intensity >= 0 &&
-                 settings.lights.shadow_cascades >= 1 && settings.lights.shadow_cascades <= 4 &&
-                 settings.lights.max_shadowed_spots <= 8 && settings.lights.max_shadowed_points <= 2 &&
-                 settings.lights.shadow_resolution >= 64 && settings.lights.shadow_resolution <= 8192 &&
-                 settings.lights.local_shadow_resolution >= 64 && settings.lights.local_shadow_resolution <= 8192 &&
-                 settings.lights.sun_shadow_strength >= 0 && settings.lights.sun_shadow_strength <= 1 &&
-                 settings.lights.shadow_bias >= 0 && settings.lights.shadow_normal_offset >= 0 &&
-                 settings.lights.fill_shadow.strength >= 0 && settings.lights.fill_shadow.strength <= 1 &&
-                 settings.lights.fill_shadow.cascades >= 1 && settings.lights.fill_shadow.cascades <= 4 &&
-                 (settings.lights.fill_shadow.resolution == 0 ||
-                  (settings.lights.fill_shadow.resolution >= 64 && settings.lights.fill_shadow.resolution <= 8192)) &&
-                 settings.lights.fill_shadow.distance >= 0 && settings.lod.error_pixels > 0 && settings.lod.bias > 0 &&
-                 settings.lod.max_cluster_triangles > 0 && settings.lod.occlusion.depth_margin >= 0 &&
-                 settings.view.exposure >= 0 && settings.view.bloom >= 0 && settings.view.bloom_threshold >= 0 &&
-                 settings.view.auto_exposure.key > 0 &&
-                 settings.view.auto_exposure.min_ev <= settings.view.auto_exposure.max_ev &&
-                 settings.view.auto_exposure.speed_up >= 0 && settings.view.auto_exposure.speed_down >= 0 &&
-                 settings.view.auto_exposure.low >= 0 &&
-                 settings.view.auto_exposure.low <= settings.view.auto_exposure.high &&
-                 settings.view.auto_exposure.high <= 1 && settings.view.auto_exposure.centre_weight >= 0 &&
-                 settings.view.auto_exposure.centre_weight <= 1 && settings.ambient_occlusion.radius > 0 &&
-                 settings.ambient_occlusion.intensity >= 0 && settings.contact_shadows.distance >= 0 &&
-                 settings.contact_shadows.thickness > 0 && settings.contact_shadows.intensity >= 0 &&
-                 settings.taa.blend >= 0 && settings.taa.blend <= .98f && settings.taa.still_blend >= 0 &&
-                 settings.taa.still_blend <= .98f && settings.taa.sharpness >= 0 && settings.taa.sharpness <= 1 &&
-                 settings.ssr.max_roughness >= 0 && settings.ssr.max_roughness <= 1 && settings.ssr.thickness > 0 &&
-                 settings.ssr.max_distance > 0 && settings.ssr.steps >= 8 && settings.ssr.steps <= 128 &&
-                 settings.ssr.intensity >= 0 && settings.ssr.intensity <= 1 && settings.anisotropy >= 1 &&
-                 settings.anisotropy <= 16 && std::abs(settings.texture_lod_bias) <= 2 && settings.specular_aa >= 0 &&
-                 settings.specular_aa <= 1 && std::isfinite(settings.global_illumination.cell) &&
-                 settings.global_illumination.cell > 0 && settings.global_illumination.levels >= 1 &&
-                 settings.global_illumination.levels <= max_gi_levels && settings.global_illumination.side >= 32 &&
-                 settings.global_illumination.side <= max_gi_side && settings.global_illumination.height >= 32 &&
-                 settings.global_illumination.height <= max_gi_side &&
-                 static_cast<u64>(settings.global_illumination.side) * settings.global_illumination.side *
-                         settings.global_illumination.height <=
-                     max_gi_voxels &&
-                 settings.global_illumination.probes.spacing >= 2 && settings.global_illumination.probes.rays >= 16 &&
-                 settings.global_illumination.probes.rays <= 256 &&
-                 settings.global_illumination.probes.hysteresis >= 0 &&
-                 settings.global_illumination.probes.hysteresis <= .99f &&
-                 settings.global_illumination.probes.intensity >= 0 &&
-                 std::isfinite(settings.global_illumination.probes.intensity) &&
-                 settings.global_illumination.area_lights.max_emitters >= 1 &&
-                 settings.global_illumination.area_lights.max_triangles >= 1 &&
-                 (settings.global_illumination.area_lights.interleave == 1 ||
-                  settings.global_illumination.area_lights.interleave == 2 ||
-                  settings.global_illumination.area_lights.interleave == 4) &&
-                 (settings.view.samples == 1 || settings.view.samples == 2 || settings.view.samples == 4 ||
-                  settings.view.samples == 8);
-        if (!valid)
-            errors.push_back("SceneEnvironment3D entity '" + entity.name() + "': invalid environment/view settings");
-        else {
+        if (!wrong.empty()) {
+            std::string all;
+            for (const std::string& w : wrong)
+                all += (all.empty() ? "" : "; ") + w;
+            errors.push_back("SceneEnvironment3D entity '" + entity.name() +
+                             "': invalid environment/view settings: " + all);
+        } else {
             // Preserve local lights when updating scene settings between views.
             auto points = std::move(scene.lights.points);
             auto spots = std::move(scene.lights.spots);
@@ -394,10 +696,12 @@ static std::vector<std::string> apply_scene3d_settings_impl(EcsWorld& world, Sce
             scene.lights.spots = std::move(spots);
             scene.sky = settings.sky;
             scene.fog = settings.fog;
+            scene.clouds = settings.clouds;
             scene.ambient_occlusion = settings.ambient_occlusion;
             scene.contact_shadows = settings.contact_shadows;
             scene.taa = settings.taa;
             scene.ssr = settings.ssr;
+            scene.camera_effects = settings.camera_effects;
             scene.anisotropy = settings.anisotropy;
             scene.texture_lod_bias = settings.texture_lod_bias;
             scene.specular_aa = settings.specular_aa;

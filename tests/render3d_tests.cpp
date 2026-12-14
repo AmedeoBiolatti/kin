@@ -24,6 +24,8 @@
 #include <kin/core/jobs.hpp>
 #include <kin/ecs/physics3d.hpp>
 #include <kin/ecs/render3d.hpp>
+#include <kin/physics3d/terrain_shape3d.hpp>
+#include <kin/physics3d/world3d.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/render3d/animation3d.hpp>
@@ -36,6 +38,7 @@
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/render3d/shadow_cascades3d.hpp>
 #include <kin/render3d/taa3d.hpp>
+#include <kin/render3d/terrain3d.hpp>
 #include <kin/render3d/timeofday3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
@@ -526,6 +529,11 @@ void test_sdl_renderer_has_no_3d() {
     assert(caps.depth_bits == 0 && caps.max_samples == 1 && caps.max_samples_hdr == 1 && caps.max_anisotropy == 1 &&
            !caps.texture_lod_bias);
     assert(!r3d.create_mesh(kin::meshes::box({1.0f, 1.0f, 1.0f})).value_or({}).valid());
+    // Unsupported/invalid temporal history must fail through the facade, including its 2D fallback.
+    for (const float density :
+         {0.f, .99f, 2.01f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()})
+        assert(!r3d.create_view({40, 30}, {.temporal_history_scale = density}));
+    assert(!r3d.create_view({40, 30}, {.temporal_history_scale = 2.f}));
 
     kin::View3D view = r3d.create_view({40, 30}, {.background = Color::rgb(0, 128, 0)}).value_or({});
     assert(view.valid() && view.size() == (kin::Vec2i{40, 30}) && view.samples() == 1);
@@ -2134,6 +2142,85 @@ void test_gpu_shadows_into_view() {
     });
 }
 
+void test_gpu_sun_shadow_angle() {
+    with_gpu("test_gpu_sun_shadow_angle", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        auto view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        auto floor = make_box(r3d, {20, .2f, 20});
+        auto plate = make_box(r3d, {2, .02f, 3});
+        kin::Scene3D scene;
+        scene.camera = kin::Camera3D::look_at({0, 15, 0}, {0, 0, 0}, 60, {0, 0, -1});
+        scene.camera.projection = kin::Projection3D::Orthographic;
+        scene.camera.height = .9f;
+        scene.camera.z_near = .1f;
+        scene.camera.z_far = 40;
+        scene.lights.sun = {.direction = {1, 1, 0}, .color = {1, 1, 1}};
+        scene.lights.ambient = {.1f, .1f, .1f};
+        scene.lights.shadow_area = {{-2, -.5f, -8}, {12, 9, 8}};
+        scene.lights.shadow_resolution = 2048;
+        scene.lights.cache_shadows = true;
+        scene.lights.shadow_distance = 40;
+        const auto shoot = [&](float angle) {
+            scene.lights.sun_shadow_angle = angle;
+            auto p = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+            return p;
+        };
+        // With a 45-degree sun, shifting the top edge by its height leaves its shadow at x = 0.
+        const auto place = [&](float h) {
+            scene.clear();
+            (void)scene.draw(floor, Mat4f::translation({0, -.1f, 0}), {.color = kin::colors::white});
+            (void)scene.draw(plate, Mat4f::translation({h + 1, h - .01f, 0}), {.color = kin::colors::black});
+        };
+        const auto width = [](const Pixels& p) {
+            const int lit = brightness(p.at(10, 60)), shade = brightness(p.at(145, 60));
+            assert(lit > 2 * shade && shade > 0);
+            int pixels = 0;
+            for (int x = 10; x <= 145; ++x) {
+                const int b = brightness(p.at(x, 60));
+                if (b > shade + (lit - shade) / 10 && b < shade + 9 * (lit - shade) / 10)
+                    ++pixels;
+            }
+            return pixels;
+        };
+
+        place(.7f);
+        const auto contact = shoot(0);
+        assert(shoot(.53f).rgba == contact.rgba);
+        place(4);
+        const int middle = width(shoot(.53f));
+        place(8);
+        const auto fixed = shoot(0);
+        shoot(0); // two identical renders arm the depth cache
+        const auto soft = shoot(.53f);
+        assert(r3d.debug_stats().shadow_cached && !r3d.debug_stats().shadow_draws);
+        assert(width(contact) < middle && middle < width(soft));
+        assert(width(fixed) == width(contact));
+        assert(shoot(0).rgba == fixed.rgba);
+        assert(shoot(-1).rgba == fixed.rgba);
+
+        // Move along the view axis. The orthographic picture is stationary
+        // while this receiver crosses the blend into the last cascade.
+        place(4);
+        scene.lights.shadow_cascades = 4;
+        const auto plan = kin::fit_shadow_cascades(scene.camera, 4.f / 3, kin::normalize(scene.lights.sun.direction),
+                                                   scene.lights.shadow_area, 4, scene.lights.shadow_distance,
+                                                   scene.lights.shadow_resolution);
+        const auto& c = plan.cascade[2];
+        Pixels previous;
+        for (int i = -1; i <= 11; ++i) {
+            scene.camera.position.y = c.blend_from + (c.slice_far - c.blend_from) * .1f * float(i);
+            auto p = shoot(.53f);
+            assert(width(p) > width(contact));
+            if (i >= 0) {
+                for (int x = 10; x <= 145; ++x)
+                    assert(std::abs(brightness(p.at(x, 60)) - brightness(previous.at(x, 60))) < 60);
+            }
+            previous = std::move(p);
+        }
+    });
+}
+
 // Cascaded shadows (G2a). A block 60 m from the camera, a narrow lens on its
 // shadow's far edge: one 2048 map over a 300 m area is coarse there, a cascade
 // fitted to that part of the view is not. The edge's width in pixels (the
@@ -2761,9 +2848,9 @@ void test_gpu_ao_grazing_and_odd_sizes() {
                     } else {
                         const auto area = kin::u64(size.x) * kin::u64(size.y);
                         const auto half_area = kin::u64((size.x + 1) / 2) * kin::u64((size.y + 1) / 2);
-                        // Two full-size R8 AO targets become two half-size
+                        // Two full-size RG8 AO targets become two half-size
                         // targets plus the full-size reconstruction target.
-                        assert(full_bytes + 2 * half_area == r3d.debug_stats().feature_bytes + area);
+                        assert(full_bytes + 4 * half_area == r3d.debug_stats().feature_bytes + 2 * area);
                     }
                     for (std::size_t i = 0; i < off.rgba.size(); i += 4)
                         for (std::size_t c = 0; c < 3; ++c)
@@ -3004,10 +3091,12 @@ void test_gpu_alpha_mask() {
         const kin::PickResult3D through = r3d.pick(view, pixel({-0.75f, 2.5f, 0.0f})).value_or({});
         assert(!through.hit || through.id != 9);
 
-        // As Opaque the alpha is ignored by the depth tests: the whole square
-        // hides the floor and casts all its shadow.
+        // As Opaque the alpha means nothing: the whole square is drawn in its
+        // colour (the leaf's green in both halves), hides the floor and casts
+        // all its shadow.
         const Pixels solid = shoot(kin::Blend3D::Opaque);
-        assert(brightness(where(solid, {-0.75f, 2.5f, 0.0f})) < 30);
+        const Color whole = where(solid, {-0.75f, 2.5f, 0.0f});
+        assert(whole.g > whole.r + 50);
         assert(brightness(where(solid, {-3.25f, 0.0f, 0.0f})) < brightness(lit) / 2);
     });
 }
@@ -3279,6 +3368,18 @@ struct GiVoxels {
     int normal(std::size_t i, int c) const { return static_cast<int>((s.normal[i] >> (8 * c)) & 255u); }
 };
 
+// The ray marcher uses the distance field for occupancy too. This must hold for every voxel, including retained
+// voxels after a partial rebuild or a toroidal window move, not just the samples near the test geometry.
+void expect_gi_occupancy(const kin::GiScene3D& scene) {
+    assert(scene.distance.size() == scene.albedo.size());
+    assert(scene.subcells.size() == scene.albedo.size());
+    for (std::size_t i = 0; i < scene.distance.size(); ++i) {
+        const bool full = (scene.albedo[i] >> 24) != 0;
+        assert(full ? scene.distance[i] == 0.0f : scene.distance[i] >= 1.0f);
+        assert(full == (scene.subcells[i] != 0));
+    }
+}
+
 // What the GI scene holds: one layer for a floor and the layers above counted off by the distances; a ball's distances
 // its surface's to within a voxel; two walls of no thickness, one turned, with every point of them in a full voxel (so
 // no ray gets through); a skinned box where its pose puts it, not at rest; a cut-out's clear half empty; the floor's
@@ -3302,6 +3403,7 @@ void test_gpu_gi_scene() {
         GiVoxels g;
         assert(r3d.read_gi_scene(view, g.s).value_or(false));
         assert((g.s.size == std::array<kin::u32, 3>{80, 48, 80}));
+        expect_gi_occupancy(g.s);
         assert(std::abs(g.s.cell - 0.1f) < 1e-6f);
         assert(kin::length(g.s.origin - Vec3f{-4.0f, -0.8f, -4.0f}) < 1e-4f);
 
@@ -3314,6 +3416,7 @@ void test_gpu_gi_scene() {
             assert(std::abs(g.distance(fx, 10 + k, fz) - static_cast<float>(std::min(k, 8))) < 0.01f);
         }
         const std::size_t f = g.index(fx, 10, fz);
+        assert(g.s.subcells[f] == 0xcc); // y=0.27 in [0.2,0.3]: only the upper half contains the floor
         const auto linear_byte = [](kin::u8 c) {
             return static_cast<int>(std::lround(kin::srgb_to_linear(static_cast<float>(c) / 255.0f) * 255.0f));
         };
@@ -3374,6 +3477,92 @@ void test_gpu_gi_scene() {
         assert(std::abs(g.s.emission[ei * 3 + 1] - green) < green * 0.01f && g.s.emission[ei * 3] < 0.01f &&
                g.s.emission[ei * 3 + 2] < 0.01f);
         assert(g.s.emission[f * 3 + 1] == 0.0f);
+        // Another sheet in the lower half of that floor voxel: both triangles' coverage survives, even though
+        // only one owns its colour/normal. Build afresh so this also exercises the voxelizer's union.
+        (void)scene.draw(level.plane, Mat4f::translation({0.0f, 0.23f, 0.0f}) * Mat4f::scaling({7.0f, 1.0f, 7.0f}));
+        kin::View3D layered = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        render_ok(r3d, layered, scene);
+        renderer.present();
+        kin::GiScene3D unioned;
+        assert(r3d.read_gi_scene(layered, unioned).value_or(false));
+        assert(unioned.subcells[f] == 0xff);
+    });
+}
+
+// A heightmap terrain in the GI scene (SurfaceGi3D::Terrain): the voxelizer lifts its grid to the heights as its
+// surface does, so a hill's surface is in full voxels (its flat grid at the nodes' lowest heights would not be), the
+// air a metre above it empty, in the terrain's colour (its look's, linear); raised by sculpting, the voxels follow.
+void test_gpu_terrain_gi() {
+    with_gpu("test_gpu_terrain_gi", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination, "global illumination")) {
+            return;
+        }
+        if (!kin::shader_compiler_available()) {
+            skip_or_require_gpu_test("test_gpu_terrain_gi", "no glslc");
+            return;
+        }
+        auto surface = kin::compile_terrain_surface(r3d);
+        assert(surface);
+        // 33 x 33 samples a quarter metre apart over (-4, -4) to (4, 4): a cone 1.5 m high in the middle.
+        std::vector<kin::u16> heights(33 * 33);
+        for (int z = 0; z < 33; ++z)
+            for (int x = 0; x < 33; ++x) {
+                const float d = std::hypot(float(x - 16), float(z - 16)) * 0.25f;
+                heights[static_cast<std::size_t>(z * 33 + x)] =
+                    static_cast<kin::u16>(std::lround(std::max(0.0f, 1.5f - 0.6f * d) / 3.0f * 65535.0f));
+            }
+        kin::Terrain3D terrain =
+            kin::Terrain3D::create(
+                r3d, *surface,
+                {.samples = {33, 33}, .spacing = 0.25f, .origin = {-4, 0, -4}, .max_height = 3.0f, .node_quads = 8},
+                heights)
+                .value_or({});
+        assert(terrain.valid());
+        terrain.set_look({.color = {0.6f, 0.1f, 0.1f}});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene;
+        const auto voxels = [&] {
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at({0.0f, 2.0f, 6.0f}, {0.0f, 1.0f, 0.0f}, 60.0f);
+            scene.global_illumination = {.enabled = true,
+                                         .area = {{-4.0f, -0.5f, -4.0f}, {4.0f, 3.5f, 4.0f}},
+                                         .cell = 0.1f,
+                                         .probes = {.enabled = false}};
+            assert(terrain.draw(scene));
+            render_ok(r3d, view, scene);
+            renderer.present();
+            GiVoxels g;
+            assert(r3d.read_gi_scene(view, g.s).value_or(false));
+            expect_gi_occupancy(g.s);
+            return g;
+        };
+        const GiVoxels g = voxels();
+        int on = 0, above = 0, points = 0;
+        for (int i = 0; i < 24; ++i) {
+            const float a = static_cast<float>(i) * 0.2618f, r = 0.4f + 0.05f * static_cast<float>(i % 8);
+            const kin::Vec2f xz{std::cos(a) * r, std::sin(a) * r};
+            const float h = *terrain.height(xz);
+            ++points;
+            on += g.full({xz.x, h, xz.y}) || g.full({xz.x, h - 0.05f, xz.y}) || g.full({xz.x, h + 0.05f, xz.y});
+            above += g.full({xz.x, h + 1.0f, xz.y});
+        }
+        const auto top = g.of({0.0f, 1.5f, 0.0f});
+        const std::size_t ti = g.index(top[0], top[1], top[2]);
+        std::cerr << "terrain gi: " << on << " of " << points << " points of the cone's surface in full voxels, "
+                  << above << " a metre above; its top's colour " << g.channel(ti, 0) << ' ' << g.channel(ti, 1) << ' '
+                  << g.channel(ti, 2) << '\n';
+        assert(on == points && above == 0);
+        assert(g.full(top[0], top[1], top[2]) && std::abs(g.channel(ti, 0) - 153) <= 3 &&
+               std::abs(g.channel(ti, 1) - 26) <= 3);
+        // Raised a metre round the top: the voxels follow (the height map's new pixels are a change of the copies).
+        (void)terrain.brush({.mode = kin::TerrainBrushMode3D::Raise, .radius = 0.6f, .strength = 1.0f, .falloff = 0.0f},
+                            {0.0f, 0.0f});
+        const GiVoxels raised = voxels();
+        std::cerr << "terrain gi: raised, the top at 2.5 m " << raised.full({0.0f, 2.45f, 0.0f}) << ", at 1.5 m "
+                  << raised.full({0.0f, 1.55f, 0.0f}) << '\n';
+        assert(raised.full({0.0f, 2.45f, 0.0f}) || raised.full({0.0f, 2.55f, 0.0f}));
+        assert(!raised.full({0.0f, 1.55f, 0.0f}));
     });
 }
 
@@ -3514,6 +3703,7 @@ void test_gpu_gi_scene_builds() {
         const auto voxels = [&](kin::View3D& v) {
             kin::GiScene3D s;
             assert(r3d.read_gi_scene(v, s).value_or(false));
+            expect_gi_occupancy(s);
             return s;
         };
         const auto blocks = [&] { return r3d.debug_stats().gi_blocks; };
@@ -3534,12 +3724,12 @@ void test_gpu_gi_scene_builds() {
         assert(built(other, scene_of(true, 1.5f, ball)));
         const kin::GiScene3D again = voxels(other);
         assert(again.distance == first.distance && again.albedo == first.albedo && again.normal == first.normal &&
-               again.emission == first.emission);
+               again.emission == first.emission && again.subcells == first.subcells);
         // And in the first view, made again where it changed: the same voxels.
         assert(built(view, scene_of(true, 1.5f, ball)));
         const kin::GiScene3D back = voxels(view);
         assert(back.distance == first.distance && back.albedo == first.albedo && back.normal == first.normal &&
-               back.emission == first.emission);
+               back.emission == first.emission && back.subcells == first.subcells);
         // A pose that changes every render (an animation) is made every fourth render once it goes on; when it stops,
         // the scene catches up within three renders, to the byte the one built afresh.
         int made = 0;
@@ -3557,7 +3747,7 @@ void test_gpu_gi_scene_builds() {
         assert(built(third, scene_of(true, stopped, ball)));
         const kin::GiScene3D caught = voxels(view), afresh = voxels(third);
         assert(caught.distance == afresh.distance && caught.albedo == afresh.albedo && caught.normal == afresh.normal &&
-               caught.emission == afresh.emission);
+               caught.emission == afresh.emission && caught.subcells == afresh.subcells);
         // Off: nothing built or kept, and the picture as with it on.
         kin::View3D plain = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
         const Pixels without = shoot_view(renderer, r3d, plain, scene_of(false, 1.5f, ball));
@@ -3604,7 +3794,7 @@ void test_gpu_gi_submission_order() {
         };
         const auto equal_fields = [](const kin::GiScene3D& a, const kin::GiScene3D& b) {
             assert(a.size == b.size && a.distance == b.distance && a.albedo == b.albedo && a.normal == b.normal &&
-                   a.emission == b.emission);
+                   a.emission == b.emission && a.subcells == b.subcells);
         };
         const Color green = Color::rgb(50, 200, 80), red = Color::rgb(200, 50, 80);
         assert(step(view, scene_of(false, green)));
@@ -3920,9 +4110,11 @@ void test_gpu_gi_scene_scrolls() {
             kin::View3D other = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
             assert(step(other, x).gi_built);
             assert(r3d.read_gi_scene(other, afresh).value_or(false));
+            expect_gi_occupancy(kept);
+            expect_gi_occupancy(afresh);
             assert(kin::length(kept.origin - afresh.origin) < 1e-4f && kept.size == afresh.size);
             assert(kept.distance == afresh.distance && kept.albedo == afresh.albedo && kept.normal == afresh.normal &&
-                   kept.emission == afresh.emission);
+                   kept.emission == afresh.emission && kept.subcells == afresh.subcells);
             return kept;
         };
         // 128 x 64 x 128 voxels a level; the first of 0.1 from (-6.4, -1.6, -6.4), the second of 0.2.
@@ -4525,6 +4717,157 @@ void test_gpu_gi_bleeding() {
                   << redness(without, 5.0f) << ")\n";
         assert(std::abs(redness(without, 0.4f) - redness(without, 5.0f)) < 0.05f);
         assert(redness(with, 0.4f) > 1.12f * redness(with, 5.0f));
+    });
+}
+
+// A sub-voxel window recess: coarse probes can sample outside the frame, but local depth visibility must still
+// shade a pale receiver inside it. The continuing wall must not be discarded as a thin occluder. Check both depth
+// paths/projections, and keep an exposed pale card unchanged (no extra ambient occlusion or self-shadow there).
+void test_gpu_gi_recess_visibility() {
+    with_gpu("test_gpu_gi_recess_visibility", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination && r3d.capabilities().ambient_occlusion,
+                  "GI and ambient occlusion"))
+            return;
+        const GiRooms room{r3d};
+        for (const auto size : {kin::Vec2i{161, 121}, kin::Vec2i{1601, 1001}}) {
+            for (const bool ortho : {false, true}) {
+                auto view = r3d.create_view(size, {.samples = 1}).value_or(kin::View3D{});
+                auto scene = GiRooms::dark(kin::Camera3D::look_at({0, 0, 5}, {0, 0, 0}, 65));
+                if (ortho) {
+                    scene.camera.projection = kin::Projection3D::Orthographic;
+                    scene.camera.height = 6;
+                }
+                scene.lights.ambient = {0.5f, 0.5f, 0.5f};
+                scene.lights.ground_ambient = {.enabled = true, .color = {0.5f, 0.5f, 0.5f}};
+                scene.global_illumination = GiRooms::settings({{-5, -4, -2}, {5, 4, 6}}, 0.6f);
+                scene.global_illumination.probes.hysteresis = 0;
+                const kin::Material3D pale{.color = kin::colors::white, .roughness = 1};
+                const kin::Material3D dark{.color = Color::rgb(40, 40, 40), .roughness = 1};
+                room.quad(scene, {0, 0, 0}, 'z', 4, 4, pale);
+                room.quad(scene, {-1.125f, 0, 0.3f}, 'z', 1.75f, 4, dark);
+                room.quad(scene, {1.125f, 0, 0.3f}, 'z', 1.75f, 4, dark);
+                room.quad(scene, {0, -1.125f, 0.3f}, 'z', 0.5f, 1.75f, dark);
+                room.quad(scene, {0, 1.125f, 0.3f}, 'z', 0.5f, 1.75f, dark);
+                room.quad(scene, {2.8f, 0, 0.3f}, 'z', 0.6f, 2, pale);
+                const auto shoot = [&]() {
+                    auto p = shoot_large(renderer, r3d, view, scene);
+                    renderer.present();
+                    return p;
+                };
+                for (int frame = 0; frame < 24; ++frame) {
+                    render_ok(r3d, view, scene);
+                    renderer.present();
+                }
+                // Hold the warmed probe field steady while measuring AO. With zero hysteresis the rotated probe
+                // rays change the card's lighting between off/on captures, which is not an AO self-shadow.
+                scene.global_illumination.probes.hysteresis = .99f;
+                const auto off = shoot();
+                const auto value = [&](const Pixels& p, Vec3f at) {
+                    const auto pixel =
+                        scene.camera.project(at, {0, 0, static_cast<float>(size.x), static_cast<float>(size.y)});
+                    assert(pixel);
+                    float total = 0;
+                    for (int y = -2; y <= 2; ++y)
+                        for (int x = -2; x <= 2; ++x)
+                            total += brightness(
+                                p.at(static_cast<int>(pixel->pos.x) + x, static_cast<int>(pixel->pos.y) + y));
+                    return total / 25;
+                };
+                scene.ambient_occlusion = {.enabled = true, .radius = 1.2f, .intensity = 1.5f};
+                const auto on = shoot();
+                const auto before = value(off, {0, 0, 0}), after = value(on, {0, 0, 0});
+                std::cerr << "GI recess " << size.x << " ortho=" << ortho << ": " << before << " -> " << after
+                          << ", exposed " << value(off, {2.8f, 0, 0.3f}) << " -> " << value(on, {2.8f, 0, 0.3f})
+                          << '\n';
+                assert(before > 20 && after > 2 && after < before * 0.8f);
+                assert(std::abs(value(on, {2.8f, 0, 0.3f}) - value(off, {2.8f, 0, 0.3f})) < 4);
+                assert(r3d.debug_stats().ao_chain_built == kin::u32(size.x * size.y >= 1500000));
+                assert(delta(on, shoot()).worst <= 2);
+            }
+        }
+    });
+}
+
+// AO keeps sub-grid contacts beneath a GI receiver's lookup offset, while the authored radius still applies
+// outside the probe window. The two visible wall/floor corners share geometry and materials; only the left one
+// lies in the GI field. Exercise both horizon depth paths and half-size reconstruction.
+void test_gpu_gi_ao_detail() {
+    with_gpu("test_gpu_gi_ao_detail", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination && r3d.capabilities().ambient_occlusion,
+                  "GI and ambient occlusion"))
+            return;
+        AoRoom room{r3d};
+        // Rough metal uses the same specular-visibility term on both sides. Diffuse AO's multi-bounce
+        // compensation intentionally differs where GI supplies the light, so it is not a matched oracle.
+        room.grey.metallic = 1;
+        room.grey.roughness = 1;
+        bool passed = true;
+        for (const auto size : {kin::Vec2i{641, 481}, kin::Vec2i{1601, 1001}}) {
+            auto view = r3d.create_view(size, {.samples = 1}).value_or(kin::View3D{});
+            for (const bool ortho : {false, true}) {
+                view.reset_history();
+                auto scene = GiRooms::dark(kin::Camera3D::look_at({0, 4, 10}, {0, 0.3f, -1}, 65));
+                if (ortho) {
+                    scene.camera.projection = kin::Projection3D::Orthographic;
+                    scene.camera.height = 10;
+                }
+                scene.lights.ambient = {0.6f, 0.6f, 0.6f};
+                scene.lights.ground_ambient = {.enabled = true, .color = {0.6f, 0.6f, 0.6f}};
+                scene.global_illumination = GiRooms::settings({{-7.5f, -1, -4}, {0.5f, 5, 4}}, 0.15f);
+                scene.global_illumination.side = scene.global_illumination.height = 64;
+                scene.global_illumination.probes.hysteresis = 0;
+                room.draw_floor(scene);
+                room.draw_wall(scene);
+                for (int frame = 0; frame < 32; ++frame) {
+                    render_ok(r3d, view, scene);
+                    renderer.present();
+                }
+                // Hold the field nearly steady through the paired AO captures.
+                scene.global_illumination.probes.hysteresis = .99f;
+                scene.global_illumination.probes.per_render = 1;
+                const auto value = [&](const Pixels& p, Vec3f at) {
+                    const auto pixel = scene.camera.project(at, {0, 0, float(size.x), float(size.y)});
+                    assert(pixel);
+                    float sum = 0;
+                    for (int y = -1; y <= 1; ++y)
+                        for (int x = -1; x <= 1; ++x)
+                            sum += brightness(p.at(int(pixel->pos.x) + x, int(pixel->pos.y) + y));
+                    return sum / 9;
+                };
+                const auto shoot = [&]() {
+                    auto p = shoot_large(renderer, r3d, view, scene);
+                    renderer.present();
+                    return p;
+                };
+                const auto off = shoot();
+                for (const bool half : {false, true}) {
+                    scene.ambient_occlusion = {
+                        .enabled = true, .radius = .8f, .intensity = 1.5f, .half_resolution = half};
+                    const auto on = shoot();
+                    const auto covered_off = value(off, {-3, 0, -1.6f});
+                    const auto covered_on = value(on, {-3, 0, -1.6f});
+                    const auto outside_off = value(off, {3, 0, -1.6f});
+                    const auto outside_on = value(on, {3, 0, -1.6f});
+                    const auto contact_off = value(off, {-3, 0, -1.95f});
+                    const auto contact_on = value(on, {-3, 0, -1.95f});
+                    std::cerr << "GI detail AO " << size.x << " ortho=" << ortho << " half=" << half << ": covered "
+                              << covered_off << " -> " << covered_on << ", outside " << outside_off << " -> "
+                              << outside_on << ", contact " << contact_off << " -> " << contact_on << '\n';
+                    // The corners are symmetric about the camera. Coverage and filtering can retain some broad
+                    // AO, but it must be weaker under GI; nearby contacts and full AO outside the window remain.
+                    passed = (covered_off > 20 && outside_off > 20 &&
+                              covered_on / covered_off > outside_on / outside_off + .01f &&
+                              outside_on < outside_off * .98f && contact_on < contact_off * .98f) &&
+                             passed;
+                    assert(r3d.debug_stats().ao_dispatches == kin::u32(half ? 4 : 3));
+                    assert(r3d.debug_stats().ao_chain_built == kin::u32(size.x * size.y >= 1500000));
+                    assert(delta(on, shoot()).worst <= 2);
+                }
+            }
+        }
+        assert(passed);
     });
 }
 
@@ -5881,6 +6224,165 @@ void test_gpu_taa_slow_motion() {
 // one sample; the gun overlay stays in front and is not smeared; picking does
 // not see the jitter; works with ambient occlusion and contact shadows, with an
 // HDR view and bloom.
+// Display coordinates, history resets and disocclusion must survive a separate shading extent. Also exercise
+// odd-size resize, picking and HDR/sharpening: sampling a render-sized motion texture with output coordinates
+// used to be harmless at scale 1, but is out of bounds in an upscaler.
+void test_gpu_temporal_upscaling() {
+    with_gpu("test_gpu_temporal_upscaling", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().temporal_upscaling, "temporal upscaling"))
+            return;
+        for (const float invalid : {0.f, .49f, 1.01f, std::numeric_limits<float>::quiet_NaN()})
+            assert(!r3d.create_view({160, 120}, {.render_scale = invalid}));
+        for (const float invalid : {0.f, .99f, 2.01f, std::numeric_limits<float>::quiet_NaN()})
+            assert(!r3d.create_view({160, 120}, {.render_scale = .5f, .temporal_history_scale = invalid}));
+        assert(!r3d.create_view({160, 120}, {.temporal_history_scale = 2.f}));
+        const auto box = make_box(r3d, {2, 2, .2f});
+        for (const float scale : {2.f / 3.f, .5f}) {
+            std::array<kin::u64, 2> history_bytes{};
+            for (const float history_scale : {1.f, 1.5f, 2.f}) {
+                for (const bool hdr : {false, true}) {
+                    kin::ViewOptions3D options;
+                    options.background = kin::colors::black;
+                    options.hdr = hdr;
+                    options.bloom = hdr ? .1f : 0.f;
+                    options.pick = true;
+                    options.render_scale = scale;
+                    options.temporal_history_scale = history_scale;
+                    auto view = r3d.create_view({160, 120}, options).value_or({});
+                    assert(view && view.samples() == 1);
+                    assert((view.size() == kin::Vec2i{160, 120} && view.texture().size() == view.size()));
+                    assert((view.render_resolution() == kin::Vec2i{static_cast<int>(std::ceil(160 * scale)),
+                                                                   static_cast<int>(std::ceil(120 * scale))}));
+                    kin::Scene3D scene;
+                    scene.camera = flat_camera();
+                    assert(!r3d.can_render_part(view, scene) && !view.set_render_size({80, 60}));
+                    assert(!r3d.render(view, scene)); // reconstruction is mandatory, not a stretched fallback
+                    scene.taa = {.enabled = true, .sharpness = hdr ? .2f : 0.f};
+                    const auto pose = [&](float x, Color color) {
+                        scene.clear();
+                        assert(scene.draw(box, Mat4f::translation({x, 0, 0}), {.color = color, .unlit = true},
+                                          kin::colors::white, 42));
+                    };
+                    const auto shoot = [&] {
+                        auto p = shoot_view(renderer, r3d, view, scene);
+                        renderer.present();
+                        return p;
+                    };
+                    pose(0, Color::rgb(255, 0, 0));
+                    Pixels p;
+                    for (int frame = 0; frame < 32; ++frame)
+                        p = shoot();
+                    assert(p.at(80, 60).r > 150 && p.at(80, 60).g < 5);
+                    assert(r3d.debug_stats().taa_dispatches == (hdr || history_scale > 1.f ? 2u : 1u));
+                    const auto bytes = r3d.stats().feature_bytes;
+                    if (history_scale == 1.f) {
+                        history_bytes[hdr] = bytes;
+                    } else {
+                        const auto pixels = static_cast<kin::u64>(std::ceil(160 * history_scale)) *
+                                            static_cast<kin::u64>(std::ceil(120 * history_scale));
+                        // Two RGBA16F colours, R32UI velocities and R16F ages; a display target when not sharpened.
+                        const auto extra = (pixels - 160 * 120) * 28 + (hdr ? 0 : 160 * 120 * 8);
+                        assert(bytes == history_bytes[hdr] + extra);
+                    }
+                    // Move a matched copy off its old footprint. Its history must not leave a red trail.
+                    pose(4, Color::rgb(255, 0, 0));
+                    for (int frame = 0; frame < 8; ++frame)
+                        p = shoot();
+                    assert(p.at(80, 60).r < 5);
+                    const auto at = scene.camera.project({4, 0, 0}, screen);
+                    assert(at && p.at(at->pos).r > 150);
+                    const auto picked = r3d.pick(view, {int(at->pos.x), int(at->pos.y)}).value_or({});
+                    assert(picked.hit && picked.id == 42);
+                    // A reset must agree with a fresh view, including the first spatially reconstructed frame.
+                    scene.debug.freeze_jitter = true;
+                    pose(0, Color::rgb(0, 255, 0));
+                    view.reset_history();
+                    const auto cut = shoot();
+                    auto fresh = r3d.create_view({160, 120}, options).value_or({});
+                    auto first = shoot_view(renderer, r3d, fresh, scene);
+                    renderer.present();
+                    assert(cut.rgba == first.rgba);
+                    assert(r3d.resize(view, {161, 123}));
+                    assert((view.size() == kin::Vec2i{161, 123} && view.render_size() == view.size()));
+                    assert(view.texture().size() == view.size());
+                    p = shoot();
+                    assert(r3d.debug_stats().taa_reset && p.at(80, 60).g > 100 && p.at(80, 60).r < 5);
+                    assert(view.set_render_size({}));
+                }
+            }
+        }
+        // Authored jitter periods keep their existing clamp contract before scaling the phase count.
+        auto bounded = r3d.create_view({160, 120}, {.render_scale = .5f}).value_or({});
+        kin::Scene3D scene;
+        scene.taa.enabled = true;
+        scene.taa.jitter_samples = std::numeric_limits<kin::u32>::max();
+        for (kin::u32 frame = 0; frame < 2; ++frame) {
+            render_ok(r3d, bounded, scene);
+            const auto want = kin::taa_jitter(frame, kin::max_taa_jitter_samples);
+            const auto got = r3d.debug_stats().taa_jitter;
+            assert(got.x == want.x && got.y == want.y);
+            renderer.present();
+        }
+    });
+}
+
+// A surface arriving from outside the view starts its own reconstruction history. Its recovery must not
+// depend on how long unrelated pixels have been visible. Frozen jitter isolates local history from phase.
+void test_gpu_temporal_upscaling_recovery(float history_scale = 1.f) {
+    const char* name =
+        history_scale > 1.f ? "test_gpu_temporal_upscaling_dense_recovery" : "test_gpu_temporal_upscaling_recovery";
+    with_gpu(name, [history_scale](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().temporal_upscaling, "temporal upscaling"))
+            return;
+        const PatternSurface pattern = make_pattern_surface(r3d, renderer);
+        auto warm = r3d.create_view({160, 120}, {.render_scale = 2.f / 3.f, .temporal_history_scale = history_scale})
+                        .value_or({});
+        auto fresh = r3d.create_view({160, 120}, {.render_scale = 2.f / 3.f, .temporal_history_scale = history_scale})
+                         .value_or({});
+        assert(warm && fresh);
+        kin::Scene3D scene;
+        scene.camera = flat_camera();
+        scene.taa = {.enabled = true, .sharpness = 0.f};
+        scene.debug.freeze_jitter = true;
+        const auto pose = [&](float x, float camera_x) {
+            scene.clear();
+            scene.camera = flat_camera(camera_x);
+            assert(scene.draw(pattern.mesh, Mat4f::translation({x, 0, 0}),
+                              {.unlit = true, .texture = pattern.texture, .wrap_u = kin::Wrap3D::Repeat},
+                              kin::colors::white, 41));
+        };
+        const auto shoot = [&](kin::View3D& view) {
+            auto p = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+            return p;
+        };
+        pose(120.f, 0.f);
+        for (int i = 0; i < 64; ++i)
+            shoot(warm);
+        shoot(fresh);
+        int worst = 0;
+        for (int frame = 0; frame < 8; ++frame) {
+            // Continue moving after arrival so the reconstruction changes despite frozen jitter.
+            pose(0.f, frame * .013f);
+            const auto a = shoot(warm);
+            assert(!r3d.debug_stats().taa_reset);
+            const auto b = shoot(fresh);
+            assert(!r3d.debug_stats().taa_reset);
+            for (int y = 20; y < 100; ++y)
+                for (int x = 30; x < 130; ++x)
+                    worst = std::max(worst, std::abs(int(a.at(x, y).g) - int(b.at(x, y).g)));
+        }
+        std::cout << "  local recovery independent of view age: worst=" << worst << '\n';
+        assert(worst <= 1);
+    });
+}
+
+void test_gpu_temporal_upscaling_dense_recovery() {
+    test_gpu_temporal_upscaling_recovery(2.f);
+}
+
 void test_gpu_taa() {
     with_gpu("test_gpu_taa", [](kin::Renderer2D& renderer) {
         kin::Renderer3D r3d{renderer};
@@ -6199,9 +6701,14 @@ void test_gpu_taa() {
 // neighbourhoods span dark to light so the clip lets a wrong history through,
 // and a camera panning over a coarser one. The pixels the block has left must
 // look as they do without it, and a panned picture must stay near the supersampled one.
-void test_gpu_taa_over_detail() {
-    with_gpu("test_gpu_taa_over_detail", [](kin::Renderer2D& renderer) {
+void test_gpu_taa_over_detail(float render_scale = 1.0f, float history_scale = 1.0f) {
+    const char* name = history_scale > 1.f  ? "test_gpu_temporal_upscaling_dense_detail"
+                       : render_scale < 1.f ? "test_gpu_temporal_upscaling_detail"
+                                            : "test_gpu_taa_over_detail";
+    with_gpu(name, [render_scale, history_scale](kin::Renderer2D& renderer) {
         kin::Renderer3D r3d{renderer};
+        if (render_scale < 1.f && lacks(r3d.capabilities().temporal_upscaling, "temporal upscaling"))
+            return;
         const kin::Mesh3D back = make_box(r3d, {20.0f, 14.0f, 0.1f});
         const kin::Mesh3D cell = make_box(r3d, {0.1f, 0.1f, 0.1f});
         const kin::Mesh3D big_cell = make_box(r3d, {0.4f, 0.4f, 0.1f});
@@ -6209,7 +6716,11 @@ void test_gpu_taa_over_detail() {
         const kin::Material3D light{.color = Color::rgb(220, 220, 220), .unlit = true};
         const kin::Material3D dark{.color = Color::rgb(30, 30, 30), .unlit = true};
         const kin::Material3D white{.color = Color::rgb(255, 255, 255), .unlit = true};
-        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0)}).value_or({});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1,
+                                                        .background = Color::rgb(0, 0, 0),
+                                                        .render_scale = render_scale,
+                                                        .temporal_history_scale = history_scale})
+                               .value_or({});
         kin::Scene3D scene;
         std::vector<kin::MeshInstance3D> small_cells, large_cells;
         for (int y = 0; y < 120; ++y) {
@@ -6255,8 +6766,8 @@ void test_gpu_taa_over_detail() {
             (void)scene.draw(surface, Mat4f::identity(),
                              {.unlit = true, .texture = pattern, .wrap_u = kin::Wrap3D::Repeat});
         };
-        // A 16-sample reference (the camera shifted by sub-pixel steps), in linear light, drawn on a view of its own
-        // so that the temporal view keeps its history.
+        // A 16-sample reference (the camera shifted by sub-pixel steps), in linear light, drawn on a view of its
+        // own so that the temporal view keeps its history.
         kin::View3D plain_view =
             r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0)}).value_or({});
         const auto supersample = [&](float cam_x, bool large, bool with_block = false, float block_x = 0.0f,
@@ -6302,10 +6813,14 @@ void test_gpu_taa_over_detail() {
         const std::vector<int> reference = supersample(0.0f, false);
 
         // The block crosses, 3 pixels a frame. Where it has been, the picture is as bright as the checker alone
-        // drawn the same way (a ghost of the white block would lift the zone's mean; the 1-pixel pattern is softened
-        // by the reconstruction filter, so what is compared is the same softened picture, and by its mean).
-        kin::View3D alone_view =
-            r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0)}).value_or({});
+        // drawn the same way (a ghost of the white block would lift the zone's mean; the 1-pixel pattern is
+        // softened by the reconstruction filter, so what is compared is the same softened picture, and by its
+        // mean).
+        kin::View3D alone_view = r3d.create_view({160, 120}, {.samples = 1,
+                                                              .background = Color::rgb(0, 0, 0),
+                                                              .render_scale = render_scale,
+                                                              .temporal_history_scale = history_scale})
+                                     .value_or({});
         Pixels alone;
         for (int f = 0; f < 30; ++f) {
             scene.taa = {.enabled = true};
@@ -6346,20 +6861,41 @@ void test_gpu_taa_over_detail() {
         // against the supersample of each frame's own pose, next to the same pose drawn without it.
         double errors[4][2] = {};
         int index = 0;
+        kin::View3D spatial_view;
         for (const float step : {0.0f, 0.0213f, 0.1f, 0.237f}) {
-            view.reset_history();
+            if (render_scale < 1.f) {
+                // Compare temporal and spatial reconstruction at the same shading budget. New views align their
+                // jitter phases; reset_history() deliberately retains a view's sample sequence.
+                const kin::ViewOptions3D options{.samples = 1,
+                                                 .background = Color::rgb(0, 0, 0),
+                                                 .render_scale = render_scale,
+                                                 .temporal_history_scale = history_scale};
+                view = r3d.create_view({160, 120}, options).value_or({});
+                spatial_view = r3d.create_view({160, 120}, options).value_or({});
+            } else {
+                view.reset_history();
+            }
             double taa_error = 0.0, plain_error = 0.0;
             for (int f = 0; f < 48; ++f) {
                 const float cam_x = -5.03f + step * static_cast<float>(f); // 0.3 of a pixel off the pattern's grid
                 scene.taa = {.enabled = true};
                 textured(cam_x);
                 const Pixels p = shoot(view, scene);
+                Pixels spatial;
+                if (render_scale < 1.f) {
+                    scene.taa.blend = 0;
+                    spatial = shoot(spatial_view, scene);
+                }
                 if (f >= 32) {
                     const std::vector<int> truth = supersample(cam_x, true, false, 0.0f, true);
-                    scene.taa = {};
-                    textured(cam_x);
                     taa_error += mean_square(p, truth) / 16.0;
-                    plain_error += mean_square(shoot(plain_view, scene), truth) / 16.0;
+                    if (render_scale < 1.f) {
+                        plain_error += mean_square(spatial, truth) / 16.0;
+                    } else {
+                        scene.taa = {};
+                        textured(cam_x);
+                        plain_error += mean_square(shoot(plain_view, scene), truth) / 16.0;
+                    }
                 }
             }
             std::cerr << "taa: panning " << step * 10.0f
@@ -6369,13 +6905,22 @@ void test_gpu_taa_over_detail() {
             errors[index][1] = plain_error;
             ++index;
         }
-        // Held still it settles to a fraction of the plain picture's error; panning slowly or by whole pixels a frame
-        // it stays well under it; panning fast the history is trusted less (every sub-pixel shift blurs it, and
-        // what it lacks is made up by the one sample a frame) and the gain is smaller, but there is some.
+        // Held still it settles to a fraction of the plain picture's error; panning slowly or by whole pixels a
+        // frame it stays well under it; panning fast the history is trusted less (every sub-pixel shift blurs it,
+        // and what it lacks is made up by the one sample a frame) and the gain is smaller, but there is some.
         assert(errors[0][0] < errors[0][1] * 0.25);
         assert(errors[1][0] < errors[1][1] * 0.5 && errors[2][0] < errors[2][1] * 0.4);
         assert(errors[3][0] < errors[3][1] * 0.75);
     });
+}
+
+// Reuse the independent 16-sample reference and moving-occluder trail checks at a lower shading resolution.
+void test_gpu_temporal_upscaling_detail() {
+    test_gpu_taa_over_detail(2.f / 3.f);
+}
+
+void test_gpu_temporal_upscaling_dense_detail() {
+    test_gpu_taa_over_detail(2.f / 3.f, 2.f);
 }
 
 // Detail finer than a pixel under a still camera: bars seven tenths of a pixel wide in front of a stone-like wall
@@ -6453,6 +6998,946 @@ void test_gpu_taa_still_detail() {
                     still_sharp, moving_sharp);
         assert(still * 2 < moving);
         assert(still_sharp < still * 1.5);
+    });
+}
+
+// Depth of field (CameraEffects3D::depth_of_field) over three checkered walls, near (0.7 m, left), at the focus (2 m,
+// middle) and far (20 m, right), each the same size on the screen, through a lens open enough to blur them over a few
+// of this small view's pixels (a large sensor, f/0.7): focused on the middle one, the near and far ones
+// lose most of their checker's contrast and the middle one keeps it; autofocus on the left wall swaps which is sharp.
+// Both ways it runs: an HDR view without temporal anti-aliasing (the pre-pass's depth) and an 8-bit one with it (the
+// main pass's). Off it is not run; nor for an orthographic camera or an 8-bit view without temporal anti-aliasing.
+void test_gpu_depth_of_field() {
+    with_gpu("test_gpu_depth_of_field", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().depth_of_field, "depth of field")) {
+            return;
+        }
+        std::vector<kin::u8> texels(64 * 64 * 4);
+        for (int y = 0; y < 64; ++y) {
+            for (int x = 0; x < 64; ++x) {
+                const kin::u8 v = ((x / 2 + y / 2) & 1) ? 255 : 0;
+                kin::u8* t = &texels[static_cast<std::size_t>(y * 64 + x) * 4];
+                t[0] = t[1] = t[2] = v;
+                t[3] = 255;
+            }
+        }
+        const kin::Texture checker = renderer.create_texture_from_rgba(texels.data(), {64, 64});
+        kin::MeshData3D quad;
+        quad.vertices = {{{-0.5f, -0.5f, 0}, {0, 0, 1}, {0, 1}},
+                         {{0.5f, -0.5f, 0}, {0, 0, 1}, {1, 1}},
+                         {{0.5f, 0.5f, 0}, {0, 0, 1}, {1, 0}},
+                         {{-0.5f, 0.5f, 0}, {0, 0, 1}, {0, 0}}};
+        quad.indices = {0, 1, 2, 0, 2, 3};
+        const kin::Mesh3D wall = r3d.create_mesh(quad).value_or({});
+        kin::Scene3D scene;
+        const float tan_half = std::tan(20.0f * 3.14159265f / 180.0f), aspect = 160.0f / 120.0f;
+        // Each wall half the view's width across a third of it (screen x -0.6, 0, 0.6), 0.8 of its height.
+        const auto draw = [&] {
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at({0, 0, 0}, {0, 0, -1}, 40.0f);
+            scene.camera.z_near = 0.1f;
+            const std::array<std::pair<float, float>, 3> walls{{{0.7f, -0.6f}, {2.0f, 0.0f}, {20.0f, 0.6f}}};
+            for (const auto& [distance, x] : walls) {
+                const float across = 0.5f * distance * tan_half * aspect, down = 0.8f * distance * tan_half;
+                (void)scene.draw(wall,
+                                 Mat4f::translation({x * distance * tan_half * aspect, 0.0f, -distance}) *
+                                     Mat4f::scaling({across, down, 1.0f}),
+                                 {.unlit = true, .texture = checker});
+            }
+        };
+        // The checker's contrast on each wall: level changes between neighbours along rows 50 to 70 of its middle.
+        const auto contrast = [](const Pixels& p) {
+            std::array<long, 3> sums{};
+            const std::array<int, 3> from{20, 68, 116};
+            for (int w = 0; w < 3; ++w)
+                for (int y = 50; y < 70; ++y)
+                    for (int x = from[w]; x < from[w] + 24; ++x)
+                        sums[w] += std::abs(level(p.at(x + 1, y)) - level(p.at(x, y)));
+            return sums;
+        };
+        const kin::DepthOfField3D focused{
+            .enabled = true, .focus_distance = 2.0f, .aperture = 0.7f, .sensor_height = 100.0f, .max_blur = 0.05f};
+        // How wide the blur is on the near and far walls (pixels): wide enough to wash out a checker of 2 to 3 pixels.
+        draw();
+        const float near_radius = kin::depth_of_field_radius(focused, scene.camera, 120.0f, 0.7f);
+        const float far_radius = kin::depth_of_field_radius(focused, scene.camera, 120.0f, 20.0f);
+        std::printf("    depth of field: radius %.2f near, %.2f far (pixels)\n", near_radius, far_radius);
+        assert(near_radius < -2.0f && far_radius > 2.0f);
+        for (const bool taa : {false, true}) {
+            kin::View3D view =
+                r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0), .hdr = !taa})
+                    .value_or({});
+            scene.taa.enabled = taa;
+            const auto shoot = [&](const kin::DepthOfField3D& dof) {
+                Pixels p;
+                for (int f = 0; f < (taa ? 8 : 1); ++f) {
+                    draw();
+                    scene.camera_effects.depth_of_field = dof;
+                    p = shoot_view(renderer, r3d, view, scene);
+                    renderer.present();
+                }
+                return p;
+            };
+            const auto sharp = contrast(shoot({}));
+            assert(r3d.debug_stats().dof_dispatches == 0);
+            const auto blurred = contrast(shoot(focused));
+            assert(r3d.debug_stats().dof_dispatches == 5);
+            kin::DepthOfField3D on_left = focused;
+            on_left.autofocus = true;
+            on_left.focus_point = {20.0f / 160.0f + 0.08f, 0.5f};
+            on_left.focus_time = 0.0f;
+            const auto left = contrast(shoot(on_left));
+            assert(r3d.debug_stats().dof_dispatches == 6);
+            std::printf("    depth of field (%s): contrast near/middle/far %ld/%ld/%ld sharp, %ld/%ld/%ld focused on "
+                        "the middle, %ld/%ld/%ld autofocused on the near wall\n",
+                        taa ? "8-bit, TAA" : "HDR", sharp[0], sharp[1], sharp[2], blurred[0], blurred[1], blurred[2],
+                        left[0], left[1], left[2]);
+            assert(blurred[0] * 3 < sharp[0] && blurred[2] * 3 < sharp[2]);
+            assert(blurred[1] * 10 > sharp[1] * 8);
+            assert(left[0] * 10 > sharp[0] * 8 && left[1] * 2 < sharp[1]);
+        }
+        // Not run: an 8-bit view without temporal anti-aliasing, an orthographic camera.
+        kin::View3D plain = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        scene.taa.enabled = false;
+        draw();
+        scene.camera_effects.depth_of_field = focused;
+        (void)shoot_view(renderer, r3d, plain, scene);
+        renderer.present();
+        assert(r3d.debug_stats().dof_dispatches == 0);
+        kin::View3D hdr = r3d.create_view({160, 120}, {.samples = 1, .hdr = true}).value_or({});
+        draw();
+        scene.camera = flat_camera();
+        scene.camera_effects.depth_of_field = focused;
+        (void)shoot_view(renderer, r3d, hdr, scene);
+        renderer.present();
+        assert(r3d.debug_stats().dof_dispatches == 0);
+    });
+}
+
+// The aperture's blades (DepthOfField3D::blades): a bright point far behind the focus becomes a disc of light (bokeh)
+// about 18 pixels across in a 480 x 360 HDR view; through three blades a triangle, about 0.41 of the round disc's area
+// (a triangle in a circle), and turned 60 degrees the other way up (most of its pixels not the first's).
+void test_gpu_dof_blades() {
+    with_gpu("test_gpu_dof_blades", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().depth_of_field, "depth of field")) {
+            return;
+        }
+        const kin::Mesh3D dot = make_box(r3d, {0.08f, 0.08f, 0.08f});
+        kin::View3D view =
+            r3d.create_view({480, 360}, {.samples = 1, .background = Color::rgb(0, 0, 0), .hdr = true}).value_or({});
+        kin::Scene3D scene;
+        const auto bokeh = [&](kin::u32 blades, float rotation) {
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at({0, 0, 0}, {0, 0, -1}, 40.0f);
+            scene.camera_effects.depth_of_field = {.enabled = true,
+                                                   .focus_distance = 1.0f,
+                                                   .aperture = 0.7f,
+                                                   .sensor_height = 100.0f,
+                                                   .max_blur = 0.05f,
+                                                   .quality = 2,
+                                                   .blades = blades,
+                                                   .blade_rotation = rotation};
+            (void)scene.draw(dot, Mat4f::translation({0, 0, -20}),
+                             {.color = Color::rgb(255, 255, 255), .emissive = 3000.0f, .unlit = true});
+            Pixels p = shoot_large(renderer, r3d, view, scene);
+            renderer.present();
+            std::vector<bool> lit(static_cast<std::size_t>(480 * 360));
+            for (int y = 0; y < 360; ++y)
+                for (int x = 0; x < 480; ++x)
+                    lit[static_cast<std::size_t>(y * 480 + x)] = level(p.at(x, y)) > 40;
+            return lit;
+        };
+        const auto area = [](const std::vector<bool>& lit) { return std::count(lit.begin(), lit.end(), true); };
+        const auto round = bokeh(0, 0.0f), triangle = bokeh(3, 0.0f), turned = bokeh(3, 60.0f);
+        long both = 0;
+        for (std::size_t i = 0; i < triangle.size(); ++i)
+            both += triangle[i] && turned[i] ? 1 : 0;
+        std::printf("    bokeh: round %ld pixels, triangle %ld, turned %ld (%ld in common)\n", long(area(round)),
+                    long(area(triangle)), long(area(turned)), both);
+        assert(area(round) > 400);
+        assert(area(triangle) < area(round) * 0.6 && area(triangle) > area(round) * 0.25);
+        assert(std::abs(area(turned) - area(triangle)) < area(triangle) / 5);
+        assert(both < area(triangle) * 0.8);
+    });
+}
+
+// The camera's lens, film and grade (CameraEffects3D::lens, film, grade) over a flat unlit wall (a colour, or a white
+// bar on black) filling an HDR view (exposed, tonemapped and encoded in its output) and an 8-bit temporally
+// anti-aliased one (encoded only). A neutral LUT takes the effects' output path and gives the plain one's picture to
+// within a level; a vignette darkens the corners and not the middle; chromatic aberration puts red outside and blue
+// inside a bar's edges; grain adds noise that changes each render; warm and cool white balance tilt the colour; no
+// saturation is grey; the three tone curves give three pictures; a LUT that swaps red and blue swaps them.
+void test_gpu_lens_film_grade() {
+    with_gpu("test_gpu_lens_film_grade", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D wall = make_box(r3d, {20.0f, 14.0f, 0.1f});
+        const kin::Mesh3D bar = make_box(r3d, {1.0f, 14.0f, 0.1f});
+        kin::Scene3D scene;
+        const auto neutral = std::make_shared<const kin::ColorLut>(kin::ColorLut::neutral(16));
+        // A LUT strip (16² x 16) that swaps red and blue.
+        std::vector<kin::u8> swapped_texels(16 * 16 * 16 * 4);
+        for (int g = 0; g < 16; ++g)
+            for (int b = 0; b < 16; ++b)
+                for (int r = 0; r < 16; ++r) {
+                    kin::u8* t = &swapped_texels[static_cast<std::size_t>((g * 256 + b * 16 + r) * 4)];
+                    t[0] = static_cast<kin::u8>(b * 17);
+                    t[1] = static_cast<kin::u8>(g * 17);
+                    t[2] = static_cast<kin::u8>(r * 17);
+                    t[3] = 255;
+                }
+        const auto swapped =
+            std::make_shared<const kin::ColorLut>(kin::ColorLut::from_image(swapped_texels, {256, 16}).value());
+        for (const bool taa : {false, true}) {
+            kin::View3D view =
+                r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0), .hdr = !taa})
+                    .value_or({});
+            scene.taa.enabled = taa;
+            const auto shoot = [&](Color colour, const kin::CameraEffects3D& effects, bool white_bar = false) {
+                Pixels p;
+                for (int f = 0; f < (taa ? 4 : 1); ++f) {
+                    scene.clear();
+                    scene.camera = flat_camera();
+                    scene.camera_effects = effects;
+                    if (white_bar)
+                        (void)scene.draw(bar, Mat4f::translation({5.0f, 0.0f, 0.0f}),
+                                         {.color = Color::rgb(255, 255, 255), .unlit = true});
+                    else
+                        (void)scene.draw(wall, Mat4f::identity(), {.color = colour, .unlit = true});
+                    p = shoot_view(renderer, r3d, view, scene);
+                    renderer.present();
+                }
+                return p;
+            };
+            const char* name = taa ? "8-bit, TAA" : "HDR";
+            const Color grey = Color::rgb(150, 150, 150), red = Color::rgb(200, 40, 30);
+            const Pixels plain = shoot(grey, {});
+            assert(r3d.debug_stats().camera_effect_draws == 0);
+            if (lacks(r3d.capabilities().temporal_aa || !taa, "temporal anti-aliasing"))
+                continue;
+            // The effects' path with a neutral look: the plain picture.
+            kin::CameraEffects3D look{};
+            look.grade.lut = neutral;
+            const Pixels through = shoot(grey, look);
+            if (r3d.debug_stats().camera_effect_draws == 0) {
+                std::cerr << "lens, film and grade: not available on this device, skipped\n";
+                return;
+            }
+            int most = 0;
+            for (std::size_t i = 0; i < plain.rgba.size(); ++i)
+                most = std::max(most, std::abs(int(plain.rgba[i]) - int(through.rgba[i])));
+            std::printf("    lens/film/grade (%s): neutral LUT within %d levels of the plain output\n", name, most);
+            assert(most <= 1);
+            // The vignette.
+            kin::CameraEffects3D vignette{};
+            vignette.lens.vignette = 0.6f;
+            const Pixels dark = shoot(grey, vignette);
+            assert(std::abs(level(dark.at(80, 60)) - level(plain.at(80, 60))) <= 1);
+            assert(level(dark.at(2, 2)) < level(plain.at(2, 2)) - 30 &&
+                   level(dark.at(157, 117)) < level(plain.at(157, 117)) - 30);
+            // Chromatic aberration round a white bar right of the middle (x 125 to 135): red outside (right), blue
+            // inside (left).
+            kin::CameraEffects3D split{};
+            split.lens.chromatic_aberration = 0.02f;
+            const Pixels fringe = shoot(Color{}, split, true);
+            int outer_red = 0, inner_blue = 0;
+            for (int x = 120; x < 142; ++x) {
+                const Color c = fringe.at(x, 60);
+                if (x > 130 && c.r > c.b + 40)
+                    ++outer_red;
+                if (x < 130 && c.b > c.r + 40)
+                    ++inner_blue;
+            }
+            std::printf("    lens/film/grade (%s): chromatic aberration fringes %d red outside, %d blue inside\n", name,
+                        outer_red, inner_blue);
+            assert(outer_red >= 1 && inner_blue >= 1);
+            // Grain: noise over the flat wall, a new pattern each render.
+            kin::CameraEffects3D grainy{};
+            grainy.film.grain = 1.0f;
+            const Pixels g1 = shoot(grey, grainy), g2 = shoot(grey, grainy);
+            long spread = 0, changed = 0;
+            for (int y = 20; y < 100; ++y)
+                for (int x = 20; x < 140; ++x) {
+                    spread += std::abs(level(g1.at(x, y)) - level(plain.at(x, y)));
+                    changed += level(g1.at(x, y)) != level(g2.at(x, y)) ? 1 : 0;
+                }
+            std::printf("    lens/film/grade (%s): grain mean change %.2f levels, %ld of 9600 pixels differ between "
+                        "renders\n",
+                        name, static_cast<double>(spread) / 9600.0, changed);
+            assert(spread > 9600 * 3 && changed > 9600 / 2);
+            // White balance, saturation.
+            kin::CameraEffects3D warm{}, cool{}, grey_out{};
+            warm.grade.temperature = 1.0f;
+            cool.grade.temperature = -1.0f;
+            grey_out.grade.saturation = 0.0f;
+            const Color w = shoot(grey, warm).at(80, 60), c = shoot(grey, cool).at(80, 60);
+            const Color unsaturated = shoot(red, grey_out).at(80, 60);
+            std::printf("    lens/film/grade (%s): warm %d,%d,%d cool %d,%d,%d unsaturated red %d,%d,%d\n", name, w.r,
+                        w.g, w.b, c.r, c.g, c.b, unsaturated.r, unsaturated.g, unsaturated.b);
+            assert(w.r > w.b + 10 && c.b > c.r + 10);
+            assert(std::abs(int(unsaturated.r) - int(unsaturated.b)) <= 2 &&
+                   std::abs(int(unsaturated.r) - int(unsaturated.g)) <= 2);
+            // The tone curves (an HDR view's: the 8-bit TAA view has none), and the swapping LUT.
+            if (!taa) {
+                const Color bright = Color::rgb(255, 120, 40);
+                kin::CameraEffects3D agx{}, neutral_curve{};
+                agx.grade.tone_curve = kin::ToneCurve3D::Agx;
+                neutral_curve.grade.tone_curve = kin::ToneCurve3D::Neutral;
+                const Color a = shoot(bright, {}).at(80, 60), b = shoot(bright, agx).at(80, 60),
+                            n = shoot(bright, neutral_curve).at(80, 60);
+                std::printf("    lens/film/grade: tone curves ACES %d,%d,%d AgX %d,%d,%d Neutral %d,%d,%d\n", a.r, a.g,
+                            a.b, b.r, b.g, b.b, n.r, n.g, n.b);
+                assert(a != b && a != n && b != n);
+            }
+            kin::CameraEffects3D swap{};
+            swap.grade.lut = swapped;
+            const Color s = shoot(red, swap).at(80, 60), r = shoot(red, {}).at(80, 60);
+            assert(std::abs(int(s.b) - int(r.r)) <= 3 && std::abs(int(s.r) - int(r.b)) <= 3);
+            swap.grade.lut_strength = 0.0f;
+            (void)shoot(red, swap);
+            assert(r3d.debug_stats().camera_effect_draws == 0); // a look at no strength is no effect
+        }
+    });
+}
+
+// The glow's shape and the lens' flares (CameraEffects3D::glow) round a small bright square up and left of the middle
+// of an HDR view with bloom (10 pixels a unit, the square at 40, 30): the wide glow reaches farther than kin's own;
+// ghosts put light mirrored through the middle (120, 90); streaks draw it out along its row and not its column; the
+// lens dirt tints the glow with its own colour. With none of it, kin's own bloom (no dispatches), and without bloom
+// nothing.
+void test_gpu_glow() {
+    with_gpu("test_gpu_glow", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().glow, "the glow's shape and the lens' flares")) {
+            return;
+        }
+        const kin::Mesh3D square = make_box(r3d, {0.6f, 0.6f, 0.1f});
+        const std::array<kin::u8, 16> red_texels{255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255};
+        const kin::Texture red_dirt = renderer.create_texture_from_rgba(red_texels.data(), {2, 2});
+        kin::Scene3D scene;
+        kin::View3D view =
+            r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0), .bloom = 1.0f}).value_or({});
+        const auto shoot = [&](const kin::Glow3D& glow, kin::View3D& target) {
+            scene.clear();
+            scene.camera = flat_camera();
+            scene.camera_effects.glow = glow;
+            (void)scene.draw(square, Mat4f::translation({-4.0f, 3.0f, 0.0f}),
+                             {.color = Color::rgb(255, 255, 255), .emissive = 12.0f, .unlit = true});
+            Pixels p = shoot_view(renderer, r3d, target, scene);
+            renderer.present();
+            return p;
+        };
+        // The brightness summed over a 9 x 9 square round (x, y).
+        const auto around = [](const Pixels& p, int x, int y) {
+            long sum = 0;
+            for (int dy = -4; dy <= 4; ++dy)
+                for (int dx = -4; dx <= 4; ++dx)
+                    sum += brightness(p.at(std::clamp(x + dx, 0, 159), std::clamp(y + dy, 0, 119)));
+            return sum;
+        };
+        const Pixels plain = shoot({}, view);
+        assert(r3d.debug_stats().glow_dispatches == 0);
+        const Pixels wide = shoot({.wide = true, .radius = 0.85f}, view);
+        assert(r3d.debug_stats().glow_dispatches > 0);
+        const Pixels ghosts = shoot({.ghosts = 4.0f, .ghost_count = 1}, view);
+        const Pixels streaks = shoot({.streaks = 12.0f, .streak_length = 0.5f}, view);
+        const Pixels dirty = shoot({.dirt = red_dirt, .dirt_intensity = 8.0f}, view);
+        std::printf("    glow: 30 px right %ld plain, %ld wide; mirrored %ld plain, %ld with ghosts; 40 px along the "
+                    "row %ld plain, %ld streaked, 40 px down %ld, %ld\n",
+                    around(plain, 70, 30), around(wide, 70, 30), around(plain, 120, 90), around(ghosts, 120, 90),
+                    around(plain, 80, 30), around(streaks, 80, 30), around(plain, 40, 70), around(streaks, 40, 70));
+        assert(around(wide, 70, 30) > around(plain, 70, 30) + 81 * 3);
+        assert(around(ghosts, 120, 90) > around(plain, 120, 90) + 81 * 3);
+        assert(around(streaks, 80, 30) > around(plain, 80, 30) + 81 * 3);
+        assert(std::abs(around(streaks, 40, 70) - around(plain, 40, 70)) <= 81);
+        const Color tinted = dirty.at(52, 30), untinted = plain.at(52, 30);
+        std::printf("    glow: lens dirt (red) by the square %d,%d,%d against %d,%d,%d\n", tinted.r, tinted.g, tinted.b,
+                    untinted.r, untinted.g, untinted.b);
+        assert(tinted.r > untinted.r + 10 && std::abs(int(tinted.g) - int(untinted.g)) <= 3);
+        // Without bloom there is no glow to shape.
+        kin::View3D unglowing =
+            r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(0, 0, 0), .hdr = true}).value_or({});
+        (void)shoot({.wide = true, .ghosts = 1.0f}, unglowing);
+        assert(r3d.debug_stats().glow_dispatches == 0);
+    });
+}
+
+// Subsurface scattering (Material3D::subsurface) on a white floor seen from above (an orthographic camera, 30 pixels
+// a metre), half of it in the shadow of a slab the camera does not see (Camera3D::hidden_id; it still casts): a
+// straight edge across the middle row. Without
+// scattering the edge is sharp; with it (radius 20, 8 and 4 cm) the light spreads into the shadow over a ramp several
+// pixels wide, red's wider than blue's, the row's light about the same (moved, not made). The same in an HDR view with
+// one sample and with four (MSAA), and in one with temporal anti-aliasing. An 8-bit view without TAA (no float picture)
+// draws it without the spread: the same bytes as without scattering.
+void test_gpu_subsurface() {
+    with_gpu("test_gpu_subsurface", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().subsurface, "subsurface scattering")) {
+            return;
+        }
+        const kin::Mesh3D floor = r3d.create_mesh(kin::meshes::plane({8, 8})).value_or({});
+        const kin::Mesh3D slab = make_box(r3d, {6.0f, 0.1f, 8.0f});
+        kin::Scene3D scene;
+        const auto draw = [&](float subsurface, const kin::SurfaceShader3D& surface) {
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at({0, 10, 0}, {0, 0, 0}, 60, {0, 0, -1});
+            scene.camera.projection = kin::Projection3D::Orthographic;
+            scene.camera.height = 4.0f;
+            scene.camera.z_far = 30.0f;
+            scene.camera.hidden_id = 7;
+            scene.lights.sun.direction = kin::normalize(Vec3f{0.0f, 1.0f, 0.0f});
+            scene.lights.sun.color = {0.6f, 0.6f, 0.6f};
+            scene.lights.ambient = {0.02f, 0.02f, 0.02f};
+            scene.lights.ground_ambient = {.enabled = true, .color = {0.02f, 0.02f, 0.02f}};
+            scene.lights.shadow_area = {{-6, -1, -6}, {6, 4, 6}};
+            scene.lights.shadow_resolution = 2048;
+            kin::Material3D white{.color = kin::colors::white,
+                                  .roughness = 1.0f,
+                                  .subsurface = subsurface,
+                                  .subsurface_radius = {0.2f, 0.08f, 0.04f}};
+            white.surface = surface;
+            (void)scene.draw(floor, Mat4f{}, white);
+            // The slab over x < 0, its shadow's edge at x = 0.
+            const std::array<kin::MeshInstance3D, 1> hidden{
+                {{.transform = Mat4f::translation({-3.0f, 2.0f, 0.0f}), .id = 7}}};
+            (void)scene.draw_instanced(slab, hidden, {.color = kin::colors::black});
+        };
+        const auto shoot = [&](kin::View3D& view, float subsurface, int frames,
+                               const kin::SurfaceShader3D& surface = {}) {
+            Pixels p;
+            for (int f = 0; f < frames; ++f) {
+                draw(subsurface, surface);
+                p = shoot_view(renderer, r3d, view, scene);
+                renderer.present();
+            }
+            return p;
+        };
+        // How wide the ramp from the shadow to the light is in a channel along row 60 (10 % to 90 % of the way).
+        const auto ramp = [](const Pixels& p, int channel) {
+            const auto at = [&](int x) {
+                const Color c = p.at(x, 60);
+                return channel == 0 ? int(c.r) : channel == 1 ? int(c.g) : int(c.b);
+            };
+            const int dark = at(40), lit = at(120);
+            int from = 80, to = 80;
+            for (int x = 40; x < 120; ++x) {
+                if (at(x) <= dark + (lit - dark) / 10)
+                    from = x;
+                if (at(x) < lit - (lit - dark) / 10)
+                    to = x;
+            }
+            return std::pair{to - from, lit - dark};
+        };
+        // The row's green in linear light (the spread moves linear light: the sRGB bytes' mean rises as it spreads).
+        const auto mean = [](const Pixels& p) {
+            double sum = 0;
+            for (int x = 20; x < 140; ++x) {
+                const double c = p.at(x, 60).g / 255.0;
+                sum += c <= 0.04045 ? c / 12.92 : std::pow((c + 0.055) / 1.055, 2.4);
+            }
+            return 255.0 * sum / 120.0;
+        };
+        struct Case {
+            const char* name;
+            kin::ViewOptions3D options;
+            bool taa;
+        };
+        const std::array<Case, 3> cases{{{"HDR", {.samples = 1, .hdr = true}, false},
+                                         {"HDR 4x MSAA", {.samples = 4, .hdr = true}, false},
+                                         {"8-bit TAA", {.samples = 1}, true}}};
+        for (const Case& c : cases) {
+            kin::View3D view = r3d.create_view({160, 120}, c.options).value_or({});
+            scene.taa.enabled = c.taa;
+            const int frames = c.taa ? 8 : 1;
+            const Pixels sharp = shoot(view, 0.0f, frames);
+            assert(r3d.debug_stats().subsurface_draws == 0);
+            const Pixels spread = shoot(view, 1.0f, frames);
+            const auto stats = r3d.debug_stats();
+            const auto [red_sharp, rise] = ramp(sharp, 0);
+            const auto red = ramp(spread, 0).first, blue = ramp(spread, 2).first;
+            std::printf("    subsurface (%s): %u draws, %u dispatches, combined %u; ramp red %d px (sharp %d), blue %d "
+                        "px; row mean %.1f against %.1f\n",
+                        c.name, stats.subsurface_draws, stats.subsurface_dispatches, stats.subsurface_combined, red,
+                        red_sharp, blue, mean(spread), mean(sharp));
+            assert(stats.subsurface_draws > 0 && stats.subsurface_dispatches == 1 && stats.subsurface_combined == 1);
+            assert(rise > 40);
+            assert(red_sharp <= 4 && red >= red_sharp + 4 && red > blue);
+            assert(std::abs(mean(spread) - mean(sharp)) < 0.06 * mean(sharp));
+        }
+        // No float picture: drawn without the spread, as without scattering.
+        scene.taa.enabled = false;
+        kin::View3D plain = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const Pixels a = shoot(plain, 0.0f, 1), b = shoot(plain, 1.0f, 1);
+        assert(r3d.debug_stats().subsurface_draws == 0 && a.rgba == b.rgba);
+        // A material graph's subsurface output (KinSurface::subsurface): one writing 1 scatters as kin's own material
+        // does, with the material's own share 0 (its traits say it writes one); one writing 0 does not, with the
+        // material's share 1 (a mask's hole).
+        if (!kin::shader_compiler_available())
+            return;
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "kin_subsurface_graph_test";
+        std::filesystem::create_directories(dir);
+        const auto graph = [&](const char* name, const char* outputs) {
+            const auto file = dir / (std::string(name) + ".kingraph.json");
+            std::ofstream{file} << R"({"schema": "kin.material-graph/1", "nodes": [], "outputs": {)" << outputs << "}}";
+            auto made = r3d.compile_material_graph(file);
+            assert(made);
+            return made->surface;
+        };
+        const kin::SurfaceShader3D on = graph("sss_on", R"("subsurface": 1)"),
+                                   off = graph("sss_off", R"("subsurface": 0)");
+        assert(on.traits().subsurface && !off.traits().subsurface);
+        kin::View3D hdr = r3d.create_view({160, 120}, {.samples = 1, .hdr = true}).value_or({});
+        const Pixels sharp = shoot(hdr, 0.0f, 1), stock = shoot(hdr, 1.0f, 1);
+        const Pixels graphed = shoot(hdr, 0.0f, 1, on);
+        assert(r3d.debug_stats().subsurface_draws > 0);
+        const Pixels holed = shoot(hdr, 1.0f, 1, off);
+        int most = 0;
+        for (size_t i = 0; i < stock.rgba.size(); ++i)
+            most = std::max(most, std::abs(int(stock.rgba[i]) - int(graphed.rgba[i])));
+        std::printf("    subsurface (graph): ramp red %d px (kin's own %d, sharp %d), most apart from kin's own %d; "
+                    "writing 0: %d px\n",
+                    ramp(graphed, 0).first, ramp(stock, 0).first, ramp(sharp, 0).first, most, ramp(holed, 0).first);
+        assert(ramp(graphed, 0).first >= ramp(sharp, 0).first + 4 && most <= 4);
+        assert(ramp(holed, 0).first <= ramp(sharp, 0).first + 1);
+    });
+}
+
+// Heightmap terrain (kin/render3d/terrain3d.hpp): 257 x 257 samples half a metre apart of rolling hills. On the CPU,
+// heights between samples, the CDLOD selection (several levels near the camera, one node from far above) and a ray's
+// hit. Drawn from above a corner looking across it: every pixel below the horizon is the terrain (no crack between
+// levels shows the background), at the terrain's heights (picked positions against Terrain3D::height: within a few
+// centimetres near the camera, where the finest level is drawn); the hills shade themselves under a low sun.
+void test_gpu_terrain() {
+    with_gpu("test_gpu_terrain", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (!kin::shader_compiler_available()) {
+            skip_or_require_gpu_test("test_gpu_terrain", "no glslc");
+            return;
+        }
+        auto surface = kin::compile_terrain_surface(r3d);
+        if (!surface) {
+            std::cerr << kin::diagnostics3d_text(surface.diagnostics) << '\n';
+            assert(false && "the terrain surface did not compile");
+        }
+        const kin::TerrainDesc3D desc{.samples = {257, 257}, .spacing = 0.5f, .min_height = 0.0f, .max_height = 20.0f};
+        const auto world = [](float x, float z) { return 8.0f + 6.0f * std::sin(x * 0.1f) * std::cos(z * 0.08f); };
+        std::vector<kin::u16> heights(257 * 257);
+        for (int z = 0; z < 257; ++z)
+            for (int x = 0; x < 257; ++x)
+                heights[static_cast<std::size_t>(z * 257 + x)] =
+                    static_cast<kin::u16>(std::lround(world(x * 0.5f, z * 0.5f) / 20.0f * 65535.0f));
+        kin::Terrain3D terrain = kin::Terrain3D::create(r3d, *surface, desc, heights).value_or({});
+        assert(terrain.valid() && terrain.size() == (kin::Vec2f{128.0f, 128.0f}));
+        assert(std::abs(*terrain.height({30.0f, 40.0f}) - world(30.0f, 40.0f)) < 1e-3f);
+        assert(std::abs(*terrain.height({30.25f, 40.25f}) - world(30.25f, 40.25f)) < 0.01f);
+        assert(!terrain.height({-1.0f, 5.0f}) && !terrain.height({5.0f, 129.0f}));
+        const auto hit = terrain.raycast({50.0f, 40.0f, 50.0f}, {0.0f, -1.0f, 0.0f});
+        assert(hit && std::abs(hit->position.y - world(50.0f, 50.0f)) < 0.01f && hit->normal.y > 0.5f);
+        assert(!terrain.raycast({50.0f, 40.0f, 50.0f}, {0.0f, 1.0f, 0.0f}));
+        // The selection: near the ground several levels, the finest by the camera; from far above, the root alone.
+        const Vec3f eye{20.0f, 25.0f, 20.0f};
+        const auto near = terrain.select(eye);
+        const std::size_t near_count = near.size();
+        kin::u32 finest = 99, coarsest = 0;
+        for (const kin::TerrainNode3D& n : near) {
+            finest = std::min(finest, n.level);
+            coarsest = std::max(coarsest, n.level);
+        }
+        const std::size_t far_count = terrain.select({64.0f, 5000.0f, 64.0f}).size();
+        std::printf("    terrain: %zu nodes near (levels %u to %u), %zu from far above\n", near_count, finest, coarsest,
+                    far_count);
+        assert(finest == 0 && coarsest >= 1 && far_count == 1 && near_count > far_count);
+
+        kin::View3D view =
+            r3d.create_view({160, 120}, {.samples = 1, .background = Color::rgb(255, 0, 255), .pick = true})
+                .value_or({});
+        kin::Scene3D scene;
+        const auto draw = [&](bool shadows) {
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at(eye, {70.0f, 2.0f, 70.0f}, 60.0f);
+            scene.camera.z_far = 500.0f;
+            scene.lights.sun.direction = kin::normalize(Vec3f{1.0f, 0.35f, 0.2f});
+            scene.lights.sun.color = {1.0f, 1.0f, 1.0f};
+            scene.lights.ambient = {0.15f, 0.15f, 0.15f};
+            scene.lights.shadow_area = shadows ? kin::Bounds3D{{0, 0, 0}, {128, 20, 128}} : kin::Bounds3D{};
+            scene.lights.shadow_resolution = 2048;
+            assert(terrain.draw(scene, 9));
+        };
+        draw(true);
+        const Pixels lit = shoot_view(renderer, r3d, view, scene);
+        int background = 0, picked = 0, missed = 0;
+        float worst = 0.0f;
+        for (int y = 55; y < 120; y += 3) // (row 45 is about the far edge's skyline)
+            for (int x = 0; x < 160; x += 3) {
+                const Color c = lit.at(x, y);
+                background += c.r > 240 && c.g < 20 && c.b > 240;
+                const kin::PickResult3D p = r3d.pick(view, {x, y}).value_or({});
+                if (!p.hit || p.id != 9) {
+                    ++missed;
+                    continue;
+                }
+                ++picked;
+                // Near the camera (the finest level, unmorphed) the drawn surface is the terrain's.
+                if (kin::length(p.position - eye) < 35.0f)
+                    worst = std::max(worst, std::abs(p.position.y - *terrain.height({p.position.x, p.position.z})));
+            }
+        draw(false);
+        const Pixels unshadowed = shoot_view(renderer, r3d, view, scene);
+        long darker = 0;
+        for (std::size_t i = 0; i < lit.rgba.size(); i += 4)
+            darker += lit.rgba[i + 1] + 8 < unshadowed.rgba[i + 1];
+        std::printf("    terrain: %d picked below the horizon, %d missed, %d background pixels; near heights within "
+                    "%.3f m; %ld pixels in the hills' shadows\n",
+                    picked, missed, background, worst, darker);
+        assert(background == 0 && missed == 0 && picked > 1000);
+        assert(worst < 0.05f);
+        assert(darker > 200);
+        // Many levels in view (nodes of 8 quads, each level's range one node): every pixel below the skyline is still
+        // the terrain, where levels meet and morph.
+        kin::TerrainDesc3D fine = desc;
+        fine.node_quads = 8;
+        fine.lod_distance = 1.0f;
+        terrain = kin::Terrain3D::create(r3d, *surface, fine, heights).value_or({});
+        kin::u32 levels = 0;
+        for (const kin::TerrainNode3D& n : terrain.select(eye))
+            levels = std::max(levels, n.level + 1);
+        draw(false);
+        const Pixels many = shoot_view(renderer, r3d, view, scene);
+        int holes = 0;
+        for (int y = 55; y < 120; ++y)
+            for (int x = 0; x < 160; ++x) {
+                const Color c = many.at(x, y);
+                holes += c.r > 240 && c.g < 20 && c.b > 240;
+            }
+        std::printf("    terrain: %zu nodes over %u levels, %d background pixels below the skyline\n",
+                    terrain.select(eye).size(), levels, holes);
+        assert(levels >= 4 && holes == 0);
+    });
+}
+
+// Terrain layers (Terrain3D::set_layers, set_weights): a flat terrain seen from above, a red layer painted over its
+// left half and a blue one over its right: each half its layer's colour, the seam between. Then both at half weight
+// everywhere: with blending by height off, an even mix (purple); with it on, the layer whose albedo stands higher
+// (alpha 230 against 30) shows almost alone.
+void test_gpu_terrain_layers() {
+    with_gpu("test_gpu_terrain_layers", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (!kin::shader_compiler_available()) {
+            skip_or_require_gpu_test("test_gpu_terrain_layers", "no glslc");
+            return;
+        }
+        auto surface = kin::compile_terrain_surface(r3d);
+        assert(surface);
+        kin::Terrain3D terrain =
+            kin::Terrain3D::create(r3d, *surface, {.samples = {129, 129}, .spacing = 1.0f}).value_or({});
+        assert(terrain.valid() && terrain.weights({5, 5})[0] == 255 && terrain.weights({5, 5})[1] == 0);
+        const auto plain = [](kin::u8 height) { return kin::Image{{1, 1}, {255, 255, 255, height}}; };
+        std::array<kin::TerrainLayer3D, 2> layers{};
+        layers[0] = {.albedo = plain(230), .tint = {0.8f, 0.05f, 0.05f}, .roughness = 1.0f};
+        layers[1] = {.albedo = plain(30), .tint = {0.05f, 0.05f, 0.8f}, .roughness = 1.0f};
+        assert(terrain.set_layers(layers, {8, 8}) && terrain.layer_count() == 2);
+        std::vector<kin::u8> left(129 * 129), right(129 * 129);
+        for (int z = 0; z < 129; ++z)
+            for (int x = 0; x < 129; ++x) {
+                left[static_cast<std::size_t>(z * 129 + x)] = x < 64 ? 255 : 0;
+                right[static_cast<std::size_t>(z * 129 + x)] = x < 64 ? 0 : 255;
+            }
+        assert(terrain.set_weights(0, {0, 0}, {129, 129}, left) && terrain.set_weights(1, {0, 0}, {129, 129}, right));
+        assert(!terrain.set_weights(16, {0, 0}, {1, 1}, std::span<const kin::u8>{left.data(), 1}));
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene;
+        const auto shoot = [&] {
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at({64.0f, 150.0f, 64.0f}, {64.0f, 0.0f, 64.0f}, 50.0f, {0, 0, -1});
+            scene.lights.sun = {.direction = {0.0f, 1.0f, 0.0f}, .color = {1.0f, 1.0f, 1.0f}};
+            scene.lights.ambient = {0.2f, 0.2f, 0.2f};
+            assert(terrain.draw(scene));
+            return shoot_view(renderer, r3d, view, scene);
+        };
+        const Pixels split = shoot();
+        const Color l = split.at(50, 60), r = split.at(110, 60);
+        std::printf("    terrain layers: left %d,%d,%d right %d,%d,%d\n", l.r, l.g, l.b, r.r, r.g, r.b);
+        assert(l.r > l.b + 60 && r.b > r.r + 60);
+        std::vector<kin::u8> half(129 * 129, 128);
+        assert(terrain.set_weights(0, {0, 0}, {129, 129}, half) && terrain.set_weights(1, {0, 0}, {129, 129}, half));
+        terrain.set_look({.blend = 0.0f});
+        const Color mixed = shoot().at(80, 60);
+        terrain.set_look({.blend = 1.0f});
+        const Color higher = shoot().at(80, 60);
+        std::printf("    terrain layers: half and half %d,%d,%d by weight, %d,%d,%d by height\n", mixed.r, mixed.g,
+                    mixed.b, higher.r, higher.g, higher.b);
+        assert(std::abs(int(mixed.r) - int(mixed.b)) < 25 && mixed.r > 40);
+        assert(higher.r > higher.b + 60);
+    });
+}
+
+// Sculpting (Terrain3D::brush): on a flat terrain 10 m up, a raise of 2 m lifts the brush's middle by 2 m and
+// leaves what is past its radius; smooth lowers the bump's top, flatten pulls it toward its height, noise moves it;
+// paint gives a layer its share. A stroke of dabs is one undo step: undo puts every sample back exactly, redo
+// does it again. The drawn surface follows (a pick at the bump), so does a Jolt height field of it (a ray down), and
+// a .kinterrain file keeps heights, weights and layers.
+void test_gpu_terrain_sculpt() {
+    with_gpu("test_gpu_terrain_sculpt", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (!kin::shader_compiler_available()) {
+            skip_or_require_gpu_test("test_gpu_terrain_sculpt", "no glslc");
+            return;
+        }
+        auto surface = kin::compile_terrain_surface(r3d);
+        assert(surface);
+        const std::vector<kin::u16> flat(129 * 129, 32768);
+        kin::Terrain3D terrain =
+            kin::Terrain3D::create(r3d, *surface, {.samples = {129, 129}, .spacing = 0.5f, .max_height = 20.0f}, flat)
+                .value_or({});
+        assert(terrain.valid());
+        const float base = *terrain.height({10.0f, 10.0f});
+        assert(std::abs(base - 10.0f) < 1e-3f);
+        using Mode = kin::TerrainBrushMode3D;
+        const auto changed = terrain.brush({.mode = Mode::Raise, .radius = 6.0f, .strength = 2.0f}, {32.0f, 32.0f});
+        assert(!changed.empty() && changed.at.x <= 52 && changed.at.x + changed.size.x >= 76);
+        const float top = *terrain.height({32.0f, 32.0f});
+        assert(std::abs(top - (base + 2.0f)) < 0.01f && std::abs(*terrain.height({32.0f, 39.0f}) - base) < 1e-3f);
+        assert(terrain.can_undo() && !terrain.can_redo());
+        (void)terrain.brush({.mode = Mode::Smooth, .radius = 6.0f, .strength = 1.0f}, {32.0f, 32.0f});
+        const float smoothed = *terrain.height({32.0f, 35.0f});
+        (void)terrain.brush({.mode = Mode::Flatten, .radius = 6.0f, .strength = 1.0f, .height = 11.0f}, {32.0f, 32.0f});
+        assert(std::abs(*terrain.height({32.0f, 32.0f}) - 11.0f) < 0.01f);
+        (void)terrain.brush({.mode = Mode::Noise, .radius = 6.0f, .strength = 1.0f, .scale = 2.0f}, {32.0f, 32.0f});
+        float spread = 0.0f;
+        for (float x = 28.0f; x <= 36.0f; x += 0.5f)
+            spread = std::max(spread, std::abs(*terrain.height({x, 32.0f}) - 11.0f));
+        std::printf("    terrain sculpt: raised to %.3f, smoothed side %.3f, flattened to 11, noise up to %.3f\n", top,
+                    smoothed, spread);
+        assert(spread > 0.05f && spread < 1.0f);
+        (void)terrain.brush({.mode = Mode::Paint, .radius = 6.0f, .strength = 0.5f, .layer = 2}, {32.0f, 32.0f});
+        const auto w = terrain.weights({64, 64});
+        assert(std::abs(int(w[2]) - 128) <= 2 && std::abs(int(w[0]) - 127) <= 2);
+        // A stroke of three dabs: one undo step, exact both ways.
+        const std::vector<kin::u16> before(terrain.heights().begin(), terrain.heights().end());
+        const std::size_t steps = 5;
+        terrain.begin_stroke();
+        for (int i = 0; i < 3; ++i)
+            (void)terrain.brush({.mode = Mode::Raise, .radius = 4.0f, .strength = 1.0f}, {50.0f + i * 2.0f, 50.0f});
+        const auto stroke = terrain.end_stroke();
+        assert(!stroke.empty());
+        const std::vector<kin::u16> after(terrain.heights().begin(), terrain.heights().end());
+        assert(after != before && terrain.undo() && std::ranges::equal(terrain.heights(), before));
+        assert(terrain.can_redo() && terrain.redo() && std::ranges::equal(terrain.heights(), after));
+        int undone = 0;
+        while (terrain.undo())
+            ++undone;
+        assert(undone == static_cast<int>(steps + 1) && std::ranges::equal(terrain.heights(), flat));
+        while (terrain.redo()) {
+        }
+        assert(std::ranges::equal(terrain.heights(), after));
+        // Drawn: a pick straight down at the stroke's middle finds the raised surface.
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1, .pick = true}).value_or({});
+        kin::Scene3D scene;
+        // (Near enough for the finest level, unmorphed: the drawn surface is the samples'.)
+        scene.camera = kin::Camera3D::look_at({52.0f, 30.0f, 50.0f}, {52.0f, 0.0f, 50.0f}, 30.0f, {0, 0, -1});
+        assert(terrain.draw(scene, 4));
+        render_ok(r3d, view, scene);
+        const kin::PickResult3D picked = r3d.pick(view, {80, 60}).value_or({});
+        const float expected = terrain.height({picked.position.x, picked.position.z}).value_or(-1.0f);
+        std::printf("    terrain sculpt: picked %.3f at the stroke, the terrain %.3f\n", picked.position.y, expected);
+        assert(picked.hit && picked.id == 4 && std::abs(picked.position.y - expected) < 0.05f);
+        // Physics: a height field of it.
+        kin::World3D world;
+        const kin::Shape3D shape = kin::terrain_shape3d(terrain);
+        assert(shape.valid());
+        (void)world.create_body({.shape = shape, .motion = kin::Body3DMotion::Static});
+        world.step(1.0f / 60.0f);
+        const auto ray = world.raycast({52.0f, 40.0f, 50.0f}, {52.0f, -10.0f, 50.0f});
+        assert(ray && std::abs(ray->point.y - expected) < 0.1f);
+        // Lowered by 3 m there, the height field updated in place (its range kept open for it): the ray follows.
+        const kin::Body3D ground = world.bodies().front();
+        const auto dug =
+            terrain.brush({.mode = Mode::Lower, .radius = 3.0f, .strength = 3.0f, .falloff = 0.0f}, {52.0f, 50.0f});
+        assert(kin::update_terrain_collision(world, ground, terrain, dug));
+        world.step(1.0f / 60.0f);
+        const auto deeper = world.raycast({52.0f, 40.0f, 50.0f}, {52.0f, -10.0f, 50.0f});
+        std::printf("    terrain sculpt: collision %.3f, lowered in place to %.3f (the terrain %.3f)\n", ray->point.y,
+                    deeper ? deeper->point.y : -1.0f, *terrain.height({52.0f, 50.0f}));
+        assert(deeper && std::abs(deeper->point.y - *terrain.height({52.0f, 50.0f})) < 0.1f);
+        // A .kinterrain file.
+        std::array<kin::TerrainLayer3D, 3> layers{};
+        layers[1].tint = {0.2f, 0.4f, 0.1f};
+        layers[2].albedo = kin::Image{{2, 2}, std::vector<kin::u8>(16, 200)};
+        assert(terrain.set_layers(layers, {4, 4}));
+        const auto file = std::filesystem::temp_directory_path() / "kin_terrain_test.kinterrain";
+        assert(terrain.save(file));
+        auto loaded = kin::Terrain3D::load(r3d, *surface, file);
+        std::filesystem::remove(file);
+        assert(loaded && std::ranges::equal(loaded->heights(), terrain.heights()) && loaded->layer_count() == 3);
+        assert(loaded->weights({64, 64}) == terrain.weights({64, 64}) && loaded->desc().spacing == 0.5f);
+    });
+}
+
+// Subsurface scattering's light through thick parts (Material3D::subsurface_transmission): a white slab seen from
+// above, the sun below it, so the face seen faces away from the sun and is in the slab's own shadow. With transmission
+// a slab 1 cm thick glows through (red more than blue, the radii 2, 1 and 0.5 cm), one 5 cm thick much less, none
+// without it; without a shadow map the material's thickness stands in (and none with no thickness).
+void test_gpu_subsurface_transmission() {
+    with_gpu("test_gpu_subsurface_transmission", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().subsurface, "subsurface scattering")) {
+            return;
+        }
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1, .hdr = true}).value_or({});
+        kin::Scene3D scene;
+        const auto shoot = [&](float thickness, bool transmission, bool shadows, float fallback) {
+            const kin::Mesh3D slab = make_box(r3d, {3.0f, thickness, 3.0f});
+            scene.clear();
+            scene.camera = kin::Camera3D::look_at({0, 10, 0}, {0, 0, 0}, 60, {0, 0, -1});
+            scene.camera.projection = kin::Projection3D::Orthographic;
+            scene.camera.height = 4.0f;
+            scene.camera.z_far = 30.0f;
+            scene.lights.sun.direction = {0.0f, -1.0f, 0.0f};
+            scene.lights.sun.color = {1.0f, 1.0f, 1.0f};
+            scene.lights.ambient = {0.0f, 0.0f, 0.0f};
+            scene.lights.ground_ambient = {.enabled = true, .color = {0.0f, 0.0f, 0.0f}};
+            scene.lights.shadow_area = shadows ? kin::Bounds3D{{-3, -2, -3}, {3, 2, 3}} : kin::Bounds3D{};
+            scene.lights.shadow_resolution = 2048;
+            (void)scene.draw(slab, Mat4f{},
+                             {.color = kin::colors::white,
+                              .roughness = 1.0f,
+                              .subsurface = 1.0f,
+                              .subsurface_radius = {0.02f, 0.01f, 0.005f},
+                              .subsurface_transmission = transmission,
+                              .subsurface_thickness = fallback});
+            const Color c = shoot_view(renderer, r3d, view, scene).at(80, 60);
+            renderer.present();
+            return c;
+        };
+        const Color none = shoot(0.01f, false, true, 0.0f);
+        const Color thin = shoot(0.01f, true, true, 0.0f), thick = shoot(0.05f, true, true, 0.0f);
+        const Color fallback = shoot(0.01f, true, false, 0.01f), unknown = shoot(0.01f, true, false, 0.0f);
+        std::printf(
+            "    transmission: none %d,%d,%d; 1 cm %d,%d,%d; 5 cm %d,%d,%d; no shadow map, 1 cm stated %d,%d,%d, "
+            "none stated %d,%d,%d\n",
+            none.r, none.g, none.b, thin.r, thin.g, thin.b, thick.r, thick.g, thick.b, fallback.r, fallback.g,
+            fallback.b, unknown.r, unknown.g, unknown.b);
+        assert(none.r < 8 && unknown.r < 8);
+        assert(thin.r > 60 && thin.r > thin.b + 10);
+        assert(thick.r + 20 < thin.r && thick.b < thin.b);
+        assert(fallback.r > 60 && fallback.r > fallback.b);
+    });
+}
+
+// Motion blur (CameraEffects3D::motion_blur) over a white block on black, 10 pixels a unit. Off, and on over a still
+// picture, the pictures are the same bytes. A block moving sideways a unit a frame is smeared sideways over about the
+// shutter's share of its motion (its left and right edges become ramps; its top and bottom stay sharp); panning the
+// camera over a still block smears it as much, unless camera_scale takes the camera's part out. Not on the first frame
+// after a reset, with a shutter of 0, or without temporal anti-aliasing (whose velocity it reads).
+void test_gpu_motion_blur() {
+    with_gpu("test_gpu_motion_blur", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D block = make_box(r3d, {3.0f, 3.0f, 0.5f});
+        const kin::Material3D white{.color = Color::rgb(255, 255, 255), .unlit = true};
+        kin::Scene3D scene;
+        scene.taa = {.enabled = true};
+        if (lacks(r3d.capabilities().motion_blur, "motion blur")) {
+            return;
+        }
+        for (const bool hdr : {false, true}) {
+            const kin::ViewOptions3D options{.samples = 1, .background = Color::rgb(0, 0, 0), .hdr = hdr};
+            kin::View3D off = r3d.create_view({160, 120}, options).value_or({});
+            kin::View3D on = r3d.create_view({160, 120}, options).value_or({});
+            // Renders frame `f` of a block moving `speed` units a frame under a camera panning `pan` a frame (both
+            // at the middle at frame 9), into `view` with `blur` (or none).
+            const auto frame = [&](kin::View3D& view, int f, float speed, float pan, const kin::MotionBlur3D* blur) {
+                const float from_last = static_cast<float>(f - 9);
+                scene.clear();
+                scene.camera = flat_camera(pan * from_last, 0.0f);
+                scene.camera_effects.motion_blur = blur ? *blur : kin::MotionBlur3D{};
+                (void)scene.draw(block, Mat4f::translation({speed * from_last, 0.0f, 0.0f}), white);
+                Pixels p = shoot_view(renderer, r3d, view, scene);
+                renderer.present();
+                return p;
+            };
+            // Pixels between dark and bright along a row (sideways ramps) and a column (up and down) through the
+            // block's middle.
+            const auto ramps = [](const Pixels& p, int x_middle) {
+                int bright = 0; // the block's level (an HDR view tonemaps white under 255)
+                for (int x = 0; x < 160; ++x)
+                    bright = std::max(bright, level(p.at(x, 60)));
+                const auto mid = [&](Color c) { return level(c) > 8 && level(c) < bright - 8; };
+                int across = 0, down = 0;
+                for (int x = 0; x < 160; ++x)
+                    across += mid(p.at(x, 60)) ? 1 : 0;
+                for (int y = 0; y < 120; ++y)
+                    down += mid(p.at(std::clamp(x_middle, 0, 159), y)) ? 1 : 0;
+                return std::pair{across, down};
+            };
+            const kin::MotionBlur3D blur{.enabled = true, .shutter_angle = 360.0f, .max_length = 0.25f};
+            // A still picture: the same bytes, the passes run (and copy).
+            off.reset_history();
+            on.reset_history();
+            for (int f = 0; f < 6; ++f) {
+                const Pixels a = frame(off, f, 0.0f, 0.0f, nullptr);
+                const Pixels b = frame(on, f, 0.0f, 0.0f, &blur);
+                assert(a.rgba == b.rgba);
+                assert(r3d.debug_stats().motion_blur_dispatches == (f == 0 ? 0u : 4u));
+            }
+            // A moving block, then a panning camera over a still one, then the same with the camera's part out.
+            struct Case {
+                float speed, pan;
+                kin::MotionBlur3D blur;
+            };
+            const kin::MotionBlur3D still_camera{
+                .enabled = true, .shutter_angle = 360.0f, .max_length = 0.25f, .camera_scale = 0.0f};
+            const std::array<Case, 3> cases{{{1.0f, 0.0f, blur}, {0.0f, 1.0f, blur}, {0.0f, 1.0f, still_camera}}};
+            std::array<std::pair<int, int>, 3> sharp{}, blurred{};
+            for (std::size_t c = 0; c < cases.size(); ++c) {
+                off.reset_history();
+                on.reset_history();
+                Pixels a, b;
+                for (int f = 0; f < 10; ++f) {
+                    a = frame(off, f, cases[c].speed, cases[c].pan, nullptr);
+                    b = frame(on, f, cases[c].speed, cases[c].pan, &cases[c].blur);
+                }
+                assert(r3d.debug_stats().motion_blur_dispatches == 4);
+                sharp[c] = ramps(a, 80);
+                blurred[c] = ramps(b, 80);
+                std::printf("    motion blur (%s) case %zu: ramps across/down %d/%d without, %d/%d with\n",
+                            hdr ? "hdr" : "8-bit", c, sharp[c].first, sharp[c].second, blurred[c].first,
+                            blurred[c].second);
+            }
+            for (std::size_t c = 0; c < cases.size(); ++c) {
+                assert(sharp[c].first <= 4 && sharp[c].second <= 4); // the resolve alone keeps edges sharp
+                assert(blurred[c].second <= 4);                      // nothing moves up or down
+            }
+            // A unit a frame with the shutter open all the frame: ten pixels a smear, a ramp of about that at each
+            // side (fewer of its pixels in between under ACES, which flattens the bright half); the camera's own
+            // motion as much; with camera_scale 0, a panned still block stays as sharp as without.
+            assert(blurred[0].first >= sharp[0].first + 6 && blurred[1].first >= sharp[1].first + 6);
+            assert(blurred[2].first <= sharp[2].first + 1);
+            // The first frame after a reset is not blurred; nor with a shutter of 0.
+            on.reset_history();
+            (void)frame(on, 0, 1.0f, 0.0f, &blur);
+            assert(r3d.debug_stats().motion_blur_dispatches == 0);
+            kin::MotionBlur3D closed = blur;
+            closed.shutter_angle = 0.0f;
+            (void)frame(on, 1, 1.0f, 0.0f, &closed);
+            assert(r3d.debug_stats().motion_blur_dispatches == 0);
+            // Without temporal anti-aliasing it runs TAA's passes for the velocity alone (no jitter, no history): the
+            // moving block smears as much, and with blur off the picture is the plain one, unmoved by any jitter.
+            scene.taa.enabled = false;
+            Pixels without, plain_frame;
+            on.reset_history();
+            off.reset_history();
+            for (int f = 0; f < 4; ++f) {
+                plain_frame = frame(off, f, 1.0f, 0.0f, nullptr);
+                without = frame(on, f, 1.0f, 0.0f, &blur);
+            }
+            assert(r3d.debug_stats().motion_blur_dispatches == 4);
+            const auto alone = ramps(without, 80), unblurred = ramps(plain_frame, 80);
+            std::printf("    motion blur (%s) without TAA: ramps across/down %d/%d (%d/%d unblurred)\n",
+                        hdr ? "hdr" : "8-bit", alone.first, alone.second, unblurred.first, unblurred.second);
+            assert(alone.first >= unblurred.first + 6 && alone.second <= 4);
+            scene.taa.enabled = true;
+        }
     });
 }
 
@@ -6948,19 +8433,20 @@ void test_gpu_shadow_cache() {
             }
             assert(r3d.debug_stats().shadow_cached);
         };
+        // (`kept`: a change the map does not depend on, which keeps it.)
         const auto changes = [&](const char* name, const std::function<void()>& change,
-                                 const std::function<void()>& restore, int patience = 3) {
+                                 const std::function<void()>& restore, int patience = 3, bool kept = false) {
             std::cerr << "shadow cache: step " << name << "\n";
             settle(patience);
             change();
             const Pixels changed = shoot(view, true);
             const bool drawn_again = !r3d.debug_stats().shadow_cached;
             const Pixels want = truth();
-            if (!drawn_again || changed.rgba != want.rgba) {
-                std::cerr << "shadow cache: " << name << ": " << (drawn_again ? "drawn" : "STALE") << ", "
+            if (drawn_again == kept || changed.rgba != want.rgba) {
+                std::cerr << "shadow cache: " << name << ": " << (drawn_again ? "drawn" : "kept") << ", "
                           << (changed.rgba == want.rgba ? "same" : "DIFFERENT") << " picture as uncached\n";
             }
-            assert(drawn_again && changed.rgba == want.rgba);
+            assert(drawn_again != kept && changed.rgba == want.rgba);
             for (int f = 0; f < patience; ++f) {
                 const Pixels again = shoot(view, true);
                 assert(again.rgba == want.rgba);
@@ -6973,7 +8459,8 @@ void test_gpu_shadow_cache() {
             }
         };
         changes("sun", [&] { setup.sun_x = 0.6f; }, [&] { setup.sun_x = 1.0f; });
-        changes("camera", [&] { setup.camera_x = 0.5f; }, [&] { setup.camera_x = 0.0f; });
+        // A single map is the same for every camera (every caster in the area is drawn into it): kept.
+        changes("camera", [&] { setup.camera_x = 0.5f; }, [&] { setup.camera_x = 0.0f; }, 3, true);
         changes("resolution", [&] { setup.resolution = 512; }, [&] { setup.resolution = 1024; });
         changes("area", [&] { setup.area_top = 2.0f; }, [&] { setup.area_top = 4.0f; });
         changes("cascades", [&] { setup.cascades = 3; }, [&] { setup.cascades = 1; });
@@ -7016,20 +8503,22 @@ void test_gpu_shadow_cache() {
             }
         }
 
-        // A resize draws again (the view's size is in the key, and the camera's aspect with it).
-        for (int f = 0; f < 3; ++f) {
-            shoot(view, true);
-        }
-        assert(r3d.debug_stats().shadow_cached);
-        assert(r3d.resize(view, {200, 150}));
-        {
+        // A resize draws cascades again (the view's size is in their key, and the camera's aspect with it); a single
+        // map is kept.
+        for (const kin::u32 cascades : {3u, 1u}) {
+            setup.cascades = cascades;
+            for (int f = 0; f < 3; ++f) {
+                shoot(view, true);
+            }
+            assert(r3d.debug_stats().shadow_cached);
+            assert(r3d.resize(view, {200, 150}));
             build(true);
             renderer.clear(kin::colors::black);
             render_ok(r3d, view, scene);
             renderer.present();
-            assert(!r3d.debug_stats().shadow_cached);
+            assert(r3d.debug_stats().shadow_cached == (cascades == 1));
+            assert(r3d.resize(view, {160, 120}));
         }
-        assert(r3d.resize(view, {160, 120}));
 
         // Two views of two scenes alternating: each render is right (the map is shared, so each draws it again).
         for (int f = 0; f < 6; ++f) {
@@ -11095,8 +12584,11 @@ void test_gpu_skinned_pose_updates() {
                     assert(st.draws == ref.draws && st.triangles == ref.triangles && st.culled == ref.culled);
                     assert(st.skinned_copies == ref.skinned_copies && st.skin_matrices == ref.skin_matrices);
                     assert(st.shadow_casters == ref.shadow_casters && st.cascade_casters == ref.cascade_casters);
-                    assert(st.local_shadow_casters == ref.local_shadow_casters &&
-                           st.local_shadow_triangles == ref.local_shadow_triangles);
+                    // Retained static depth can skip raster work. Compare all selected geometry, redrawn or reused.
+                    assert(kin::u64(st.local_shadow_casters) + st.local_shadow_static_skipped_casters ==
+                           kin::u64(ref.local_shadow_casters) + ref.local_shadow_static_skipped_casters);
+                    assert(st.local_shadow_triangles + st.local_shadow_static_skipped_triangles ==
+                           ref.local_shadow_triangles + ref.local_shadow_static_skipped_triangles);
                     assert(st.retained_upload_bytes == ref.retained_upload_bytes);
                 }
                 const bool expected = mode >= 1 && frame != 0 && frame != 8 && frame != 10 && frame != 12;
@@ -14884,6 +16376,481 @@ void test_gpu_fog_melts_into_the_sky() {
 // is reprojected by the camera's turn, not smeared: the disc stays a disc where the sun projects, and the whole picture
 // is within a few levels of the same frame drawn without temporal anti-aliasing. Both paths: the main pass writes the
 // velocity, and (with ambient occlusion) the pre-pass does, where the sky's turn is a pass of its own.
+// An unlit mesh where the main pass starts from the pre-pass's depth (ambient occlusion turns the pre-pass on): its
+// colour everywhere, not speckled with the background where the two passes' depths differed in the last bit (the
+// unlit vertex shader's position was not declared invariant).
+void test_gpu_unlit_over_prepass_depth() {
+    with_gpu("test_gpu_unlit_over_prepass_depth", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().ambient_occlusion, "the depth pre-pass")) {
+            return;
+        }
+        const kin::Mesh3D box = make_box(r3d, {1.0f, 1.0f, 1.0f});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene;
+        scene.camera = kin::Camera3D::look_at({0.0f, 2.0f, 0.0f}, {3.0f, 7.77f, -10.0f}, 60.0f);
+        scene.ambient_occlusion.enabled = true;
+        const kin::Material3D red{.color = Color::rgb(200, 40, 40), .unlit = true};
+        const Vec3f at = scene.camera.position + scene.camera.forward() * 20.0f;
+        (void)scene.draw(box, Mat4f::translation(at) * Mat4f::scaling({4.0f, 4.0f, 4.0f}), red);
+        const Pixels p = shoot_view(renderer, r3d, view, scene);
+        assert(r3d.debug_stats().main_depth_from_prepass);
+        for (int y = 52; y <= 68; ++y) {
+            for (int x = 72; x <= 88; ++x) {
+                expect(p.at(x, y), red.color, "the unlit box over the pre-pass's depth", 1);
+            }
+        }
+        renderer.present();
+    });
+}
+
+// Scene3D::clouds' scenes: a camera on the ground looking 30 degrees up toward the sun's side, a clear sky, the clouds
+// as asked (the procedural sky lights them). The sun's light stays under 1: an 8-bit view does not clip it.
+kin::Scene3D cloudy_scene(float sun_elevation_degrees = 40.0f, float coverage = 0.5f) {
+    const float e = sun_elevation_degrees * 3.14159265f / 180.0f;
+    const Vec3f sun{0.0f, std::sin(e), -std::cos(e)};
+    kin::Scene3D scene;
+    scene.camera = kin::Camera3D::look_at({0.0f, 2.0f, 0.0f}, {3.0f, 2.0f + 10.0f * 0.577f, -10.0f}, 60.0f);
+    scene.lights.sun = {.direction = sun, .color = {1.0f, 1.0f, 1.0f}};
+    scene.sky.enabled = true;
+    scene.sky.turbidity = 3.0f;
+    scene.sky.sun_intensity = 1.0f;
+    scene.sky.sun_size = 0.01f;
+    scene.clouds.enabled = true;
+    scene.clouds.coverage = coverage;
+    return scene;
+}
+
+// The mean of each channel over a picture's pixels.
+std::array<double, 3> mean_rgb(const Pixels& p) {
+    std::array<double, 3> sum{};
+    for (int y = 0; y < p.size.y; ++y) {
+        for (int x = 0; x < p.size.x; ++x) {
+            const Color c = p.at(x, y);
+            sum[0] += c.r;
+            sum[1] += c.g;
+            sum[2] += c.b;
+        }
+    }
+    const double n = static_cast<double>(p.size.x) * p.size.y;
+    return {sum[0] / n, sum[1] / n, sum[2] / n};
+}
+
+// Off is off: the clouds disabled (their settings set), or with no coverage, draw the picture a scene without them
+// draws, byte for byte, and walk nothing.
+void test_gpu_clouds_off_are_unchanged() {
+    with_gpu("test_gpu_clouds_off_are_unchanged", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene = cloudy_scene();
+        scene.clouds.enabled = false;
+        const Pixels off = shoot_view(renderer, r3d, view, scene);
+        assert(!r3d.debug_stats().clouds);
+        renderer.present();
+        scene.clouds.enabled = true;
+        scene.clouds.coverage = 0.0f;
+        const Pixels none = shoot_view(renderer, r3d, view, scene);
+        assert(!r3d.debug_stats().clouds && same_picture(off, none));
+        renderer.present();
+    });
+}
+
+// An overcast sky: the clouds walked at half the view's size and drawn over the whole sky, grey where it was blue (the
+// blue's lead over the red mostly gone) and the picture changed throughout; with the frames blended after the first.
+// Scattered clouds change part of it.
+void test_gpu_clouds_cover_the_sky() {
+    with_gpu("test_gpu_clouds_cover_the_sky", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene = cloudy_scene(40.0f, 1.0f);
+        scene.clouds.enabled = false;
+        const Pixels clear = shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        scene.clouds.enabled = true;
+        Pixels overcast;
+        for (int frame = 0; frame < 4; ++frame) {
+            overcast = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+            const auto& stats = r3d.debug_stats();
+            assert(stats.clouds && stats.clouds_texels == 80u * 60u && stats.clouds_history == (frame > 0));
+            assert(stats.clouds_noise_made == (frame == 0));
+        }
+        const auto c = mean_rgb(clear), o = mean_rgb(overcast);
+        std::cerr << "clouds: clear sky " << c[0] << ' ' << c[1] << ' ' << c[2] << ", overcast " << o[0] << ' ' << o[1]
+                  << ' ' << o[2] << '\n';
+        assert(c[2] - c[0] > 15.0);                // the clear sky is blue
+        assert(o[2] - o[0] < 0.4 * (c[2] - c[0])); // the overcast one grey
+        int changed = 0;
+        for (int y = 0; y < 120; y += 4) {
+            for (int x = 0; x < 160; x += 4) {
+                changed += largest_difference(clear.at(x, y), overcast.at(x, y)) > 12 ? 1 : 0;
+            }
+        }
+        assert(changed > 40 * 30 * 9 / 10);
+        // Scattered clouds: some of the sky changed, some not.
+        scene.clouds.coverage = 0.45f;
+        view.reset_history();
+        Pixels scattered;
+        for (int frame = 0; frame < 4; ++frame) {
+            scattered = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+        }
+        int some = 0;
+        for (int y = 0; y < 120; y += 4) {
+            for (int x = 0; x < 160; x += 4) {
+                some += largest_difference(clear.at(x, y), scattered.at(x, y)) > 12 ? 1 : 0;
+            }
+        }
+        std::cerr << "clouds: " << changed << " of 1200 samples changed overcast, " << some << " scattered\n";
+        assert(some > 30 && some < changed);
+    });
+}
+
+// The clouds stay behind what is nearer: a box in front of them keeps its colour exactly, with and without
+// multisampling (the clouds are drawn at their own depth, tested against the meshes').
+void test_gpu_clouds_behind_geometry() {
+    with_gpu("test_gpu_clouds_behind_geometry", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D box = make_box(r3d, {1.0f, 1.0f, 1.0f});
+        for (const kin::u32 samples : {1u, 4u}) {
+            kin::View3D view = r3d.create_view({160, 120}, {.samples = samples}).value_or({});
+            kin::Scene3D scene = cloudy_scene(40.0f, 1.0f);
+            const kin::Material3D red{.color = Color::rgb(200, 40, 40), .unlit = true};
+            const Vec3f at = scene.camera.position + scene.camera.forward() * 20.0f;
+            (void)scene.draw(box, Mat4f::translation(at) * Mat4f::scaling({4.0f, 4.0f, 4.0f}), red);
+            const Pixels p = shoot_view(renderer, r3d, view, scene);
+            assert(r3d.debug_stats().clouds);
+            for (int dy = -6; dy <= 6; dy += 3) {
+                for (int dx = -6; dx <= 6; dx += 3) {
+                    expect(p.at(80 + dx, 60 + dy), red.color, "the box in front of the clouds", 1);
+                }
+            }
+            renderer.present();
+        }
+    });
+}
+
+// Lit at their height through the procedural sky's air: a degree after sunset the overcast still has the sun (3 km
+// up, the horizon is lower), red; ten degrees after, it has not (nor much of the twilight's), and is far darker. With
+// temporal anti-aliasing (the main pass then writes the velocity too) as without.
+void test_gpu_clouds_at_sunset() {
+    with_gpu("test_gpu_clouds_at_sunset", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const auto shoot = [&](float elevation, bool taa) {
+            kin::Scene3D scene = cloudy_scene(elevation, 1.0f);
+            scene.camera = kin::Camera3D::look_at({0.0f, 2.0f, 0.0f}, {0.0f, 2.0f + 10.0f * 0.2f, -10.0f}, 60.0f);
+            scene.sky.sun_intensity = 3.0f;
+            scene.clouds.bottom = 3000.0f;
+            scene.clouds.top = 5000.0f;
+            scene.taa.enabled = taa;
+            view.reset_history();
+            Pixels p;
+            for (int frame = 0; frame < 4; ++frame) {
+                p = shoot_view(renderer, r3d, view, scene);
+                renderer.present();
+                assert(r3d.debug_stats().clouds);
+            }
+            return mean_rgb(p);
+        };
+        for (const bool taa : {false, true}) {
+            if (taa && !r3d.capabilities().temporal_aa) {
+                continue;
+            }
+            const auto lit = shoot(-1.0f, taa), dark = shoot(-10.0f, taa);
+            std::cerr << "clouds at sunset (taa " << taa << "): " << lit[0] << ' ' << lit[1] << ' ' << lit[2]
+                      << ", after dusk " << dark[0] << ' ' << dark[1] << ' ' << dark[2] << '\n';
+            assert(lit[0] > 1.3 * lit[2] && lit[0] > 20.0);
+            assert(dark[0] + dark[1] + dark[2] < 0.5 * (lit[0] + lit[1] + lit[2]));
+        }
+    });
+}
+
+// The frames blend: the history is dropped on the first frame, kept after, dropped again by View3D::reset_history()
+// and by a jump; a still camera's picture settles (the last frames differ less than the first two).
+void test_gpu_clouds_history() {
+    with_gpu("test_gpu_clouds_history", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene = cloudy_scene(40.0f, 0.5f);
+        std::vector<Pixels> frames;
+        for (int frame = 0; frame < 12; ++frame) {
+            frames.push_back(shoot_view(renderer, r3d, view, scene));
+            renderer.present();
+            assert(r3d.debug_stats().clouds_history == (frame > 0));
+        }
+        const Spread first = compare_pictures(frames[0], frames[1]);
+        const Spread last = compare_pictures(frames[10], frames[11]);
+        std::cerr << "clouds' history: frames 1-2 differ by " << first.mean << " (largest " << first.largest
+                  << "), 11-12 by " << last.mean << " (largest " << last.largest << ")\n";
+        assert(last.mean < first.mean && last.mean < 1.0);
+        view.reset_history();
+        (void)shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        assert(!r3d.debug_stats().clouds_history);
+        (void)shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        assert(r3d.debug_stats().clouds_history);
+        scene.camera.position = scene.camera.position + Vec3f{500.0f, 0.0f, 0.0f};
+        (void)shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        assert(!r3d.debug_stats().clouds_history);
+    });
+}
+
+// The clouds' shadow (Clouds3D::shadows): a white floor under a high sun, seen from 1200 m up. Under scattered clouds
+// part of it is in their shade (darker than without the shadow) and part in the sun (as without), none brighter; under
+// an overcast nearly all of it is shaded; a strength of 0 is the picture without, byte for byte.
+void test_gpu_clouds_shadow_the_ground() {
+    with_gpu("test_gpu_clouds_shadow_the_ground", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().ambient_occlusion, "the depth pre-pass")) {
+            return;
+        }
+        const kin::Mesh3D box = make_box(r3d, {1.0f, 1.0f, 1.0f});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const auto shoot = [&](float coverage, bool shadows, float strength) {
+            kin::Scene3D scene = cloudy_scene(60.0f, coverage);
+            scene.camera = kin::Camera3D::look_at({0.0f, 1200.0f, 0.0f}, {0.0f, 0.0f, -1200.0f}, 70.0f);
+            scene.sky.sun_intensity = 1.0f;
+            scene.lights.ambient = {0.1f, 0.1f, 0.1f};
+            scene.lights.sun.color = {0.8f, 0.8f, 0.8f};
+            scene.clouds.shadows = shadows;
+            scene.clouds.shadow_strength = strength;
+            (void)scene.draw(box, Mat4f::scaling({20000.0f, 1.0f, 20000.0f}) * Mat4f::translation({0.0f, -0.5f, 0.0f}),
+                             {.color = Color::rgb(230, 230, 230)});
+            view.reset_history();
+            Pixels p;
+            for (int frame = 0; frame < 2; ++frame) {
+                p = shoot_view(renderer, r3d, view, scene);
+                renderer.present();
+            }
+            return p;
+        };
+        const auto shaded_share = [](const Pixels& lit, const Pixels& shaded, int& brighter) {
+            int darker = 0, count = 0;
+            brighter = 0;
+            for (int y = 40; y < 120; y += 2) { // the floor's rows
+                for (int x = 0; x < 160; x += 2) {
+                    const Color a = lit.at(x, y), b = shaded.at(x, y);
+                    darker += int(a.r) - int(b.r) > 20 ? 1 : 0;
+                    brighter += int(b.r) - int(a.r) > 2 ? 1 : 0;
+                    ++count;
+                }
+            }
+            return static_cast<double>(darker) / count;
+        };
+        const Pixels plain = shoot(0.55f, false, 1.0f);
+        assert(!r3d.debug_stats().clouds_shadow_map);
+        const Pixels none = shoot(0.55f, true, 0.0f);
+        assert(!r3d.debug_stats().clouds_shadow_map && same_picture(plain, none));
+        const Pixels scattered = shoot(0.55f, true, 1.0f);
+        assert(r3d.debug_stats().clouds_shadow_map && r3d.debug_stats().clouds_shadowed);
+        int brighter = 0;
+        const double some = shaded_share(plain, scattered, brighter);
+        assert(brighter == 0);
+        const Pixels overcast_plain = shoot(1.0f, false, 1.0f);
+        const Pixels overcast = shoot(1.0f, true, 1.0f);
+        const double most = shaded_share(overcast_plain, overcast, brighter);
+        std::cerr << "clouds' shadow: " << some * 100.0 << "% of the floor shaded under scattered clouds, "
+                  << most * 100.0 << "% under an overcast\n";
+        assert(brighter == 0 && some > 0.05 && some < 0.9 && most > 0.9);
+    });
+}
+
+// The clouds in the sky's light (Lights3D::sky_lights_scene): a white box lit by the sky's environment alone (the sun's
+// light on it 0) is blue-ish under a clear sky and grey under an overcast, whose panorama holds the clouds; the
+// panorama is not made again while nothing moves, and is once the wind has taken the clouds far enough.
+void test_gpu_clouds_in_the_sky_light() {
+    with_gpu("test_gpu_clouds_in_the_sky_light", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D box = make_box(r3d, {2.0f, 1.0f, 2.0f});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene = cloudy_scene(40.0f, 1.0f);
+        scene.camera = kin::Camera3D::look_at({0.0f, 3.0f, 4.0f}, {0.0f, 0.0f, 0.0f}, 60.0f);
+        scene.lights.sun.color = {0.0f, 0.0f, 0.0f};
+        scene.lights.sky_lights_scene = true;
+        scene.sky.light_interval = 0; // made again as soon as something moved
+        (void)scene.draw(box, Mat4f::identity(), {.color = Color::rgb(230, 230, 230)});
+        const auto top = scene.camera.project({0.0f, 0.5f, 0.0f}, screen);
+        assert(top);
+        scene.clouds.enabled = false;
+        const Color clear = shoot_view(renderer, r3d, view, scene).at(top->pos);
+        renderer.present();
+        scene.clouds.enabled = true;
+        Color overcast{};
+        for (int frame = 0; frame < 6; ++frame) {
+            overcast = shoot_view(renderer, r3d, view, scene).at(top->pos);
+            renderer.present();
+            const auto& stats = r3d.debug_stats();
+            // Made again on the first frame (the clouds came), not after: nothing moved.
+            assert(stats.sky_env_regenerated == (frame == 0) && stats.clouds_in_sky_light == (frame == 0));
+        }
+        std::cerr << "clouds in the sky's light: the box's top " << clear << " under a clear sky, " << overcast
+                  << " under an overcast\n";
+        assert(int(clear.b) - int(clear.r) > 10);
+        assert(int(overcast.b) - int(overcast.r) < (int(clear.b) - int(clear.r)) / 2);
+        // A minute of the wind: the clouds have moved; made again.
+        scene.time += 60.0f;
+        (void)shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        assert(r3d.debug_stats().clouds_in_sky_light);
+    });
+}
+
+// The fog under the clouds: a box far in a fog that takes its colour from the sky shows that colour, blue-ish under a
+// clear sky and grey under an overcast (the air lit by the clouds, not the sun and the blue sky); clouds with no
+// coverage leave the fog as it was, byte for byte.
+void test_gpu_clouds_veil_the_fog() {
+    with_gpu("test_gpu_clouds_veil_the_fog", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D box = make_box(r3d, {1.0f, 1.0f, 1.0f});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const auto shoot = [&](bool clouds, float coverage) {
+            kin::Scene3D scene = cloudy_scene(40.0f, coverage);
+            // (Away from the sun: its glow in the fog would whiten an 8-bit view toward it.)
+            scene.camera = kin::Camera3D::look_at({0.0f, 2.0f, 0.0f}, {0.0f, 2.0f, 10.0f}, 60.0f);
+            scene.clouds.enabled = clouds;
+            scene.clouds.shadows = false; // (the fog's colour alone)
+            scene.fog = {.enabled = true, .density = 0.01f, .colour_from_sky = true, .sun_scatter = 0.3f};
+            (void)scene.draw(box, Mat4f::translation({0.0f, 2.0f, 300.0f}) * Mat4f::scaling({60.0f, 60.0f, 1.0f}),
+                             {.color = Color::rgb(90, 60, 40)});
+            const Pixels p = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+            return p;
+        };
+        const Pixels clear = shoot(false, 1.0f);
+        assert(same_picture(clear, shoot(true, 0.0f)));
+        const Color a = clear.at(80, 60), b = shoot(true, 1.0f).at(80, 60);
+        std::cerr << "the fog under the clouds: " << a << " clear, " << b << " overcast\n";
+        assert(int(a.b) - int(a.r) > 10);
+        assert(int(b.b) - int(b.r) < (int(a.b) - int(a.r)) / 2);
+    });
+}
+
+// The game's coverage map (Clouds3D::weather_map): black (no coverage anywhere) at a coverage of 0.5 draws no clouds,
+// the picture without them byte for byte; white covers the sky.
+void test_gpu_clouds_weather_map() {
+    with_gpu("test_gpu_clouds_weather_map", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const auto map = [&](kin::u8 value) {
+            const std::vector<kin::u8> pixels(4 * 4 * 4, value);
+            return renderer.create_texture_from_rgba(pixels.data(), {4, 4});
+        };
+        kin::Scene3D scene = cloudy_scene(40.0f, 0.5f);
+        scene.clouds.enabled = false;
+        const Pixels none = shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        scene.clouds.enabled = true;
+        scene.clouds.weather_map = map(0);
+        const Pixels black = shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        assert(r3d.debug_stats().clouds && same_picture(none, black));
+        scene.clouds.weather_map = map(255);
+        Pixels white;
+        for (int frame = 0; frame < 3; ++frame) {
+            white = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+        }
+        int changed = 0;
+        for (int y = 0; y < 120; y += 4)
+            for (int x = 0; x < 160; x += 4)
+                changed += largest_difference(none.at(x, y), white.at(x, y)) > 12 ? 1 : 0;
+        std::cerr << "clouds' coverage map: white changed " << changed << " of 1200 samples\n";
+        assert(changed > 1000);
+    });
+}
+
+// Inside the layer (Clouds3D seen from within, geometry in the clouds): the walk stops at what the pre-pass drew, so a
+// box 30 units away is veiled by the little cloud in front of it and one 300 away by more, neither hidden whole nor
+// left bare (one depth a pixel would do either).
+void test_gpu_clouds_around_geometry() {
+    with_gpu("test_gpu_clouds_around_geometry", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().ambient_occlusion, "the depth pre-pass")) {
+            return;
+        }
+        const kin::Mesh3D box = make_box(r3d, {1.0f, 1.0f, 1.0f});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene = cloudy_scene(40.0f, 1.0f);
+        scene.camera = kin::Camera3D::look_at({0.0f, 2500.0f, 0.0f}, {0.0f, 2500.0f, -10.0f}, 60.0f);
+        scene.clouds.density = 0.004f; // thin: a few hundred units of it veil, not hide
+        const kin::Material3D red{.color = Color::rgb(200, 40, 40), .unlit = true};
+        const Vec3f near_at{-3.0f, 2500.0f, -30.0f}, far_at{30.0f, 2500.0f, -300.0f};
+        (void)scene.draw(box, Mat4f::translation(near_at) * Mat4f::scaling({4.0f, 4.0f, 4.0f}), red);
+        (void)scene.draw(box, Mat4f::translation(far_at) * Mat4f::scaling({40.0f, 40.0f, 40.0f}), red);
+        Pixels p;
+        for (int frame = 0; frame < 4; ++frame) {
+            p = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+        }
+        assert(r3d.debug_stats().clouds && r3d.debug_stats().clouds_depth_bounded);
+        const auto near_spot = scene.camera.project(near_at, screen), far_spot = scene.camera.project(far_at, screen);
+        assert(near_spot && far_spot);
+        const int near_veil = largest_difference(p.at(near_spot->pos), red.color);
+        const int far_veil = largest_difference(p.at(far_spot->pos), red.color);
+        std::cerr << "clouds around geometry: the box at 30 veiled by " << near_veil << ", at 300 by " << far_veil
+                  << " (of 255)\n";
+        assert(near_veil >= 2 && near_veil < 60 && far_veil > near_veil + 20 && far_veil < 200);
+    });
+}
+
+// Orthographic cameras: one above the layer looking down sees the clouds' tops (the picture changed nearly
+// everywhere), a box in front of them keeping its colour; a low isometric one under the layer sees none of them, only
+// their shadow on the floor (darker than with the shadow off).
+void test_gpu_clouds_orthographic() {
+    with_gpu("test_gpu_clouds_orthographic", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D box = make_box(r3d, {1.0f, 1.0f, 1.0f});
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        kin::Scene3D scene = cloudy_scene(40.0f, 1.0f);
+        scene.camera = kin::Camera3D::look_at({0.0f, 6000.0f, 0.0f}, {0.0f, 0.0f, -6000.0f}, 60.0f);
+        scene.camera.projection = kin::Projection3D::Orthographic;
+        scene.camera.height = 3000.0f;
+        scene.clouds.enabled = false;
+        const Pixels clear = shoot_view(renderer, r3d, view, scene);
+        renderer.present();
+        scene.clouds.enabled = true;
+        const kin::Material3D red{.color = Color::rgb(200, 40, 40), .unlit = true};
+        (void)scene.draw(box,
+                         Mat4f::translation(scene.camera.position + scene.camera.forward() * 100.0f) *
+                             Mat4f::scaling({400.0f, 400.0f, 400.0f}),
+                         red);
+        Pixels tops;
+        for (int frame = 0; frame < 3; ++frame) {
+            tops = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+        }
+        assert(r3d.debug_stats().clouds && r3d.debug_stats().clouds_history);
+        int changed = 0;
+        for (int y = 0; y < 120; y += 4)
+            for (int x = 0; x < 160; x += 4)
+                changed += largest_difference(clear.at(x, y), tops.at(x, y)) > 12 ? 1 : 0;
+        std::cerr << "clouds under an orthographic camera: " << changed << " of 1200 samples changed from above\n";
+        assert(changed > 1000);
+        expect(tops.at(80, 60), red.color, "the box in front of the clouds (orthographic)", 1);
+        // A low isometric view of a floor: no clouds seen, their shadow on it.
+        const auto floor = [&](bool shadows) {
+            kin::Scene3D low = cloudy_scene(60.0f, 1.0f);
+            low.camera = kin::Camera3D::look_at({0.0f, 60.0f, 60.0f}, {0.0f, 0.0f, 0.0f}, 60.0f);
+            low.camera.projection = kin::Projection3D::Orthographic;
+            low.camera.height = 50.0f;
+            low.lights.ambient = {0.1f, 0.1f, 0.1f};
+            low.lights.sun.color = {0.8f, 0.8f, 0.8f};
+            low.clouds.shadows = shadows;
+            (void)low.draw(box, Mat4f::scaling({400.0f, 1.0f, 400.0f}) * Mat4f::translation({0.0f, -0.5f, 0.0f}),
+                           {.color = Color::rgb(230, 230, 230)});
+            const Pixels p = shoot_view(renderer, r3d, view, low);
+            renderer.present();
+            return p.at(80, 60);
+        };
+        const Color lit = floor(false), shaded = floor(true);
+        std::cerr << "clouds' shadow under an isometric camera: " << lit << " without, " << shaded << " with\n";
+        assert(r3d.debug_stats().clouds_shadowed && int(lit.r) - int(shaded.r) > 40);
+    });
+}
+
 void test_gpu_sky_under_taa() {
     with_gpu("test_gpu_sky_under_taa", [](kin::Renderer2D& renderer) {
         kin::Renderer3D r3d{renderer};
@@ -15595,8 +17562,9 @@ void test_local_shadow_views() {
     assert(std::abs(n.x) <= 1.0f);
 }
 
-// Which lights hold the shadow maps: the most important ones, kept while they stay among them (the hysteresis), freed
-// when they go, deterministic, and the same set on the same input.
+// Which lights hold the shadow maps: the most important ones, kept while they stay among them (the hysteresis), their
+// slots taken by newcomers when they go (those asked for longest ago first), deterministic, and the same set on the
+// same input.
 void test_shadow_slots() {
     kin::ShadowSlots3D slots;
     slots.held.assign(2, 0);
@@ -15641,6 +17609,30 @@ void test_shadow_slots() {
         changes += holder != first ? 1 : 0;
     }
     assert(changes == 0);
+    // Two views taking turns, each asking for two of four lights (four slots): every light keeps its slot (the views'
+    // cached maps stay theirs); a fifth light then takes the slot asked for longest ago.
+    kin::ShadowSlots3D shared;
+    shared.held.assign(4, 0);
+    std::vector<kin::i32> left, right;
+    kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{21, 1.0f}, {22, 1.0f}}, kin::shadow_hysteresis,
+                             left);
+    kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{23, 1.0f}, {24, 1.0f}}, kin::shadow_hysteresis,
+                             right);
+    assert(left[0] >= 0 && left[1] >= 0 && right[0] >= 0 && right[1] >= 0);
+    for (int turn = 0; turn < 4; ++turn) {
+        kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{21, 1.0f}, {22, 1.0f}},
+                                 kin::shadow_hysteresis, out);
+        assert(out == left);
+        kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{23, 1.0f}, {24, 1.0f}},
+                                 kin::shadow_hysteresis, out);
+        assert(out == right);
+    }
+    kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{25, 1.0f}}, kin::shadow_hysteresis, out);
+    assert(out[0] == left[0]); // (21 and 22 were asked for before 23 and 24; 21 holds the lower slot)
+    // A holder no call chooses for `keep` calls frees its slot: only the light still asked for holds one.
+    for (kin::u32 call = 0; call <= shared.keep; ++call)
+        kin::assign_shadow_slots(shared, std::vector<kin::ShadowRequest3D>{{25, 1.0f}}, kin::shadow_hysteresis, out);
+    assert(std::count(shared.held.begin(), shared.held.end(), kin::u64{0}) == 3 && out[0] == left[0]);
     // The importance: more intensity, more reach, nearer, all more important; from inside a light's sphere its whole.
     const Vec3f eye{};
     const float a = kin::shadow_importance(1.0f, 10.0f, {0.0f, 0.0f, -20.0f}, 10.0f, eye);
@@ -16383,7 +18375,7 @@ void test_gpu_retained_instances() {
             const auto shoot = [&](bool retained, bool parallel) {
                 renderer.set_job_system(parallel ? &jobs : nullptr);
                 auto batch = kin::InstanceBatch3D::create(box, original, groups).value_or({});
-                const bool fallback = mode == 3 || mode == 4;
+                const bool fallback = mode == 3; // (blended: streamed; TAA keeps the table, mode 4)
                 auto view = r3d.create_view({160, 120}, {.samples = mode == 8 ? 4u : 1u, .pick = true}).value_or({});
                 std::vector<Pixels> images;
                 std::vector<kin::RenderDebugStats3D> counts;
@@ -16749,16 +18741,20 @@ void test_gpu_cached_instance_bounds() {
                 counts.push_back(stats);
                 if (retained && cached) {
                     assert(stats.bounds_cache_instances == 5600 && stats.bounds_cache_bytes == 5600 * 16);
-                    // Frame 4's 17 edits are past the batch's 16 exact ranges: what changed is then the edited 16-copy
-                    // blocks, 0 to 31.
-                    const kin::u64 rebuilt = frame == 0 || frame == 2   ? 5600
+                    // Frame 2's two edits at either end are two ranges (not the 5,600 copies between them); frame 4's
+                    // 17 edits are past the batch's 16 exact ranges: what changed is then the edited 16-copy blocks,
+                    // 0 to 31.
+                    const kin::u64 rebuilt = frame == 0                 ? 5600
+                                             : frame == 2               ? (incremental ? 2 : 5600)
                                              : frame == 1 || frame == 3 ? (incremental ? 1 : 5600)
                                              : frame == 4               ? (incremental ? 32 : 5600)
                                                                         : 0;
                     assert(stats.bounds_cache_rebuilt == rebuilt && stats.bounds_instance_tests <= rebuilt + 8);
                     assert(stats.bounds_scratch_bytes < 4096 * 16); // old immediate sphere allocation was released
-                    if (frame == 3 || frame == 4)
-                        assert(stats.retained_instances == 0); // CPU bounds survive GPU fallback
+                    if (frame == 4)
+                        assert(stats.retained_instances == 0); // CPU bounds survive GPU fallback (blended)
+                    if (frame == 3)
+                        assert(stats.retained_instances == 5600); // (temporal anti-aliasing keeps the table)
                 }
                 for (int y = 20; y < 110; y += 25)
                     for (int x = 20; x < 150; x += 25) {
@@ -17319,7 +19315,9 @@ void test_gpu_local_shadow_packing() {
                 scene.camera.z_far = 100;
                 scene.lod = {.enabled = true, .error_pixels = 1.5f};
                 scene.taa.enabled = frame == 3;
-                scene.lights.cache_shadows = frame != 3; // force streamed shadow upload while TAA disables retention
+                // Frame 3: the copies streamed (a span, not the batch: TAA keeps a batch's table) with the shadows
+                // drawn.
+                scene.lights.cache_shadows = frame != 3;
                 scene.lights.shadow_area = {{-50, -2, -50}, {50, 8, 50}};
                 scene.lights.shadow_resolution = 256;
                 scene.lights.shadow_cascades = 3;
@@ -17339,7 +19337,9 @@ void test_gpu_local_shadow_packing() {
                 scene.add_spot_light(spot);
                 (void)scene.draw(floor, Mat4f::translation({0, -0.1f, 0}));
                 (void)scene.draw(lod, Mat4f::translation({-8, 1, 2}));
-                if (frame != 6)
+                if (frame == 3)
+                    (void)scene.draw_instanced(mesh, batch.instances(), {.double_sided = true});
+                else if (frame != 6)
                     (void)scene.draw_instanced(batch, {.double_sided = true});
                 std::array<Mat4f, 21> rings;
                 for (kin::u32 i = 0; i < rings.size(); ++i)
@@ -17541,8 +19541,10 @@ void test_gpu_prepared_scenes() {
             std::span<kin::MeshInstance3D> writable;
             std::optional<kin::Scene3D> recycled;
             for (int frame = 0; frame < 26; ++frame) {
+                // (Frames 12 and 24 draw `scene` again after `other` and `recycled`: its layout was kept aside
+                // meanwhile.)
                 bool expected = frame == 1 || frame == 2 || frame == 3 || frame == 5 || frame == 7 || frame == 10 ||
-                                frame == 16 || frame == 20 || frame == 21 || frame == 25;
+                                frame == 12 || frame == 16 || frame == 20 || frame == 21 || frame == 24 || frame == 25;
                 if (frame == 4)
                     expected = true;
                 if (frame == 4) {
@@ -18496,7 +20498,8 @@ void test_gpu_spot_shadow_budget() {
         }
         assert(changes == 0);
         assert(holder(40.0f, 10.0f) == 0);
-        // Deterministic: the same scene from the start gives the same holders.
+        // Deterministic: the same scene from the start gives the same holders (which lights: another Renderer3D shares
+        // this one's slots, whose lights from before keep theirs until needed, so the slots' numbers may differ).
         std::array<kin::i32, 12> again{};
         {
             kin::Renderer3D other{renderer};
@@ -18509,7 +20512,8 @@ void test_gpu_spot_shadow_budget() {
             }
             renderer.present();
         }
-        assert(again == first_slots);
+        for (std::size_t i = 0; i < again.size(); ++i)
+            assert((again[i] >= 0) == (first_slots[i] >= 0) && again[i] < 4);
     });
 }
 
@@ -21593,9 +23597,14 @@ void test_gpu_taa_static_glass() {
     });
 }
 
-void test_gpu_taa_transient_effects() {
-    with_gpu("test_gpu_taa_transient_effects", [](kin::Renderer2D& renderer) {
+void test_gpu_taa_transient_effects(float render_scale = 1.0f, float history_scale = 1.0f) {
+    const char* name = history_scale > 1.f  ? "test_gpu_temporal_upscaling_dense_transient_effects"
+                       : render_scale < 1.f ? "test_gpu_temporal_upscaling_transient_effects"
+                                            : "test_gpu_taa_transient_effects";
+    with_gpu(name, [render_scale, history_scale](kin::Renderer2D& renderer) {
         kin::Renderer3D r3d{renderer};
+        if (render_scale < 1.f && lacks(r3d.capabilities().temporal_upscaling, "temporal upscaling"))
+            return;
         if (lacks(r3d.capabilities().temporal_aa && r3d.capabilities().particles, "TAA and particles"))
             return;
         const auto box = make_box(r3d, {1, 1, 1});
@@ -21621,8 +23630,16 @@ void test_gpu_taa_transient_effects() {
                 const bool hdr = mode == 5 || mode == 13;
                 const bool invisible = mode == 11 || mode == 12;
                 const bool checker_backdrop = mode == 16 || mode == 17;
-                auto view = r3d.create_view({160, 120}, {.hdr = hdr, .bloom = hdr ? .3f : 0.0f}).value_or({});
-                auto oracle = r3d.create_view({160, 120}, {.hdr = hdr, .bloom = hdr ? .3f : 0.0f}).value_or({});
+                auto view = r3d.create_view({160, 120}, {.hdr = hdr,
+                                                         .bloom = hdr ? .3f : 0.0f,
+                                                         .render_scale = render_scale,
+                                                         .temporal_history_scale = history_scale})
+                                .value_or({});
+                auto oracle = r3d.create_view({160, 120}, {.hdr = hdr,
+                                                           .bloom = hdr ? .3f : 0.0f,
+                                                           .render_scale = render_scale,
+                                                           .temporal_history_scale = history_scale})
+                                  .value_or({});
                 double worst_mean = 0;
                 int worst = 0, removed_worst = 0;
                 kin::u64 bytes = 0;
@@ -21637,8 +23654,10 @@ void test_gpu_taa_transient_effects() {
                         scene.camera = kin::Camera3D::look_at({camera_x, 0, 6}, {camera_x, 0, 0}, 60);
                         scene.lights.sun.color = {};
                         scene.lights.ambient = {.3f, .3f, .3f};
-                        scene.taa = {
-                            .enabled = true, .blend = .98f, .sharpness = 0, .jitter_scale = jittered ? 1.0f : 0.0f};
+                        scene.taa = {.enabled = true,
+                                     .blend = render_scale < 1.f ? .9f : .98f,
+                                     .sharpness = 0,
+                                     .jitter_scale = jittered ? 1.0f : 0.0f};
                         if (mode != 13)
                             (void)scene.draw(box, Mat4f::translation({0, 0, -1}) * Mat4f::scaling({12, 8, .2f}),
                                              {.color = checker_backdrop ? kin::colors::white : Color::rgb(60, 80, 100),
@@ -21778,6 +23797,15 @@ void test_gpu_taa_transient_effects() {
                 assert(removed_worst <= 3);
             }
     });
+}
+
+// Scaled reconstruction must also discard moved, faded and removed transparent/particle composites promptly.
+void test_gpu_temporal_upscaling_transient_effects() {
+    test_gpu_taa_transient_effects(2.f / 3.f);
+}
+
+void test_gpu_temporal_upscaling_dense_transient_effects() {
+    test_gpu_taa_transient_effects(2.f / 3.f, 2.f);
 }
 
 // The lit fraction includes positional lights at the sprite centre. Independent
@@ -24077,6 +26105,7 @@ int main(int argc, char** argv) {
     RUN(test_gpu_wireframe());
     RUN(test_gpu_fill_and_ambient());
     RUN(test_gpu_sun_receiver_plane_bias());
+    RUN(test_gpu_sun_shadow_angle());
     RUN(test_gpu_receives_no_shadow());
     RUN(test_gpu_large_mesh());
     RUN(test_gpu_shadow_faces());
@@ -24090,11 +26119,29 @@ int main(int argc, char** argv) {
     RUN(test_gpu_ao_half_resolution_silhouette());
     RUN(test_taa_jitter());
     RUN(test_gpu_taa());
+    RUN(test_gpu_temporal_upscaling());
+    RUN(test_gpu_temporal_upscaling_detail());
+    RUN(test_gpu_temporal_upscaling_dense_detail());
+    RUN(test_gpu_temporal_upscaling_recovery());
+    RUN(test_gpu_temporal_upscaling_dense_recovery());
+    RUN(test_gpu_temporal_upscaling_transient_effects());
+    RUN(test_gpu_temporal_upscaling_dense_transient_effects());
     RUN(test_gpu_taa_slow_motion());
     RUN(test_gpu_taa_over_detail());
     RUN(test_gpu_taa_still_detail());
     RUN(test_gpu_specular_aa());
     RUN(test_gpu_specular_multiscatter());
+    RUN(test_gpu_motion_blur());
+    RUN(test_gpu_subsurface());
+    RUN(test_gpu_subsurface_transmission());
+    RUN(test_gpu_terrain());
+    RUN(test_gpu_terrain_layers());
+    RUN(test_gpu_terrain_sculpt());
+    RUN(test_gpu_terrain_gi());
+    RUN(test_gpu_glow());
+    RUN(test_gpu_lens_film_grade());
+    RUN(test_gpu_depth_of_field());
+    RUN(test_gpu_dof_blades());
     RUN(test_gpu_taa_crowd());
     RUN(test_gpu_taa_overlay());
     RUN(test_gpu_taa_main_velocity());
@@ -24176,6 +26223,8 @@ int main(int argc, char** argv) {
     RUN(test_gpu_gi_area_lights());
     RUN(test_gpu_gi_tunnel());
     RUN(test_gpu_gi_bleeding());
+    RUN(test_gpu_gi_recess_visibility());
+    RUN(test_gpu_gi_ao_detail());
     RUN(test_gpu_gi_probes_scroll());
     RUN(test_gpu_gi_coverage_edge());
     RUN(test_gpu_environment());
@@ -24231,6 +26280,18 @@ int main(int argc, char** argv) {
     RUN(test_gpu_fog_volumetric_sun_and_moon());
     RUN(test_gpu_fog_blended_and_custom());
     RUN(test_gpu_fog_melts_into_the_sky());
+    RUN(test_gpu_unlit_over_prepass_depth());
+    RUN(test_gpu_clouds_off_are_unchanged());
+    RUN(test_gpu_clouds_cover_the_sky());
+    RUN(test_gpu_clouds_behind_geometry());
+    RUN(test_gpu_clouds_at_sunset());
+    RUN(test_gpu_clouds_history());
+    RUN(test_gpu_clouds_shadow_the_ground());
+    RUN(test_gpu_clouds_in_the_sky_light());
+    RUN(test_gpu_clouds_veil_the_fog());
+    RUN(test_gpu_clouds_weather_map());
+    RUN(test_gpu_clouds_around_geometry());
+    RUN(test_gpu_clouds_orthographic());
     RUN(test_gpu_sky_under_taa());
     RUN(test_gpu_sky_sun_under_taa());
     RUN(test_gpu_sky_lights_the_scene());

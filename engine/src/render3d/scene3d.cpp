@@ -656,7 +656,7 @@ Status3D Scene3D::draw_again(std::size_t draw, u32 copy, const Mat4f& transform,
     const Draw source = _draws[draw];
     const MeshInstance3D original =
         source.batch ? source.batch.instances()[source.first + copy] : _instances[source.first + copy];
-    const MeshInstance3D again{transform, original.tint, original.id, history_id};
+    const MeshInstance3D again{transform, original.tint, original.id, history_id, original.lightmap};
     if (source.skinned) {
         // The same pose: its first joint matrix, for a copy of its own.
         const u32 first_joint = _skin_offsets[source.skin_first + copy];
@@ -679,10 +679,20 @@ Status3D Scene3D::set_draw_material(std::size_t draw, const Material3D& material
         errors.push_back("set_draw_material: draw " + std::to_string(draw) + " of " + std::to_string(_draws.size()));
         return status3d(false, std::move(errors));
     }
-    if (!(_draws[draw].material == material)) {
-        _draws[draw].material = material;
-        touch_draws();
-        _draws[draw].revision = draw_revision();
+    Draw& d = _draws[draw];
+    if (!(d.material == material)) {
+        const Material3D& m = d.material;
+        const bool same_kind = m.blend == material.blend && m.double_sided == material.double_sided &&
+                               m.casts_shadow == material.casts_shadow &&
+                               m.receives_decals == material.receives_decals && m.unlit == material.unlit &&
+                               m.wireframe == material.wireframe && m.shader == material.shader &&
+                               (m.subsurface > 0.0f) == (material.subsurface > 0.0f);
+        const bool live = d.material_live();
+        d.material = material;
+        d.material_edits = static_cast<u8>(std::min<u32>(d.material_edits + 1u, 255u));
+        d.revision = ++_draw_stamp.revision;
+        if (!live || !same_kind)
+            ++_draw_stamp.layout;
     }
     return status3d(true, Diagnostics3D{});
 }
@@ -839,6 +849,17 @@ bool Scene3D::draw_particles_operation(const ParticleSystem3D& system, u64 histo
     return _errors.empty();
 }
 
+Status3D Scene3D::draw_particles(const GpuParticleSystem3D& system) {
+    if (!_errors.empty())
+        return status3d(false, _errors);
+    if (!system) {
+        fail_submission("invalid GPU particle system");
+        return status3d(false, _errors);
+    }
+    _gpu_particle_draws.push_back(system);
+    return status3d(true);
+}
+
 Status3D Scene3D::draw_decal(const Decal3D& decal) {
     if (!_errors.empty())
         return status3d(false, _errors);
@@ -879,15 +900,51 @@ void Scene3D::clear() {
     _instance_groups.clear();
     _joints.clear();
     _skin_offsets.clear();
+    _gpu_particle_draws.clear();
     _particle_draws.clear();
     _particle_sprites.clear();
     _decals.clear();
     lights.points.clear();
     lights.spots.clear();
     lights.reflection_probes.clear();
+    portals.clear();
     if (_overlay) {
         _overlay->clear();
     }
+}
+
+f32 depth_of_field_radius(const DepthOfField3D& dof, const Camera3D& camera, f32 view_height, f32 distance) {
+    if (camera.projection != Projection3D::Perspective || !(distance > 0.0f) || !(view_height > 0.0f))
+        return 0.0f;
+    // A thin lens of focal length f, f-number N, focused at s: a point at z makes a circle of confusion
+    // f^2 / (N (s - f)) * (z - s) / z wide on the sensor, which the view's height spans.
+    const f32 sensor = std::clamp(dof.sensor_height, 1.0f, 100.0f) * 0.001f;
+    const f32 half_fov = std::clamp(camera.fov, 1.0f, 179.0f) * (3.14159265f / 360.0f);
+    const f32 focal = 0.5f * sensor / std::tan(half_fov);
+    const f32 focus = std::max(dof.focus_distance, 2.0f * focal);
+    const f32 aperture = std::clamp(dof.aperture, 0.7f, 64.0f);
+    const f32 far_radius = 0.5f * view_height * focal * focal / (aperture * (focus - focal) * sensor);
+    return far_radius * (1.0f - focus / distance);
+}
+
+LinearRgb subsurface_radius3d(SubsurfacePreset3D preset) {
+    switch (preset) {
+    // Burley's d: the measured diffuse mean free paths (Jensen et al.'s skin 3.7, 1.4, 0.7 mm; ...) over 3.5, Burley's
+    // search-light scaling for the diffuse mean free path at middling albedos (3.5 + 100 (A - 0.33)^4, as Unreal's).
+    case SubsurfacePreset3D::Skin:
+        return {0.00106f, 0.00040f, 0.00020f};
+    case SubsurfacePreset3D::Marble:
+        return {0.00243f, 0.00160f, 0.00114f};
+    case SubsurfacePreset3D::Wax:
+        return {0.00286f, 0.00171f, 0.00086f};
+    case SubsurfacePreset3D::Jade:
+        return {0.00114f, 0.00286f, 0.00143f};
+    case SubsurfacePreset3D::Milk:
+        return {0.00314f, 0.00229f, 0.00120f};
+    case SubsurfacePreset3D::Leaf:
+        return {0.00057f, 0.00114f, 0.00043f};
+    }
+    return {0.00106f, 0.00040f, 0.00020f};
 }
 
 } // namespace kin

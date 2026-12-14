@@ -24,7 +24,10 @@
 // colour a thin surface, a leaf, lets light through in from behind: KinSurface::backlight; 0 by default), clearcoat
 // and clearcoat_roughness (a clear coat over it, glTF's KHR_materials_clearcoat; 0 by default), specular (a
 // dielectric's reflectance head on, 0.08 times it; 0.5 by default: 4%), diffuse_wrap (how far the diffuse light wraps
-// round, 0 by default: Lambert's) and offset.
+// round, 0 by default: Lambert's), subsurface (the share of the diffuse light that scatters under the surface, a mask:
+// Material3D::subsurface by default; only where the material scatters, by its subsurface_radius) and
+// subsurface_thickness (the thickness light goes through where no shadow map says; Material3D::subsurface_thickness by
+// default), and offset.
 // Outputs not given keep what kin's material makes (the stock surface). Types are float,
 // vec2, vec3, vec4: a float widens to any; a vector narrows to its first components, or widens with 0 (and 1 for the
 // fourth). material_graph_nodes3d() lists the node types.
@@ -114,9 +117,16 @@ struct CookedMaterialGraph3D {
 std::vector<u8> pack_cooked_material_graph3d(const CookedMaterialGraph3D& cooked);
 std::optional<CookedMaterialGraph3D> unpack_cooked_material_graph3d(std::span<const u8> bytes,
                                                                     std::string* why = nullptr);
+// What a cook makes beyond what every graph needs. `baked_lighting`: the variants that read baked lighting
+// (SurfaceVariant3D::Baked ... VelocityBakedFog: four more, for a game whose scenes have a bake; without them its
+// copies are lit as without the bake, and the log says so once).
+struct MaterialGraphCookOptions3D {
+    bool baked_lighting = false;
+};
 // The graph compiled and cooked now by glslc (kin/renderer/shader_compiler.hpp); none, with why (the graph's errors,
 // each naming its node, or glslc's messages).
-std::optional<CookedMaterialGraph3D> cook_material_graph3d(std::string_view graph, std::string* why = nullptr);
+std::optional<CookedMaterialGraph3D> cook_material_graph3d(std::string_view graph, std::string* why = nullptr,
+                                                           const MaterialGraphCookOptions3D& options = {});
 
 struct MaterialGraphNode3D {
     std::string type, summary;

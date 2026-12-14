@@ -333,6 +333,7 @@ void material_gpu(Renderer2D& renderer) {
             error = kin::diagnostics3d_text(shipped.diagnostics());
             check(loaded && loaded->materials[0].surface && loaded->materials[0].shader_params[1] == 1,
                   "the cooked graph did not load without glslc");
+            const std::string graph_text = read(scratch.path / "glow.kingraph");
             std::filesystem::remove(scratch.path / "glow.kingraph");
             Assets3D source_less{r3d, scratch.path};
             check(source_less.load_material_graph("glow.kingraph").value_or({}).surface,
@@ -342,6 +343,12 @@ void material_gpu(Renderer2D& renderer) {
             check(!stale.load_material_graph("glow.kingraph").value_or({}).surface &&
                       kin::diagnostics3d_text(stale.diagnostics()).find("not cooked") != std::string::npos,
                   "an older cooked graph shadowed its newer source");
+            // A sound graph newer than its cooked file (an update that rewrote the graph alone): with no glslc
+            // to compile it, the cooked file is used.
+            write(scratch.path / "glow.kingraph", graph_text);
+            Assets3D updated{r3d, scratch.path};
+            check(updated.load_material_graph("glow.kingraph").value_or({}).surface,
+                  "a sound graph newer than its cooked file was refused without glslc");
         }
         set_env("KIN_GLSLC", kept.empty() ? nullptr : kept.c_str());
     }

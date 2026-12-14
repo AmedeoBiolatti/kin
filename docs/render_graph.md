@@ -52,7 +52,68 @@ Build and run `kin_ascii3d` for the public-API 3D → ASCII → output example. 
 
 The legacy 2D `RenderGraph` caches its dependency order through this compiler. Missing dependencies and cycles now throw an actionable error before any callback, instead of silently ignoring a dependency or recursing indefinitely. Toggle behaviour and pass statistics remain available.
 
-The native 3D migration currently exposes thirteen backend operations as dependency tokens. Their existing internal depth, shadow, GI, temporal and output work remains atomic and owns its resources. `Scene3D::debug.graph_reference` runs the original fixed order for parity testing. `RenderDebugStats3D` reports pass counts, cache reuse and CPU compilation/recording time. Stock transient allocation aliasing, complete stock composition from public operations and a general finite-propagation simulation remain separate work. Standalone geometry, sun-shadow and mesh-surface operations are available below.
+Each native 3D view keeps up to two compiled plans at its current display and shading sizes.
+Switching back to the previous configuration reuses its graph, operation order and scratch
+slot index. A third configuration evicts the least recently used plan. A change in either
+size discards both old entries. The cache holds CPU descriptions only. Recording always
+binds the current view's textures and history. `graph_reused` covers either hit and
+`graph_compile_ms` is zero on a hit.
+
+The recipe describes the prepass depth and normal targets, motion, camera filters, bloom and
+exposure. Stock bloom takes its scratch size from its compiled slot. A replacement drops
+this slot and disabling bloom drops the operation. The glow chain reuses its first downsample
+texture for the final composite after the last pass that samples it. Shadow caches,
+probe lighting, atmosphere, reflections and temporal history use dependency tokens for storage
+owned by their native recorders. A camera cut changes history validity without rebuilding the plan.
+Opaque shading, decals, particles and sorted transparency still share the main recorder. The
+AO and contact-shadow blur can still run together.
+
+For [parity checks](rendering_validation.md#comparing-stock-frame-plans), set
+`scene.debug.graph_reference = true`. This runs the selected operations in declaration order,
+keeps only the active plan, gives glow a dedicated output and splits a combined AO/contact
+blur into separate dispatches on both axes. It leaves the standalone contact path unchanged.
+Use separate views when comparing temporal sequences so each path sees its own prior frames.
+
+## Customizing a stock view
+
+Use `Renderer3D::set_view_effects` to replace bloom or filter an HDR camera image while keeping
+the view's scene submission, exposure and output. Both effects can run on the same view. For
+example, given an HDR view created with positive `ViewOptions3D::bloom` and two compiled
+fragment shaders, install both before warm-up.
+
+```cpp
+const auto caps = r3d.capabilities();
+if (caps.custom_bloom && caps.camera_filter) {
+    ViewEffects3D effects{.bloom = streak_spirv, .bloom_params = {12, 1, 1, 0},
+                          .filter = ink_spirv, .filter_params = {2, .04f, .8f, 1},
+                          .before_temporal = true};
+    if (!r3d.set_view_effects(view, effects)) return false;
+}
+if (!r3d.warm_up(view, scene)) return false;
+```
+
+Each call replaces the entire selection. The example leaves a fresh view on stock effects
+if either capability is missing. Check the two flags independently to enable one effect.
+The byte spans are consumed during the call. A rejected change retains the previous selection.
+Pass `{}` to restore stock rendering. Reapplying the same shaders with new parameters reuses
+the plan and pipelines. Changing a filter that feeds temporal resolve resets its colour history.
+
+Both shaders use a fullscreen triangle, a location 0 `vec2` UV, and a location 0 `vec4` output
+in a separate RGBA16F target. Each takes one `vec4` uniform at set 3 binding 0. Set 2 binding 0
+samples linear premultiplied camera colour. Supply SPIR-V bytes as `std::span<const u8>`.
+
+| Effect | Inputs and output | Example |
+|---|---|---|
+| Camera filter | Also samples reverse-Z depth at binding 1 and packed world normals at binding 2. Return filtered premultiplied colour. | [kin_outline3d --stock](../tools/outline3d/main.cpp) and [ink fragment](../tools/outline3d/ink.frag.glsl) |
+| Bloom replacement | Reads only colour and returns glow at half the display size, rounded down with a one-pixel minimum. Stock output adds it at the view's bloom strength. | [kin_surface3d --stock](../tools/surface3d/main.cpp) and [streak fragment](../tools/surface3d/streak.frag.glsl) |
+
+With `before_temporal` set, the filter runs at shading resolution before temporal resolve.
+Otherwise it runs at display resolution after depth of field and motion blur. Depth and normals
+always use the prepass resolution and coverage. Address them via UV and their own texture size.
+Depth zero is background. Decode octahedral normals from RG, subtracting four from G when
+it exceeds two to clear the independent-motion marker. A velocity prepass also writes motion in BA.
+Both bloom and exposure read the resulting camera image before glow is added. An HDR 2D
+working target leaves metering and tone mapping to 2D finishing.
 
 ## Showing a graph
 
@@ -63,11 +124,13 @@ written; a read-only depth is read), `after`, `enabled`, and `order`, the pass's
 run's `order` by name, the culled count and the plan's diagnostics. `pass_ms`, when given, adds each pass's `ms` by
 definition index.
 
-The stock 3D frame's recipe is public as `stock_frame_graph3d()` (`kin/render3d/frame_graph3d.hpp`): compiled with
-every feature available it is the order `Renderer3D::render()` runs. `RenderDebugStats3D::graph_pass_ms` holds each of
-its passes' CPU recording time in the last render, by the same index (0 for a pass not run). The game server's
-`render.graph` method ([agent interface](agent_interface.md)) answers both, also to a tool inspecting a game while it is
-played: an editor can draw the frame as boxes and wires.
+`stock_frame_graph3d()` in `kin/render3d/frame_graph3d.hpp` supplies the portable template before
+a view has run. After a native render, use `Renderer3D::debug_stats().graph_plan` for the
+immutable compiled recipe and `graph_pass_ms` for CPU recording time by declaration index.
+For each `i` in `graph_plan->order`, pair `graph_plan->source.passes[i].name` with
+`graph_pass_ms[i]`. Indices can change with the view's effects. The game server's
+[`render.graph` method](agent_interface.md) returns that plan and timings, falling back to
+the template with `rendered` false when no plan is available.
 
 ## Attachment loads and logical versions
 
@@ -302,6 +365,14 @@ For a compiled resource graph, use the [attachment version contract](#attachment
 Soft intersections need a separate sampled, two-dimensional D32F `soft_depth`, matching size and the unjittered world camera, without overlay depth splitting. For example, declare a geometry callback writing `GeometryTargets3D::depth` and normals, then pass that depth to the transparent consumer. It cannot be the active surface depth attachment: the current SDL GPU interface cannot sample that texture while it is attached for depth testing. If an enabled source requests soft intersections without compatible depth, the call fails before recording. There is no silent soft-particle fallback or implicit prepass; omit this extra producer for hard particles. A soft depth input without `particles = true` is rejected.
 
 Lit sprites use the scene's lights and the explicitly supplied sun/local maps. Null bindings remain unshadowed even after stock rendering has populated private maps. Public sun/local producers still rasterize mesh casters only; sprite `casts_shadow` does not add public caster work. Fill shadows, public sky/fog, AO/GI/TAA, MSAA and temporal history remain outside this operation. Sprite texture handles are retained through queued recording; later CPU uploads submit preceding reads before replacement and expire frame-scoped prepared handles. GPU producers remain ordered within the frame.
+
+Sorted GPU emitters use the same GPU-only global sprite composition as stock
+views: sorted CPU sprites and GPU emitters share depth order, with indirect ranges
+between transparent mesh commands. The operation gathers records and motion data,
+sorts keys and maintains its private texture/mip atlas inside the callback; it
+does not read particle data back or expire prepared handles. Particle texture
+reads still need the normal graph declarations and must not alias the active
+attachments. `sort = false` remains an explicit whole-source approximation.
 
 Prepared bounds and compatible instance/joint uploads are shared across these consumers. Visibility, LOD selection, particle selection and composition sorting remain per operation. The [surface graph example](../tools/surface3d/main.cpp) demonstrates the explicit versioned colour path with glass, sprites, sun/local maps, HDR toon, bloom/output and ASCII. The [stage tests](../tests/render3d_surface_stages_tests.cpp) compare combined, in-place and versioned pictures against stock rendering and check depth/source preservation, ownership, soft intersections, history isolation and warmed GPU resource reuse.
 

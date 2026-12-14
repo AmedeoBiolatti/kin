@@ -12,9 +12,13 @@
 //     kin::compute_joint_matrices(skeleton, pose, matrices);
 //     scene.draw_skinned(model, matrices, transform);
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <kin/core/math3d.hpp>
 #include <kin/core/types.hpp>
 #include <kin/render3d/mesh3d.hpp>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -120,8 +124,29 @@ std::vector<SkinBound3D> compute_skin_bounds(const MeshData3D& mesh, u32 joints)
 bool skin_sphere(std::span<const SkinBound3D> bounds, std::span<const Mat4f> matrices, Vec3f& center, f32& radius);
 
 // Conservative stretch of a matrix's linear part, including shear and mirrors (no eigenvalue solve). Rounded
-// outward; zero for a zero linear part, infinity for nonfinite entries or an unrepresentable float bound.
-f32 stretch_bound(const Mat4f& m);
+// outward; zero for a zero linear part, infinity for nonfinite entries or an unrepresentable float bound. Inline: the
+// renderer's culling asks it of every copy it bounds.
+inline f32 stretch_bound(const Mat4f& m) {
+    // The largest eigenvalue of A^T A is at most the largest row sum of its absolute values (Gershgorin); its square
+    // root bounds how much A stretches, including shear. Double intermediates avoid overflowing/underflowing the
+    // squares of finite float scales. Round outward by a float ULP, also covering the intermediate rounding.
+    const auto gram = [&](int i, int j) {
+        return f64(m.at(0, i)) * m.at(0, j) + f64(m.at(1, i)) * m.at(1, j) + f64(m.at(2, i)) * m.at(2, j);
+    };
+    const f64 xx = gram(0, 0), yy = gram(1, 1), zz = gram(2, 2);
+    if (!std::isfinite(xx + yy + zz))
+        return std::numeric_limits<f32>::infinity();
+    const f64 xy = std::fabs(gram(0, 1)), xz = std::fabs(gram(0, 2)), yz = std::fabs(gram(1, 2));
+    const f64 worst = std::max({xx + xy + xz, yy + xy + yz, zz + xz + yz});
+    if (worst == 0.0)
+        return 0.0f;
+    const f64 bound = std::sqrt(worst);
+    if (bound >= std::numeric_limits<f32>::max())
+        return std::numeric_limits<f32>::infinity();
+    // std::nextafter(x, +infinity) for a float from 0 to the largest (finite): the next bit pattern up (the largest's
+    // is infinity's), without a call into the maths library.
+    return std::bit_cast<f32>(std::bit_cast<u32>(static_cast<f32>(bound)) + 1u);
+}
 
 // --- skinning on the CPU --------------------------------------------------------------------------------------------
 

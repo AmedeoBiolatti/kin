@@ -489,24 +489,64 @@ if(KIN_EXPERIMENTAL_3D)
     if(NOT meshoptimizer_POPULATED)
         FetchContent_Populate(meshoptimizer)
     endif()
-    set(_kin_meshopt_sources allocator clusterizer indexgenerator partition simplifier vcacheoptimizer)
+    set(_kin_meshopt_sources allocator clusterizer indexanalyzer indexgenerator partition simplifier vcacheoptimizer)
     list(TRANSFORM _kin_meshopt_sources PREPEND "${meshoptimizer_SOURCE_DIR}/src/")
     list(TRANSFORM _kin_meshopt_sources APPEND ".cpp")
     target_sources(kin_engine PRIVATE ${_kin_meshopt_sources})
     set_source_files_properties(${_kin_meshopt_sources} PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>")
     set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};meshoptimizer.txt|${meshoptimizer_SOURCE_DIR}/LICENSE.md" CACHE INTERNAL "")
+    # Lightmap UVs (generate_lightmap_uv, kin/render3d/baked_lighting3d.hpp): xatlas (MIT), one source file. It has no
+    # release tags; pinned at a commit.
+    FetchContent_Declare(xatlas
+        URL https://github.com/jpcy/xatlas/archive/f700c7790aaa030e794b52ba7791a05c085faf0c.tar.gz
+        URL_HASH SHA256=57b56dbedab3bf0a487e4c0ed3cc3fe79210d4a008d59a8326af59196a3487eb
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_GetProperties(xatlas)
+    if(NOT xatlas_POPULATED)
+        FetchContent_Populate(xatlas)
+    endif()
+    target_sources(kin_engine PRIVATE "${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp")
+    set_source_files_properties("${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp" PROPERTIES COMPILE_OPTIONS
+        "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>" SKIP_PRECOMPILE_HEADERS ON
+        COMPILE_DEFINITIONS XA_MULTITHREADED=0)
+    set_source_files_properties(src/render3d/lightmap_uv3d.cpp PROPERTIES
+        INCLUDE_DIRECTORIES "${xatlas_SOURCE_DIR}/source/xatlas")
+    set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};xatlas.txt|${xatlas_SOURCE_DIR}/LICENSE" CACHE INTERNAL "")
     target_sources(kin_engine PRIVATE src/render3d/model.cpp src/render3d/assets3d.cpp src/render3d/material_asset3d.cpp src/render3d/material_graph3d.cpp src/render3d/material_import3d.cpp src/render3d/material_import_unity3d.cpp src/render3d/material_import_unreal3d.cpp src/render3d/image_decode3d.cpp src/render3d/import_decode.c src/render3d/model_batch3d.cpp src/render3d/mesh_lod.cpp src/render3d/mesh_clusters.cpp
                                       src/render3d/skeleton.cpp src/render3d/animation3d.cpp src/render3d/ik.cpp)
     target_sources(kin_engine PRIVATE
         src/render3d/camera3d.cpp src/render3d/frame_graph3d.cpp src/render3d/reflection_probes3d.cpp src/render3d/mesh.cpp
         src/render3d/renderer3d.cpp
         src/render3d/scene3d.cpp src/render3d/shadow_cascades.cpp src/render3d/local_lights.cpp
-        src/render3d/taa.cpp src/render3d/sky3d.cpp src/render3d/particles3d.cpp
-        src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/hdr_decode.c)
+        src/render3d/taa.cpp src/render3d/explain3d.cpp src/render3d/sky3d.cpp src/render3d/clouds3d.cpp src/render3d/particles3d.cpp
+        src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp src/render3d/hdr_decode.c
+        src/render3d/baked_lighting3d.cpp src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
+    set(_kin_renderer3d_sources
+        src/renderer/gpu/gpu_renderer3d.cpp
+        src/renderer/gpu/gpu_post3d.cpp
+        src/renderer/gpu/gpu_mesh3d.cpp
+        src/renderer/gpu/gpu_visibility3d.cpp
+        src/renderer/gpu/gpu_clusters3d.cpp
+        src/renderer/gpu/gpu_draw3d.cpp
+        src/renderer/gpu/gpu_shadows3d.cpp
+        src/renderer/gpu/gpu_shadow_pass3d.cpp
+        src/renderer/gpu/gpu_lighting3d.cpp
+        src/renderer/gpu/gpu_reflections3d.cpp
+        src/renderer/gpu/gpu_atmosphere3d.cpp
+        src/renderer/gpu/gpu_temporal3d.cpp
+        src/renderer/gpu/gpu_particle_draw3d.cpp
+        src/renderer/gpu/gpu_setup3d.cpp
+        src/renderer/gpu/gpu_pipelines3d.cpp
+        src/renderer/gpu/gpu_warmup3d.cpp
+        src/renderer/gpu/gpu_view3d.cpp
+        src/renderer/gpu/gpu_surface3d.cpp)
     if(KIN_HAS_GPU_RENDERER)
-        target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_renderer3d.cpp src/renderer/gpu/gpu_gi3d.cpp
+        target_sources(kin_engine PRIVATE ${_kin_renderer3d_sources}
+                                          src/renderer/gpu/gpu_gi3d.cpp src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
                                           src/renderer/gpu/gpu_area_lights3d.cpp src/renderer/gpu/gpu_area_lights_ltc.cpp
+                                          src/renderer/gpu/gpu_portal_sun3d.cpp
                                           src/renderer/gpu/gpu_mesh_pool.cpp)
     elseif(KIN_HAS_WEBGL2_RENDERER)
         target_sources(kin_engine PRIVATE src/renderer/webgl2_renderer3d.cpp)
@@ -514,7 +554,17 @@ if(KIN_EXPERIMENTAL_3D)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/mesh.vert.glsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/mesh.frag.glsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/sky.vert.glsl"
-            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/sky.frag.glsl")
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/sky.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/post.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/fog_volume.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/particle.vert.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/particle.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/decal.vert.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/clouds_noise.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/clouds_trace.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/clouds_resolve.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/clouds_apply.frag.glsl"
+            "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kin_graph.inc.glsl")
     endif()
     if(KIN_ENABLE_PHYSICS3D)
         target_sources(kin_engine PRIVATE
@@ -522,13 +572,13 @@ if(KIN_EXPERIMENTAL_3D)
             src/ecs/scene3d_settings.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d.cpp
             src/scene/scene_loader3d.cpp src/scene/scene_entity3d.cpp src/scene/camera_rig3d.cpp
             src/scene/interaction3d.cpp src/scene/joint_attachment3d.cpp src/scene/planar_views3d.cpp
-            src/scene/reflection_probes3d.cpp
+            src/scene/reflection_probes3d.cpp src/scene/terrains3d.cpp
+            src/scene/baked_lighting_scene3d.cpp
             src/ecs/physics3d.cpp src/ecs/physics3d_asset.cpp src/physics3d/assets3d.cpp)
     endif()
     option(KIN_RENDERER3D_O3 "Use -O3 for the GPU 3D renderer in Release (GCC/Clang only)" OFF)
-    # Source options follow the target's -O2. Keep this experiment to one
-    # translation unit; other engine sources and floating-point flags stay put.
-    set_property(SOURCE src/renderer/gpu/gpu_renderer3d.cpp APPEND PROPERTY COMPILE_OPTIONS
+    # Apply the same Release optimization to the coordinator and all code extracted from it.
+    set_property(SOURCE ${_kin_renderer3d_sources} APPEND PROPERTY COMPILE_OPTIONS
         "$<$<AND:$<BOOL:${KIN_RENDERER3D_O3}>,$<CONFIG:Release>,$<CXX_COMPILER_ID:GNU,Clang>>:-O3>")
     set_source_files_properties(src/render3d/hdr_decode.c src/render3d/import_decode.c PROPERTIES COMPILE_OPTIONS
         "$<$<C_COMPILER_ID:GNU,Clang>:-w>;$<$<C_COMPILER_ID:MSVC>:/w>")
@@ -568,7 +618,7 @@ if(KIN_EXPERIMENTAL_3D)
         # fusing multiply-adds in the glue (determinism); -fno-rtti is Jolt's own build setting, which its classes
         # that these sources derive from need.
         add_library(kin_physics3d_objects OBJECT
-            src/physics3d/shape3d.cpp
+            src/physics3d/shape3d.cpp src/physics3d/terrain_shape3d.cpp
             src/physics3d/world3d.cpp
             src/physics3d/character3d.cpp
             src/physics3d/traversal3d.cpp

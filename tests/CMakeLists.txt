@@ -582,12 +582,21 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     kin_add_test(kin_render3d_gi_tests kin-render3d-gi-resolve SOURCES render3d_gi_tests.cpp)
     kin_compile_glsl(_gi_test_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/gi_tests/shaders"
         SOURCES "${PROJECT_SOURCE_DIR}/engine/shaders/gi_resolve.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gi_surface.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_trace.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update.comp.glsl"
-                "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update_adaptive.comp.glsl")
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update_adaptive.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_place.comp.glsl")
     kin_embed_files(kin_render3d_gi_tests NAME gi_test_shaders FILES ${_gi_test_spv})
     set_tests_properties(kin-render3d-gi-resolve PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME kin-render3d-gi-update COMMAND kin_render3d_gi_tests update)
     set_tests_properties(kin-render3d-gi-update PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME kin-render3d-gi-placement COMMAND kin_render3d_gi_tests placement)
+    set_tests_properties(kin-render3d-gi-placement PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME kin-render3d-gi-surface-hits COMMAND kin_render3d_gi_tests surface-hits)
+    set_tests_properties(kin-render3d-gi-surface-hits PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME kin-render3d-gi-surface-reconstruction COMMAND kin_render3d_gi_tests surface-reconstruction)
+    set_tests_properties(kin-render3d-gi-surface-reconstruction PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME kin-render3d-gi-surface-history COMMAND kin_render3d_gi_tests surface-history)
     set_tests_properties(kin-render3d-gi-surface-history PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
@@ -604,7 +613,8 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     kin_add_test(kin_render3d_planar_tests kin-render3d-planar SOURCES render3d_planar_tests.cpp)
     target_compile_definitions(kin_render3d_planar_tests PRIVATE
         KIN_ENGINE_SHADERS="${PROJECT_SOURCE_DIR}/engine/shaders")
-    set_tests_properties(kin-render3d-planar PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    # Software Vulkan also renders the moving portal lights, fog and GI sequences in this suite.
+    set_tests_properties(kin-render3d-planar PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # Reflection probes: weights and box projection, and a capture read by a mirror floor.
     kin_add_test(kin_render3d_reflection_probe_tests kin-render3d-reflection-probes
                  SOURCES render3d_reflection_probe_tests.cpp)
@@ -612,6 +622,12 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     # Area lights' hierarchy and emitters (GlobalIllumination3D::area_lights), on the CPU.
     kin_add_test(kin_render3d_area_lights_tests kin-render3d-area-lights SOURCES render3d_area_lights_tests.cpp)
     target_include_directories(kin_render3d_area_lights_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu)
+    # Baked lighting's baker, lightmap UVs, probes and files (kin/render3d/baked_lighting3d.hpp), on the CPU.
+    kin_add_test(kin_render3d_baked_lighting_tests kin-render3d-baked-lighting SOURCES render3d_baked_lighting_tests.cpp)
+    target_include_directories(kin_render3d_baked_lighting_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/render3d)
+    kin_add_test(kin_render3d_baked_lighting_gpu_tests kin-render3d-baked-lighting-gpu
+                 SOURCES render3d_baked_lighting_gpu_tests.cpp)
+    set_tests_properties(kin-render3d-baked-lighting-gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     kin_add_test(kin_render3d_draw_commands_tests kin-render3d-draw-commands SOURCES render3d_draw_commands_tests.cpp)
     set_tests_properties(kin-render3d-draw-commands PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     set_tests_properties(kin-render3d-direct-cache PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
@@ -708,6 +724,7 @@ if(KIN_BUILD_BENCHMARKS)
         # kin/render3d CPU costs that need no window: instance batch edits, particle wind (docs/rendering_3d.md).
         add_executable(kin_render3d_bench render3d_bench.cpp)
         target_link_libraries(kin_render3d_bench PRIVATE kin::engine)
+        target_compile_definitions(kin_render3d_bench PRIVATE KIN_BENCH_LIGHT_GRID)
         # GPU and CPU costs of decals, auto exposure and morph targets (needs a GPU; not a test).
         add_executable(kin_render3d_surface_bench render3d_surface_bench.cpp)
         target_link_libraries(kin_render3d_surface_bench PRIVATE kin::engine)

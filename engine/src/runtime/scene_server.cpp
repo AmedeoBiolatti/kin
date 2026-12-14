@@ -893,9 +893,9 @@ ServerResponse handle_render_graph(ServerContext& ctx) {
     Renderer3D* renderer3d = ctx.renderer3d();
     if (renderer3d && renderer3d->available()) {
         ResourceGraphCompiler compiler;
-        const CompiledResourceGraph& plan = compiler.compile(stock_frame_graph3d(), ~u64{0});
         const RenderDebugStats3D& stats = renderer3d->debug_stats();
-        const bool rendered = stats.graph_passes > 0; // the last render ran the stock frame
+        const bool rendered = static_cast<bool>(stats.graph_plan);
+        const auto& plan = rendered ? *stats.graph_plan : compiler.compile(stock_frame_graph3d(), ~u64{0});
         json.field("available", true);
         json.field("rendered", rendered);
         json.field("record_ms", stats.graph_record_ms);

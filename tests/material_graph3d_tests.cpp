@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <kin/core/json_value.hpp>
 #include <kin/render3d/material_graph3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/shader_compiler.hpp>
@@ -237,14 +238,20 @@ void cooked() {
     auto bytes = pack_cooked_material_graph3d(made);
     const auto unpacked = unpack_cooked_material_graph3d(bytes, &why);
     CHECK(unpacked && unpacked->graph.parameters.size() == 3 && unpacked->spirv[7] == made.spirv[7]);
+    CHECK(unpacked->graph.surface == g.surface && !g.surface.empty()); // version 5: the GLSL, for WebGL2
     auto cut = bytes;
     cut.resize(cut.size() / 2); // the data cut, not only zlib's trailing check
     CHECK(!unpack_cooked_material_graph3d(cut, &why) && contains(why, "cut short"));
     auto flipped = bytes;
     flipped[flipped.size() / 2] ^= 0x40; // a byte changed: the payload's hash refuses it
     CHECK(!unpack_cooked_material_graph3d(flipped, &why));
-    CHECK(bytes.size() < 400 && "the payload deflated (8 variants of 24 bytes and the layout)");
-    CHECK(bytes[8] == 4 && !unpacked->spirv[u32(SurfaceVariant3D::Material)].empty());
+    CHECK(bytes.size() < 900 && "the payload deflated (8 variants of 24 bytes, the layout and the GLSL)");
+    CHECK(bytes[8] == 5 && !unpacked->spirv[u32(SurfaceVariant3D::Material)].empty());
+    // Version 4 (no GLSL): the same, its surface empty.
+    auto four = bytes;
+    four[8] = 4;
+    const auto v4 = unpack_cooked_material_graph3d(four, &why);
+    CHECK(v4 && v4->spirv[7] == made.spirv[7] && v4->graph.surface.empty());
     // Version 3 (16 floats of parameters): its merged-draw variants left out (they read the table's old stride).
     auto old = bytes;
     old[8] = 3; // the hash covers the payload, not the header
@@ -266,6 +273,12 @@ void cooked() {
     CHECK(far && far->parameters.size() == 1 && far->parameters[0].offset == surface_param_count3d - 4 &&
           far->parameters[0].value[3] == 4);
     CHECK(!read_material_graph_layout3d(at(surface_param_count3d - 3), &why) && contains(why, "beyond"));
+    CHECK(!read_material_graph_layout3d(at(~0u - 1), &why) && contains(why, "beyond")); // (its end wraps in 32 bits)
+    // Nested past what a stack can follow: refused, not followed.
+    const std::string deep = "{\"schema\": " + std::string(1u << 20, '[');
+    CHECK(!read_material_graph_layout3d(deep, &why));
+    CHECK(!parse_json(std::string(1u << 20, '[')).ok());
+    CHECK(parse_json(std::string(200, '[') + std::string(200, ']')).ok());
     if (shader_compiler_available()) {
         const auto now = cook_material_graph3d(graph("", "", R"("roughness": 0.25)"), &why);
         CHECK(now.has_value());
@@ -274,7 +287,16 @@ void cooked() {
             CHECK(v.size() > 20 && v[0] == 3 && v[1] == 2 && v[2] == 35 && v[3] == 7);
         }
         for (u32 i = surface_mask_variant3d; i < surface_variant_count3d; ++i)
-            CHECK(now->spirv[i].empty()); // no alpha: no cut-out variants
+            CHECK(now->spirv[i].empty()); // no alpha: no cut-outs; no offset: no vertex variants; no baked lighting's
+        // Cooked for baked lighting: its four variants too, and nothing else more.
+        const auto baked = cook_material_graph3d(graph("", "", R"("roughness": 0.25)"), &why, {.baked_lighting = true});
+        CHECK(baked.has_value());
+        for (u32 i = 0; i < surface_variant_count3d; ++i) {
+            const auto& v = baked->spirv[i];
+            const bool wanted = i < surface_mask_variant3d || i >= surface_baked_variant3d;
+            CHECK(wanted ? v.size() > 20 && v[0] == 3 && v[1] == 2 && v[2] == 35 && v[3] == 7 : v.empty());
+        }
+        CHECK(surface_variant_count3d - surface_baked_variant3d == 4);
         CHECK(!cook_material_graph3d(graph("", "", R"("roughness": "nowhere")"), &why) && contains(why, "nowhere"));
     }
 #ifdef KIN_TEST_COOKED_GRAPH
@@ -429,11 +451,11 @@ void offsets() {
     if (!cooked)
         std::cerr << why << '\n';
     CHECK(cooked.has_value());
-    for (u32 i = surface_vertex_variant3d; i < surface_variant_count3d; ++i)
+    for (u32 i = surface_vertex_variant3d; i < surface_baked_variant3d; ++i)
         CHECK(cooked->spirv[i].size() > 20);
     const auto plain = cook_material_graph3d(graph("", "", R"("roughness": 0.5)"), &why);
     CHECK(plain && plain->spirv[surface_vertex_variant3d].empty());
-    std::cout << "a graph's offset compiles into the " << surface_variant_count3d - surface_vertex_variant3d
+    std::cout << "a graph's offset compiles into the " << surface_baked_variant3d - surface_vertex_variant3d
               << " vertex variants\n";
 }
 
@@ -466,7 +488,7 @@ void offset_reads_the_object() {
     if (!cooked)
         std::cerr << why << '\n';
     CHECK(cooked.has_value());
-    for (u32 i = surface_vertex_variant3d; i < surface_variant_count3d; ++i)
+    for (u32 i = surface_vertex_variant3d; i < surface_baked_variant3d; ++i)
         CHECK(cooked->spirv[i].size() > 20);
 }
 
@@ -494,7 +516,7 @@ void reads_the_local_position() {
     // Its fragment variants and its offset's vertex ones (no alpha: no cut-out variants).
     for (u32 i = 0; i < surface_mask_variant3d; ++i)
         CHECK(cooked->spirv[i].size() > 20);
-    for (u32 i = surface_vertex_variant3d; i < surface_variant_count3d; ++i)
+    for (u32 i = surface_vertex_variant3d; i < surface_baked_variant3d; ++i)
         CHECK(cooked->spirv[i].size() > 20);
 }
 

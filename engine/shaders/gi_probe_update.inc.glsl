@@ -28,13 +28,19 @@ layout(set = 1, binding = 2, rgba16f) uniform image3D uProbeData;
 
 #include "kin_gi.inc.glsl"
 
+struct Opening {
+    vec4 area; // xyz: receiving opening, w: lamp reach
+    vec4 history; // irradiance history cap per level
+    vec4 channels; // affected RGB components
+};
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
     uvec4 batch; // y: probes, z: lighting rays per probe, w: optional non-solar answer offset in vec4s
     mat4 rotation;
-    vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference
+    vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference, w: changing openings
     vec4 light_history;    // per-level sunlight cap, leaving visibility and probe age intact
     vec4 emission_history; // independent cap for emission and sky feedback
+    Opening openings[16];
 #ifdef KIN_GI_ADAPTIVE
     uvec4 adaptive; // state offset (vec4s), wake epoch, force updates, reserved
 #endif
@@ -44,6 +50,7 @@ shared vec4 found[256];
 shared vec3 non_solar[256];
 shared vec3 ways[256];
 shared uint backs;
+shared vec3 irradiance_history;
 #ifdef KIN_GI_ADAPTIVE
 shared uint unstable;
 shared uvec4 scheduling;
@@ -149,6 +156,19 @@ void main() {
 #endif
     if (local == 0u) {
         backs = 0u;
+        irradiance_history = vec3(p.misc.x);
+        if (p.misc.w > 0.0) {
+            const ivec3 first = ivec3(p.probes.level[k].xyz);
+            const float spacing = p.probes.level[k].w;
+            const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
+            for (int i = 0; i < int(p.misc.w); ++i) {
+                const vec4 area = p.openings[i].area;
+                if (distance(at, area.xyz) <= area.w + spacing) {
+                    const vec3 cap = mix(vec3(1.0), vec3(p.openings[i].history[k]), p.openings[i].channels.rgb);
+                    irradiance_history = min(irradiance_history, cap);
+                }
+            }
+        }
         updates = imageLoad(uIrradiance, ivec3(probe.xy * 8 + 1, probe.z)).a;
 #ifdef KIN_GI_ADAPTIVE
         scheduling = state.x == p.adaptive.y ? state : uvec4(p.adaptive.y, 0, 0, 0);
@@ -281,7 +301,7 @@ void main() {
         if (total > 1e-6) {
             const vec3 target = sum / total;
             const float light_keep = min(keep, p.light_history[k]);
-            vec3 combined = mix(target, value.rgb, light_keep);
+            vec3 combined = mix(target, value.rgb, min(irradiance_history, light_keep));
             vec3 visible = target;
             if (split) {
                 const vec3 other = non_solar_sum / total;

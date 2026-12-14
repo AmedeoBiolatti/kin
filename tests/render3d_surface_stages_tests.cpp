@@ -271,6 +271,8 @@ void shadow_inputs(Fixture& f) {
         scene.lights.ambient = {.02f, .02f, .02f};
         scene.lights.shadow_area = {{-4, -2, -4}, {4, 5, 4}};
         scene.lights.shadow_resolution = scene.lights.local_shadow_resolution = 128;
+        if (kind == 0)
+            scene.lights.sun_shadow_angle = 5.f;
         if (kind == 1)
             scene.lights.spots.push_back({.position = {0, 4, 2.4f},
                                           .direction = {0, -1, -.6f},

@@ -3361,3 +3361,187 @@ The consolidated report and paired-block plots are under
 and individual range exports are under `gtao-locality`, `gtao-horizon`,
 `gtao-approx` and `gtao-compiler` beside that directory. All shader/pipeline
 selection hooks are diagnostic prototypes outside the engine.
+
+## Several views, scenes and emitters a frame (2026-12-01)
+
+`kin_render3d_bench frames` on `0a2ea08e` and on the review's fixes (branch `fix/3d-review`), 1280 x 720, RTX 4080 Laptop,
+powersave governor, pinned to one core, six pairs with the order alternated. The clock had two states 1.5 times apart
+(other work ran on the machine); the CPU times are the fast state's, which both builds reached. GPU times were not
+measured. The counters do not depend on the machine's load.
+
+| Case | CPU, before | after | What changed |
+|---|---:|---:|---|
+| 8,000 boxes, still | 0.53 ms | 0.54 ms | nothing |
+| the same with a mirror (two renders) | 9.45 ms | 1.06 ms | 2,032,128 B streamed a frame to 256; 15,876 draws to 6 |
+| two scenes (8,000 and 2,000 boxes) | 6.25 ms | 2.38 ms | 1,272,064 B to 0; 9,938 draws to 4 |
+| TAA in a 4x MSAA HDR view | 3.95 ms | 3.99 ms | the device's memory 106.8 MB to 64.7 |
+| 8 sorted GPU emitters, about 120 live each | 0.21 ms | 0.08 ms | 160,000 particle slots sorted to 960 |
+| 200 lamps of radius 10 round the camera | 0.91 ms | 0.66 ms | tighter cells (511,932 lights listed after) |
+
+## Work done for nothing each render (2026-12-02)
+
+The same bench (`kin_render3d_bench frames`; a case's name as a second argument runs only it, and `KIN_BENCH_FRAMES`
+sets the frames for a profiler) built against the review's first fixes (`511d2004`) and against this round's, pinned to
+two cores, four pairs with the order alternated, the "balanced" power profile (faster than the table above's power
+saver: compare within a table). Another program kept six cores busy, so each time is the fastest of the four; the
+medians gave the same ratios. GPU times come from the backend's frame timer and did not change but where said.
+
+| Case | CPU, before | after | What changed |
+|---|---:|---:|---|
+| 8,000 boxes, still | 0.32 ms | 0.11 ms | each draw's material no longer read every render to learn what it asks for |
+| the same with a mirror (two renders) | 0.64 ms | 0.29 ms | the same |
+| two scenes (8,000 and 2,000 boxes) | 1.17 ms | 0.14 ms | each scene keeps its draw layout while the other draws |
+| 8,000 boxes and a 5-draw scene (a HUD's) | 1.00 ms | 0.11 ms | the same: the world's layout is not made again for the HUD |
+| TAA in a 4x MSAA HDR view | 1.99 ms | 1.87 ms | (7,937 draws: temporal anti-aliasing still keeps no tables) |
+| one batch of 20,000 copies, 200 moved a frame | 0.41 ms | 0.21 ms | bounds remade for the 200 edited copies, not the span from the first to the last |
+| the same with TAA | 0.75 ms | 0.57 ms | the same (2.26 MB of copies still streamed a frame) |
+| sun shadows of the 8,000 boxes, drawn each frame | 0.85 ms | 0.46 ms | 7,958 shadow draws to 2: casters that follow on are one draw |
+| the same, 4 cascades | 1.47 ms | 1.19 ms | 6,749 shadow draws to 6 (the cascades' lists laid out a cascade's after another's) |
+| the same, `cache_shadows` | 1.00 ms | 0.41 ms | the cached map found by the scenes' revisions, not by comparing 560 KB of key and 700 KB of copies |
+| the same, two cameras | 2.22 ms | 0.89 ms | 15,417 shadow draws to 4; no key made while views take turns |
+| fog's shafts, 2,000 boxes | 0.19 ms | 0.09 ms | 2,001 shadow draws to 2 |
+| 200 lamps round the camera | 0.28 ms | 0.26 ms | |
+
+### Retained tables under temporal anti-aliasing (2026-12-02)
+
+The same bench on `fa07e6c8` (TAA streamed every copy, one draw each) and with the tables kept under TAA, four pairs
+alternated on two pinned cores; the other cases did not change. The GPU's clock was low during this run (its times are
+about seven times an earlier full-clock run's, where TAA's went from 0.48 to 0.33 ms): compare within the row.
+
+| Case | CPU, before | after | GPU, before | after | What changed |
+|---|---:|---:|---:|---:|---|
+| TAA in a 4x MSAA HDR view, 8,000 still boxes | 2.33 ms | 0.70 ms | 3.37 ms | 1.97 ms | 7,937 draws to 2; 1,015,936 B streamed a frame to 0; device memory 64.7 to 66.8 MB (the tables' rows of the frame before) |
+| one batch of 20,000 copies, 200 moved a frame, TAA | 0.63 ms | 0.54 ms | 3.70 ms | 3.22 ms | 2,258,176 B streamed to 128; the batch's rows of the frame before (1.28 MB) uploaded instead |
+
+### Shadow caches across views, merged draws with a bake (2026-12-02)
+
+The same bench on `56893527` and with this change, four pairs alternated on two pinned cores (medians; the GPU at full
+clock). New cases: four shadowed lamps in a row with four point-light maps, one camera looking along -x at two of them
+and another along +x at the other two; 8,000 boxes a colour each lit by a bake's probes (no lightmap UVs), filling a
+1280 x 720 HDR view.
+
+| Case | CPU, before | after | GPU, before | after | What changed |
+|---|---:|---:|---:|---:|---|
+| 8,000 boxes, `cache_shadows`, two cameras | 0.87 ms | 0.83 ms | 0.48 ms | 0.33 ms | the single sun map drawn 4 times a frame to 0 (camera-independent: kept for both) |
+| 4 lamps, `cache_shadows`, two cameras | 0.83 ms | 0.06 ms | 0.48 ms | 0.30 ms | 24 lamp maps drawn a frame to 0 (each keeps its slot and its place in the array) |
+| 8,000 probe-lit boxes, baked lighting | 0.56 ms | 0.08 ms | 0.59 ms | 0.43 ms | 3,938 draws to 2 (merged with the bake's variants) |
+
+Of the baked case's 0.43 ms GPU, about 0.28 ms is the probes' evaluation (`kin_baked_probes`, 48 texel fetches a
+fragment): measured with it replaced by a constant (0.15 ms, the same as without the bake). With the probes taken once
+a copy (`Scene3D::baked_probes_per_copy`, the boxes' radius 0.52 under a 2-unit spacing), three pairs alternated with
+`e5fb3c00`: GPU 0.44 to 0.27 ms, CPU 0.18 to 0.21 ms (the streamed floor's spheres and one small dispatch a render;
+the boxes' table is made once). What is left over the bake-less 0.17 ms is mostly the floor, larger than a spacing:
+its pixels take the probes themselves.
+
+## Matching temporal history across consecutive draws (2026-12-12)
+
+The 8,000-box field renders in two draws. A CPU profile of R15 showed time spent sorting history keys and
+copying previous transforms for each source draw. Kin now sorts only the start of each run of equal keys,
+keeps the original order within a group and copies adjacent transforms together when both ranges are contiguous.
+The shaders and the amount of data sent to the GPU are unchanged.
+
+Baseline `5a17d527` contains the benchmark and test changes with the R15 renderer (`3e2501e2`).
+Both builds used GCC 15.2, Release (`-O2` renderer), an i9-13900HX and an RTX 4080 Laptop GPU on Vulkan
+under Xvfb. Six pairs per size alternated which build ran first. Run the following on each revision
+with the display and Vulkan device selected.
+
+```sh
+cmake --preset dev-3d -DKIN_BUILD_BENCHMARKS=ON
+cmake --build --preset dev-3d --target kin_render3d_bench
+KIN_BENCH_FRAMES=480 taskset -c 4,6 out/build/dev-3d/bin/kin_render3d_bench frames TAA 720
+KIN_BENCH_FRAMES=480 taskset -c 4,6 out/build/dev-3d/bin/kin_render3d_bench frames TAA 1440
+```
+
+Times in ms, before → after, taking the median across runs. Each run warms for 240 frames and measures 240.
+CPU and GPU are medians of renderer recording time and single-frame fence samples. Wall is the mean elapsed
+time per frame including presentation and a final one-pixel readback to drain the GPU. Frame percentiles
+measure individual iterations through present, excluding that readback. The hidden window stays at 1280 × 720.
+
+| TAA workload | CPU | GPU fence | Wall | Frame p50 / p95 / p99 before | Frame p50 / p95 / p99 after |
+|---|---:|---:|---:|---:|---:|
+| 8,000 boxes, HDR, 4× MSAA view, 720p | 1.329 → 0.741 | 0.486 → 0.485 | 1.392 → 0.798 | 1.358 / 1.471 / 1.722 | 0.771 / 0.786 / 0.978 |
+| 20,000 instances, 200 moving, 720p | 0.904 → 0.832 | 0.655 → 0.657 | 0.984 → 0.957 | 0.962 / 0.994 / 1.152 | 0.890 / 1.013 / 1.336 |
+| 8,000 boxes, HDR, 4× MSAA view, 1440p | 1.578 → 0.960 | 2.574 → 3.076 | 2.559 → 3.026 | 2.593 / 2.916 / 3.019 | 3.099 / 3.185 / 3.274 |
+| 20,000 instances, 200 moving, 1440p | 1.211 → 1.216 | 4.380 → 4.585 | 4.385 → 4.598 | 4.395 / 4.498 / 4.545 | 4.592 / 4.700 / 4.775 |
+
+The box field took less CPU time in all twelve pairs. At 720p wall time fell 43% and p99 fell in all six
+pairs. The moving batch already groups its instances in one draw. Its 720p wall time fell only 3% and its
+p99 rose in three pairs. At 1440p wall time increased in both workloads. NVIDIA reported active thermal
+throttling at 88°C. A second 1440p check of the box field with cooling breaks (four alternating pairs,
+120 warm-up and 120 measured frames) gave 1.436 → 0.767 ms CPU and 1.532 → 1.584 ms wall. Wall time
+improved in two pairs. Seven of the eight runs still reported throttling. A sustained 1440p speedup
+remains unproven.
+
+Both builds issued two draws and reported zero device waits. The box field uploaded 512,064 bytes of previous
+matrices per frame and streamed zero instance bytes. The moving batch uploaded 1,280,000 and streamed 128.
+Reported device payload stayed at 62.7 / 217.5 MB for the boxes and 65.4 / 220.2 MB for the batch (720p / 1440p).
+The direct-cache test compares retained and streamed pixels through camera motion, including a moving batch
+and transparent glass that split the history runs. The fidelity suite's HDR sequence digest was
+`2987272077368724195` on both builds.
+
+## Cascades, temporal resolve and dynamic submissions (2026-12-12)
+
+Each step compares against the previous commit on the same i9-13900HX and RTX 4080 Laptop GPU as above.
+All runs used Release, SDL_GPU Vulkan and Xvfb. Pairs alternated order. Times in ms are medians of the
+per-run statistics. The CPU column measures recording. Wall includes presentation and a final GPU drain.
+The host was shared and GPU clocks varied, so compare only within a row.
+
+### Single-piece shadow draws
+
+`cb06395d` → `7b0a5462`, five pairs of
+`KIN_BENCH_FRAMES=300 taskset -c 4,6 kin_render3d_bench frames "4 cascades" 720`.
+Each run measured its last 150 frames. All five pairs improved on both CPU and wall time.
+
+| 8,000 boxes | CPU | GPU fence | Wall | Frame p50 / p95 / p99 |
+|---|---:|---:|---:|---:|
+| Before | 2.153 | 0.332 | 2.259 | 2.187 / 2.367 / 3.073 |
+| After | 1.666 | 0.334 | 1.784 | 1.696 / 1.873 / 2.589 |
+
+Both versions issued six shadow draws and two main draws. The direct-cache suite compared pixels and caster
+counts across one through four cascades, including a 528-instance draw spanning the worker boundary.
+
+### Temporal resolve at 1440p
+
+`7b0a5462` → `044a9266`, five pairs of
+`KIN_BENCH_FRAMES=240 taskset -c 4,6 kin_render3d_bench frames "TAA, 4x" 1440`.
+Each run measured its last 120 frames.
+
+| 8,000 boxes | CPU | GPU fence | Wall | Frame p50 / p95 / p99 |
+|---|---:|---:|---:|---:|
+| Before | 1.364 | 1.139 | 1.713 | 1.441 / 1.706 / 3.824 |
+| After | 1.252 | 1.156 | 1.519 | 1.329 / 1.989 / 3.108 |
+
+Wall time fell in four pairs. The p95 and fence medians rose. A concurrent compute job and thermal
+throttling limit what these timings establish about full-frame performance.
+
+For pass timing, a temporary build bracketed render and compute passes with Vulkan timestamp queries,
+read once at shutdown. Four alternating pairs used 50 warm-up and 50 measured frames. Moving reactive
+motion checks out of the colour loop reduced the median resolve time from 0.501 to 0.456 ms. The main
+pass also varied (0.424 to 0.407 ms). The median ratio of resolve time to main-pass time fell in all four
+pairs, from 1.192 to 1.137 overall. An earlier depth-gather experiment failed this comparison and was removed.
+The moving-edge replay with sharpening matched the original 16-frame digest at native resolution
+(`8075240319699625823`) and at 0.67 render scale (`120252055305635970`).
+
+### Dynamic mesh submission
+
+Six paired runs of `taskset -c 0,4,6,14 kin_draw_bench 90 5000 meshes` compared batching with `044a9266`.
+Each case used 10 warm-up and 90 measured frames at 1280 × 720 with 4× MSAA. The scene submitted
+5,000 rotating boxes and spheres individually, alternating meshes. Wall time includes rebuilding the
+scene every frame and a one-pixel readback at the end of the run. CPU time covers `render()` alone.
+
+| Separate submissions | CPU | GPU fence | Wall |
+|---|---:|---:|---:|
+| One thread | 2.772 → 1.757 | 0.487 → 0.342 | 4.074 → 2.973 |
+| Workers | 2.859 → 1.852 | 0.483 → 0.339 | 4.240 → 3.099 |
+
+CPU and wall time fell in all six pairs in both modes. The main pass merged 4,875 draws, leaving two
+draws for the same 1,317,048 triangles. The additional index upload was 19,508 bytes per frame.
+The draw-command suite compared pixels and picking against individual draws during motion, with and
+without TAA, including changes in visibility and material.
+
+Four initial pairs with `taskset -c 0-15 kin_draw_bench 70 5000 meshes` showed smaller wall savings
+on one thread (3%) and similar savings with workers (27%). Scene construction times varied widely,
+so the six pairs above used a smaller CPU set. Already-instanced controls still issued one draw each.
+On the smaller CPU set, wall time for boxes went from 0.643 to 0.650 ms on one thread and 0.653 to
+0.634 ms with workers. Spheres went from 0.656 to 0.615 ms and 0.743 to 0.804 ms respectively.
+The improvement applies to compatible separate submissions.

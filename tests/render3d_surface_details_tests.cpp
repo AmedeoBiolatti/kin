@@ -16,6 +16,7 @@
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <kin/renderer/shader_compiler.hpp>
 #include <vector>
 #if KIN_ENABLE_PHYSICS3D // (the ECS's 3D components and scene loading are built with it)
 #include <kin/ecs/scene3d.hpp>
@@ -602,6 +603,334 @@ void ecs(Fixture& f) {
 }
 #endif
 
+int unexpected = 0;
+#define expect(...)                                                                                                    \
+    do {                                                                                                               \
+        if (!(__VA_ARGS__)) {                                                                                          \
+            std::cerr << __FILE__ << ':' << __LINE__ << ": " << #__VA_ARGS__ << '\n';                                  \
+            ++unexpected;                                                                                              \
+        }                                                                                                              \
+    } while (false)
+
+// The worst channel between two pictures.
+int worst(const std::vector<u8>& a, const std::vector<u8>& b) {
+    int d = 0;
+    for (std::size_t i = 0; i < a.size(); ++i)
+        d = std::max(d, std::abs(int(a[i]) - int(b[i])));
+    return d;
+}
+
+// What alpha and a mirroring transform do to an opaque material: nothing. And Material3D::specular 0 reflects nothing
+// at grazing angles either.
+void opaque_and_mirrored(Fixture& f) {
+    const Mesh3D wall = f.r3d.create_mesh(quad(20)).value_or({});
+    View3D view = f.r3d.create_view(extent, {.samples = 1}).value_or({});
+    const auto shot = [&](const Scene3D& scene) {
+        assert(f.r3d.render(view, scene));
+        return f.read(view);
+    };
+    std::vector<u8> texels(16 * 4, 200);
+    for (std::size_t i = 3; i < texels.size(); i += 4)
+        texels[i] = u8(i * 4); // an albedo whose alpha holds something else
+    const Texture packed = f.r.create_texture_from_rgba(texels.data(), {4, 4});
+    for (std::size_t i = 3; i < texels.size(); i += 4)
+        texels[i] = 255;
+    const Texture whole = f.r.create_texture_from_rgba(texels.data(), {4, 4});
+    for (const bool unlit : {false, true}) {
+        const auto of = [&](const Texture& map, u8 alpha) {
+            Scene3D scene;
+            scene.camera = Camera3D::look_at({0, 0, 4}, {0, 0, 0}, 60);
+            scene.lights.ambient = {0.5f, 0.5f, 0.5f};
+            scene.lights.sun.color = {};
+            assert(scene.draw(wall, {},
+                              Material3D{.color = Color::rgba(200, 150, 100, alpha), .unlit = unlit, .texture = map}));
+            return shot(scene);
+        };
+        const int d = worst(of(packed, 80), of(whole, 255));
+        std::cerr << "opaque alpha (unlit " << unlit << "): worst channel " << d << '\n';
+        expect(d <= 1);
+    }
+    // A mirrored ball drawn double-sided is the ball, with and without the pre-pass. (Single-sided, a mirrored copy
+    // shows its inside: no pipeline turns the culling over. The glTF importer turns the mesh instead.)
+    const Mesh3D ball = f.r3d.create_mesh(meshes::sphere(1.2f, 48, 24)).value_or({});
+    for (const bool double_sided : {true})
+        for (const bool prepass : {false, true}) {
+            const auto of = [&](const Mat4f& m) {
+                Scene3D scene;
+                scene.camera = Camera3D::look_at({0, 0, 4}, {0, 0, 0}, 60);
+                scene.lights.sun.direction = normalize(Vec3f{0.8f, 0.5f, 0.4f});
+                scene.lights.ambient = {0.05f, 0.05f, 0.05f};
+                scene.lights.shadow_area = {{-3, -3, -3}, {3, 3, 3}};
+                scene.ambient_occlusion.enabled = prepass;
+                assert(
+                    scene.draw(ball, m, Material3D{.color = Color::rgb(220, 120, 60), .double_sided = double_sided}));
+                return shot(scene);
+            };
+            const auto plain = of({}), mirrored = of(Mat4f::scaling({-1, 1, 1}));
+            int off = 0;
+            for (std::size_t i = 0; i < plain.size(); i += 4)
+                off += std::abs(int(plain[i]) - int(mirrored[i])) > 24;
+            std::cerr << "mirrored ball (double-sided " << double_sided << ", pre-pass " << prepass << "): " << off
+                      << " pixels off\n";
+            expect(off < 40); // (the outline's: its triangles are the other way round)
+        }
+    if (shader_compiler_available()) {
+        const auto file = std::filesystem::temp_directory_path() / "kin_no_specular.surface.glsl";
+        std::ofstream{file} << "void kin_surface(inout KinSurface s) { s.specular = 0.0; s.base_color = vec3(0.0); }\n";
+        const SurfaceShader3D dull = f.r3d.compile_surface_shader(file).value_or({});
+        assert(dull);
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 0.15f, 4}, {0, 0, -2}, 50);
+        scene.lights.ambient = {1, 1, 1};
+        scene.lights.sun.direction = normalize(Vec3f{0, 0.1f, -1});
+        const Mesh3D floor = f.r3d.create_mesh(meshes::plane({40, 40})).value_or({});
+        Material3D m{.roughness = 0.3f};
+        m.surface = dull;
+        assert(scene.draw(floor, {}, m));
+        const auto c = Fixture::at(shot(scene), 48, 70);
+        std::cerr << "specular 0 at a grazing angle: " << c[0] << '\n';
+        expect(c[0] <= 12);
+    }
+    std::cout << "surface details: opaque alpha, mirrored copies and specular 0\n";
+}
+
+// Passes that meet: decals on a scattering surface, motion blur without TAA, the fog's shafts and the overlay,
+// reflections across a cut.
+void pass_pairs(Fixture& f) {
+    const auto caps = f.r3d.capabilities();
+    const Mesh3D wall = f.r3d.create_mesh(quad(20)).value_or({});
+    std::vector<u8> black(16 * 4, 0);
+    for (std::size_t i = 3; i < black.size(); i += 4)
+        black[i] = 255;
+    const Texture ink = f.r.create_texture_from_rgba(black.data(), {4, 4});
+    const Quatf onto_wall = Quatf::axis_angle({1, 0, 0}, 90);
+    if (caps.subsurface) {
+        // Black paint on wax is black.
+        View3D view = f.r3d.create_view(extent, {.samples = 1, .hdr = true}).value_or({});
+        const auto of = [&](f32 subsurface, bool painted) {
+            Scene3D scene;
+            scene.camera = Camera3D::look_at({0, 0, 4}, {0, 0, 0}, 60);
+            scene.lights.sun.direction = normalize(Vec3f{0.2f, 0.3f, 1});
+            scene.lights.ambient = {0.1f, 0.1f, 0.1f};
+            assert(scene.draw(wall, {},
+                              Material3D{.color = colors::white,
+                                         .roughness = 1,
+                                         .subsurface = subsurface,
+                                         .subsurface_radius = {0.05f, 0.05f, 0.05f}}));
+            if (painted)
+                assert(scene.draw_decal({.transform = Mat4f::trs({}, onto_wall, {1.5f, 1, 1.5f}), .texture = ink}));
+            assert(f.r3d.render(view, scene));
+            return f.read(view);
+        };
+        const int bare = Fixture::at(of(1, false), 48, 48)[0], on_plain = Fixture::at(of(0, true), 48, 48)[0],
+                  on_wax = Fixture::at(of(1, true), 48, 48)[0];
+        const auto outside = Fixture::at(of(1, true), 8, 8);
+        std::cerr << "ink on wax: " << on_wax << " (on a plain wall " << on_plain << ", the bare wax " << bare << ")\n";
+        expect(bare > 120 && on_wax < on_plain + 12 && std::abs(outside[0] - Fixture::at(of(1, false), 8, 8)[0]) <= 3);
+        // Motion blur without TAA: nothing averages noise over frames, so a still picture is still.
+        const auto still = [&](bool blur) {
+            View3D fresh = f.r3d.create_view(extent, {.samples = 1, .hdr = true}).value_or({});
+            std::vector<u8> before;
+            int most = 0;
+            for (int i = 0; i < 6; ++i) {
+                Scene3D scene;
+                scene.camera = Camera3D::look_at({0, 0, 4}, {0, 0, 0}, 60);
+                scene.lights.sun.direction = normalize(Vec3f{0.2f, 0.3f, 1});
+                scene.lights.shadow_area = {{-6, -6, -2}, {6, 6, 4}};
+                scene.camera_effects.motion_blur.enabled = blur;
+                scene.fog.enabled = scene.fog.sun_shadows = true;
+                scene.fog.density = 0.15f;
+                scene.fog.sun_scatter = 2;
+                assert(scene.draw(
+                    wall, {},
+                    Material3D{.color = colors::white, .subsurface = 1, .subsurface_radius = {0.5f, 0.2f, 0.1f}}));
+                const Mesh3D blind = f.r3d.create_mesh(meshes::box({0.6f, 3, 0.1f})).value_or({});
+                for (int k = -2; k <= 2; ++k)
+                    assert(scene.draw(blind, Mat4f::translation({f32(k) * 1.3f, 1.5f, 2}), {.color = colors::black}));
+                assert(f.r3d.render(fresh, scene));
+                auto p = f.read(fresh);
+                if (i > 1)
+                    most = std::max(most, worst(before, p));
+                before = std::move(p);
+            }
+            return most;
+        };
+        const int without = still(false), with = still(true);
+        std::cerr << "frame to frame, motion blur off " << without << ", on " << with << '\n';
+        expect(with <= without + 2);
+    }
+    {
+        // A weapon in hand (the overlay) takes none of the fog's sunlight between it and the wall behind it.
+        const Mesh3D box = f.r3d.create_mesh(meshes::box({1, 1, 1})).value_or({});
+        const auto of = [&](bool shafts) {
+            View3D view = f.r3d.create_view(extent, {.samples = 1, .hdr = true}).value_or({});
+            Scene3D scene;
+            scene.camera = Camera3D::look_at({0, 0, 30}, {0, 0, 0}, 60);
+            scene.lights.sun.direction = normalize(Vec3f{0.1f, 0.4f, -1});
+            scene.lights.shadow_area = {{-30, -30, -30}, {30, 30, 30}};
+            scene.lights.ambient = {0.05f, 0.05f, 0.05f};
+            scene.fog.enabled = true;
+            scene.fog.sun_shadows = shafts;
+            scene.fog.density = 0.06f;
+            scene.fog.sun_scatter = 2;
+            assert(scene.draw(wall, Mat4f::scaling({3, 3, 1}), {.color = Color::rgb(60, 60, 60)}));
+            scene.overlay().camera = Camera3D::look_at({0, 0, 3}, {0, 0, 0}, 60);
+            assert(scene.overlay().draw(box, {}, Material3D{.color = Color::rgb(10, 10, 10), .unlit = true}));
+            assert(f.r3d.render(view, scene));
+            assert(f.r3d.debug_stats().fog_sun_shadowed == shafts);
+            return f.read(view);
+        };
+        const auto lit = of(true), none = of(false);
+        const int gun = Fixture::at(lit, 48, 48)[0], without = Fixture::at(none, 48, 48)[0];
+        std::cerr << "the overlay with the fog's shafts " << gun << ", without " << without << " (the world "
+                  << Fixture::at(lit, 4, 4)[0] << ")\n";
+        expect(std::abs(gun - without) <= 3);
+    }
+    {
+        // After a cut (View3D::reset_history) the reflections hold nothing of the place before it.
+        const Mesh3D floor = f.r3d.create_mesh(meshes::plane({30, 30})).value_or({});
+        const Mesh3D box = f.r3d.create_mesh(meshes::box({3, 3, 1})).value_or({});
+        const auto at_place = [&](bool red) {
+            Scene3D scene;
+            scene.camera = Camera3D::look_at({0, 1.5f, 5}, {0, 0.3f, 0}, 60);
+            scene.lights.ambient = {0.6f, 0.6f, 0.6f};
+            scene.ssr.enabled = true;
+            assert(scene.draw(floor, {}, {.color = Color::rgb(20, 20, 20), .metallic = 1, .roughness = 0.05f}));
+            assert(scene.draw(
+                box, Mat4f::translation({0, 1.5f, -1}),
+                Material3D{.color = red ? Color::rgb(255, 20, 20) : Color::rgb(20, 20, 255), .emissive = 1}));
+            return scene;
+        };
+        View3D view = f.r3d.create_view(extent, {.samples = 1, .hdr = true}).value_or({});
+        View3D fresh = f.r3d.create_view(extent, {.samples = 1, .hdr = true}).value_or({});
+        for (int i = 0; i < 3; ++i) {
+            assert(f.r3d.render(view, at_place(true)));
+            f.r.present();
+        }
+        view.reset_history();
+        assert(f.r3d.render(view, at_place(false)));
+        const auto cut = f.read(view);
+        assert(f.r3d.render(fresh, at_place(false)));
+        const auto first = f.read(fresh);
+        const int d = worst(cut, first);
+        std::cerr << "reflections after a cut: worst channel " << d << " off a new view's\n";
+        expect(d <= 4);
+    }
+    std::cout << "surface details: decals on wax, still motion blur, fogless overlay, reflections after a cut\n";
+}
+
+// Renderer3D::explain and inactive: each option that another one switches off says so, by name, and
+// says nothing once it has what it needs.
+void explained(Fixture& f) {
+    const Mesh3D wall = f.r3d.create_mesh(quad(4)).value_or({});
+    const auto base = [&] {
+        Scene3D scene;
+        scene.camera = Camera3D::look_at({0, 0, 4}, {0, 0, 0}, 60);
+        scene.lights.shadow_area = {{-4, -4, -4}, {4, 4, 4}};
+        assert(scene.draw(wall, {}, {}));
+        return scene;
+    };
+    const View3D plain = f.r3d.create_view(extent, {.samples = 1}).value_or({});
+    const View3D hdr = f.r3d.create_view(extent, {.samples = 1, .hdr = true}).value_or({});
+    const View3D glowing = f.r3d.create_view(extent, {.samples = 1, .hdr = true, .bloom = 0.5f}).value_or({});
+    const auto says = [&](const View3D& view, const Scene3D& scene, const char* what) {
+        for (const std::string& line : f.r3d.explain(view, scene))
+            if (line.rfind(std::string(what) + ": ", 0) == 0)
+                return true;
+        return false;
+    };
+    expect(f.r3d.explain(plain, base()).empty());
+    for (const auto& line : f.r3d.explain(plain, base()))
+        std::cerr << "  unexpected: " << line << '\n';
+    // Each case: the view and the scene it is missing in, then the ones it has what it needs in.
+    const auto both = [&](const char* what, const View3D& without, const View3D& with, auto&& ask, auto&& give) {
+        Scene3D missing = base();
+        ask(missing);
+        Scene3D whole = base();
+        ask(whole);
+        give(whole);
+        const bool ok = says(without, missing, what) && !says(with, whole, what);
+        if (!ok)
+            std::cerr << "explain, " << what << ": missing said " << says(without, missing, what) << ", whole said "
+                      << says(with, whole, what) << '\n';
+        expect(ok);
+    };
+    const auto nothing = [](Scene3D&) {};
+    const auto taa = [](Scene3D& s) { s.taa.enabled = true; };
+    both(
+        "sun shadows", plain, plain, [](Scene3D& s) { s.lights.shadow_area = {}; },
+        [](Scene3D& s) { s.lights.shadow_area = {{-4, -4, -4}, {4, 4, 4}}; });
+    both(
+        "local shadows", plain, plain,
+        [](Scene3D& s) {
+            for (int i = 0; i < 3; ++i)
+                s.lights.points.push_back({.radius = 3, .shadow_enabled = true});
+            s.lights.max_shadowed_points = 2;
+        },
+        [](Scene3D& s) { s.lights.max_shadowed_points = 3; });
+    both(
+        "contact shadows", plain, plain,
+        [](Scene3D& s) {
+            s.contact_shadows.enabled = true;
+            s.lights.sun.color = {};
+        },
+        [](Scene3D& s) { s.lights.sun.color = {1, 1, 1}; });
+    both(
+        "sky light", plain, plain, [](Scene3D& s) { s.lights.sky_lights_scene = true; },
+        [](Scene3D& s) { s.sky.enabled = true; });
+    both(
+        "fog colour from the sky", plain, plain,
+        [](Scene3D& s) {
+            s.fog.enabled = s.fog.colour_from_sky = true;
+            s.sky.mode = SkyMode3D::Image;
+        },
+        [](Scene3D& s) { s.sky.mode = SkyMode3D::Procedural; });
+    const auto shafts = [](Scene3D& s) {
+        s.fog.enabled = s.fog.sun_shadows = true;
+        s.fog.sun_scatter = 1;
+    };
+    both("fog sun shadows", plain, hdr, shafts, nothing);
+    both("fog sun shadows", hdr, hdr, [&](Scene3D& s) { shafts(s), s.fog.enabled = false; }, shafts);
+    both("volumetric fog", plain, hdr, [](Scene3D& s) { s.fog.enabled = s.fog.volumetric.enabled = true; }, nothing);
+    both("volumetric fog", plain, plain, [](Scene3D& s) { s.fog.enabled = s.fog.volumetric.enabled = true; }, taa);
+    both(
+        "screen-space reflections", plain, plain,
+        [](Scene3D& s) {
+            s.ssr.enabled = true;
+            s.camera.projection = Projection3D::Orthographic;
+        },
+        [](Scene3D& s) { s.camera.projection = Projection3D::Perspective; });
+    both("glow", hdr, glowing, [](Scene3D& s) { s.camera_effects.glow.wide = true; }, nothing);
+    both("lens, film and grade", plain, hdr, [](Scene3D& s) { s.camera_effects.lens.vignette = 0.5f; }, nothing);
+    both("depth of field", plain, hdr, [](Scene3D& s) { s.camera_effects.depth_of_field.enabled = true; }, nothing);
+    both(
+        "occlusion culling", plain, plain, [](Scene3D& s) { s.lod.occlusion.enabled = true; },
+        [](Scene3D& s) { s.lod.enabled = true; });
+    both(
+        "levels of detail", plain, plain, [](Scene3D& s) { s.lod.enabled = true; },
+        [](Scene3D& s) { s.lod.enabled = false; });
+    both(
+        "subsurface scattering", plain, hdr, [&](Scene3D& s) { assert(s.draw(wall, {}, Material3D{.subsurface = 1})); },
+        nothing);
+    // The view's own options.
+    const View3D exposed = f.r3d.create_view(extent, {.samples = 1, .auto_exposure = {.enabled = true}}).value_or({});
+    expect(says(exposed, base(), "auto exposure"));
+    if (f.r3d.capabilities().temporal_upscaling) {
+        View3D small = f.r3d.create_view(extent, {.samples = 1, .render_scale = 0.5f}).value_or({});
+        Scene3D scene = base();
+        expect(says(small, scene, "temporal upscaling"));
+        // Not rendered, and it says why; the stats hold the note too.
+        const auto refused = f.r3d.render(small, scene);
+        expect(!refused && diagnostics3d_text(refused.diagnostics).find("Scene3D::taa") != std::string::npos);
+        expect(f.r3d.inactive().size() == 1 && f.r3d.inactive()[0].feature == Feature3D::TemporalUpscaling);
+        expect(f.r3d.stats().inactive(Feature3D::TemporalUpscaling) && !f.r3d.stats().inactive(Feature3D::Glow));
+        taa(scene);
+        expect(!says(small, scene, "temporal upscaling") && f.r3d.render(small, scene));
+        expect(f.r3d.inactive().empty() && f.r3d.stats().inactive_features == 0);
+    }
+    std::cout << "surface details: what is asked for and left out is said by name\n";
+}
+
 int main() {
     cpu_morphs();
     player_morphs();
@@ -619,6 +948,10 @@ int main() {
     auto_exposure(f);
     decals(f);
     morphs(f);
+    explained(f);
+    opaque_and_mirrored(f);
+    pass_pairs(f);
+    assert(unexpected == 0);
 #if KIN_ENABLE_PHYSICS3D
     ecs(f);
 #endif

@@ -5,6 +5,7 @@
 #include "gpu_area_lights3d.hpp"
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
+#include "gpu_lighting3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -65,13 +66,14 @@ struct GiVoxelizeUniforms {
     i32 window[4];
     i32 low[4], high[4]; // xyz: the box round the blocks to make; low.w: every block inside the box is dirty
     f32 emission[4];
-    f32 vertex[4]; // the vertex colour's share in the base colour (rgb) and alpha: 1, or 0 (a stand-in's surface's)
+    f32 vertex[4];     // the vertex colour's share in the base colour (rgb) and alpha: 1, or 0 (a stand-in's surface's)
+    f32 terrain[2][4]; // a terrain's (SurfaceGi3D::Terrain): its surface's parameters 0 and 1, the last 1
 };
-static_assert(sizeof(GiVoxelizeUniforms) == 176);
+static_assert(sizeof(GiVoxelizeUniforms) == 208);
 
 // gi_clear.comp's.
 struct GiClearUniforms {
-    u32 size[4]; // voxels a window, blocks in the list
+    u32 size[4];  // voxels a window, blocks in the list
     u32 clear[4]; // coverage scratch, visible surfaces
 };
 
@@ -113,14 +115,11 @@ struct GiLightUniforms {
     f32 area[4];        // area-light emitters, 1 with area lights, GI emitters in the explicit flags
     f32 area_scene[4];  // where the copies start in the scene buffer (vec4s); the settled hierarchy's first node and
                         // first triangle, 1 when there is one (bits are floats: exact below 2^24)
+    f32 portal_sun[4];
+    PortalSunLight portal[max_portal_sun_maps];
+    Mat4f through[max_portal_sun_maps]; // receiving side to source side
 };
-struct GiLight {
-    f32 at[4];     // place, reach
-    f32 colour[4]; // linear, the square of the size
-    f32 axis[4];   // a spot's way, the cosine of its outer angle (-2: a point light)
-    f32 cone[4];   // 1 / (cos inner - cos outer)
-};
-static_assert(sizeof(GiLight) == 64);
+static_assert(sizeof(GiLightUniforms) <= 4096);
 constexpr u32 max_gi_lights = 256;
 
 // gi_probe_place.comp's Params.
@@ -141,21 +140,33 @@ struct GiTraceUniforms {
     f32 environment_matrix[16];
     f32 ambient[4];
     f32 ground[4];
+    struct Portal {
+        f32 to_entry[16], through[16];
+        f32 opening[4]; // half width, half height
+    } portals[8];
+    u32 portal_count[4];
 };
+static_assert(sizeof(GiTraceUniforms::Portal) == 144); // std140's array stride (two mat4s and a vec4)
 
 // gi_probe_update.comp's Params.
 struct GiUpdateUniforms {
     GiProbeUniforms probes;
     u32 batch[4];
     f32 rotation[16];
-    f32 misc[4]; // hysteresis, the farthest distance kept (in spacings)
+    f32 misc[4]; // hysteresis, the farthest distance kept (in spacings), emission reference, changing openings
     std::array<f32, max_gi_levels> light_history, emission_history;
+    struct Opening {
+        Vec4f area;                 // centre and reach
+        f32 history[max_gi_levels]; // irradiance history cap per level
+        Vec4f channels;             // RGB components that may have changed
+    } openings[2 * max_portal_sun_maps];
 };
+static_assert(sizeof(GiUpdateUniforms::Opening) == 48);
 struct GiAdaptiveUpdateUniforms {
     GiUpdateUniforms update;
     u32 adaptive[4];
 };
-static_assert(sizeof(GiAdaptiveUpdateUniforms) == 256);
+static_assert(sizeof(GiAdaptiveUpdateUniforms) == 1024);
 
 // gi_resolve.comp's Params.
 struct GiResolveUniforms {
@@ -172,6 +183,10 @@ struct GiResolveUniforms {
     f32 last_forward[4];
 };
 static_assert(sizeof(GiResolveUniforms) == 384);
+struct GiSurfaceUniforms {
+    f32 to_world[16], unproject_xy[4], unproject_zw[4], sizes[4], repair[4];
+};
+static_assert(sizeof(GiSurfaceUniforms) == 128);
 
 // Renders a copy stays unchanged before it joins the area lights' settled hierarchy (GpuView3D::Gi::area_seen).
 constexpr u32 area_settle = 8;
@@ -182,7 +197,7 @@ constexpr u32 gi_light_turns = 8;
 // The flood's rounds (the distances are kept to 8), a pass each.
 constexpr std::array<i32, 5> gi_flood_rounds{8, 4, 2, 1, 1};
 
-constexpr u32 gi_threads = 64;                 // the GI compute shaders' workgroup (gi_probe_update's is 16 x 16)
+constexpr u32 gi_threads = 64;     // the GI compute shaders' workgroup (gi_probe_update's is 16 x 16)
 constexpr u32 gi_voxel_lanes = 16; // threads per triangle in kin_gi_voxelize.inc.glsl
 static_assert(gi_run_triangles == gi_threads && gi_threads % gi_voxel_lanes == 0);
 
@@ -419,6 +434,36 @@ bool overlaps(const Bounds3D& a, const Bounds3D& b) {
            b.min.z <= a.max.z;
 }
 
+// A changed object can shadow a linked lamp on either side of the opening. In each
+// room test its bounding sphere against the four planes from the lamp to the edges.
+bool portal_beam_changed(const PortalLamp& lamp, const PortalSunPlan& plan, std::span<const Bounds3D> changes) {
+    const auto& [entry, exit] = plan.links[lamp.link];
+    const auto& opening = plan.lights[lamp.link];
+    const auto segment = [&](const PortalPose3D& pose, Vec3f light, f32 sign) {
+        const Quatf local = pose.rotation.conjugate();
+        const Vec3f p = local.rotate(light - pose.position);
+        const f32 depth = -sign * p.z;
+        const f32 w = opening.direction[3], h = opening.aperture[0];
+        const f32 nx = std::hypot(depth, std::abs(p.x) + w), ny = std::hypot(depth, std::abs(p.y) + h);
+        for (const Bounds3D& b : changes) {
+            const f32 r = b.radius(), reach = lamp.image.radius + r;
+            if (length_squared(b.center() - light) > reach * reach)
+                continue;
+            const Vec3f q = local.rotate(b.center() - pose.position);
+            const f32 t = sign * (q.z - p.z); // axial distance from lamp toward the receiver
+            if (q.z < -r || t < -r)
+                continue;
+            // Project onto the opening without dividing by t. Expand by the sphere
+            // radius times the longer of each pair of side normals.
+            if (std::abs(depth * q.x + sign * q.z * p.x) <= w * t + r * nx &&
+                std::abs(depth * q.y + sign * q.z * p.y) <= h * t + r * ny)
+                return true;
+        }
+        return false;
+    };
+    return segment(entry, lamp.image.position, 1) || segment(exit, portal_point(entry, exit, lamp.image.position), -1);
+}
+
 // The turn for the rays of update `n`, the same each run: an axis and an angle from a hash of n.
 Mat4f ray_rotation(u64 n) {
     const auto next = [&n] {
@@ -449,8 +494,9 @@ void GpuRenderer3D::make_gi() {
     try {
         const SDL_GPUTextureUsageFlags usage =
             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
-        for (const SDL_GPUTextureFormat format : {SDL_GPU_TEXTUREFORMAT_R16_FLOAT, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                                                  SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT}) {
+        for (const SDL_GPUTextureFormat format :
+             {SDL_GPU_TEXTUREFORMAT_R16_FLOAT, SDL_GPU_TEXTUREFORMAT_R8_UNORM, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+              SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT}) {
             if (!SDL_GPUTextureSupportsFormat(handle, format, SDL_GPU_TEXTURETYPE_3D, usage)) {
                 throw std::runtime_error("no 3D storage texture of a format the GI scene needs");
             }
@@ -463,19 +509,20 @@ void GpuRenderer3D::make_gi() {
                 throw std::runtime_error("no 3D storage texture of a format the probes need");
             }
         }
-        _gi_clear = make_gi_compute(handle, "gi_clear.comp.spv", 0, 1, 3, 2);
+        _gi_clear = make_gi_compute(handle, "gi_clear.comp.spv", 0, 1, 4, 2);
         _gi_voxelize = make_gi_compute(handle, "gi_voxelize.comp.spv", 2, 6, 0, 2);
-        _gi_attributes = make_gi_compute(handle, "gi_voxelize_attributes.comp.spv", 2, 8, 3, 0);
+        _gi_attributes = make_gi_compute(handle, "gi_voxelize_attributes.comp.spv", 2, 8, 4, 0);
         _gi_flood = make_gi_compute(handle, "gi_flood.comp.spv", 1, 1, 1, 1);
-        _gi_light = make_gi_compute(handle, "gi_light.comp.spv", 8, 8, 3, 0);
-        _gi_place = make_gi_compute(handle, "gi_probe_place.comp.spv", 1, 1, 3, 0);
-        _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 7, 1, 0, 1);
+        _gi_light = make_gi_compute(handle, "gi_light.comp.spv", 9, 8, 3, 0);
+        _gi_place = make_gi_compute(handle, "gi_probe_place.comp.spv", 2, 1, 3, 0);
+        _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 9, 3, 0, 1);
         _gi_update = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16);
         _gi_resolve = make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8);
+        _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 5, 0, 3, 0, 8, 8);
         _gi_area = make_gi_compute(handle, "gi_area.comp.spv", 3, 6, 1, 0, 8, 8);
         _gi_area_fill = make_gi_compute(handle, "gi_area_fill.comp.spv", 7, 0, 1, 2, 8, 8);
         if (!_gi_clear || !_gi_voxelize || !_gi_attributes || !_gi_flood || !_gi_light || !_gi_place || !_gi_trace ||
-            !_gi_update || !_gi_resolve || !_gi_area || !_gi_area_fill) {
+            !_gi_update || !_gi_resolve || !_gi_surface || !_gi_area || !_gi_area_fill) {
             throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
         }
         _gi_view_shader = GpuShader::from_embedded(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, "gi_view.frag.spv",
@@ -521,7 +568,7 @@ void GpuRenderer3D::release_gi_pipelines() {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
           &_gi_update_adaptive,
 #endif
-          &_gi_resolve, &_gi_area, &_gi_area_fill}) {
+          &_gi_resolve, &_gi_surface, &_gi_area, &_gi_area_fill}) {
         if (*compute) {
             SDL_ReleaseGPUComputePipeline(handle, *compute);
             *compute = nullptr;
@@ -556,9 +603,13 @@ constexpr u64 gi_proxy_idle = 600;
 // The maps the GI scene reads of a material: none of a surface whose GI is its fields (SurfaceGi3D::Fields: its maps
 // may hold pictures of the view, as kin's planar surfaces' do), its colour and emission fields alone.
 namespace {
+// (A terrain's base map is its height map, which the voxelizer reads as heights: SurfaceGi3D::Terrain.)
+bool gi_terrain(const Material3D& m) {
+    return m.surface.backend() && m.surface.traits().gi == SurfaceGi3D::Terrain;
+}
 const Texture& gi_base_map(const Material3D& m) {
     static const Texture none{};
-    return m.surface.backend() && m.surface.traits().gi != SurfaceGi3D::StandIn ? none : m.texture;
+    return m.surface.backend() && m.surface.traits().gi != SurfaceGi3D::StandIn && !gi_terrain(m) ? none : m.texture;
 }
 const Texture& gi_emissive_map(const Material3D& m) {
     static const Texture none{};
@@ -812,7 +863,7 @@ void GpuRenderer3D::gi_uniforms(const GpuView3D& view, f32 intensity, bool lit, 
         u.counts[3] = lit ? 1.0f : 0.0f;
         // The look-up moves out from a surface by three tenths of the spacing (past the voxel the probes' rays stop at,
         // a voxel before the surface) and a tenth toward the eye.
-        u.bias[0] = 0.3f;
+        u.bias[0] = gi_normal_bias;
         u.bias[1] = 0.1f;
         u.bias[2] = std::max(intensity, 0.0f);
         u.bias[3] = static_cast<f32>(g.levels);
@@ -937,6 +988,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
             const u32 depth = size[2] * levels;
             g.distance = _device->create_volume(size[0], size[1], depth, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, usage);
+            g.subcells = _device->create_volume(size[0], size[1], depth, SDL_GPU_TEXTUREFORMAT_R8_UNORM, usage);
             g.albedo = _device->create_volume(size[0], size[1], depth, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage);
             g.normal = _device->create_volume(size[0], size[1], depth, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, usage);
             g.emission =
@@ -990,32 +1042,11 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     g.static_draws.resize(scene.instances_exposed() ? 0 : scene.draws().size());
     // The emitters: numbered afresh with a whole build (every voxel is made again), else kept.
     if (whole) {
-        g.emitter_of.clear();
-        g.emitter_strength.clear();
-        g.emitter_tick.clear();
+        g.emitters.clear();
     }
     // A draw's emitter (its material's, `key`), given `strength` this render; 0 when another draw already gave it
     // another strength this render, or there is no number left.
-    const auto emitter_for = [&](u64 key, Vec4f strength) -> u32 {
-        const auto [it, fresh] = g.emitter_of.try_emplace(key, 0u);
-        if (fresh) {
-            if (g.emitter_strength.size() >= max_gi_emitters) {
-                g.emitter_of.erase(it);
-                return 0u;
-            }
-            g.emitter_strength.push_back(strength);
-            g.emitter_tick.push_back(g.ticks);
-            it->second = static_cast<u32>(g.emitter_strength.size());
-            return it->second;
-        }
-        const u32 slot = it->second - 1;
-        if (g.emitter_tick[slot] == g.ticks && g.emitter_strength[slot] != strength) {
-            return 0u;
-        }
-        g.emitter_strength[slot] = strength;
-        g.emitter_tick[slot] = g.ticks;
-        return it->second;
-    };
+    const auto emitter_for = [&](u64 key, Vec4f strength) { return g.emitters.number(key, strength, g.ticks); };
     const std::span<const Mat4f> joints = scene.joint_matrices();
     const std::span<const u32> skin_offsets = scene.skin_offsets();
     bool any_skinned = false;
@@ -1052,7 +1083,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             if (stable(base) && stable(emission)) {
                 const std::array<u64, 2> versions{base ? base->version() : 0, emission ? emission->version() : 0};
                 const std::array<ScaleMode, 2> scales{base ? base->scale_mode() : ScaleMode{},
-                                                       emission ? emission->scale_mode() : ScaleMode{}};
+                                                      emission ? emission->scale_mode() : ScaleMode{}};
                 if (saved.revision == draw.revision && saved.versions == versions && saved.scales == scales) {
                     for (u32 i = 0; i < draw.count; ++i) {
                         const auto& [hash, box] = g.copy_order[saved.first + i];
@@ -1270,10 +1301,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const bool prepare = origin != visible_origin;
     // The same ordered copies can be grouped into different draws. Cached jobs and copy numbers in the
     // work list are relative to that grouping, so check the selected copies before using either.
-    const bool reuse_selection =
-        !prepare && g.prepared && g.prepared->target == origin &&
-        std::all_of(g.prepared->selected.begin(), g.prepared->selected.end(),
-                    [&](const auto& entry) { return copies[entry.index].job == entry.job; });
+    const bool reuse_selection = !prepare && g.prepared && g.prepared->target == origin &&
+                                 std::all_of(g.prepared->selected.begin(), g.prepared->selected.end(),
+                                             [&](const auto& entry) { return copies[entry.index].job == entry.job; });
     const bool reuse = reuse_selection && !g.prepared->work.empty();
 
     // The blocks to make again, each level's: all of them on a whole build, else those its window gained (the camera
@@ -1521,7 +1551,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         // emitters', which stay whole) that bring all the copies' within it.
         std::size_t occluding = 0;
         for (const Copy& c : copies) {
-            occluding += jobs[c.job].skinned ? 0 : jobs[c.job].mesh->gi_triangles.size() / 3;
+            occluding += jobs[c.job].skinned || gi_terrain(jobs[c.job].draw->material)
+                             ? 0
+                             : jobs[c.job].mesh->gi_triangles.size() / 3;
         }
         u32 coarse = 0;
         while (coarse < 8 && (occluding >> coarse) > std::max<u32>(area_settings.max_triangles, 1)) {
@@ -1551,7 +1583,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             for (u32 ci = 0; ci < copies.size(); ++ci) {
                 const Copy& c = copies[ci];
                 const Job& j = jobs[c.job];
-                if (j.skinned || j.mesh->gi_triangles.empty()) {
+                // (A terrain's triangles are its flat grid's on the CPU: it is shaped in the voxelizer alone.)
+                if (j.skinned || j.mesh->gi_triangles.empty() || gi_terrain(j.draw->material)) {
                     continue;
                 }
                 const std::vector<Vec3f>& corners = j.mesh->gi_triangles;
@@ -1661,7 +1694,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         g.area_copies_at = scene_data.node_count * 2;
         const AreaLightEmitters& lights = g.area_lights;
         upload(g.area_emitters, lights.data.data(), lights.data.size() * sizeof(f32));
-        std::vector<u32> flags(std::max<std::size_t>(g.emitter_strength.size(), 1), 0u);
+        std::vector<u32> flags(std::max<std::size_t>(g.emitters.strength.size(), 1), 0u);
         for (const u32 e : lights.explicit_emitters) {
             if (e >= 1 && e <= flags.size()) {
                 flags[e - 1] = 1u;
@@ -1693,11 +1726,12 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
     // The emitters' strengths this render, for the GI's light and its view.
     {
-        const u32 bytes = static_cast<u32>(std::max<std::size_t>(g.emitter_strength.size(), 1) * sizeof(Vec4f));
+        const u32 bytes = static_cast<u32>(std::max<std::size_t>(g.emitters.strength.size(), 1) * sizeof(Vec4f));
         ensure_buffer(_gi_emitters, bytes, 256 * sizeof(Vec4f),
                       SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
-        if (!g.emitter_strength.empty()) {
-            _device->upload_storage_buffer(_gi_emitters->handle(), 0, bytes, g.emitter_strength.data(), /*cycle=*/true);
+        if (!g.emitters.strength.empty()) {
+            _device->upload_storage_buffer(_gi_emitters->handle(), 0, bytes, g.emitters.strength.data(),
+                                           /*cycle=*/true);
         }
     }
     if (made.empty()) {
@@ -1846,14 +1880,15 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     // 1. The blocks emptied.
     {
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_clear"};
-        const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
+        const std::array<SDL_GPUStorageTextureReadWriteBinding, 4> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.albedo.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.normal.handle()},
-            SDL_GPUStorageTextureReadWriteBinding{.texture = g.emission.handle()}};
+            SDL_GPUStorageTextureReadWriteBinding{.texture = g.emission.handle()},
+            SDL_GPUStorageTextureReadWriteBinding{.texture = g.subcells.handle()}};
         const std::array<SDL_GPUStorageBufferReadWriteBinding, 2> words_rw{
             SDL_GPUStorageBufferReadWriteBinding{.buffer = g.owners->handle()},
             SDL_GPUStorageBufferReadWriteBinding{.buffer = g.seeds->handle()}};
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, textures.data(), 3, words_rw.data(), 2);
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, textures.data(), 4, words_rw.data(), 2);
         if (!pass) {
             g.valid = false;
             return false;
@@ -1947,6 +1982,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 const SurfaceTraits3D traits = proxy ? m.surface.traits() : SurfaceTraits3D{};
                 u.vertex[0] = u.vertex[1] = u.vertex[2] = traits.vertex_color ? 1.0f : 0.0f;
                 u.vertex[3] = traits.vertex_alpha ? 1.0f : 0.0f;
+                if (gi_terrain(m)) {
+                    for (int i = 0; i < 4; ++i) {
+                        u.terrain[0][i] = m.shader_params[static_cast<std::size_t>(i)];
+                        u.terrain[1][i] = m.shader_params[static_cast<std::size_t>(4 + i)];
+                    }
+                    u.terrain[1][3] = 1.0f;
+                }
                 u.first[0] = lj.copy_first;
                 u.first[1] = k * words;
                 u.first[2] = lj.pair_first;
@@ -1988,11 +2030,12 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             return true;
         }
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_attributes"};
-        const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
+        const std::array<SDL_GPUStorageTextureReadWriteBinding, 4> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.albedo.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.normal.handle()},
-            SDL_GPUStorageTextureReadWriteBinding{.texture = g.emission.handle()}};
-        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, textures.data(), 3, nullptr, 0);
+            SDL_GPUStorageTextureReadWriteBinding{.texture = g.emission.handle()},
+            SDL_GPUStorageTextureReadWriteBinding{.texture = g.subcells.handle()}};
+        SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, textures.data(), 4, nullptr, 0);
         if (!pass) {
             g.valid = false;
             return false;
@@ -2091,8 +2134,8 @@ std::array<SDL_GPUTextureSamplerBinding, 3> GpuRenderer3D::gi_bindings(const Gpu
         return {flat, flat, flat};
     }
     return {
-        SDL_GPUTextureSamplerBinding{g.light.handle(), _gi_linear},
-        SDL_GPUTextureSamplerBinding{g.slope.handle(), _gi_linear},
+        SDL_GPUTextureSamplerBinding{g.surface_light.handle(), _gi_linear},
+        SDL_GPUTextureSamplerBinding{g.surface_slope.handle(), _gi_linear},
         SDL_GPUTextureSamplerBinding{g.area_resolved && g.area ? g.area.handle() : g.coverage.handle(), _gi_linear}};
 }
 
@@ -2304,7 +2347,7 @@ bool GpuRenderer3D::gi_area(SDL_GPUCommandBuffer* commands, GpuView3D& view, con
     for (std::size_t e = 0; e + area_light_floats_emitter <= shading.size(); e += area_light_floats_emitter) {
         const u32 number = static_cast<u32>(shading[e + 7] + 0.5f);
         const f32 strength =
-            number > 0 && number <= g.emitter_strength.size() ? g.emitter_strength[number - 1].w : 1.0f;
+            number > 0 && number <= g.emitters.strength.size() ? g.emitters.strength[number - 1].w : 1.0f;
         for (int c = 16; c < 19; ++c) {
             shading[e + c] *= strength;
         }
@@ -2335,7 +2378,7 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     // view's to keep from).
     const GpuView3D& from = source ? *source : view;
     const GpuView3D::Gi& probes = from._gi;
-    if (!probes.lit || !probes.irradiance || !_gi_resolve || !view._ao_depth || !view._ao_normals) {
+    if (!probes.lit || !probes.irradiance || !_gi_resolve || !_gi_surface || !view._ao_depth || !view._ao_normals) {
         return false;
     }
     // Its targets half the view's size; resolved over the part a render fills (View3D::set_render_size: its top-left,
@@ -2359,9 +2402,12 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
             g.slope = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
         }
         if (!g.coverage || g.coverage.width() != hw || g.coverage.height() != hh) {
-            g.coverage =
-                _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16_FLOAT,
-                                       SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+            const SDL_GPUTextureUsageFlags usage =
+                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+            g.coverage = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, usage);
+            g.raw_coverage = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, usage);
+            g.surface_light = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
+            g.surface_slope = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
         }
     } catch (const std::exception& e) {
         KIN_LOG_WARN_F("render", "3D: the GI's light on the view could not be made",
@@ -2371,6 +2417,9 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         g.last_light = {};
         g.last_slope = {};
         g.coverage = {};
+        g.raw_coverage = {};
+        g.surface_light = {};
+        g.surface_slope = {};
         g.has_last = false;
         return false;
     }
@@ -2404,7 +2453,7 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> out{
         SDL_GPUStorageTextureReadWriteBinding{.texture = g.light.handle(), .cycle = true},
         SDL_GPUStorageTextureReadWriteBinding{.texture = g.slope.handle(), .cycle = true},
-        SDL_GPUStorageTextureReadWriteBinding{.texture = g.coverage.handle(), .cycle = true}};
+        SDL_GPUStorageTextureReadWriteBinding{.texture = g.raw_coverage.handle(), .cycle = true}};
     SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, out.data(), static_cast<u32>(out.size()), nullptr, 0);
     if (!pass) {
         return false;
@@ -2424,6 +2473,34 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
     SDL_DispatchGPUCompute(pass, (pw + 7) / 8, (ph + 7) / 8, 1);
     SDL_EndGPUComputePass(pass);
+    // Reconstruct once per receiver, after every raw texel is available. Separate outputs avoid read/write races;
+    // temporal history keeps the raw estimator, while area lights and beauty consume current repaired coverage.
+    const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> surface_out{
+        SDL_GPUStorageTextureReadWriteBinding{.texture = g.surface_light.handle(), .cycle = true},
+        SDL_GPUStorageTextureReadWriteBinding{.texture = g.surface_slope.handle(), .cycle = true},
+        SDL_GPUStorageTextureReadWriteBinding{.texture = g.coverage.handle(), .cycle = true}};
+    pass = SDL_BeginGPUComputePass(commands, surface_out.data(), static_cast<u32>(surface_out.size()), nullptr, 0);
+    if (!pass)
+        return false;
+    const std::array<SDL_GPUTextureSamplerBinding, 5> surface_samples{
+        SDL_GPUTextureSamplerBinding{view._ao_depth.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{g.light.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{g.slope.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{g.raw_coverage.handle(), _gi_sampler}};
+    GiSurfaceUniforms surface{};
+    std::memcpy(surface.to_world, u.to_world, sizeof(surface.to_world));
+    std::memcpy(surface.unproject_xy, u.unproject_xy, sizeof(surface.unproject_xy));
+    std::memcpy(surface.unproject_zw, u.unproject_zw, sizeof(surface.unproject_zw));
+    std::memcpy(surface.sizes, u.sizes, sizeof(surface.sizes));
+    surface.repair[0] = 2.0f * u.probes.level[0][3];
+    surface.repair[1] = std::max(0.005f, 0.02f * u.probes.level[0][3]);
+    SDL_BindGPUComputePipeline(pass, _gi_surface);
+    SDL_BindGPUComputeSamplers(pass, 0, surface_samples.data(), static_cast<u32>(surface_samples.size()));
+    SDL_PushGPUComputeUniformData(commands, 0, &surface, sizeof(surface));
+    SDL_DispatchGPUCompute(pass, (pw + 7) / 8, (ph + 7) / 8, 1);
+    SDL_EndGPUComputePass(pass);
+    ++stats.gi_dispatches;
     g.last_view_projection = projection * camera.view();
     g.last_eye = camera.position;
     g.last_forward = forward;
@@ -2449,8 +2526,11 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
     g.ray_selected = false;
     // prepare_probes validates every frame. Preflight only before allocating a new scene.
     const bool new_scene = !g.ray_scene || g.ray_budget != settings.max_native_bytes;
-    if (wanted && valid_area && settings.native_ray_query &&
-        (!new_scene || NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback))) {
+    // Native probe rays cannot cross linked apertures or sample the portal lights.
+    if (wanted && valid_area && settings.native_ray_query && !scene.portals.empty()) {
+        stats.ray_gi_fallback = "linked portals require voxel GI";
+    } else if (wanted && valid_area && settings.native_ray_query &&
+               (!new_scene || NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback))) {
         try {
             if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
                 throw std::runtime_error("native GI ray queries were not enabled on this device");
@@ -2490,7 +2570,8 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
 
 bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene,
                               const GpuEnvironment3D* environment, const Mat4f& to_environment,
-                              RenderDebugStats3D& stats
+                              RenderDebugStats3D& stats, const PortalSunPlan& portals, SDL_GPUTexture* portal_depth,
+                              f32 portal_texel
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
                               ,
                               const std::shared_ptr<NativeGpuTimestamp>& timestamps
@@ -2542,8 +2623,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     const u32 irradiance_height = counts[1] * (grouped ? 16u : 8u);
     const bool fresh = !g.probes_valid || !g.irradiance || g.probe_counts != counts || g.spacing != spacing ||
                        g.irradiance.width() != irradiance_width || g.irradiance.height() != irradiance_height ||
-                       g.radiance.width() != size[0] ||
-                       g.radiance.height() != size[1] || g.probe_levels != levels;
+                       g.radiance.width() != size[0] || g.radiance.height() != size[1] || g.probe_levels != levels;
     try {
         if (fresh) {
             const SDL_GPUTextureUsageFlags usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
@@ -2686,10 +2766,12 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         if (!pass) {
             return false;
         }
-        const SDL_GPUTextureSamplerBinding distance{g.distance.handle(), _gi_sampler};
+        const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
+            SDL_GPUTextureSamplerBinding{g.distance.handle(), _gi_sampler},
+            SDL_GPUTextureSamplerBinding{g.normal.handle(), _gi_sampler}};
         SDL_GPUBuffer* list = g.place_list->handle();
         SDL_BindGPUComputePipeline(pass, _gi_place);
-        SDL_BindGPUComputeSamplers(pass, 0, &distance, 1);
+        SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), 2);
         SDL_BindGPUComputeStorageBuffers(pass, 0, &list, 1);
         SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
         const std::array<u32, 2> groups = gi_groups(placing.size());
@@ -2710,14 +2792,14 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     light_all = fresh || g.ray_selected;
 #endif
     if (light_voxels) {
-        std::vector<GiLight> list;
+        std::vector<GridLight> list;
         list.reserve(std::min<std::size_t>(lights.points.size() + lights.spots.size(), max_gi_lights));
         for (const PointLightSource3D& l : lights.points) {
             if (list.size() >= max_gi_lights) {
                 break;
             }
             const f32 extent = std::max(l.size, 0.01f);
-            GiLight q{};
+            GridLight q{};
             put4(q.at, l.position.x, l.position.y, l.position.z, std::max(l.radius, 1e-3f));
             put4(q.colour, l.color.r, l.color.g, l.color.b, extent * extent);
             put4(q.axis, 0.0f, -1.0f, 0.0f, -2.0f);
@@ -2732,15 +2814,59 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             constexpr f32 to_radians = 3.14159265f / 180.0f;
             const f32 outer = std::min(l.outer_angle, 89.9f), inner = std::clamp(l.inner_angle, 0.0f, outer - 0.1f);
             const f32 cos_outer = std::cos(outer * to_radians), cos_inner = std::cos(inner * to_radians);
-            GiLight q{};
+            GridLight q{};
             put4(q.at, l.position.x, l.position.y, l.position.z, std::max(l.radius, 1e-3f));
             put4(q.colour, l.color.r, l.color.g, l.color.b, extent * extent);
             put4(q.axis, way.x, way.y, way.z, cos_outer);
             put4(q.cone, 1.0f / std::max(cos_inner - cos_outer, 1e-4f), 0.0f, 0.0f, 0.0f);
             list.push_back(q);
         }
-        const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GiLight));
-        ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GiLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
+        // Keep the entire ordinary light budget, then fill spare entries independently of the visible spots.
+        const auto first_image = list.size();
+        std::array<u32, max_portal_sun_maps> blocked{};
+        for (const auto& lamp : portal_lamps(scene, portals, nullptr, false, max_gi_lights - list.size())) {
+            list.push_back(lamp.packed());
+            if (g.ticks - g.last_change_tick == 1 && !g.last_changes.empty() && blocked[lamp.link] != 7 &&
+                portal_beam_changed(lamp, portals, g.last_changes)) {
+                const auto rgb = lamp.image.color;
+                blocked[lamp.link] |= (rgb.r > 0 ? 1u : 0u) | (rgb.g > 0 ? 2u : 0u) | (rgb.b > 0 ? 4u : 0u);
+            }
+        }
+        const auto lamps = portal_lamp_regions(portals, std::span{list}.subspan(first_image));
+        if (fresh) {
+            g.lamp_changes = {};
+        } else {
+            // A disappearing image leaves no current link to visit. Keep both ends of a
+            // move until the old bounce has drained, even if the portal list is now empty.
+            const auto changed = [&](const PortalLampRegion& area, u32 channels) {
+                auto* oldest = &g.lamp_changes.front();
+                for (auto& c : g.lamp_changes) {
+                    if (c.tick && c.channels == channels && length_squared(c.centre - area.centre) <= g.cell * g.cell) {
+                        c.reach = std::max(c.reach, area.reach + length(c.centre - area.centre));
+                        c.tick = g.ticks;
+                        return;
+                    }
+                    if (!c.tick || g.ticks - c.tick > g.ticks - oldest->tick)
+                        oldest = &c;
+                }
+                *oldest = {area.centre, area.reach, g.ticks, channels};
+            };
+            // A changed lamp or link can also remove a colour. Only restrict the
+            // channels for a geometry edit with the same set of projected lamps.
+            for (const auto& old : g.lamps)
+                if (old.reach > 0 && !contains_region(lamps, old))
+                    changed(old, 7);
+            for (u32 i = 0; i < portals.count; ++i)
+                if (lamps[i].reach > 0) {
+                    if (!contains_region(g.lamps, lamps[i]))
+                        changed(lamps[i], 7);
+                    else if (blocked[i])
+                        changed(lamps[i], blocked[i]);
+                }
+        }
+        g.lamps = lamps;
+        const u32 light_bytes = static_cast<u32>(std::max<std::size_t>(list.size(), 1) * sizeof(GridLight));
+        ensure_buffer(_gi_lights, light_bytes, 16 * sizeof(GridLight), SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         if (!list.empty()) {
             _device->upload_storage_buffer(_gi_lights->handle(), 0, light_bytes, list.data(), /*cycle=*/true);
         }
@@ -2767,6 +2893,15 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 ensure_buffer(g.light_list, bytes, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
                 _device->upload_storage_buffer(g.light_list->handle(), 0, bytes, lit_blocks.data(), /*cycle=*/true);
                 GiLightUniforms u{};
+                u.portal_sun[0] = f32(portals.count);
+                u.portal_sun[1] = portal_texel;
+                u.portal_sun[2] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
+                std::copy_n(portals.lights.data(), portals.count, u.portal);
+                for (u32 i = 0; i < portals.count; ++i) {
+                    const auto& [entry, exit] = portals.links[i];
+                    u.through[i] = Mat4f::translation(exit.position) * Mat4f::rotation(portal_rotation(entry, exit)) *
+                                   Mat4f::translation(-entry.position);
+                }
                 u.scene = scene_u;
                 u.count[0] = static_cast<u32>(list.size());
                 u.count[1] = static_cast<u32>(lit_blocks.size());
@@ -2790,8 +2925,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                                      g.area_emitter_count > 0;
                 if (area_on) {
                     // A new epoch when the strengths changed (the cached light has them in it).
-                    if (g.area_strengths != g.emitter_strength) {
-                        g.area_strengths = g.emitter_strength;
+                    if (g.area_strengths != g.emitters.strength) {
+                        g.area_strengths = g.emitters.strength;
                         g.area_epoch = g.area_epoch % 1024 + 1;
                     }
                     if (!g.area_cache || g.area_cache.width() != g.radiance.width() ||
@@ -2803,8 +2938,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                                                        SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
                         g.area_epoch = g.area_epoch % 1024 + 1;
                     }
-                    // Fresh volumes have no valid area-cache entries, including after a native-to-voxel switch.
-                    u.count[2] = static_cast<u32>(light_all ? lit_blocks.size() : g.made.size());
+                    u.count[2] = static_cast<u32>(g.made.size()); // the first entries, made this render: lit afresh
                 }
                 if (area_on) {
                     put4(u.area, static_cast<f32>(g.area_emitter_count), static_cast<f32>(g.area_epoch),
@@ -2823,7 +2957,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                     return false;
                 }
                 const std::array<SDL_GPUTextureSamplerBinding, 3> probes = gi_atlases(view, g.lit);
-                const std::array<SDL_GPUTextureSamplerBinding, 8> samplers{
+                const std::array<SDL_GPUTextureSamplerBinding, 9> samplers{
                     SDL_GPUTextureSamplerBinding{g.distance.handle(), _gi_sampler},
                     SDL_GPUTextureSamplerBinding{g.albedo.handle(), _gi_sampler},
                     SDL_GPUTextureSamplerBinding{g.normal.handle(), _gi_sampler},
@@ -2832,7 +2966,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                     probes[1],
                     probes[2],
                     SDL_GPUTextureSamplerBinding{_gi_sun_on && _gi_sun_map ? _gi_sun_map.handle() : _no_shadow.handle(),
-                                                 _compare_sampler}};
+                                                 _compare_sampler},
+                    SDL_GPUTextureSamplerBinding{portal_depth ? portal_depth : _no_shadow.handle(), _compare_sampler}};
                 const bool area = scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built &&
                                   g.area_emitter_count > 0;
                 const auto or_empty = [&](const std::shared_ptr<GpuBuffer>& b) {
@@ -2881,8 +3016,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     } else {
         const auto old = g.previous_sun;
         const f32 peak = std::max({old.r, old.g, old.b, sunlight.r, sunlight.g, sunlight.b, 1e-4f});
-        const f32 change = std::max({std::abs(sunlight.r - old.r), std::abs(sunlight.g - old.g),
-                                     std::abs(sunlight.b - old.b)});
+        const f32 change =
+            std::max({std::abs(sunlight.r - old.r), std::abs(sunlight.g - old.g), std::abs(sunlight.b - old.b)});
         // Accumulate small turns against an anchor, independent of direction magnitude.
         // After about six degrees, limit the next sweep to half the old light.
         const bool turned = peak > 1e-4f && length_squared(toward - g.sun_direction_anchor) > .01f;
@@ -2906,6 +3041,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     const u32 stride = rays + (adaptive ? 16u : 0u);
     const u32 most = std::max(1u, max_gi_rays / stride);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
+    const u32 weights = (1u << levels) - 1;
+    const auto level_share = [&](u32 room, u32 k, u32 given) {
+        return k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+    };
     std::vector<u32> batch;
     batch.reserve(batch_size);
     const std::size_t taken = std::min<std::size_t>(g.pending.size(), batch_size);
@@ -2917,14 +3056,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     g.pending.erase(g.pending.begin(), g.pending.begin() + static_cast<std::ptrdiff_t>(taken));
     {
         const u32 room = static_cast<u32>(batch_size - batch.size());
-        u32 weights = 0;
-        for (u32 k = 0; k < levels; ++k) {
-            weights += 1u << (levels - 1 - k);
-        }
         u32 given = 0;
         for (u32 k = 0; k < levels; ++k) {
             // The last level takes what the others' rounding left.
-            const u32 share = k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+            const u32 share = level_share(room, k, given);
             given += share;
             const u32 until = static_cast<u32>(batch.size()) + share;
             u32& next = g.next[k];
@@ -3058,6 +3193,27 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         const LinearRgb up = lights.ambient, down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
         put4(u.ambient, up.r, up.g, up.b, 0.0f);
         put4(u.ground, down.r, down.g, down.b, 0.0f);
+        for (const PortalLink3D& portal : scene.portals) {
+            if (u.portal_count[0] == std::size(u.portals))
+                break;
+            const f32 width = std::min(portal.entry.size.x, portal.exit.size.x);
+            const f32 height = std::min(portal.entry.size.y, portal.exit.size.y);
+            const auto finite = [](Vec3f p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
+            const Mat4f to_entry =
+                Mat4f::rotation(portal.entry.rotation.conjugate()) * Mat4f::translation(-portal.entry.position);
+            const Mat4f through = Mat4f::translation(portal.exit.position) *
+                                  Mat4f::rotation(portal_rotation(portal.entry, portal.exit)) *
+                                  Mat4f::translation(-portal.entry.position);
+            if (!(width > 0 && height > 0 && std::isfinite(width + height)) || !finite(portal.entry.position) ||
+                !finite(portal.exit.position) ||
+                !std::all_of(std::begin(to_entry.m), std::end(to_entry.m), [](f32 n) { return std::isfinite(n); }) ||
+                !std::all_of(std::begin(through.m), std::end(through.m), [](f32 n) { return std::isfinite(n); }))
+                continue;
+            auto& link = u.portals[u.portal_count[0]++];
+            std::memcpy(link.to_entry, to_entry.m, sizeof(link.to_entry));
+            std::memcpy(link.through, through.m, sizeof(link.through));
+            put4(link.opening, width * 0.5f, height * 0.5f, 0, 0);
+        }
         const SDL_GPUStorageBufferReadWriteBinding out{.buffer = g.rays->handle(), .cycle = true};
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (timestamps)
@@ -3067,7 +3223,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         if (!pass) {
             return false;
         }
-        const std::array<SDL_GPUTextureSamplerBinding, 7> samplers{
+        const bool area =
+            scene.global_illumination.emitters == GiEmitters3D::Exact && g.area_built && g.area_emitter_count > 0;
+        u.portal_count[1] = area ? g.area_explicit_count : 0;
+        const std::array<SDL_GPUTextureSamplerBinding, 9> samplers{
             SDL_GPUTextureSamplerBinding{g.distance.handle(), _gi_sampler},
             SDL_GPUTextureSamplerBinding{g.albedo.handle(), _gi_sampler},
             SDL_GPUTextureSamplerBinding{g.normal.handle(), _gi_sampler},
@@ -3075,11 +3234,15 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             SDL_GPUTextureSamplerBinding{g.probe_data.handle(), _gi_sampler},
             environment ? SDL_GPUTextureSamplerBinding{environment->specular.handle(), _environment_sampler}
                         : SDL_GPUTextureSamplerBinding{_owner->_white.handle(), _owner->_sampler_linear},
-            SDL_GPUTextureSamplerBinding{g.radiance_back.handle(), _gi_sampler}};
-        SDL_GPUBuffer* list_buffer = g.batch_list->handle();
+            SDL_GPUTextureSamplerBinding{g.radiance_back.handle(), _gi_sampler},
+            SDL_GPUTextureSamplerBinding{g.emission.handle(), _gi_sampler},
+            SDL_GPUTextureSamplerBinding{g.subcells.handle(), _gi_sampler}};
+        const std::array<SDL_GPUBuffer*, 3> buffers{
+            g.batch_list->handle(), _gi_emitters ? _gi_emitters->handle() : _gi_empty->handle(),
+            area && g.area_explicit ? g.area_explicit->handle() : _gi_empty->handle()};
         SDL_BindGPUComputePipeline(pass, _gi_trace);
         SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
-        SDL_BindGPUComputeStorageBuffers(pass, 0, &list_buffer, 1);
+        SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), static_cast<u32>(buffers.size()));
         SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
         const std::array<u32, 2> groups = gi_groups(static_cast<u64>(batch.size()) * rays);
         SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
@@ -3102,7 +3265,45 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.light_history = light_history;
         u.emission_history = emission_history;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
-        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, emission_reference, 0.f);
+        // A slow level may refresh a probe only once in several lighting sweeps.
+        // Aim for four sweeps of faster updates, retaining 0.6^8 (under 2%) over
+        // at least two visits. Each bounce first waits for a probe and a light sweep.
+        u32 changing = 0;
+        for (auto& change : g.lamp_changes) {
+            if (!change.tick)
+                continue;
+            const u32 age = g.ticks - change.tick;
+            auto& opening = u.openings[changing];
+            bool active = false;
+            u32 given = 0;
+            for (u32 k = 0; k < levels; ++k) {
+                const u32 share = level_share(batch_size, k, given);
+                given += share;
+                const u32 period = share ? (per_level + share - 1) / share : per_level;
+                u32 steps = 8;
+                f32 keep = .6f;
+                while (steps > 2 && steps * period > 4 * gi_light_turns) {
+                    steps /= 2;
+                    keep *= keep;
+                }
+                // The door can be in the coarsest voxel window even for a nearby probe.
+                const u32 delay = (4u << (levels - 1)) + gi_light_turns + 2 * (period + gi_light_turns);
+                const bool recent = age < delay + steps * period;
+                opening.history[k] = recent ? keep : 1.f;
+                active |= recent;
+            }
+            if (active) {
+                const Vec3f p = change.centre;
+                opening.area = {p.x, p.y, p.z, change.reach};
+                opening.channels = {f32(change.channels & 1), f32((change.channels >> 1) & 1),
+                                    f32((change.channels >> 2) & 1), 0};
+                ++changing;
+            } else {
+                change.tick = 0;
+            }
+        }
+        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, emission_reference,
+             f32(changing));
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.irradiance.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.moments.handle()},
@@ -3219,9 +3420,10 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
     }
     const GpuView3D::Gi& gi = view->_gi;
     const u32 depth = gi.size[2] * gi.levels;
-    std::vector<u8> distance, albedo, normal, emission;
+    std::vector<u8> distance, albedo, normal, emission, subcells;
     if (!_device->read_volume(gi.distance, depth, 2, distance) || !_device->read_volume(gi.albedo, depth, 4, albedo) ||
-        !_device->read_volume(gi.normal, depth, 4, normal) || !_device->read_volume(gi.emission, depth, 8, emission)) {
+        !_device->read_volume(gi.normal, depth, 4, normal) || !_device->read_volume(gi.emission, depth, 8, emission) ||
+        !_device->read_volume(gi.subcells, depth, 1, subcells)) {
         return false;
     }
     // The first level's window, in window order (it is stored wrapped round).
@@ -3235,6 +3437,7 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
     out.albedo.resize(voxels);
     out.normal.resize(voxels);
     out.emission.resize(voxels * 3);
+    out.subcells.resize(voxels);
     for (u32 z = 0; z < size[2]; ++z) {
         for (u32 y = 0; y < size[1]; ++y) {
             for (u32 x = 0; x < size[0]; ++x) {
@@ -3250,11 +3453,12 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
                 out.distance[i] = half_to_float(h);
                 std::memcpy(&out.albedo[i], albedo.data() + from * 4, sizeof(u32));
                 std::memcpy(&out.normal[i], normal.data() + from * 4, sizeof(u32));
+                out.subcells[i] = subcells[from];
                 // An emitter's voxel: its colour times its emitter's strength (the alpha its number).
                 std::memcpy(&h, emission.data() + from * 8 + 6, sizeof(h));
                 const u32 emitter = static_cast<u32>(std::lround(half_to_float(h)));
-                const Vec4f gain = emitter > 0 && emitter <= gi.emitter_strength.size()
-                                       ? gi.emitter_strength[emitter - 1]
+                const Vec4f gain = emitter > 0 && emitter <= gi.emitters.strength.size()
+                                       ? gi.emitters.strength[emitter - 1]
                                        : Vec4f{1, 1, 1, 1};
                 const f32 strength[] = {gain.x, gain.y, gain.z};
                 for (std::size_t c = 0; c < 3; ++c) {

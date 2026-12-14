@@ -16,9 +16,15 @@ float visibility(float n_l, float n_v, float alpha) {
     return 0.5 / max(v + l, 1e-5);
 }
 
+// What a surface of reflectance `f0` reflects at the edge (its F90): all of it, less below the 2% every real surface
+// has, down to none of one that reflects nothing head on (KinSurface::specular 0), as Unreal's.
+float fresnel_edge(vec3 f0) {
+    return min(50.0 * max(f0.x, max(f0.y, f0.z)), 1.0);
+}
+
 vec3 fresnel(vec3 f0, float v_h) {
     float k = pow(1.0 - v_h, 5.0);
-    return f0 + (vec3(1.0) - f0) * k;
+    return f0 + (vec3(fresnel_edge(f0)) - f0) * k;
 }
 
 // The specular albedo of a surface lit from everywhere, as the scale and the
@@ -37,8 +43,9 @@ vec2 environment_brdf(float roughness, float n_v) {
 // metal gives all of it back, as a furnace test wants.
 vec3 sky_reflectance(vec3 f0, vec2 ab) {
     float single = ab.x + ab.y;
-    vec3 one = f0 * ab.x + ab.y;
-    vec3 average = f0 + (vec3(1.0) - f0) / 21.0;
+    float edge = fresnel_edge(f0);
+    vec3 one = f0 * ab.x + ab.y * edge;
+    vec3 average = f0 + (vec3(edge) - f0) / 21.0;
     return one + (1.0 - single) * one * average / (vec3(1.0) - (1.0 - single) * average);
 }
 
@@ -56,6 +63,8 @@ struct Surface {
     float coat_alpha; // the coat's roughness squared
     float dielectric; // what a dielectric reflects head on (0.04: KinSurface::specular 0.5)
     float wrap;       // how far the diffuse light wraps round (KinSurface::diffuse_wrap); 0: Lambert's
+    vec2 keep;        // the share of the diffuse light this pass writes (x) and of the rest (y): reflections, the clear
+                      // coat, a thin surface's light through; (1, 1) but in subsurface scattering's split
 };
 
 // The diffuse light's share at `n_l` (the cosine to the light), wrapped by `wrap`: Lambert's at 0; at 0.5 the light's
@@ -78,9 +87,9 @@ vec3 transmitted(Surface s, vec3 l, float n_l) {
 
 vec3 shade(Surface s, vec3 l, vec3 radiance) {
     float n_l = dot(s.n, l);
-    vec3 through = transmitted(s, l, n_l) * radiance;
+    vec3 through = transmitted(s, l, n_l) * radiance * s.keep.y;
     if (s.wrap > 0.0) {
-        through += s.diffuse * (wrapped_diffuse(n_l, s.wrap) * (1.0 - s.dielectric)) * radiance;
+        through += s.diffuse * (wrapped_diffuse(n_l, s.wrap) * (1.0 - s.dielectric)) * radiance * s.keep.x;
     }
     if (n_l <= 0.0) {
         return through;
@@ -94,12 +103,15 @@ vec3 shade(Surface s, vec3 l, vec3 radiance) {
     // `diffuse`; between, glTF mixes the two materials).
     vec3 specular = s.boost * f * (distribution(n_h, s.alpha) * visibility(n_l, max(s.n_v, 1e-4), s.alpha) * PI);
     // (A wrapped diffuse is in `through`, weighed by the reflectance head on: Lambert's here.)
-    vec3 lit = (s.wrap > 0.0 ? vec3(0.0) : s.diffuse * (1.0 - fresnel(vec3(s.dielectric), v_h))) + specular;
+    vec3 lit = (s.wrap > 0.0 ? vec3(0.0) : s.diffuse * (1.0 - fresnel(vec3(s.dielectric), v_h)) * s.keep.x) +
+               specular * s.keep.y;
     if (s.coat > 0.0) {
         // A clear coat (a dielectric of IOR 1.5, glTF's KHR_materials_clearcoat): its own highlight, and what it
         // reflects the layer below does not get.
         float fc = s.coat * fresnel(vec3(0.04), v_h).x;
-        lit = lit * (1.0 - fc) + vec3(fc * distribution(n_h, s.coat_alpha) * visibility(n_l, max(s.n_v, 1e-4), s.coat_alpha) * PI);
+        lit = lit * (1.0 - fc) +
+              vec3(fc * distribution(n_h, s.coat_alpha) * visibility(n_l, max(s.n_v, 1e-4), s.coat_alpha) * PI) *
+                  s.keep.y;
     }
     return lit * radiance * n_l + through;
 }

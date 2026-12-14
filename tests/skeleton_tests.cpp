@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -26,6 +27,7 @@
 #include <kin/render3d/ik3d.hpp>
 #include <kin/render3d/model3d.hpp>
 #include <kin/render3d/skeleton3d.hpp>
+#include <limits>
 #include <random>
 #include <span>
 
@@ -614,6 +616,37 @@ void test_skin_bounds_hold_the_posed_vertices() {
     assert(close(stretch_bound(Mat4f::rotation(rz(33))), 1.0f, 1e-5f) &&
            close(stretch_bound(Mat4f::scaling({2, 3, 1})), 3.0f, 1e-5f));
     assert(stretch_bound(Mat4f::rotation(rz(30)) * Mat4f::scaling({1, 4, 2})) >= 4.0f - 1e-5f);
+    // Rounded outward exactly as std::nextafter rounds: the same bits for scales from tiny to past a float's range.
+    const auto reference = [](const Mat4f& t) {
+        const auto gram = [&](int i, int j) {
+            return f64(t.at(0, i)) * t.at(0, j) + f64(t.at(1, i)) * t.at(1, j) + f64(t.at(2, i)) * t.at(2, j);
+        };
+        const f64 xx = gram(0, 0), yy = gram(1, 1), zz = gram(2, 2);
+        if (!std::isfinite(xx + yy + zz))
+            return std::numeric_limits<f32>::infinity();
+        const f64 xy = std::fabs(gram(0, 1)), xz = std::fabs(gram(0, 2)), yz = std::fabs(gram(1, 2));
+        const f64 worst = std::max({xx + xy + xz, yy + xy + yz, zz + xz + yz});
+        if (worst == 0.0)
+            return 0.0f;
+        const f64 bound = std::sqrt(worst);
+        if (bound >= std::numeric_limits<f32>::max())
+            return std::numeric_limits<f32>::infinity();
+        return std::nextafter(static_cast<f32>(bound), std::numeric_limits<f32>::infinity());
+    };
+    u32 seed = 12345;
+    const auto next = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return static_cast<f32>(seed >> 8) / static_cast<f32>(1u << 24);
+    };
+    for (const f32 size : {0.0f, 1e-30f, 1e-20f, 1e-3f, 1.0f, 3.0f, 1e10f, 1e19f, 1.8446742e19f, 3e19f, 1e30f}) {
+        for (int i = 0; i < 200; ++i) {
+            Mat4f t = Mat4f::rotation(Quatf::axis_angle({next(), next() + 0.1f, next()}, next() * 360.0f)) *
+                      Mat4f::scaling({size * next(), -size * next(), size});
+            t.m[4] += size * (next() - 0.5f); // a shear
+            const f32 got = stretch_bound(t), want = reference(t);
+            assert(std::bit_cast<u32>(got) == std::bit_cast<u32>(want));
+        }
+    }
 }
 
 // Every joint that pulls on a vertex bounds it, not only the strongest: a vertex held 40% by a joint that stays and 30%

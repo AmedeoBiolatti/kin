@@ -19,9 +19,12 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <vector>
 
 namespace kin {
+
+struct BakedLightingData3D;
 
 // What 3D views can have on this device.
 struct RendererCapabilities3D {
@@ -44,6 +47,11 @@ struct RendererCapabilities3D {
     bool ambient_occlusion = false;
     bool contact_shadows = false;
     bool temporal_aa = false;
+    bool temporal_upscaling = false; // lower-resolution shading into display-resolution temporal history
+    bool motion_blur = false;        // CameraEffects3D::motion_blur (with temporal_aa, whose velocity it reads)
+    bool depth_of_field = false;     // CameraEffects3D::depth_of_field
+    bool glow = false;               // CameraEffects3D::glow (the wide glow and the lens' flares)
+    bool subsurface = false;         // Material3D::subsurface (scattering under the surface)
     // Whether Scene3D::lod's cluster cut can run in compute (Scene3D::debug.gpu_culling): compute with storage buffers
     // read and written, buffers that are index and indirect-argument buffers a compute pass writes. Else the CPU cuts.
     bool gpu_driven_clusters = false;
@@ -63,6 +71,7 @@ struct RendererCapabilities3D {
     // Whether particles and weather can be drawn (P3c: the billboard shaders could be made), and whether soft particles
     // can (the depth-reading variant and the pre-pass's targets); where not, they are not drawn and a line in the log
     // says so once.
+    bool gpu_particles = false; // persistent compute-simulated visual emitters
     bool particles = false;
     bool soft_particles = false;
     bool particle_shadows = false; // optional particle shadow-map casting and reception
@@ -85,6 +94,7 @@ struct RendererCapabilities3D {
     bool material_inputs = false;
     bool surface_pass = false, sun_shadow_pass = false, local_shadow_pass = false;
     bool bloom_pass = false, output_pass = false;
+    bool custom_bloom = false, camera_filter = false;
     bool surface_stages = false, surface_particles = false, surface_soft_particles = false;
 };
 
@@ -133,6 +143,13 @@ struct ViewOptions3D {
     // white (a sun glint, a lamp) survives an 8-bit picture, for a reader that takes it back (x / (1 - x)): kin's
     // planar views' pictures (a mirror's, a portal's), which the view seeing them tonemaps (and blooms) as its own.
     bool compress = false;
+    // Native temporal upscaling: shade at ceil(size * render_scale), reconstruct to size before bloom/output.
+    // [0.5, 1], 1 preserves native rendering. Below 1 requires temporal_upscaling and Scene3D::taa.enabled.
+    // Picking and texture()/size() remain in output pixels. Partial-view rendering is unavailable below 1.
+    f32 render_scale = 1.0f;
+    // Temporal history size relative to output, [1, 2]. Above 1 requires render_scale < 1.
+    // 1 keeps output-resolution history; 2 keeps four times its pixels, then downsamples before bloom/output.
+    f32 temporal_history_scale = 1.0f;
 };
 
 // Single-sample data attachments. Depth is reverse Z (0 background/far, 1 near),
@@ -192,6 +209,17 @@ struct SurfaceTargets3D {
 struct BloomTargets3D {
     Texture result, scratch; // distinct sampled RGBA16F render attachments, matching extents
 };
+// Fullscreen SPIR-V fragments for a native HDR view. Consumed synchronously by set_view_effects().
+// Set 2 samples linear premultiplied colour (0), plus reverse-Z depth (1) and packed world normal
+// (2) for the camera filter. Set 3 binding 0 takes the corresponding four floats. Empty restores stock.
+struct ViewEffects3D {
+    std::span<const u8> bloom;
+    std::array<f32, 4> bloom_params{};
+    std::span<const u8> filter;
+    std::array<f32, 4> filter_params{};
+    bool before_temporal = false;
+};
+
 struct BloomOptions3D {
     f32 threshold = 1; // linear luminance, before exposure
 };
@@ -262,6 +290,8 @@ struct GiScene3D {
     std::vector<u32> normal;
     // Its emission (linear RGB, three floats a voxel).
     std::vector<f32> emission;
+    // Conservative triangle coverage inside each voxel, 2 x 2 x 2 cells: bit x + 2*y + 4*z. Empty voxels have 0.
+    std::vector<u8> subcells;
 };
 
 // A view's targets on the backend.
@@ -278,7 +308,10 @@ public:
     // The part of the picture renders fill, from its top-left corner (View3D::set_render_size): the whole unless the
     // backend renders parts and was asked to.
     virtual Vec2i render_size() const { return size(); }
+    virtual Vec2i render_resolution() const { return render_size(); }
     virtual bool set_render_size(Vec2i) { return false; }
+    // What it was made with.
+    virtual ViewOptions3D options() const { return {}; }
 };
 
 // Backend-owned frame preparation. Source lifetime/edits and frame boundaries
@@ -297,6 +330,13 @@ public:
     virtual ~IRendererBackend3D() = default;
 
     virtual RendererCapabilities3D capabilities() const = 0;
+    // Why the last render was refused (static text); null: nothing to say.
+    virtual const char* refusal() const { return nullptr; }
+    virtual std::shared_ptr<IGpuParticleBackend3D> create_gpu_particles(const ParticleDesc3D&, u32) { return {}; }
+    virtual bool update_gpu_particles(const std::shared_ptr<IGpuParticleBackend3D>&, const GpuParticleUpdate3D&) {
+        return false;
+    }
+
     // Null when the data can't be uploaded (validated already). `chain`, when
     // not null, holds the levels of detail to keep with it (level 0 of it is `data`).
     // `clusters`, when not null, is the mesh's cluster hierarchy (MeshOptions3D::clusters), to keep for the cut: `data`
@@ -317,6 +357,8 @@ public:
     // each, rows top to bottom; its filtered copies are made on the first
     // render that uses it. Null when it can't be made (no compute).
     virtual std::shared_ptr<IEnvironmentBackend3D> create_environment(Vec2i size, std::span<const f32> rgb) = 0;
+    // Baked lighting's pages, placements and probes (render3d/baked_lighting3d.hpp): none where unsupported.
+    virtual std::shared_ptr<IBakedLightingBackend3D> create_baked_lighting(const BakedLightingData3D&) { return {}; }
     // Reflection probes' pictures (render3d/reflection_probes3d.hpp): none where unsupported.
     virtual std::shared_ptr<IReflectionCaptureBackend3D> create_reflection_capture(u32) { return {}; }
     // `lighting`: ReflectionCaptureOptions3D::global_illumination's view (null: none).
@@ -332,6 +374,12 @@ public:
     // render attachment's texels (RGBA16F: four halves each). They wait for the GPU.
     virtual bool read_mesh(const IMeshBackend3D&, u32 /*vertex_count*/, MeshData3D&) { return false; }
     virtual bool read_texture(const Texture&, std::vector<u8>&, Vec2i&) { return false; }
+    // A sampled texture's colours as RGBA8 (as stored: a colour map's sRGB), scaled to at most `max_side` texels a side
+    // (any format, block-compressed too); false where it cannot be read.
+    virtual bool read_texture_colors(const Texture&, u32 /*max_side*/, std::vector<u8>&, Vec2i&) { return false; }
+    // An environment's picture read back (linear RGB floats, rows from the top); null: the panorama the backend last
+    // made of the procedural sky (Lights3D::sky_lights_scene), none before a render did.
+    virtual bool read_environment(const IEnvironmentBackend3D*, std::vector<f32>&, Vec2i&) { return false; }
     virtual std::shared_ptr<IReflectionCaptureBackend3D> create_reflection_capture_from(Vec2i, std::span<const f32>) {
         return {};
     }
@@ -343,6 +391,9 @@ public:
     create_surface_shader(std::span<const std::span<const u8>, surface_variant_count3d>) {
         return {};
     }
+    // A surface shader from its source (`void kin_surface(inout KinSurface s)`: surface_shader_source's input), where
+    // the backend compiles its shaders itself (WebGL2's GLSL ES); null where it takes SPIR-V, or refuses the source.
+    virtual std::shared_ptr<ISurfaceShaderBackend3D> create_surface_source(std::string_view) { return {}; }
     // A mipmapped RGBA8 2D array of `layers` (RGBA8, one size, tightly packed): Material3D::graph_maps. None where
     // surface shaders aren't supported.
     virtual Texture create_map_array(Vec2i, std::span<const u8* const>) { return {}; }
@@ -391,6 +442,9 @@ public:
     virtual bool render_surface(const SurfaceTargets3D&, IPreparedSceneBackend3D&, const SurfaceOptions3D&,
                                 RenderDebugStats3D&) {
         return false;
+    }
+    virtual const char* set_view_effects(IViewBackend3D&, const ViewEffects3D&) {
+        return "custom view effects unavailable on this backend";
     }
     virtual bool render_bloom(const BloomTargets3D&, const Texture&, const BloomOptions3D&, RenderDebugStats3D&) {
         return false;

@@ -1,12 +1,13 @@
 #version 450 core
 // The picture the next frame's screen-space reflections read (Scene3D::ssr, kin_ssr_reflection): the frame's lit
 // picture at half the view's size, then each level half the one before, in the reflections' buffer after the trace's
-// texels (two words a texel: red and green, blue and 1, as halves). Level 0 from the picture (linear; sRGB-decoded where
-// the view's output is encoded), each level after from the one before (the four texels under it, averaged). The main
+// texels (two words a texel: red and green, blue and view depth, as halves). Level 0 from the linear picture,
+// decoding sRGB where the view's output is encoded. Each level after averages four texels from the one before. The main
 // pass reads a level by how wide a surface's reflection lobe is where it meets what it reflects: a rough or far
 // reflection reads a blurred one.
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(set = 0, binding = 0) uniform sampler2D uSource; // the frame's picture (level 0 only)
+layout(set = 0, binding = 1) uniform sampler2D uDepth;  // the pre-pass's reverse Z
 layout(std430, set = 1, binding = 0) buffer Pyramid {
     uint words[];
 };
@@ -16,6 +17,7 @@ layout(set = 2, binding = 0) uniform Params {
     vec4 share; // xy: the part of the picture the render filled (View3D::set_render_size), from its top-left; z: 1 when
                 // it is compressed (ViewOptions3D::compress: x / (1 + x)), taken back
                 // w: filter the current ray hits instead, storing receiver depth in the spare half
+    vec4 unproject_zw;
 } params;
 
 vec3 decode_srgb(vec3 c) {
@@ -41,10 +43,17 @@ void main() {
     if (xy.x >= size.x || xy.y >= size.y) {
         return;
     }
-    vec4 c = vec4(1.0);
+    vec4 c = vec4(0.0);
     if (params.where.z > 0.5 && params.share.w < 0.5) {
         // Bilinear at the texel's centre: the picture's 2 x 2 under it, averaged.
-        c.rgb = textureLod(uSource, (vec2(xy) + 0.5) / vec2(size) * params.share.xy, 0.0).rgb;
+        const vec2 uv = (vec2(xy) + 0.5) / vec2(size) * params.share.xy;
+        c.rgb = textureLod(uSource, uv, 0.0).rgb;
+        // Keep the nearest contributor at level zero. Averaging across a silhouette would invent a hit.
+        const vec4 samples = textureGather(uDepth, uv, 0);
+        const float z = max(max(samples.x, samples.y), max(samples.z, samples.w));
+        const vec4 u = params.unproject_zw;
+        if (z > 0.0)
+            c.a = clamp(-(u.x * z + u.y) / (u.z * z + u.w), 0.0, 65504.0);
         if (params.where.w > 0.5)
             c.rgb = decode_srgb(c.rgb);
         if (params.share.z > 0.5)

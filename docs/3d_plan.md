@@ -10434,3 +10434,349 @@ filters stay 2D; `env_filter.comp` gets an octahedral mode). Probes are captured
   water refraction and depth fade, GI in captures (borrowing the main view's GI), in that order.
 - **R4 — later.** Probes baked to disk as assets (and a bake button in kin-studio), probe gizmos, normalising probes by
   the GI's light, water refraction and depth fade on SSR's colour.
+
+## Camera effects: motion blur, depth of field, lens and film — plan (2026-11-16)
+
+A view's HDR picture goes from the temporal resolve straight to `finish_view` (`gpu_renderer3d.cpp`): bloom (one
+resolution, two Gaussian rounds), the auto-exposure meter, then `record_output` (exposure, ACES, sRGB encode, dither;
+`kin_view_output.inc.glsl`). Missing next to Unreal, Unity, Godot and Hazel: motion blur, depth of field, and the lens
+and film touches a camera adds. The 2D post chain has a vignette, chromatic aberration and LUT grading, but on the
+whole frame, so they reach the HUD.
+
+Decisions (2026-11-16): order C1 motion blur, C2 depth of field, C3 lens/film/grade, C4 bloom and flares, one PR each,
+on `feat/cinematic` (`kin/wt/cinematic`). Native SDL_GPU only for now: WebGL2 warns once and draws without them.
+
+**Where they run.** After the temporal resolve, at output size, in linear HDR, before bloom:
+
+```
+temporal_resolve -> depth_of_field -> motion_blur -> bloom -> exposure meter -> output (+ lens, film, grade)
+```
+
+So TAA does not reject the blur as a change, a bright highlight becomes a bokeh disc and a streak on its own, and the
+HUD drawn over the view stays sharp. Depth of field before motion blur (Unreal's order). The exposure meter keeps
+reading the resolved picture. The stock frame graph gains `depth_of_field` and `motion_blur` passes
+(`frame_graph_passes3d` 13 -> 15), each timed in `graph_pass_ms`.
+
+**Settings.** `Scene3D::camera_effects` (`CameraEffects3D`: `motion_blur`, `depth_of_field`, later `lens`, `film`,
+`grade`), on the scene and not on `ViewOptions3D` because focus and shutter change from frame to frame (view options
+are fixed when the view is made). Planar views (mirrors, portals) and reflection-probe captures render without them:
+the camera's effects belong to the eye, not to a picture inside the scene. ECS scene settings (`scene3d_settings.cpp`),
+`.kinscene` files and Lua as the other `Scene3D` settings. Off by default; off, the picture is the same bytes and the
+cost nothing. Targets are a view's feature targets (made on first use, given back after 120 renders without), and
+`warm_up()` makes their pipelines.
+
+- **C1 — motion blur.** `enabled`, `shutter_angle` (180 degrees: half the frame's motion), `max_length` (fraction of
+  the view's height), `samples` (8-16), `camera_scale` (0-1: the camera's own motion, kept apart from the objects'),
+  `target_fps` (0: the frame's own motion; else scaled to that rate, so the blur does not depend on frame rate).
+  Velocity is TAA's (skinned, morphs, particles, the overlay; dilated at output size under upscaling): without
+  `taa.enabled` the view runs TAA's passes for the velocity alone (no jitter, no history; added 2026-11-16). Tile max (16 px tiles), neighbour max, then a
+  depth-aware gather along the dominant direction (foreground over background, background behind a moving edge),
+  jittered by interleaved gradient noise. The camera's part is rebuilt from depth and the previous camera, so
+  `camera_scale` can take it out and leave the objects'. No blur on the first frame after `reset_history()` (a cut).
+  Tests: off is the same picture; a still camera and scene, no change; a camera pan blurs along the motion, by the
+  shutter; `camera_scale` 0 leaves a panned static scene sharp and a moving object blurred.
+- **C1 as built (2026-11-16).** As planned; the smear comes from the resolve's dilated velocity (history-sized, so it
+  works under temporal upscaling too), tiles as wide as the longest smear (8 to 64 pixels). Shown sharp-to-smeared on
+  a moving block in 8-bit and HDR views (RTX 4080, the Intel iGPU, lavapipe); 0.15 to 0.4 ms at 1080p on the `motion`
+  scene. `kin_reference --motion-blur` turns it on.
+- **C2 — depth of field.** A physical lens: `focus_distance` (m), `aperture` (f-number), `sensor_height` (mm, 24 a
+  full frame; the focal length follows from the camera's fov), `max_blur` (pixels), `quality`, `blades` (0 round).
+  Circle of confusion from the pre-pass's depth (DOF turns the pre-pass on, as ambient occlusion does); half-size
+  gather with separate near and far layers; the near layer spread over what is in focus by a tile maximum of its
+  circle; combined at full size. Then autofocus: a
+  screen point's depth, smoothed on the GPU like auto exposure (a storage buffer, no read-back). Transparent surfaces
+  and particles blur as the depth behind them (as in the other engines). Tests: the circle-of-confusion formula on the
+  CPU; the focal plane stays sharp, near and far blur; checked against Cycles with the same lens
+  (`tools/cycles`).
+- **C2 as built (2026-11-16).** A Gustafsson single-pass spiral gather at half size, bounded per texel by its own radius
+  and a 16-pixel tile's widest near blur spread as far as it reaches (in-focus areas skip it), then a depth-aware
+  upsample. The depth is TAA's main-pass depth, else the pre-pass's; it needs a float picture (HDR or TAA). No noise in
+  the spiral (nothing after it averages noise; a per-texel turn speckled edges in Sponza). Autofocus eases in 1 / z
+  on the GPU. 0.2 to 0.4 ms at 1080p on Sponza. Since: aperture blades (each sample's polygon reaching back to the
+  pixel), the Cycles check (`tools/cycles/defocus.py`: the same blur as Cycles' thin lens to half a pixel on
+  `spheres`), no brightness weighting in the halving (it ate small lights' bokeh), depth-matched texels and a 3 x 3
+  depth-aware upsample (softer edge steps). A physical lens blurs little at game fovs: the test uses a
+  100 mm sensor at f/0.7 to blur a 160 x 120 view by several pixels.
+- **C3 — lens, film and grade.** In the view output shader, no new pass: vignette (intensity, smoothness, roundness),
+  chromatic aberration (radial, the bloom too), film grain (by luminance, moving each frame, before the encode),
+  tonemapper choice (ACES stays the default; AgX, Khronos PBR Neutral), white balance, contrast, saturation, and a
+  `ColorLut` cross-fade as the 2D `ColorOutput` has. Tests: defaults are the same picture; each effect where it
+  belongs (corners, edges, mid-tones).
+- **C3 as built (2026-11-16).** A second output shader, `view_output_effects.frag`, chosen only when an effect is on
+  (so a view without them keeps the exact plain output); the adapted exposure's buffer always bound (a dummy where
+  none). White balance as Unity's (temperature/tint to a CIE xy, von Kries in LMS, a 3 x 3 on the CPU, the identity
+  at 0). LUTs are uploaded once each (kept by weak pointer); scene files name them (and C4's dirt) by path,
+  resolved with the other assets by resolve_render3d_assets (settings have no asset access). Tested in an HDR view and an 8-bit TAA view: a neutral LUT gives the plain picture exactly,
+  aberration fringes, vignette, grain, balance, saturation, the three curves, a red/blue swapping LUT.
+- **C4 — bloom and flares.** A mip-chain, energy-conserving bloom (the current one stays, as a setting), a lens-dirt
+  texture, screen-space ghosts and halo from the bloom's levels, optional anamorphic streaks.
+- **C4 as built (2026-11-16).** On `CameraEffects3D::glow` (the bloom's strength and threshold stay
+  `ViewOptions3D`'s, fixed at the view's making; the shape and flares change per frame). A 13-tap Karis down chain,
+  a tent up chain mixed by `radius` (weights summing to one), Chapman ghosts and halo from the third level, an
+  exponential row sum for the streaks, dirt lit by the fourth level, composed at half size into the texture the
+  output already reads as its bloom; kin's own bloom unchanged when it is all off. Checked in `rain_street` at 1080p
+  and a GPU test on three drivers; 0.04 to 0.1 ms.
+- **Later, on a game's request.** Lens distortion and Panini projection (they move picking's coordinates), motion blur
+  without TAA (a velocity pre-pass of its own), objects kept out of the blur (a first-person weapon), WebGL2 and the
+  A55's quality levels.
+
+Measured with the 3D perf harness before and after (each effect off: no change), on Sponza Walk and the reference
+scenes; docs/rendering_3d.md gets each effect's section as it is built.
+
+## Subsurface scattering — plan (2026-11-16)
+
+Light that enters a translucent material (skin, wax, marble, jade, milk, leaves seen thick) spreads under the
+surface before it leaves: soft shading, light bleeding past shadow edges, a glow through thin parts. Kin has a thin
+surface's `backlight` (foliage) and a wrapped diffuse (`KinSurface::diffuse_wrap`), not the spread; the importers drop
+Unreal's Subsurface Profile, Unity HDRP's diffusion profiles and Godot's `subsurf_scatter`.
+
+Decisions (2026-11-16): native first; **disc-sampled Burley** (Unity HDRP's and Unreal 5's: an importance-sampled
+disc of Burley's normalised diffusion profile, turned per pixel and per frame), and the first slice includes light
+through thick parts. Branch `feat/subsurface`.
+
+**How it fits a forward renderer.** Kin shades in one forward main pass (opaque meshes, then the sky and the
+volumetric fog's light, then blended meshes), MSAA in HDR views, and its lit shaders have no sampler slot left. So
+the scattered light is made before the main pass and added inside it, without a second output in every lit variant:
+
+1. The depth pre-pass runs (as for ambient occlusion). A **subsurface pass** draws only the subsurface materials, with
+   the main pass's own pipelines and draw order, into a float target over the pre-pass's depth (its equal depths
+   pass the reverse-Z `GREATER_OR_EQUAL` test): each writes `subsurface` times its diffuse light (direct and ambient,
+   the fog's transmittance applied, no reflections, no emission) and, in alpha, its profile's number.
+2. A **scattering compute pass** spreads it: for each subsurface pixel, N samples (16 to 32 by quality) on a disc
+   whose radii are importance-sampled from Burley's profile of the widest channel (precomputed on the CPU), turned by
+   a per-pixel noise (per frame too under TAA), projected to pixels by the depth; each weighed per channel by the
+   profile at the samples' real 3D distance over its sampling density; samples off the material (another profile, no
+   subsurface, a depth gap) count nothing; normalised per channel (energy kept).
+3. The **main pass** draws subsurface materials without that share of their diffuse (`1 - subsurface`), and, after
+   the opaque meshes and before the sky, fog and blended meshes, a full-screen additive draw puts the scattered light
+   back where the profile mask says (so fog, transparency and MSAA apply to it as to the rest).
+
+A frame uniform says which part a lit shader writes (all, all but the scattered share, the scattered share only); a
+material uniform carries the strength and profile. Both appended at the end of their blocks, so cooked material
+graphs keep working; subsurface materials are not merged into multi-material draws (whose table layout cooked graphs
+share).
+
+**Profiles.** `Material3D::subsurface` (0 to 1, the share of the diffuse that scatters) and
+`subsurface_radius` (per channel, world units: how far red, green and blue spread; skin's red the widest), with
+presets (skin, marble, wax, jade, milk, leaf). Each frame's distinct radii make a table of up to 16 profiles (as
+HDRP's diffusion profile list).
+
+**Through thick parts.** `subsurface_transmission`: the light of the sun, spots and points on the far side reaches
+the near side through the thickness between them, by Burley's transmittance `0.25 (e^-t/d + 3 e^-t/3d)` per
+channel. The thickness comes from the shadow maps (their comparison samplers searched in a few steps for where the
+lit side is), else the material's `subsurface_thickness`. Added to the scattered share (it spreads too).
+
+- **SS1 — scattering.** Material fields and presets, the light split in the lit shaders, the subsurface pass, the
+  scattering pass, the combine; frame-graph pass `subsurface`; ECS/scene files/Lua; stats; GPU tests (energy kept on
+  a flat lit patch, the shadow edge softened over about the radius, red spreading farther than blue for skin, off =
+  the same bytes, MSAA and TAA views); docs.
+- **SS2 — transmission.** Thickness from the sun's cascades and the local lights' maps, the fallback thickness, tests
+  (a lit slab's far side glows by its thickness and fades with it).
+- **SS3 — authoring.** Material graph outputs (`subsurface`, `subsurface_radius`, `thickness`), material files, the
+  importers (Unreal Subsurface Profile / Subsurface Color, Unity HDRP diffusion profile and thickness, Godot
+  `subsurf_scatter` and transmittance, glTF `KHR_materials_volume` thickness and `KHR_materials_diffuse_transmission`).
+- **SS4 — checked against Cycles.** Snapshots write the subsurface (Principled BSDF random walk, the same radius);
+  `tools/cycles` compares the falloff across a lit/shadow edge on a slab and a head-sized sphere.
+
+Limits planned: needs a float picture (HDR or TAA views; else the wrapped diffuse stands in), the overlay (first-person
+hands) not scattered in the first slice (no pre-pass depth for it), what is off screen does not scatter in.
+
+**SS1 and SS2 as built (2026-11-16).** As planned, with these differences:
+
+- The scattering pass draws its samples' radii from the widest channel's profile and weighs each by the profile at
+  `sqrt(r^2 + dz^2)` (`r` the radius drawn, `dz` the depth gap), not by the distance between the pixels it lands on:
+  that one is 0 for a sample rounded onto the pixel itself, where the profile's `1 / r` has no bound. Samples
+  per pixel follow the spread's width on screen (4 up to 16 under TAA, 32 without).
+- Scene files, the ECS and Lua take the new fields through material files (`subsurface`, `subsurface_radius` as a
+  preset name or three numbers, `subsurface_transmission`, `subsurface_thickness`); no new bindings were needed.
+- Thickness for transmission: a bisection over the sun's cascade and the spot/point shadow maps with their
+  comparison samplers, up to 6 times the widest radius; else `subsurface_thickness`. Transmission is only added
+  where the material scatters (`subsurface > 0`).
+- Cost (`spheres`, 1080p, TAA, every surface scattering, RTX 4080 Laptop GPU at 77-82 C, three order-alternated
+  rounds): 0.36 ms without, 0.93 ms with; transmission within the noise (under 0.05 ms). Again after SS4's preset and
+  reach changes (skin x 15 now a third as wide; two clean rounds of three, 80-83 C): 0.35-0.40 ms without, 0.70-0.81
+  with, transmission 0.71-0.85.
+- Tests: the shadow edge spread (HDR: red 23 px since the reach went to 0.2, blue 8 px against a sharp 0; MSAA; 8-bit TAA; 8-bit without TAA
+  the same bytes as off), transmission by thickness (1 cm, 5 cm, fallback, none), material-file parsing. Pass on
+  NVIDIA, Intel and lavapipe.
+
+**SS3 and SS4 as built (2026-11-16).**
+
+- Surface shaders scatter too: `KinSurface::subsurface` (the share a pixel, a mask) and `subsurface_thickness`, the
+  graph outputs of those names; the radius stays the material's (one profile a material, as HDRP's and Unreal's). A
+  graph writing a non-zero `subsurface` (`SurfaceTraits3D::subsurface`) scatters with the material's own share 0.
+  Surface SPIR-V made before (its material block 32 bytes shorter, seen by reflection) draws without the spread; no
+  old cooked graph was at hand to test that path.
+- Importers: Unreal Subsurface Profile (`unreal_export.py` writes the profile's settings; d = mfp x world unit scale /
+  (0.6 x the perpendicular scaling factor), from Unreal's own shaders), Opacity as the graph's share; Unity HDRP Lit
+  (diffusion profile by the GUID in `_DiffusionProfileAsset`, d = scattering distance x multiplier / world scale, mm;
+  `_SubsurfaceMask`, `_Thickness` remapped, Shader Graph's Subsurface Mask and Thickness blocks); Godot (blur width =
+  strength x `subsurface_scattering_scale` as the widest d, approximate); glTF diffuse transmission through a volume
+  (the pinned cgltf does not parse `KHR_materials_diffuse_transmission`: read from its raw JSON).
+- The radius is Burley's d (as HDRP's scattering distance and what the importers compute). The presets were Jensen's
+  diffuse mean free paths used as d (about 3.5x too wide): now those over 3.5 (skin 1.06, 0.40, 0.20 mm; HDRP's
+  default skin 0.76, 0.32, 0.20).
+- Cycles (`tests/reference/scenes/subsurface.json`, `tools/cycles/subsurface.py`: Burley's line spread fitted to the
+  edge, each renderer against its own unscattered picture; Christensen-Burley with radius = d x 4 pi x s(A)): at skin
+  x 1.5 (d 5.6, 2.1, 1.05 mm; 6.9, 2.6, 1.3 px) kin 6.75, 2.25, 1.0 px, Cycles 7.75, 2.5, 1.25 px; at skin x 3 kin 15.5,
+  5.25, 2.5 px for 13.9, 5.2, 2.6 asked, Cycles 18.5, 5.5, 2.5. A 10 cm ball's terminator: green and blue within 3-4
+  levels of Cycles, red darker past the terminator (5 levels at x 1.5, 15 at x 3; Cycles' red is wider than asked on
+  the flat edge too). The fit found the scattering pass's reach (0.1 of the picture's height) cutting red's tail: now
+  0.2 (kin's red at x 3 went from 11.0 to 15.5 px).
+
+Open: WebGL2 (draws without the spread).
+
+## Volumetric clouds — plan (2026-11-16)
+
+Unreal (Volumetric Cloud, Hillaire 2016/2020) and Unity HDRP (Volumetric Clouds) draw a layer of ray-marched clouds
+shaped as Schneider's Nubis (Horizon Zero Dawn): a coverage/type map, a height profile per type, a Perlin-Worley base
+noise worn by Worley detail; a walk toward the sun per sample, two-lobe phase with octaves of multiple scattering
+(Wrenninge), the sky's ambient, at a reduced resolution with temporal blending, and a cloud shadow map for the ground.
+kin had the pieces round it: the analytic atmosphere (`kin_sky.inc.glsl`), the fog volume's compute patterns, TAA and
+TAAU, the sky's environment rebuild.
+
+Decisions (2026-11-16, user: "go"): a procedural coverage map (a tiling noise; a user texture later as an option);
+hair is a separate later project (cards, then strands; their self-shadowing is where the clouds' density-volume
+transmittance march is reused, not the clouds' primary march). `feat/volumetric-clouds` in `kin/wt/clouds`.
+
+- **C1 — the layer, drawn (built 2026-11-16).** `Scene3D::clouds` (`Clouds3D`), the stock graph's `clouds` pass.
+  Noise made once on the GPU (`cloud_noise.comp`; the same arithmetic on the CPU,
+  `cloud_model::noise_texel`). The shell is the paraboloid `y = d^2 / 2R` under the camera (float-safe at planet
+  scale, within a metre of the sphere to 200 km). The walk (`clouds_trace.comp`) at `resolution` (0.5), its start moved
+  each frame (interleaved gradient noise), Hillaire's energy-conserving step; the blend (`clouds_resolve.comp`)
+  reprojects at the clouds' mean distance and clamps to the 3 x 3 neighbourhood. Lit by the sun at the cloud's height
+  through the procedural atmosphere (the horizon lowered by the height: red clouds after sunset), or by the moon when
+  the sun is off the layer; ambient from `AmbientLight3D`; the sky's air in front by `kin_scatter` cut at the cloud's
+  height (no aerial-perspective LUT); the fog as the sky takes it. Drawn in the main pass after the sky with
+  `gl_FragDepth` = the clouds' mean distance and the depth test against the meshes: no pre-pass needed, MSAA works,
+  and the main pass's velocity is the sky's (the camera's turn) under the clouds.
+- **C2 — shadows (built 2026-11-16).** A transmittance map of the layer along the sun (Unreal's cloud shadow map):
+  a square on the layer's middle plane round the camera's sun ray, 512^2 over 20 km, 32 samples a texel. The lit
+  shader variants have no sampler left (16 with graph maps), so the meshes take it in screen space as Unreal's
+  deferred lighting does: `cloud_shadow_screen.comp` after the pre-pass multiplies the contact shadows' share by the
+  map's at each pixel's world point, and the main pass reads that in `uContactShadow`'s slot (no variant changed).
+  The volumetric fog reads the map directly (`fog_volume.comp`, `fog_sun.comp`: a sampler more each). The graph's
+  `clouds` pass moved before `prepass` (which reads it). Not shadowed: blended meshes, particles, custom shaders,
+  the overlay, GI's sun.
+- **C3 — the sky's light (built 2026-11-16).** `clouds_env.frag` draws the clouds over `sky_env.frag`'s panorama
+  (premultiplied) before the filter: the march moved into `kin_clouds.inc.glsl`'s `kin_cloud_march`, shared with the
+  view's trace; the clouds' block is made once a render (`make_cloud_params`, also before the graph). The panorama's
+  key gains the clouds' settings, their drift in shares of a shape tile and the camera's place (so it is made again
+  every few seconds of wind, under the sky's threshold and interval). Left: the fog's colour from the sky (the fog
+  table is the clear sky's: far geometry under an overcast pales toward blue-white); the aerial-perspective LUT was not
+  needed.
+- **The fog's colour under them (built 2026-11-16).** `fog_under_clouds` (native) and `veil_fog` (WebGL2): the share
+  f of the sky they cover round the camera from the coverage map on the CPU (`cloud_model::cover_share`, the GPU's own
+  noise) veils the fog's sky toward the clouds' grey base light (`Sky3D::intensity` x (1 - f), `night_color` + f x
+  base) and its sun's glow (`sun_scatter` x (1 - f)), through the fields every fog variant already reads: no shader
+  changed. The volumetric passes, which have the shadow map, keep the scene's fog.
+- **C4 — authoring and reach (built 2026-11-16).** `SceneEnvironment3D::clouds` with flat `clouds_*` properties (scene
+  files, Lua, the studio's registry-driven inspector once it is pinned to a kin with them) and `clouds_weather`, a
+  coverage map by path (`Clouds3D::weather_map`: the default map is now a 2D texture, `cloud_weather.comp`, so a game's
+  picture replaces it); WebGL2 draws the clouds (noise into 3D-texture layers four a draw, trace and resolve into
+  RGBA16F + R32F, the composite after the opaque meshes), without their shadows or sky light.
+- **Geometry in the layer (built 2026-11-16).** The stock graph's clouds pass split in two (`clouds` before `prepass`:
+  noise, parameters, shadow map; `clouds_trace` before `main`: the walk and the blend):
+  each walk texel's ray stops at the farthest pre-pass surface of its footprint, and the composite keeps its depth
+  test (so the nearest surface still hides what is past it). In WebGL2 the walk runs inside the main pass after the
+  opaque meshes, reading their depth texture. Not done: quarter-resolution checkerboard walking (0.55 ms at 1080p
+  does not need it), orthographic cameras, smoother far edges at the horizon (grazing-angle streaks).
+
+Checks: the CPU tests (`test_cloud_layer_and_noise`: the layer's span, the noise tiles) and GPU tests (off is the same
+bytes, overcast greys the sky, a near box keeps its colour with and without MSAA, a red overcast a degree after
+sunset and a dark one after dusk, with and without TAA, the history kept, settled and dropped).
+
+## Terrain — plan (2026-11-16)
+
+Heightmap terrain with painted material layers, sculpting and level of detail, as Unreal's Landscape, Unity's Terrain
+and Godot's terrain plugins (Terrain3D) give. Kin has none: its games build terrain as meshes, and Jolt's height field
+(`Shape3D::height_field`) is for physics only.
+
+Decisions (2026-11-16): **CDLOD** (a quadtree of nodes, one grid mesh drawn for each, heights read in the vertex shader,
+vertices morphing between levels: no cracks, no popping); **weight-map splatting, 16 layers** (four RGBA weight maps,
+Unity's and Unreal's way, height-based blending); **sculpting as an engine brush API with undo, plus a sample editor
+in kin** (kin-studio's editor UI comes later); **native only** (WebGL2 later). Branch `feat/terrain`.
+
+**How it fits.** A terrain is one flat grid mesh (N x N quads, its vertices at y 0) drawn as instances, one a selected
+quadtree node, under a built-in **terrain surface shader** (`engine/shaders/terrain.surface.glsl`, embedded as the
+planar surfaces are: `kin_terrain_surface(<target>)`). Its vertex offset (a surface's World Position Offset, which every
+pass already runs: main, pre-passes, velocity, sun and local shadows, pick, visibility) lifts each vertex to the
+height at its place and morphs it toward the coarser level's grid by its distance from the camera (CDLOD: the node's
+level from its instance's scale). Each node's instance is placed at its lowest height and scaled to its height range
+(two unreferenced vertices at y 0 and 1 give the grid that height), so every pass culls it by its real box. Nothing
+new in the frame graph: terrain is drawn, shadowed, picked and velocity-tracked as an instanced mesh.
+
+- **Heights**: 16 bits a sample (`u16`, over a height range), in the height map's RG (high and low byte) of an RGBA8
+  texture read by `texelFetch` (vertices sit on texels at every level), its BA the normal's x and z (bilinear in the
+  fragment). One texture up to 8193 x 8193 samples in the first slice (no streaming, no tiles).
+- **Layers**: four weight maps (RGBA8, the height map's size or another) in the material's other slots; each layer's
+  albedo (with a height in alpha for height blending) and normal (with roughness) in the graph maps' array (32 layers;
+  `create_map_array` itself has no limit, only graphs' 16), its tiling a parameter. Layers under a weight threshold are
+  skipped.
+- **CPU**: `Terrain3D` (kin/render3d/terrain3d.hpp): the heights, the weights, the quadtree's min and max heights, the
+  CDLOD selection for a camera (whole terrain by distance; the renderer culls each pass), `draw(scene)` adding one
+  instanced draw; height and normal at a point, a ray hit.
+
+Stages:
+
+- **T1 — heights and LOD.** `Terrain3D` from a height map (16-bit PNG, RAW, or numbers), the surface shader's
+  vertex offset and morph, normals, the selection, a stock material look (one colour); tests: the drawn surface at
+  the heights (depth and pick readbacks), no cracks between levels (no background through the surface), node counts
+  falling with distance, each pass's culling by the node boxes, shadows cast and received; timing (`kin_reference` a
+  terrain scene: 4097^2 samples).
+- **T2 — layers.** 16 weight-mapped layers, height blending, per-layer tiling, roughness and normal maps; the weights
+  normalised; a layer set saved with the terrain.
+- **T3 — sculpting.** Brushes on the CPU data (raise/lower, smooth, flatten, noise, paint a layer, erase), a falloff
+  and strength, strokes as undo/redo steps, the changed rectangles re-uploaded (heights, normals, weights) and the
+  quadtree's bounds refit; physics kept in sync (a Jolt height field of the terrain, its changed rectangle set with
+  `SetHeights`); save and load (`.kinterrain`: a header, the heights, the weights, the layers' materials).
+- **T4 — sample editor.** `examples/terrain_editor`: fly the camera, sculpt and paint with the mouse (the brush's ring
+  drawn on the surface), a layer palette, undo/redo, save/load.
+- **T5 — the rest.** Scene files and the ECS (a terrain entity), navigation meshes from it, the GI scene's stand-in
+  (the flat grid otherwise), docs and changelog.
+
+Limits planned: one height texture (no streaming or tiles past 8193^2), no holes, no overhangs (heights only), the
+GI scene sees the terrain only from T5.
+
+**T1-T4 as built (2026-11-16).**
+
+- As planned, with the surface's offset doing all the vertex work; `kin_compile_surface_shader` gained `OFFSET` (the
+  eight vertex variants) and `kin_terrain_surface(<target>)` embeds the terrain's. The surface's fragment part is under
+  `#else` of `KIN_SURFACE_VERTEX`, one file for both.
+- CDLOD's own condition needed care: a level-l node can reach a node diagonal past its range, where its coarser
+  neighbour must not have begun morphing and no neighbour two levels coarser may sit. The test with nodes of 8 quads
+  and `lod_distance` 1 showed cracks (11 background pixels); the terrain now widens its ranges so the steepest finest
+  node's diagonal is at most half a range and starts the morph no earlier than (1 + d/r) / 2 (none since).
+- Layers: each pixel samples its four strongest layers only (8 texture reads at most), blended by weight times
+  ((height + 0.02) / (highest + 0.02))^(16 blend) (relative: a layer alone keeps its weight; an absolute form darkened
+  low layers).
+- Sculpting on the CPU copy; undo keeps the 32 x 32 tiles a stroke first touches (heights and weights), swapped back
+  and forth. Collision: the whole height field rebuilt after a stroke (150-160 ms at 1025^2 on this laptop), not
+  Jolt's `SetHeights` yet.
+- Tests (`kin_render3d_tests`): `test_gpu_terrain` (heights between samples, raycast, selection levels, picks within
+  2 mm of the heights near the camera, no background below the skyline with 2 and 4 levels, hill shadows),
+  `test_gpu_terrain_layers` (two layers by halves; half and half by weight and by height),
+  `test_gpu_terrain_sculpt` (each brush, a stroke undone and redone exactly, the drawn surface and a Jolt ray after
+  sculpting, a `.kinterrain` round trip). Pass on NVIDIA, Intel and lavapipe.
+- Cost: `tests/reference/scenes/terrain.json` (4097^2, three layers, four cascades, 1280 x 720): 0.96 ms GPU from a
+  ridge without layers, 0.75 ms with (the GPU at 83-88 C: noisy).
+
+**T5 as built (2026-11-16).**
+
+- Scene files and the ECS: `TerrainRenderer3D` (a `.kinterrain` asset, collision, pick id), `Terrains3D`
+  (kin/scene/terrains3d.hpp) owning the loaded terrains and their static bodies, run by `SceneSession3D` after
+  `compose`; picks resolve to the entity; `session.terrains()` for game code. Collision only when the session has
+  physics (`SceneSession3DOptions::physics`, as everything else's). Test: `kin_scene_session3d_tests` gpu_terrain.
+- Navigation: `terrain_mesh3d` / `Terrain3D::mesh(stride)` as triangles for `build_navmesh3d` (CPU only). Test: a
+  cone too steep to walk is left out, the path goes round it (`kin_navmesh3d_tests`).
+- Collision in place: `Shape3D::height_field` takes the range to keep open, `World3D::set_heights` wraps Jolt's
+  `SetHeights` (2 x 2 blocks; `NotifyShapeChanged`), `update_terrain_collision` sends a changed rectangle: 12 ms for a
+  317 x 81 stroke at 1025^2, against 150-600 ms for a new shape.
+- `load_height_map` reads 16-bit PNGs (non-interlaced; first channel).
+- The GI scene (the user's choice: teach the voxelizer, 2026-11-16): `SurfaceGi3D::Terrain`. The voxelizer reads the
+  vertex buffers itself (gi_voxelize.comp); for a terrain draw it binds the height map as the base map, takes the
+  surface's first two parameter vectors, and lifts each grid vertex to its sample's height (unmorphed) with the
+  sample's normal; the voxels' colour is `Material3D::color`, which Terrain3D sets to its mean colour. The height
+  map's version is in the GI key, so sculpting remakes the terrain's voxels. Not among the area lights' occluders
+  (their triangles are the CPU's flat grid). Test `test_gpu_terrain_gi` (read_gi_scene: the cone's surface full, the
+  air above empty, its colour; raised, the voxels follow). Open: streaming past one texture, WebGL2, Lua helpers.
