@@ -54,6 +54,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.28](#q628-hybrid-reflections-in-the-authored-atrium) tests the original portal scene with its material graphs, lighting, fog and character.
 [Q6.29](#q629-when-the-pool-returns-to-view) measures the cost of bringing the pool back into view through the portal.
 [Q6.30](#q630-first-appearance-of-the-pool) measures the first appearance with fresh GI volumes.
+[Q6.31](#q631-sharing-ray-traced-geometry-across-cameras) measures the cost of building the same ray-traced geometry for several cameras.
 
 ## What was measured
 
@@ -4096,6 +4097,66 @@ With the production cache enabled, all 24 matched RGB captures were
 pixel-identical. The 55 MiB saving persisted while the pool was
 hidden. The native worktree's `out/runs/renderer-q630/measurements.zip`
 contains the replay, traces, tests and captures.
+
+## Q6.31 Sharing ray-traced geometry across cameras
+
+The Atrium's pool reflection and refraction each built the same five
+bottom-level acceleration structures (BLAS) as the mirror. All three
+used the same 58 mesh instances. The portal had 57 and the main view
+had 59. Sharing the mirror's build removes ten mesh builds when the
+pool appears and two top-level acceleration structure (TLAS) builds
+per frame while it stays visible.
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+checks each camera's rigid meshes and validates the packed instances
+before reusing a TLAS. Each dispatch still gets its own camera and
+materials. A GPU test records a green lamp, a red lamp and a moved
+red lamp before submitting the frame. The three views build two
+meshes once and two distinct instance lists. The test also queues
+ten views to cover a full arena and checks a one-byte budget.
+
+### Memory and images across the five cameras
+
+The 960×540 Atrium replay on the RTX 4080 Laptop GPU still used
+independent GI for each camera. Views borrowing GI through `lit_by`
+keep their existing SSR fallback. With hybrid reflections active,
+the five cameras used three 32 MiB reflection arenas instead of five.
+Tracked GPU payload at pool entry fell from 877.76 to 813.76 MiB.
+The 64 MiB saving persisted while the production cache kept the
+hidden views alive. Each camera still traced its own reflections.
+
+All 24 main-view RGB captures matched Q6.30 with the production
+cache enabled. A separate run compared 20 linked pictures with
+sharing disabled and enabled in the same build. The mirror, pool
+reflection, refraction and portal were all pixel-identical.
+
+### Frame time when the pool appears
+
+Two separate 1,808-frame runs measured a median of 24.20 ms on
+Q6.30 and 22.72 ms on Q6.31 for a fresh hybrid appearance. The
+unchanged SSR control also shifted from 16.00 to 17.53 ms under
+concurrent load. To isolate sharing, a single process repeated the
+112-frame move 28 times with the pool cache disabled. Each group of
+four moves used private, shared, shared, then private arenas. The
+first frame of each move used SSR to release the previous arenas.
+The remaining frames used hybrid reflections without readbacks.
+
+After four warm-up moves, the 12 adjacent pairs gave these medians.
+Whole-frame time includes the scene step through present.
+
+| Median time in ms | Private arenas | Shared arenas |
+|---|---:|---:|
+| Linked views on CPU at entry | 14.42 | 6.48 |
+| Whole frame at entry | 20.69 | 12.97 |
+| Following frames with the pool visible | 8.29 | 8.09 |
+
+Sharing saved a median of 7.96 ms within pairs. All 12 shared
+entries finished below 16.67 ms in this run and none of the private
+entries did. The separate runs exceeded that budget even with
+sharing. The main gain is on first appearance.
+
+The native worktree's `out/runs/renderer-q631/measurements.zip`
+contains the replay scripts, timing logs, captures and test results.
 
 ## What to improve and how to check it
 

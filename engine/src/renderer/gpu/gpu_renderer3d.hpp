@@ -427,8 +427,7 @@ private:
     friend class GpuRenderer3D;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     std::unique_ptr<NativeRayScene> _ray_scene;
-    std::unique_ptr<NativeRayScene> _reflection_scene;
-    u64 _reflection_budget = 0;
+    std::shared_ptr<NativeRayScene> _reflection_scene;
     GpuTexture _glossy_material;
     std::shared_ptr<GpuBuffer> _glossy_current, _glossy_previous;
     u64 _glossy_serial = 0;
@@ -1152,6 +1151,12 @@ private:
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool trace_ray_reflections(FrameCtx&, bool screen);
+    struct ReflectionScene {
+        std::weak_ptr<NativeRayScene> rays;
+        u64 source, budget, frame;
+    };
+    std::vector<ReflectionScene> _reflection_scenes;
+    void select_reflection_scene(GpuView3D&, const Scene3D& source, const Scene3D& geometry);
     void reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies);
     void ensure_glossy_pipeline();
     bool prepare_glossy(FrameCtx&);

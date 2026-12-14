@@ -540,6 +540,17 @@ struct NativeRayScene::State {
             }
         return add_recording();
     }
+    // The build barriers in an earlier dispatch only cover later commands on the same frame.
+    bool pending_in(const GpuFrame& frame, const Pending& pending) const {
+        if (!unsubmitted(pending))
+            return false;
+        const auto dispatch = pending.dispatch.lock();
+        native_require(
+            std::ranges::any_of(recordings,
+                                [&](const auto& r) { return r.dispatch == dispatch && frame.retains_native(r.owner); }),
+            "native ray build belongs to a different frame");
+        return true;
+    }
     bool record_rays(GpuFrame& frame, Recording& recording, u32 mode, const GpuBuffer& output, const GpuBuffer* list,
                      const GpuTexture& first, const GpuTexture& second, const GpuTexture* moments,
                      bool reuse_build, std::string& error) {
@@ -566,7 +577,7 @@ struct NativeRayScene::State {
         ++d->generation;
         if (!reuse_build)
             for (auto& entry : current->meshes)
-                if (!entry.blas->built)
+                if (!entry.blas->built && !pending_in(frame, entry.blas->pending))
                     d->builds.push_back(entry.blas);
         if (!frame.record_native_rays(output, list, first, second, moments, recording.owner, Dispatch::ray_callback,
                                       list && !probe_adaptive, maps)) {
@@ -632,6 +643,34 @@ NativeRaySceneStats NativeRayScene::stats() const {
 }
 bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
     return prepare_scene(scene, error, false);
+}
+bool NativeRayScene::matches_reflection_meshes(const Scene3D& scene) const {
+    // Keep distinct portal subsets from evicting each other's BLAS. This is only an arena selection hint.
+    // prepare_scene still validates every mesh revision and compares the packed instances for TLAS reuse.
+    const auto& state = *_state;
+    if (!state.current)
+        return false;
+    std::size_t index = 0;
+    for (const auto& draw : scene.draws()) {
+        if (draw.count > state.copies.size() - index)
+            return false;
+        for (u32 i = 0; i < draw.count; ++i)
+            if (state.copies[index++].entry->key != draw.mesh.backend().get())
+                return false;
+    }
+    return index == state.copies.size();
+}
+bool NativeRayScene::has_reflection_slot() const {
+    // Never let extra cameras exhaust the fixed per-dispatch material ranges.
+    const auto& state = *_state;
+    const auto available = [&] {
+        return state.recordings.empty() ||
+               std::ranges::any_of(state.recordings, [](const auto& r) { return r.owner.use_count() == 1; });
+    };
+    if (available())
+        return true;
+    state.device->retire_native();
+    return available();
 }
 bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, bool probes) {
     KIN_PROFILE_SCOPE("ray.prepare");
@@ -1178,17 +1217,11 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
     try {
         if (reuse_gi) {
             native_require(state.valid() && state.probes_ready && state.current, "native GI scene unavailable");
-            // Only reuse an unsubmitted build from the earlier GI pass on this very command buffer.
-            if (!state.current->built) {
-                const auto& pending = state.current->pending;
-                const auto d = pending.dispatch.lock();
-                native_require(unsubmitted(pending) && std::ranges::any_of(state.recordings, [&](const auto& r) {
-                    return r.dispatch == d && frame.retains_native(r.owner);
-                }), "native GI build belongs to a different frame");
-            }
-        } else if (!prepare_materials(scene, &renderer, true, error) || !recordable(error)) {
+        } else if (!prepare_materials(scene, &renderer, true, error)) {
             return false;
         }
+        const bool reuse_build = state.current->built || state.pending_in(frame, state.current->pending);
+        native_require(!reuse_gi || reuse_build, "native GI scene has no recorded build");
         const bool mapped = !state.maps.empty();
         const u32 mode = State::reflection_mode + u32(mapped);
         state.ensure_pipeline(mode, native_probe_shader(mapped ? "reflection_maps.comp.spv" : "reflection.comp.spv"),
@@ -1211,7 +1244,7 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         params.batch[3] = u32(state.materials.size());
         static_assert(sizeof(params) <= sizeof(NativeRayProbes));
         std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, sizeof(params));
-        return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_gi, error);
+        return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error);
     } catch (const std::exception& e) {
         error = e.what();
         return false;

@@ -86,6 +86,8 @@ public:
     static bool validate_shadow(Vec2i extent, const NativeRayShadow&, std::string& error);
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
+    bool matches_reflection_meshes(const Scene3D&) const;
+    bool has_reflection_slot() const;
     static bool validate_probe_scene(const Scene3D&, std::string& error);
     bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false,
                         bool adaptive = false, GpuRenderer3D* renderer = nullptr);

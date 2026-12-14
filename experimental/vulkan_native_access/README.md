@@ -1710,10 +1710,21 @@ and descriptors. A view with active native GI uses that scene's arena
 and acceleration structures. A pending build may be reused only when
 its recording is retained by the same frame. GI may gather against a
 reference emission when the lamps change. Reflection hits always read
-the current emission. Without native GI the view owns a separate scene.
-The debug fields `ray_reflections_shared`, `ray_reflections_native_bytes`,
-`ray_reflections_blas_builds` and `ray_reflections_tlas_builds` describe
-the scene used. Count a shared arena only once.
+the current emission. `ray_reflections_shared` reports reuse of the GI scene.
+
+Without native GI, views on the same renderer can share a reflection
+arena for the same source scene, byte budget and ordered mesh instances.
+The renderer checks the rigid subset for each camera. Mesh revisions
+still invalidate their BLAS. The TLAS is reused only when the packed
+instances match, including transforms, masks, facing and BLAS addresses.
+The renderer can build another TLAS over pending meshes on the same
+command buffer. Each dispatch keeps its own inputs and descriptors.
+If all nine input slots are busy, another arena can serve the next
+camera. Views own the arenas and the renderer holds weak references.
+
+`ray_reflections_native_bytes`, `ray_reflections_blas_builds` and
+`ray_reflections_tlas_builds` describe the arena used by the view.
+Build counters advance on submission. Count shared memory only once.
 
 For a paired measurement add `--reflections ssr` or `--reflections rt`
 to the same [Bistro walk](#q619-fading-lamps-on-a-1080p-walk). Compare

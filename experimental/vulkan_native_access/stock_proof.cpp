@@ -58,6 +58,9 @@ struct Fixture {
     }
     std::vector<u8> picture(View3D& view) {
         check(bool(raster.render(view, scene)), "stock render");
+        return pixels(view);
+    }
+    std::vector<u8> pixels(View3D& view) {
         auto target = renderer.create_render_target(view.size());
         std::vector<u8> pixels;
         {
@@ -135,6 +138,41 @@ void check_reflections(Fixture& f, bool native) {
     f.scene.ssr.max_native_bytes = 1;
     check(f.picture(view) == fallback && !stats.ray_reflections_active && !stats.ray_reflections_fallback.empty(),
           "exhausted native budget keeps SSR");
+
+    // Queue three cameras before submission. The first two share the pending TLAS but have different
+    // material uploads. Moving the lamp for the third needs a new TLAS over the same pending meshes.
+    {
+        f.scene.ssr.max_native_bytes = 32ull << 20;
+        auto first = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+        auto second = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+        auto third = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+        check(bool(f.raster.render(first, f.scene)) && stats.ray_reflections_active, "first reflection camera");
+        lamp.set_emission({1, 0, 0});
+        submit();
+        check(bool(f.raster.render(second, f.scene)) && stats.ray_reflections_active, "second reflection camera");
+        submit(3);
+        check(center(f.picture(third), 0) < 8 && stats.ray_reflections_active, "third camera sees moved lamp");
+        const auto first_pixels = f.pixels(first);
+        const auto second_pixels = f.pixels(second);
+        check(center(first_pixels, 1) > 160 && center(first_pixels, 0) < 8 && center(second_pixels, 0) > 160 &&
+                  center(second_pixels, 1) < 8,
+              "shared reflection geometry preserves per-camera material uploads");
+        check(center(f.picture(first), 0) < 8 && stats.ray_reflections_active && !stats.ray_reflections_shared &&
+                  stats.ray_reflections_blas_builds == 2 && stats.ray_reflections_tlas_builds == 2,
+              "three views build two meshes once and two distinct instance lists");
+        // More in-flight cameras than one arena can hold must still get independent native dispatches.
+        std::vector<View3D> cameras;
+        for (int i = 0; i < 10; ++i) {
+            cameras.push_back(f.raster.create_view({64, 48}, {.samples = 1}).value_or({}));
+            check(bool(f.raster.render(cameras.back(), f.scene)) && stats.ray_reflections_active,
+                  "reflection recording capacity across cameras");
+        }
+        f.scene.ssr.max_native_bytes = 1;
+        f.picture(view);
+        check(!stats.ray_reflections_active && stats.ssr_traces == 1, "another camera cannot bypass its budget");
+        lamp.set_emission({0, 1, 0});
+        submit();
+    }
 
     // A native gather and reflection dispatch can consume the same build before the frame is submitted.
     auto& gi = f.scene.global_illumination;

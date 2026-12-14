@@ -3914,9 +3914,13 @@ or off resets the reflection history for that view. At 1080p the guide
 and both history buffers add about 71 MiB per active view.
 
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
-shares geometry with native GI when active. With no native GI, the view has
-its own budget in `scene.ssr.max_native_bytes` (32 MiB by default). Unsupported
-scenes and devices retain screen-space reflections where available. Check
+shares geometry with native GI when active. Otherwise cameras rendering the
+same scene can share a native arena when their ordered reflection meshes
+and `scene.ssr.max_native_bytes` match (32 MiB per arena by default).
+Each camera keeps its own depth, material inputs and reflection history.
+Moving an instance updates the acceleration structure for its transform
+without rebuilding unchanged meshes. Unsupported scenes and devices retain
+screen-space reflections where available. Check
 `debug_stats().ray_reflections_active` and `ray_reflections_fallback` for the
 selected path and reason. Both fields are experimental.
 

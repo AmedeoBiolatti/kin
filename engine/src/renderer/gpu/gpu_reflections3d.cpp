@@ -604,6 +604,39 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
         throw std::runtime_error("no rigid geometry available for hybrid reflections");
 }
 
+void GpuRenderer3D::select_reflection_scene(GpuView3D& view, const Scene3D& source, const Scene3D& geometry) {
+    // Views own the arenas. Keep a weak index so closing the last view still releases its native memory.
+    std::erase_if(_reflection_scenes, [](const auto& entry) { return entry.rays.expired(); });
+    const auto budget = source.ssr.max_native_bytes;
+    const auto frame = _owner->_frame_serial;
+    ReflectionScene* previous = nullptr;
+    for (auto& entry : _reflection_scenes) {
+        if (entry.budget != budget)
+            continue;
+        auto rays = entry.rays.lock();
+        if (!rays || !rays->has_reflection_slot())
+            continue;
+        if (entry.source == source.draw_identity() && rays->matches_reflection_meshes(geometry)) {
+            entry.frame = frame;
+            view._reflection_scene = std::move(rays);
+            return;
+        }
+        if (entry.frame != frame && view._reflection_scene == rays)
+            previous = &entry;
+    }
+    // The first user this frame can update its old mesh cache when the scene changes.
+    if (previous) {
+        previous->source = source.draw_identity();
+        previous->frame = frame;
+        return;
+    }
+    view._reflection_scene = std::make_shared<NativeRayScene>(
+        *_device, native_ray_shader("shadow.comp.spv"),
+        NativeRaySceneLimits{
+            .meshes = reflection_instance_limit, .instances = reflection_instance_limit, .bytes = budget});
+    _reflection_scenes.push_back({view._reflection_scene, source.draw_identity(), budget, frame});
+}
+
 bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
     auto& view = *ctx.view;
     const auto& scene = ctx.scene;
@@ -659,21 +692,16 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
                 params.ground.w = std::clamp(fog.max_opacity, 0.f, 1.f);
             }
         }
-        if (shared) {
+        const auto& geometry = rigid ? *rigid : scene;
+        if (shared)
             view._reflection_scene.reset();
-        } else if (!view._reflection_scene || view._reflection_budget != settings.max_native_bytes) {
-            view._reflection_scene =
-                std::make_unique<NativeRayScene>(*_device, native_ray_shader("shadow.comp.spv"),
-                                                 NativeRaySceneLimits{.meshes = reflection_instance_limit,
-                                                                      .instances = reflection_instance_limit,
-                                                                      .bytes = settings.max_native_bytes});
-            view._reflection_budget = settings.max_native_bytes;
-        }
+        else
+            select_reflection_scene(view, scene, geometry);
         auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
         const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
         if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
-                                     ctx.glossy ? &view._glossy_material : nullptr, rigid ? *rigid : scene, *this,
-                                     params, shared, reason))
+                                     ctx.glossy ? &view._glossy_material : nullptr, geometry, *this, params, shared,
+                                     reason))
             return false;
         if (ctx.glossy && !resolve_glossy(ctx)) {
             reason = "glossy reflection resolve unavailable";
