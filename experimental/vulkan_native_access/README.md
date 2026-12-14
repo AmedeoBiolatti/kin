@@ -1668,9 +1668,28 @@ white vertex colours, shadow casting and reception, retained triangles
 and up to 2,048 meshes and instances. Rigid transforms can change.
 Base and emission maps use the same material descriptors and alpha
 tests as GI, with mip selection based on the reflected pixel footprint.
-Hits return emission and diffuse light. The sun and shadowed fill use
-visibility rays over the configured distance. Each dispatch packs up
-to 32 eligible scene lamps, points then spots in submission order.
+Hits combine emission with the stock metallic-roughness BRDF from
+`kin_brdf.inc.glsl`. The view direction points back along the
+last ray segment, including after a portal crossing. Green and blue in the linear
+metallic-roughness map scale the roughness and metallic factors.
+Normal maps use the transformed edges and UV differences of the hit
+triangle. Mirrored tiling and back faces turn the tangent frame.
+A degenerate UV frame keeps the mesh normal. On devices retaining hit
+attributes, curved meshes also interpolate their vertex normals without
+a texture. These attributes share the fixed ray arena and can exhaust
+the budget on large meshes. Two-channel normals reconstruct positive Z.
+Visibility rays still start on the geometric normal's side of the triangle.
+
+The 96-byte material record keeps its stride. The attribute offset is
+in floats, with `UINT32_MAX` for geometry alone. In reflection dispatches,
+`triangles.w` holds the one-based metallic-roughness and normal indices
+in its low two bytes. `emission.w` stores roughness, `mask.w` stores
+metallic and `maps.w` stores the normal scale bits. A GI dispatch keeps
+its emission group in that last word and uses its own material upload.
+
+The sun and shadowed fill use visibility rays over the configured
+distance. Each dispatch packs up to 32 eligible scene lamps, points
+then spots in submission order.
 This list includes offscreen lamps. It uses the grid's size, radius,
 colour and cone parameters. A shadowed lamp within shadow reach gets
 a hard visibility test ending just before the lamp. The raster shadow
@@ -1679,10 +1698,11 @@ map budget and resolution do not apply to these tests.
 Reflection binding 11 holds three sampled volumes from `gi_atlases`.
 They use the active probe field's irradiance, moments and probe data,
 including a lender's field and emission group gains. The hit reads
-one diffuse direction, blends by probe coverage and keeps hemispheric
-ambient outside coverage. A view without GI binds the normal dummy
-volumes and skips the lookup. These hits omit recursive specular,
-normal maps, projected lamp images and direct area lighting.
+the normal direction for diffuse light and a roughness-dependent
+reflection direction for specular light. Both blend by coverage with
+hemispheric ambient. A view without GI binds the normal dummy volumes
+and skips the lookup. This approximation omits a second specular ray,
+projected lamp images, occlusion maps and direct area lighting.
 
 MSAA, fog, sky or environment lighting, point, spot or fill lights,
 skinning, morphs, surface shaders and alpha blending select hybrid
@@ -1694,7 +1714,9 @@ the mirror filter, even when `native_glossy` is requested.
 
 Only the ray scene is reduced. Opaque surfaces with a GI stand-in and
 no vertex offsets can supply baked base colour and linear emission
-when material descriptors are available. The raster passes keep the
+when material descriptors are available. Their stand-ins carry scalar
+roughness and metallic from the submitted material. Graph-computed
+normals and finish are unavailable. The raster passes keep the
 original scene. Deformation, transparency, portal pictures and
 the full material response can appear in the screen result. The
 ray hit applies distance fog along the reflected path.
@@ -1802,11 +1824,12 @@ BRDF and the incoming radiance. It can miss narrow highlights.
 Motion vectors and the change in jitter locate the previous sample.
 Each camera owns its own history. A cut, skipped frame, resize, large
 camera step, changed trace distance or roughness limit discards it.
-Switching a draw's emission on or off resets the view's reflection
-history, including offscreen changes. Continuous lamp fades retain
-history and can lag behind rapid changes. Moving geometry,
-depth edges, changed normals and changed roughness reject history
-locally. A sharp mirror at roughness 0.06 or below skips both filters.
+Switching a draw's emission on or off, changing its metallic or
+roughness factors, or editing the normal or metallic-roughness maps
+resets the view's reflection history, including offscreen changes.
+Continuous lamp fades retain history and can lag behind rapid changes.
+Moving geometry, depth edges, changed normals and changed roughness
+reject history locally. A sharp mirror at roughness 0.06 or below skips both filters.
 The history still precedes the ordinary full-view TAA pass.
 
 Two four-word histories and the material guide cost 36 bytes per pixel

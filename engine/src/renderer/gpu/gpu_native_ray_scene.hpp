@@ -115,8 +115,8 @@ public:
     NativeRaySceneStats stats() const;
 
 private:
-    bool prepare_materials(const Scene3D&, GpuRenderer3D*, bool reflections, std::string&);
-    bool prepare_scene(const Scene3D&, std::string& error, bool probes);
+    bool prepare_materials(const Scene3D&, GpuRenderer3D*, bool reflections, std::string&, bool reuse_gi = false);
+    bool prepare_scene(const Scene3D&, std::string& error, bool probes, bool reflections = false);
     struct State;
     std::unique_ptr<State> _state;
 };

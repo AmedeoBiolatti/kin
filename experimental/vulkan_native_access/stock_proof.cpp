@@ -378,6 +378,107 @@ void check_reflection_lighting(Fixture& f) {
     check(borrowed() < 8, "borrower controls probe intensity");
     std::cout << "PASS reflected point, spot, shadow range, fill and borrowed indirect light\n";
 }
+void check_reflection_materials(Fixture& f) {
+    auto& scene = f.scene;
+    scene.clear();
+    scene.global_illumination = {};
+    scene.lights.sun = {.direction = {0, 0, -1}, .color = {.15f, .15f, .15f}};
+    scene.lights.sun_shadow_strength = 0;
+    scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    Material3D wall{.color = {255, 0, 0, 255}, .metallic = 1, .roughness = .35f};
+    Mesh3D sample = f.blocker;
+    mirror.double_sided = wall.double_sided = true;
+    const auto reflected = [&] {
+        scene.clear();
+        check(bool(scene.draw(f.receiver, f.face, mirror)) &&
+                  bool(scene.draw(sample, Mat4f::translation({0, 0, 8}) * f.face, wall)),
+              "reflection material fixture");
+        const auto pixels = f.picture(view);
+        check(stats.ray_reflections_active, stats.ray_reflections_fallback);
+        const auto i = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
+        return std::array<int, 3>{pixels[i], pixels[i + 1], pixels[i + 2]};
+    };
+    const auto polished = reflected();
+    wall.metallic = 0;
+    const auto plastic = reflected();
+    check(polished[0] > 160 && polished[1] < 8 && plastic[1] > 20, "metal tints the reflected highlight");
+    wall.metallic = wall.roughness = 1;
+    const auto rough = reflected();
+    check(rough[0] + 60 < polished[0], "roughness lowers the reflected specular peak");
+    check(stats.ray_reflections_blas_builds == 2 && stats.ray_reflections_tlas_builds == 1,
+          "material changes keep ray geometry");
+
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps",
+                               false)) {
+        const u8 packed[] = {0, 128, 192, 255};
+        wall.metallic_roughness = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, packed);
+        const auto mapped = reflected();
+        wall.metallic_roughness = {};
+        wall.roughness = 128.f / 255;
+        wall.metallic = 192.f / 255;
+        const auto scalar = reflected();
+        check(std::abs(mapped[0] - scalar[0]) < 3 && std::abs(mapped[1] - scalar[1]) < 3 && mapped[0] > rough[0] + 20,
+              "metallic and roughness use linear blue and green channels");
+
+        // On the back of the plane +U points toward -X. Blue zero exercises two-channel normal reconstruction.
+        scene.lights.sun = {.direction = {-1, 0, -.2f}, .color = {1, 1, 1}};
+        wall.metallic = 0;
+        wall.roughness = 1;
+        const auto flat = reflected();
+        const u8 slope[] = {230, 128, 0, 255};
+        wall.normal = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, slope);
+        const auto bent = reflected();
+        wall.uv_scale.x = -1;
+        check(bent[0] > flat[0] + 40 && reflected()[0] < 8, "normal map follows back face and mirrored UVs");
+        wall.uv_scale.x = 0;
+        check(reflected() == flat, "degenerate UVs keep the mesh normal");
+        wall.uv_scale.x = 1;
+        wall.normal_scale = 0;
+        check(reflected() == flat, "zero normal scale keeps the mesh normal");
+
+        // A neutral map must not switch a smooth highlight from flat to interpolated normals.
+        auto bent_plane = meshes::plane({1.2f, .8f});
+        for (auto& vertex : bent_plane.vertices)
+            vertex.normal = normalize(Vec3f{.85f + vertex.uv.x * .3f, 1, 0});
+        sample = f.raster.create_mesh(bent_plane).value_or({});
+        auto slope_map = wall.normal;
+        wall.normal = {};
+        const auto smooth = reflected();
+        wall.normal = slope_map;
+        check(smooth[0] > flat[0] + 40 && reflected() == smooth, "smooth lighting with and without a map");
+        sample = f.blocker;
+
+        // A normal-only material needs attributes even when the shared probe shader reads no maps.
+        auto& gi = scene.global_illumination;
+        gi.enabled = true;
+        gi.area = {{-3, -2, -1}, {3, 2, 9}};
+        gi.cell = .5f;
+        gi.levels = 1;
+        gi.side = gi.height = 32;
+        gi.emitters = GiEmitters3D::Probes;
+        gi.probes.rays = 16;
+        gi.probes.intensity = 0;
+        gi.probes.native_ray_query = true;
+        wall.normal_scale = 1;
+        check(reflected() == bent && stats.ray_reflections_shared && stats.ray_gi_active,
+              "shared GI geometry keeps reflection-only normal maps");
+        wall.normal_scale = 0;
+        check(reflected() == flat && stats.ray_reflections_shared, "shared geometry uses current material factors");
+    }
+    scene.global_illumination.enabled = false;
+    scene.taa.enabled = scene.ssr.native_glossy = true;
+    reflected();
+    reflected();
+    check(stats.ray_glossy_history, "unchanged finish retains glossy samples");
+    wall.roughness = .4f;
+    reflected();
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "distant finish change resets glossy history");
+    std::cout << "PASS reflected metal, roughness, material maps and glossy history\n";
+}
 void check_portal_reflections(Fixture& f) {
     // The mirror looks back past the eye at a red lamp. The opening turns its ray toward a green lamp on +X.
     auto& scene = f.scene;
@@ -774,6 +875,7 @@ void check_native_stock(App& app, bool bench) {
             check_portal_reflections(f);
             check_hybrid_reflections(f, true);
             check_reflection_lighting(f);
+            check_reflection_materials(f);
         }
     }
     if (!bench) {

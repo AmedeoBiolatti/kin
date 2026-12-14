@@ -58,6 +58,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.32](#q632-reflection-rays-through-portals) checks which room a reflected ray sees through an opening.
 [Q6.33](#q633-hardware-reflections-with-borrowed-gi) checks the linked cameras when the main view supplies their diffuse lighting.
 [Q6.34](#q634-lighting-at-reflection-hits) checks direct and indirect lighting on the surfaces seen by hardware rays.
+[Q6.35](#q635-materials-at-reflection-hits) compares reflected material finishes on spheres and in the Atrium.
 
 ## What was measured
 
@@ -4308,6 +4309,64 @@ Open `out/runs/renderer-q634/atrium.html` in the native worktree to
 compare the main view, mirror, portal and pool. Hold the space bar
 to compare a detail in place. The adjacent `measurements.zip` includes
 captures, timing data, scripts and GPU test logs.
+
+## Q6.35 Materials at reflection hits
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now uses the stock GGX shader for direct lighting at the hit. Reflected
+highlights pick up the material's roughness, metallic tint and tangent-space
+normal detail. Smooth triangles interpolate normals even with no texture on
+devices retaining hit attributes. Probe lookups approximate indirect diffuse
+and specular light. The path still traces one reflection bounce.
+
+### What changes in the picture
+
+Open `out/runs/renderer-q635/atrium.html` in the native worktree. Six
+spheres sit behind the eye, visible only in the mirror. They have the same
+base colour. In Q6.34 the rows look alike. In Q6.35 the dielectric above
+keeps pale highlights, while the metal below tints them orange. Roughness
+rises from 0.29 at left to 0.72 in the middle. At right a normal map breaks
+up the highlight without changing the outline.
+
+The Vulkan test checks the tint and peak response, linear map channels,
+mirrored and degenerate UVs, normal strength and smooth shading with and
+without a map. It also checks a normal map on shared GI geometry and
+glossy history after an offscreen material edit.
+
+The difference in the 960×540 Atrium is small. At frame 181, 56 of 59
+main-view instances used graph stand-ins. They carry base colour, emission
+and scalar metallic and roughness factors. They lack the normal detail
+and finish computed inside each graph. Across 12 hybrid main pictures,
+43 of 6,220,800 pixels changed by more than ten 8-bit values in any RGB
+channel. All six initial SSR controls matched Q6.34 exactly. After two
+hybrid moves, five of six SSR pictures matched exactly. The last row
+of frame 405 had ten differing pixels, by at most eight values. Earlier
+replays also showed small differences near the bottom edge at varying
+frames. The cause remains unresolved.
+
+### Atrium material timing
+
+The RTX 4080 Laptop GPU replay switched between the Q6.34 and Q6.35
+shaders within one process. Both used the same updated CPU preparation
+and descriptor bindings. The 1,808-frame comparison followed the Q6.34
+sampling rules, with 576 moving samples per shader and no readbacks.
+
+| Time in ms | Q6.34 median | Q6.35 median | Q6.34 p95 | Q6.35 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.54 | 1.65 | 2.96 | 2.96 |
+| Scene step through present | 6.69 | 6.69 | 11.75 | 12.46 |
+| Through present with four linked views | 6.96 | 7.02 | 12.65 | 12.86 |
+
+The difference between the overall GPU medians was 0.10 ms before
+rounding. Five of six paired moves took longer on the GPU, with a
+median paired increase of 0.08 ms. Concurrent CPU workloads and the
+variation between moves make the wall-time tail inconclusive.
+All 4,702 linked renders requesting hybrid reflections used them.
+Median tracked payload stayed at 407.90 MiB. Additional smooth
+vertex data uses space inside the fixed ray arena.
+
+The adjacent `measurements.zip` contains both sets of images, the
+viewer, replay scripts, timing tables and focused test logs.
 
 ## What to improve and how to check it
 

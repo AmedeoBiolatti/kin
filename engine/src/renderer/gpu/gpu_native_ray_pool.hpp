@@ -74,6 +74,7 @@ struct MeshEntry {
     std::weak_ptr<IMeshBackend3D> mesh;
     u64 serial = 0, content = 0;
     std::shared_ptr<Blas> blas;
+    bool smooth = false;
 };
 struct MeshInput {
     MeshEntry* entry;

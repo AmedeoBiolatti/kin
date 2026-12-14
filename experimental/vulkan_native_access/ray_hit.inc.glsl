@@ -52,46 +52,7 @@ float visibility(vec3 at, vec3 n, vec3 toward, float limit) {
 }
 
 #ifdef KIN_REFLECTIONS
-vec3 reflected_lighting(vec3 hit, vec3 n, vec3 shading, vec3 to_eye) {
-    vec3 light = mix(p.ground.rgb, p.ambient.rgb, shading.y * .5 + .5);
-    // As on a visible surface, probe coverage replaces the diffuse sky, including in enclosed rooms.
-    if (p.probes.counts.w > .5) {
-        vec3 irradiance[4];
-        float coverage;
-        if (kin_gi_light(p.probes, hit, shading, to_eye, vec3[4](shading, shading, shading, shading),
-                         1, irradiance, coverage))
-            light = mix(light, irradiance[0] * p.probes.bias.z, coverage);
-    }
-    float fill = dot(shading, p.fill_direction.xyz);
-    if (fill > 0.0 && any(greaterThan(p.fill_colour.rgb, vec3(0)))) {
-        if (p.fill_direction.w > 0.0)
-            fill *= mix(1.0, visibility(hit, n, p.fill_direction.xyz, p.tuning.x), p.fill_direction.w);
-        light += p.fill_colour.rgb * fill;
-    }
-    for (uint j = 0; j < p.batch.z; ++j) {
-        Lamp lamp = p.lamps[j];
-        vec3 to = lamp.at.xyz - hit;
-        float d2 = dot(to, to);
-        float r2 = d2 / (lamp.at.w * lamp.at.w);
-        if (r2 >= 1.0 || dot(to, shading) <= 0.0)
-            continue;
-        vec3 toward = to * inversesqrt(max(d2, 1e-12));
-        float window = 1.0 - r2 * r2;
-        if (lamp.axis.w > -1.5)
-            window *= clamp((dot(-toward, lamp.axis.xyz) - lamp.axis.w) * lamp.cone.x, 0.0, 1.0);
-        if (window <= 0.0)
-            continue;
-        // cone.y is shadow reach. Aim from the displaced origin and stop before the emitter.
-        if (lamp.cone.y > 0.0 && d2 < lamp.cone.y * lamp.cone.y) {
-            vec3 segment = to - n * p.tuning.y;
-            float len = length(segment);
-            if (len > 2.0 * p.tuning.z && visibility(hit, n, segment / len, len - p.tuning.z) == 0.0)
-                continue;
-        }
-        light += lamp.colour.rgb * (dot(shading, toward) * window * window / max(d2, lamp.colour.w));
-    }
-    return light;
-}
+#include "reflection_lighting.inc.glsl"
 #endif
 
 #ifdef KIN_PROBE_COUNTS
@@ -159,7 +120,8 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
     vec3 object_normal = cross(vertex(at + 3) - vertex(at), vertex(at + 6) - vertex(at));
     mat3 normal_matrix = transpose(mat3(rayQueryGetIntersectionWorldToObjectEXT(ray, true)));
     vec3 n = normalize(normal_matrix * object_normal);
-    if (dot(way, n) > 0) {
+    bool back = dot(way, n) > 0;
+    if (back) {
         COUNT_LIGHT(back_hits);
         if (m.albedo_side.w < .5) {
             return vec4(0, 0, 0, -distance);
@@ -176,20 +138,30 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
         return vec4(0, 0, 0, distance); // no sun or feedback queries for classification
     }
 #endif
-    // Geometry determines facing and the secondary ray offset. Interpolated
-    // normals affect diffuse shading only, and must stay in the same hemisphere.
+    // Only the geometric normal determines facing and offsets secondary rays.
     vec3 shading = n;
-#ifdef KIN_PROBE_MAPS
-    if (m.maps.x != 0u || m.maps.y != 0u) {
-        Surface surface = surface_at(m, primitive, rayQueryGetIntersectionBarycentricsEXT(ray, true),
-                                     mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)));
-        apply_maps(m, surface, distance);
-        vec3 smooth_n = normal_matrix * surface.normal;
+    if (m.triangles.z != 0xffffffffu) {
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(ray, true);
+        uint attr = m.triangles.z + primitive * 15u;
+        vec3 smooth_n = normal_matrix * (vertex(attr + 2u) * (1.0 - bary.x - bary.y) +
+                                        vertex(attr + 7u) * bary.x + vertex(attr + 12u) * bary.y);
         if (dot(smooth_n, smooth_n) > 1e-12)
             shading = normalize(dot(smooth_n, n) < 0.0 ? -smooth_n : smooth_n);
-    }
+#ifdef KIN_PROBE_MAPS
+        if (m.maps.x != 0u || m.maps.y != 0u || m.triangles.w != 0u) {
+            HitAttributes surface = surface_at(m, primitive, bary, mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)));
+            apply_maps(m, surface, distance);
+#ifdef KIN_REFLECTIONS
+            shading = reflection_maps(m, surface, distance, shading, back ? -1.0 : 1.0);
 #endif
+        }
+#endif
+    }
     vec3 hit = origin + way * segment;
+#ifdef KIN_REFLECTIONS
+    vec3 light = reflected_lighting(m, hit, n, shading, -way);
+    return vec4(clamp(light, vec3(0), vec3(65504)), distance);
+#else
     vec3 toward = normalize(p.sun_direction.xyz);
     float cosine = max(dot(shading, toward), 0);
     vec3 direct = vec3(0);
@@ -197,10 +169,6 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
         COUNT(secondary_sun_queries);
         direct = p.sun_colour.rgb * cosine * mix(1.0, visibility(hit, n, toward, p.tuning.x), p.sun_direction.w);
     }
-#ifdef KIN_REFLECTIONS
-    vec3 light = direct + reflected_lighting(hit, n, shading, -way);
-    return vec4(clamp(m.emission.rgb + m.albedo_side.rgb * light, vec3(0), vec3(65504)), distance);
-#else
     const bool split = p.sun_colour.w > 0;
     const bool groups = p.ambient.w > 0;
     vec3 light[4] = vec3[4](vec3(0), vec3(0), vec3(0), vec3(0));

@@ -469,6 +469,7 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     // other vertex or alpha programs, including on an eventual SSR fallback.
     taa_hash(ctx.glossy_key, scene.ssr.max_distance);
     taa_hash(ctx.glossy_key, scene.ssr.max_roughness);
+    taa_hash(ctx.glossy_key, scene.specular_multiscatter);
     for (const auto& link : scene.portals)
         taa_hash(ctx.glossy_key, link);
     for (const auto& draw : scene.draws()) {
@@ -477,6 +478,21 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
         if (draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() || draw.material.shader ||
             draw.material.surface)
             return false;
+        // The receiver's guide cannot detect a change of finish on a distant hit.
+        const auto& m = draw.material;
+        taa_hash(ctx.glossy_key, m.metallic);
+        taa_hash(ctx.glossy_key, m.roughness);
+        if (m.metallic_roughness || m.normal) {
+            taa_hash(ctx.glossy_key, m.normal_scale);
+            taa_hash(ctx.glossy_key, m.uv_scale);
+            taa_hash(ctx.glossy_key, m.uv_offset);
+            taa_hash(ctx.glossy_key, m.wrap_u);
+            taa_hash(ctx.glossy_key, m.wrap_v);
+            taa_hash(ctx.glossy_key, sampler_identity(m.texture_samplers[1]));
+            taa_hash(ctx.glossy_key, sampler_identity(m.texture_samplers[2]));
+            taa_texture_hash(ctx.glossy_key, m.metallic_roughness.backend().get());
+            taa_texture_hash(ctx.glossy_key, m.normal.backend().get());
+        }
         // Switching an emitter changes distant hits even when the receiver
         // is stationary. Continuous fades keep accumulating samples.
         taa_hash(ctx.glossy_key, draw.material.emits_light());
@@ -579,6 +595,9 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
                 continue;
             look.double_sided = m.double_sided;
             look.texture = proxy->base;
+            // The stand-in bakes base colour and emission only. Keep the authored scalar PBR factors.
+            look.roughness = m.roughness;
+            look.metallic = m.metallic;
             if (proxy->emission) {
                 look.emissive_texture = proxy->emission;
                 look.set_emission({1, 1, 1});
@@ -586,7 +605,8 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
             proxies += draw.count;
         } else {
             if (m.graph_maps || (m.blend == Blend3D::Mask && !m.texture) ||
-                ((m.texture || m.emissive_texture) && mesh->native_vertices.empty()))
+                ((m.texture || m.emissive_texture || m.metallic_roughness || m.normal) &&
+                 mesh->native_vertices.empty()))
                 continue;
             look = m;
         }
@@ -669,7 +689,8 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         const auto extent = view.extent();
         params.sizes = {1.f / (ctx.main_projection.at(1, 1) * extent.y), 0, f32(extent.x), f32(extent.y)};
         params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
-        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
+        const f32 sun_degrees = scene.sky.enabled ? std::clamp(scene.sky.sun_size, 0.f, 20.f) : .53f;
+        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, sun_degrees * (3.14159265f / 360.f)};
         params.ambient = {up.r, up.g, up.b, 0};
         params.ground = {down.r, down.g, down.b, 0};
         const auto& fill = lights.fill;
@@ -679,6 +700,7 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
             params.fill_direction = {dir.x, dir.y, dir.z, shadow.enabled ? std::clamp(shadow.strength, 0.f, 1.f) : 0.f};
             params.fill_colour = {fill.color.r, fill.color.g, fill.color.b, 0};
         }
+        params.fill_colour.w = scene.specular_multiscatter ? 1.f : 0.f;
         // A hit can be behind the eye or across a link. The camera's light grid and shadow slots don't cover it.
         auto add_lamps = [&](const auto& lamps) {
             for (const auto& lamp : lamps) {

@@ -3877,6 +3877,14 @@ visibility ray toward it within its shadow range. The view's diffuse GI
 probes replace ambient light where they have coverage, including probes
 borrowed through `lit_by`. Shadow rays stay in the room of the final hit.
 
+At the hit, stock materials use the same GGX response as the visible
+surface. The hit's roughness controls the width of its highlight and
+metallic controls its tint. Linear metallic-roughness maps supply
+roughness in green and metallic in blue. Tangent-space normal maps
+use `normal_scale` and the material's UV transform. The renderer
+approximates indirect specular light with GI probes or hemispheric
+ambient light. It traces one reflection bounce.
+
 Misses keep the ordinary probe or environment contribution. The main pass
 applies the receiver's Fresnel response and roughness fade. Planar pictures
 still take precedence. Glossy surfaces read a filtered version of the
@@ -3886,9 +3894,11 @@ With MSAA, fog, local lights or a mix of stock and surface materials,
 the renderer first looks for a reliable screen-space hit. This keeps
 the visible character, material detail and lighting in the reflection.
 Hardware rays fill gaps using rigid meshes. Eligible opaque material
-graphs supply their cached GI base colour and emission. Skinned meshes
-and planar pictures remain screen-space contributions. The first
-frame after a cut has only the hardware contribution.
+graphs supply their cached GI base colour and emission plus the
+material's scalar roughness and metallic factors. Changes to those
+factors or normals made inside a graph are absent from its stand-in.
+Skinned meshes and planar pictures remain screen-space contributions.
+The first frame after a cut has only the hardware contribution.
 
 Hardware reflections follow the links in `Scene3D::portals`, including
 openings outside the camera view. `PlanarViews3D` supplies these links.
@@ -3933,8 +3943,10 @@ Call `view.reset_history()` when teleporting the camera,
 including on a portal crossing. Keep a separate view per portal camera.
 Check `debug_stats().ray_glossy_active` for the mode and
 `ray_glossy_history` for whether the previous frame was available.
-Individual pixels may reject it. Changing portal links or switching a
-material's emission on or off resets the glossy history for that view.
+Individual pixels may reject it. Changing portal links, switching a
+material's emission on or off, or editing the reflected finish resets
+the glossy history for that view. This includes changes to normal and
+metallic-roughness maps on objects behind the camera.
 At 1080p the guide and both history buffers add about 71 MiB per active view.
 
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)

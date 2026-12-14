@@ -20,6 +20,8 @@ layout(set = 0, binding = 11) uniform sampler3D atlases[3];
 #define uGiProbes atlases[2]
 #define KIN_GI_PROBES
 #include "kin_gi.inc.glsl"
+const float PI = 3.14159265359;
+#include "kin_brdf.inc.glsl"
 struct Lamp {
     vec4 at, colour, axis, cone;
 };
@@ -27,12 +29,12 @@ layout(std430, set = 0, binding = 6) readonly buffer Params {
     mat4 to_world;
     vec4 unproject_xy, unproject_zw, sizes; // pixel half-angle, sample number (0 for mirror), width, height
     uvec4 batch; // y: valid glossy history, z: lamp count, w: material count
-    vec4 sun_direction, sun_colour, ambient, ground, tuning;
+    vec4 sun_direction, sun_colour, ambient, ground, tuning; // sun_colour.w: angular radius
     mat4 previous;
     vec4 fog;
     uint portal_count, pyramid_word;
     ivec2 prior_grid;
-    vec4 fill_direction, fill_colour;
+    vec4 fill_direction, fill_colour; // fill_colour.w: specular multiscattering
     KinGiProbes probes;
     Lamp lamps[32];
     KinRayPortal portals[8];
