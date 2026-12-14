@@ -151,7 +151,7 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
         if (dot(smooth_n, smooth_n) > 1e-12)
             shading = normalize(dot(smooth_n, n) < 0.0 ? -smooth_n : smooth_n);
 #ifdef KIN_REFLECTIONS
-        if (p.environment.y > 0.0) {
+        if (p.environment.y > 0.0 || p.local.probes.x > 0.5) {
             mat3 world = mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true));
             footprint = environment_footprint(world * (vertex(at + 3u) - vertex(at)),
                                               world * (vertex(at + 6u) - vertex(at)),

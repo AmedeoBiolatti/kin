@@ -1462,9 +1462,16 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     }
     // The reflection probes too (prepare_reflections).
     if (s == 0 && ctx.probe_count > 0) {
-        f.probes[0] = static_cast<f32>(ctx.probe_count);
+        // Preserve the camera's probe list even if offscreen boxes rank higher at a ray hit.
+        u32 visible = 0;
+        for (u32 i = 0; i < ctx.probe_count; ++i) {
+            if (!(ctx.offscreen_probes & (1u << i))) {
+                std::memcpy(f.probe + visible * 24, ctx.probe_records.data() + i * 24, 24 * sizeof(f32));
+                ++visible;
+            }
+        }
+        f.probes[0] = static_cast<f32>(visible);
         f.probes[1] = static_cast<f32>(_reflection_levels - 1);
-        std::memcpy(f.probe, ctx.probe_records.data(), std::size_t(ctx.probe_count) * 24 * sizeof(f32));
     }
     // The probes are in the scene's world: the overlay keeps the sky's light.
     if (ctx.gi_resolved && s == 0) {

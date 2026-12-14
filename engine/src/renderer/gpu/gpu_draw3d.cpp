@@ -1622,11 +1622,7 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
         }
     };
     const auto environment_bindings = environment_maps(ctx);
-    // The stock light variants read the reflection array there instead (layer 0 the environment's; a white one where
-    // there is neither environment nor probe: never read then).
-    const SDL_GPUTextureSamplerBinding reflection_binding =
-        ctx.reflections ? SDL_GPUTextureSamplerBinding{ctx.reflections->handle(), _environment_sampler}
-                        : texture_binding(_white_maps, Wrap3D::Repeat, Wrap3D::Repeat, TextureSampler3D{});
+    const auto reflection_binding = reflection_map(ctx);
     // Prefer the depth/normal-aware reconstruction of half-size AO. Without
     // that optional pipeline the original linear upscale remains available.
     const SDL_GPUTextureSamplerBinding occlusion_binding{

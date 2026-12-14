@@ -61,6 +61,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.35](#q635-materials-at-reflection-hits) compares reflected material finishes on spheres and in the Atrium.
 [Q6.36](#q636-material-graphs-in-reflections) checks graph outputs against stock materials and replays the portals.
 [Q6.37](#q637-environment-lighting-at-reflection-hits) compares reflected metals with a direct raster view under HDR light.
+[Q6.38](#q638-local-probes-at-reflection-hits) checks local captures on polished surfaces and through portals.
 
 ## What was measured
 
@@ -4504,6 +4505,86 @@ from image capture. Tracked texture and buffer usage stayed at 408.31 MiB.
 The environment textures already existed for raster lighting.
 The adjacent `measurements.zip` contains the interactive viewer, reference
 images, control replay, scripts, timing tables and test logs.
+
+## Q6.38 Local probes at reflection hits
+
+A polished object seen in a mirror now reflects the room around the
+object. The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+samples [local reflection probes](rendering_3d.md#reflection-probes)
+at the final hit, including through a rotated portal. It uses the raster
+pass's filtered captures and box projection. The 16 slots go to visible
+probes first. An offscreen room can still fall back to GI or sky lighting
+when the visible probes fill the array. This remains a single ray bounce,
+so moving objects appear in the local lighting only when a capture updates.
+
+### Mirror and direct reference
+
+Open `out/runs/renderer-q638/atrium.html` in the native worktree.
+The mirror sees six spheres inside a box behind the camera. Its probe
+captures a room with warm and cool panels at 128 pixels per face.
+The mirror sits outside that box. The test view has no global panorama
+or direct lights. **Raster reference** removes the mirror, places the
+camera at its virtual eye and reverses the image columns. The error
+measures agreement with Kin's direct view inside six 95-pixel-radius
+discs, excluding silhouettes.
+
+| Mean absolute RGB error, 0–255 | Q6.37 | Q6.38 |
+|---|---:|---:|
+| Polished, roughness 0.09 | 37.05 | 0.52 |
+| Satin, roughness 0.34 | 28.34 | 0.08 |
+| Rough, roughness 0.72 | 21.39 | 0.04 |
+| All 170,070 pixels | 28.93 | 0.21 |
+
+The largest remaining channel difference was 23 on polished metal.
+Across the six discs, at least 95% of pixels agreed within one value in every
+channel.
+
+### Atrium with live captures
+
+The replay now runs `ReflectionProbes3D::update` before the linked
+views, as `SceneSession3D::render` does. Earlier replays collected
+the world and drew the cameras separately, skipping that step. Both
+sides of this comparison include the room probe and the chrome sphere's
+live capture, which updates two faces per frame. The main view lends
+its GI to the captures and the linked views.
+
+All 588 linked views requesting hybrid reflections used both probes.
+Of the 6,220,800 pixels in 12 hybrid main pictures, 9,215 changed by
+more than ten values in any RGB channel. The six linked portal
+pictures had 190 such pixels out of 935,424. Use **Show RGB differences**
+to see where the changes fall. The largest changes in the main view
+are around the distant mirror frame and floor. Of 12 screen-space
+controls, ten were identical. The other two differed at 18 pixels on
+the bottom row in total, by at most eight values.
+
+The Vulkan test compares a direct view and a mirror, then checks the
+exit room of a rotated portal. It covers diffuse and specular light,
+parallax, priority and falloff, cache reuse, a full probe array and
+glossy history after an intensity edit.
+
+### Cost of local probe sampling
+
+The RTX 4080 Laptop GPU replay alternated hit shaders in one process
+over 1,808 frames at 960×540 without readbacks. Both used the same
+capture updates, CPU probe selection and texture bindings. The Q6.37
+shader read its environment from layer zero. This measures the cost
+of sampling local probes at hits. It excludes any difference in the
+cost of preparing offscreen captures. Each shader contributed 576
+moving frames after warmup. All 4,702 linked views requesting hardware
+reflections used them, including 2,867 partial viewports.
+
+| Time in ms | Q6.37 median | Q6.38 median | Q6.37 p95 | Q6.38 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.55 | 1.63 | 2.84 | 2.88 |
+| Scene step through present | 7.55 | 7.20 | 14.05 | 13.84 |
+| Through present with four linked views | 7.89 | 7.48 | 14.50 | 14.54 |
+
+The main view took longer on the GPU in all six paired moves, with
+a median paired increase of 0.09 ms. Whole-frame timings varied by
+several milliseconds between moves, making the apparent improvement
+inconclusive. Tracked GPU resources stayed at 412.01 MiB in both
+modes. The adjacent `measurements.zip` contains the viewer, captures,
+replay scripts, timing tables and test logs.
 
 ## What to improve and how to check it
 

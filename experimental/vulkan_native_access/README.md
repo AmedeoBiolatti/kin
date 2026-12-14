@@ -56,9 +56,10 @@ Only the appended bridge knows SDL's private structures. Its versioned context
 and callback are internal experiment interfaces. ABI 8 accepts the two
 prepass textures and an optional RGBA8 material guide as an alternative
 to the three GI atlases for the storage buffer output. ABI 10 extends
-the reflection lighting inputs to five sampled textures. The bridge
-validates and tracks the three volumes and two environment maps with
-their samplers through submission.
+the reflection lighting inputs to five sampled textures. ABI 11 changes
+the fourth to a 2D array. The bridge validates and tracks the three
+volumes, specular array and irradiance map with their samplers through
+submission.
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -1705,23 +1706,32 @@ the normal direction for diffuse light and a roughness-dependent
 reflection direction for specular light. A view without GI binds
 dummy volumes and skips the lookup.
 
-Binding 12 holds two 2D textures from the raster light pass, the GGX
-specular mip chain and diffuse irradiance. With no environment the
-shader uses hemispheric ambient light. The view supplies intensity,
+Binding 12 holds the raster pass's GGX specular array. Layer zero is
+the environment. Binding 13 holds its 2D diffuse irradiance map.
+With no environment the shader uses hemispheric ambient light.
+The view supplies intensity,
 last specular level and the XZ rotation, with identity rotation for
 a procedural sky. Under GI coverage, the ratio of probe luminance to
 open irradiance estimates how much sharp environment light survives.
 The smooth share is `(1 - roughness)²`, as in the main light pass.
 The view keeps its environment even when it borrows another view's GI.
 
+The other array layers hold local captures, with diffuse irradiance
+one level past the last specular mip. Up to 16 box records follow the
+fixed portal array. Camera-visible boxes take slots first. Offscreen
+boxes can use spare slots for ray hits. Both light passes include
+`kin_reflection_probes.inc.glsl` for box projection and blending.
+At the final hit GI takes precedence over local diffuse light, while
+local specular takes precedence over GI. Changes to the selected boxes
+or their published captures invalidate native glossy history.
+
 For smooth triangles the shader projects the edges perpendicular to
 the final ray and uses the change in interpolated vertex normal across
 the ray's pixel footprint to set a minimum specular mip. This estimate
 omits normal-map derivatives. Material maps retain their own filtering
 and 128 slots. A mapped reflection pipeline needs 136 sampled images
-and samplers. The approximation omits a second specular ray, local
-reflection probes, projected lamp images, occlusion maps and direct
-area lighting.
+and samplers. The approximation omits a second specular ray, projected
+lamp images, occlusion maps and direct area lighting.
 
 MSAA, fog, sky or environment lighting, point, spot or fill lights,
 skinning, morphs, surface shaders and alpha blending select hybrid

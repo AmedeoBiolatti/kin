@@ -3771,9 +3771,11 @@ scene.lights.reflection_probes.push_back({.position = {0, 1.5f, 0}, // where it 
 - **Costs** (RTX 4080 Laptop): a capture of six 64-pixel faces, about 0.4 ms of the GPU; filtering it into its layer
   (the next render that reads it) about 0.3 ms more at the sky's 256 x 128. A probe captured once costs that once; a
   live one every frame.
-- **Limits.** At most `max_reflection_probes3d` (16) a render: those whose boxes reach the view, by priority, then the
-  nearest. Their layers are the environment's specular size (256 x 128 without one; a 1024-wide environment makes each
-  probe's layer about 5.6 MB with its levels). WebGL2 has none.
+- **Limits.** Each render selects up to `max_reflection_probes3d` (16). Boxes that reach the camera view get
+  first choice, by priority and then distance. With hardware ray reflections enabled, offscreen boxes can use
+  the remaining slots in the same order. Only the rays see those extra boxes. The `reflection_probes` statistic
+  counts both groups. Their layers match the environment's specular size, or 256 x 128 without one. A
+  1024-wide environment makes each probe's layer about 5.6 MB with its levels. WebGL2 has none.
 
 ### Reflection probes on entities
 
@@ -3893,8 +3895,15 @@ vertex normals across a pixel determine how much to blur it.
 Where GI probes have coverage, they provide the diffuse light and
 the rough part of the reflection. The smooth part keeps the environment
 detail, dimmed according to how much light the probes see in that
-direction. A view borrowing probes through `lit_by` uses its own
-environment. The renderer still traces one reflection bounce.
+direction. A view borrowing GI through `lit_by` uses its own environment
+and local reflection probes.
+
+At the final hit, including after a portal crossing, [local reflection
+probes](#reflection-probes) replace the specular light according to their
+box weights. They supply diffuse light where enabled and GI leaves room.
+The same box projection, falloff, priorities and filtered captures apply
+as in the main view. This gives a polished object in a mirror the light
+of its own room while tracing one reflection bounce.
 
 Misses keep the ordinary probe or environment contribution. The main pass
 applies the receiver's Fresnel response and roughness fade. Planar pictures

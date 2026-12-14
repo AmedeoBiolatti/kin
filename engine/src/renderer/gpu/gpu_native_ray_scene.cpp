@@ -323,8 +323,17 @@ struct Dispatch {
             end = std::remove_if(writes, end, [](const auto& w) { return w.dstBinding == 2; });
             *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,    nullptr,       d.probe_set, 11,     0, 3,
                       VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, out->lighting, nullptr,     nullptr};
-            *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,    nullptr,           d.probe_set, 12,     0, 2,
-                      VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, out->lighting + 3, nullptr,     nullptr};
+            for (u32 i = 0; i < 2; ++i)
+                *end++ = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                          nullptr,
+                          d.probe_set,
+                          12 + i,
+                          0,
+                          1,
+                          VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                          out->lighting + 3 + i,
+                          nullptr,
+                          nullptr};
         }
         gpu.vkUpdateDescriptorSets(gpu.context.device, u32(end - writes), writes, 0, nullptr);
         if (!d.reuse_build)
@@ -1315,7 +1324,10 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         native_require(d->probe_input.size != 0, "native reflection inputs unavailable");
         params.batch[3] = u32(state.materials.size());
         native_require(params.portal_count <= params.portals.size(), "native reflection portal limit");
-        const auto bytes = offsetof(NativeRayReflections, portals) + params.portal_count * sizeof(RayPortal);
+        native_require(params.local_probes.x >= 0 && params.local_probes.x <= max_reflection_probes3d,
+                       "native reflection probe limit");
+        const auto bytes =
+            offsetof(NativeRayReflections, probe_records) + u32(params.local_probes.x) * 24 * sizeof(f32);
         std::memcpy(static_cast<u8*>(state.pool->mapped) + d->probe_input.offset, &params, bytes);
         return state.record_rays(frame, recording, mode, output, nullptr, depth, normals, material, reuse_build, error,
                                  lighting);

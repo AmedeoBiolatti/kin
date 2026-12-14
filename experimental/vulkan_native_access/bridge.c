@@ -191,7 +191,8 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
     for (Uint32 i = 0; reflection && i < KIN_VK_REFLECTION_TEXTURES; ++i) {
         VulkanTextureContainer* t = (VulkanTextureContainer*)lighting[i].texture;
         VulkanSampler* s = (VulkanSampler*)lighting[i].sampler;
-        const SDL_GPUTextureType type = i < 3 ? SDL_GPU_TEXTURETYPE_3D : SDL_GPU_TEXTURETYPE_2D;
+        const SDL_GPUTextureType type = i < 3 ? SDL_GPU_TEXTURETYPE_3D :
+                                        i == 3 ? SDL_GPU_TEXTURETYPE_2D_ARRAY : SDL_GPU_TEXTURETYPE_2D;
         if (!t || !s || t->header.info.type != type || t->header.info.sample_count != SDL_GPU_SAMPLECOUNT_1 ||
             !(t->header.info.usage & SDL_GPU_TEXTUREUSAGE_SAMPLER))
             return SDL_SetError("Kin ray bridge invalid reflection lighting texture");

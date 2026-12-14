@@ -8,7 +8,7 @@ vec2 environment_uv(vec3 d) {
 
 vec3 ambient_light(vec3 d) {
     if (p.environment.y > 0.0)
-        return textureLod(environment_maps[1], environment_uv(d), 0.0).rgb * p.environment.x;
+        return textureLod(uEnvIrradiance, environment_uv(d), 0.0).rgb * p.environment.x;
     return mix(p.ground.rgb, p.ambient.rgb, d.y * .5 + .5);
 }
 
@@ -48,10 +48,16 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
     vec3 r = mix(mirror, shading, s.alpha);
     r = dot(r, r) > 1e-12 ? normalize(r) : shading;
     vec3 around = ambient_light(shading);
+    float blur = max(roughness, footprint);
     vec3 above = p.environment.y > 0.0
-                     ? textureLod(environment_maps[0], environment_uv(mirror), max(roughness, footprint) * p.environment.y).rgb *
+                     ? textureLod(uEnvSpecular, vec3(environment_uv(mirror), 0.0), blur * p.environment.y).rgb *
                            p.environment.x
                      : ambient_light(r);
+    // Match raster precedence: GI replaces local diffuse, local reflections replace GI specular.
+    if (p.local.probes.x > 0.5) {
+        vec4 diffuse = kin_probe_irradiance(hit, shading);
+        around = diffuse.rgb + around * (1.0 - diffuse.a);
+    }
     if (p.probes.counts.w > .5) {
         vec3 irradiance[4];
         float coverage;
@@ -65,6 +71,11 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
             float smooth_share = (1.0 - roughness) * (1.0 - roughness);
             above = mix(above, mix(traced, above * seen, smooth_share), coverage);
         }
+    }
+    if (p.local.probes.x > 0.5) {
+        float own;
+        vec4 local = kin_probe_reflection(hit, mirror, blur * p.local.probes.y, own);
+        above = local.rgb + above * (1.0 - local.a);
     }
     vec3 dielectric = multi ? sky_reflectance(vec3(0.04), ab) : vec3(0.04 * ab.x + ab.y);
     vec3 metal = multi ? sky_reflectance(base, ab) : base * ab.x + ab.y * fresnel_edge(base);

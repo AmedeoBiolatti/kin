@@ -84,8 +84,10 @@ struct NativeRayReflections {
     std::array<Vec4f, 2> emission_scale{};
     std::array<GridLight, 32> lamps{}; // batch.z entries, including lights outside the camera frustum
     RayPortals portals;
+    Vec4f local_probes{}; // count and last specular level, as in the raster light pass
+    std::array<f32, max_reflection_probes3d * 24> probe_records{};
 };
-static_assert(sizeof(NativeRayReflections) == 496 + 32 * sizeof(GridLight) + sizeof(RayPortals));
+static_assert(offsetof(NativeRayReflections, probe_records) == 512 + 32 * sizeof(GridLight) + sizeof(RayPortals));
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {

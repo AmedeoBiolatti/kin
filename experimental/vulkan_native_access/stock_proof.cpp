@@ -656,6 +656,106 @@ void check_reflection_environment(Fixture& f) {
           "borrowed probe visibility attenuates polished environment light");
     std::cout << "PASS reflected environment, roughness, intensity, rotation, portal direction and GI visibility\n";
 }
+void check_reflection_probes(Fixture& f) {
+    // Two small rooms behind the eye. One blue, one red with a green panel at -Z.
+    const auto box = f.raster.create_mesh(meshes::box({8, 8, 8})).value_or({});
+    const auto capture = [&](bool panel) {
+        auto result = f.raster.create_reflection_capture(32).value_or({});
+        Scene3D room;
+        room.lights.sun.color = room.lights.fill.color = room.lights.ambient = {0, 0, 0};
+        Material3D lamp;
+        lamp.double_sided = true;
+        lamp.set_emission(panel ? LinearRgb{.8f, 0, 0} : LinearRgb{0, 0, .8f});
+        check(bool(room.draw(box, Mat4f::identity(), lamp)), "local capture room");
+        if (panel) {
+            lamp.set_emission({0, .8f, 0});
+            check(bool(room.draw(f.blocker, Mat4f::translation({0, 0, -1}) * f.face, lamp)), "local capture panel");
+        }
+        check(result && f.raster.capture_reflection(result, room, {}), "local capture");
+        return result;
+    };
+    const ReflectionProbeSource3D blue{.position = {0, 0, 8}, .extent = {.7f, .7f, .7f}, .capture = capture(false)};
+    auto panel = blue;
+    panel.capture = capture(true);
+    panel.priority = 1;
+    std::vector<ReflectionProbeSource3D> probes{blue};
+    auto& scene = f.scene;
+    scene.global_illumination = {};
+    scene.lights = {};
+    scene.lights.sun.color = scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    scene.taa.enabled = false;
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    auto wall = mirror;
+    const auto shoot = [&](bool reflected, bool portal = false) {
+        scene.clear();
+        scene.lights.reflection_probes = probes;
+        scene.camera = Camera3D::look_at({0, 0, reflected ? 6.f : -6.f}, {}, 40);
+        scene.ssr.enabled = reflected;
+        if (reflected)
+            check(bool(scene.draw(f.receiver, f.face, mirror)), "probe mirror");
+        check(bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face, wall)), "probe wall");
+        if (portal) {
+            scene.portals = {{{{0, 0, 7}, Quatf::axis_angle({0, 1, 0}, 180), {2, 2}},
+                              {{10, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {2, 2}}}};
+            check(bool(scene.draw(f.blocker, Mat4f::translation({12, 0, 0}) * Mat4f::rotation_y(90) * f.face, wall)),
+                  "probe exit wall");
+        }
+        const auto pixels = f.picture(view);
+        if (reflected)
+            check(stats.ray_reflections_active && !stats.ssr_traces,
+                  "offscreen probe hit " + stats.ray_reflections_fallback);
+        const auto i = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
+        return std::array<int, 3>{pixels[i], pixels[i + 1], pixels[i + 2]};
+    };
+    const auto compare = [&] {
+        const auto direct = shoot(false);
+        const auto reflected = shoot(true);
+        for (int c = 0; c < 3; ++c)
+            check(std::abs(direct[c] - reflected[c]) <= 4, "local probe matches direct view");
+        return reflected;
+    };
+    check(shoot(true)[2] > 200 && stats.reflection_filters == 1, "offscreen box lights a polished hit");
+    check(compare()[2] > 200 && !stats.reflection_filters, "raster and ray share filtered capture");
+    wall.metallic = 0;
+    wall.roughness = 1;
+    check(compare()[2] > 180, "local diffuse irradiance");
+    probes.front().diffuse = false;
+    check(compare()[2] < 80, "specular only box");
+    wall = mirror;
+    panel.position.x = -1;
+    panel.box_offset.x = 1;
+    panel.parallax_extent = {1.5f, 1.5f, .7f};
+    probes = {blue, panel};
+    check(compare()[0] > 200, "offset capture projects past the green panel");
+    probes.back().parallax = false;
+    check(compare()[1] > 200, "priority box without projection");
+    probes.back().box_offset.x += .45f;
+    const auto mix = compare();
+    check(mix[1] > 130 && std::abs(mix[1] - mix[2]) < 8, "overlap blends both boxes");
+
+    probes.front().position = {12, 0, 0};
+    check(shoot(true, true)[2] > 200, "probe follows the portal exit hit");
+
+    auto visible = blue;
+    visible.position.z = 2;
+    probes.assign(max_reflection_probes3d, visible);
+    probes.push_back(panel);
+    check(shoot(true)[0] < 8 && stats.reflection_probes == max_reflection_probes3d, "visible probes keep their slots");
+    probes.erase(probes.begin());
+    check(shoot(true)[0] > 200, "offscreen box uses a spare slot");
+    scene.taa.enabled = scene.ssr.native_glossy = true;
+    shoot(true);
+    shoot(true);
+    check(stats.ray_glossy_history, "static probes retain glossy history");
+    probes.back().intensity = .25f;
+    shoot(true);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "changed local light resets glossy history");
+    std::cout << "PASS reflected local probes, diffuse, parallax, blend, portal, budget and glossy history\n";
+}
 void check_portal_reflections(Fixture& f) {
     // The mirror looks back past the eye at a red lamp. The opening turns its ray toward a green lamp on +X.
     auto& scene = f.scene;
@@ -1054,6 +1154,7 @@ void check_native_stock(App& app, bool bench) {
             check_reflection_lighting(f);
             check_reflection_materials(f);
             check_reflection_environment(f);
+            check_reflection_probes(f);
         }
     }
     if (!bench) {

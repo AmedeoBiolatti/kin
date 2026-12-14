@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <kin/platform/log.hpp>
@@ -240,6 +241,12 @@ std::array<SDL_GPUTextureSamplerBinding, 2> GpuRenderer3D::environment_maps(cons
         return {white, white};
     return {{{ctx.environment->specular.handle(), _environment_sampler},
              {ctx.environment->irradiance.handle(), _environment_sampler}}};
+}
+
+// Both stock light passes and native ray hits read the same array, with the environment in layer zero.
+SDL_GPUTextureSamplerBinding GpuRenderer3D::reflection_map(const FrameCtx& ctx) {
+    return ctx.reflections ? SDL_GPUTextureSamplerBinding{ctx.reflections->handle(), _environment_sampler}
+                           : texture_binding(_white_maps, Wrap3D::Repeat, Wrap3D::Repeat, TextureSampler3D{});
 }
 
 void GpuRenderer3D::filter_environment(SDL_GPUCommandBuffer* commands, GpuEnvironment3D& environment) {
@@ -738,7 +745,13 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         const auto& source = _gi_borrowed ? *_gi_borrowed : view;
         const auto gi = gi_atlases(source, ctx.gi_lit);
         const auto env = environment_maps(ctx);
-        const std::array lighting{gi[0], gi[1], gi[2], env[0], env[1]};
+        const std::array lighting{gi[0], gi[1], gi[2], reflection_map(ctx), env[1]};
+        if (ctx.reflections && ctx.probe_count) {
+            params.local_probes = {f32(ctx.probe_count), f32(_reflection_levels - 1), 0, 0};
+            std::copy_n(ctx.probe_records.begin(), ctx.probe_count * 24, params.probe_records.begin());
+        }
+        if (ctx.environment && !ctx.reflections)
+            throw std::runtime_error("reflection environment array unavailable");
         if (ctx.environment) {
             // Generated skies are already oriented in scene space, as in the main light pass.
             const auto turn = Mat4f::rotation_y(ctx.sky_env_used ? 0.f : -lights.environment_rotation);
@@ -1043,15 +1056,22 @@ std::shared_ptr<IReflectionCaptureBackend3D> GpuRenderer3D::create_reflection_ca
 
 void GpuRenderer3D::prepare_reflections(FrameCtx& ctx) {
     ctx.probe_count = 0;
+    ctx.offscreen_probes = 0;
     ctx.reflections = nullptr;
     const Lights3D& lights = ctx.scene.lights;
     if (!_lights_available || !_filter_pipeline || ctx.surface_only)
         return;
-    // The probes that reach the view, with a capture made here: by priority, then the nearest; at most the array's.
+    // Reserve the camera's choices first. Secondary rays can hit boxes behind the eye or across a portal.
+    bool rays = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    rays = ctx.ssr_wanted && ctx.scene.ssr.native_ray_query && !lights.reflection_probes.empty() &&
+           SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false);
+#endif
     struct Chosen {
         const ReflectionProbeSource3D* probe;
         std::shared_ptr<IReflectionCaptureBackend3D> capture;
         f32 distance, volume;
+        bool offscreen;
     };
     std::vector<Chosen> chosen;
     const GpuView3D* view = ctx.view;
@@ -1064,12 +1084,15 @@ void GpuRenderer3D::prepare_reflections(FrameCtx& ctx) {
             !(probe.extent.x > 0.0f && probe.extent.y > 0.0f && probe.extent.z > 0.0f))
             continue;
         const Vec3f centre = probe.position + probe.box_offset;
-        if (ctx.scene.cull && !sphere_in(frustum, centre, length(probe.extent)))
+        const bool offscreen = ctx.scene.cull && !sphere_in(frustum, centre, length(probe.extent));
+        if (offscreen && !rays)
             continue;
         chosen.push_back({&probe, backend, length(centre - ctx.scene.camera.position),
-                          probe.extent.x * probe.extent.y * probe.extent.z});
+                          probe.extent.x * probe.extent.y * probe.extent.z, offscreen});
     }
     std::stable_sort(chosen.begin(), chosen.end(), [](const Chosen& a, const Chosen& b) {
+        if (a.offscreen != b.offscreen)
+            return !a.offscreen;
         return a.probe->priority != b.probe->priority ? a.probe->priority > b.probe->priority : a.distance < b.distance;
     });
     if (chosen.size() > max_reflection_probes3d)
@@ -1193,10 +1216,19 @@ void GpuRenderer3D::prepare_reflections(FrameCtx& ctx) {
         put(r + 12, probe.extent, std::max(probe.blend, 0.0f));
         put(r + 16, parallax, probe.intensity);
         put(r + 20, probe.position, static_cast<f32>(1 + layer) * (probe.diffuse ? 1.0f : -1.0f));
+        if (c.offscreen)
+            ctx.offscreen_probes |= 1u << ctx.probe_count;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (rays && ctx.scene.ssr.native_glossy && !ctx.hybrid_reflections) {
+            taa_hash(ctx.glossy_key, c.capture.get());
+            taa_hash(ctx.glossy_key, capture.captured);
+            taa_hash(ctx.glossy_key, r, 24 * sizeof(f32));
+        }
+#endif
         ++ctx.probe_count;
     }
     ctx.reflections = &_reflections;
-    if (ctx.probe_count > 0)
+    if (ctx.probe_count > u32(std::popcount(ctx.offscreen_probes)))
         ctx.lights_variant = true;
     ctx.stats.reflection_probes = ctx.probe_count;
 }

@@ -15,7 +15,8 @@ layout(set = 0, binding = 3) uniform sampler2D uDepth;
 layout(set = 0, binding = 7) uniform sampler2D uNormals;
 layout(set = 0, binding = 8) uniform sampler2D uGuide;
 layout(set = 0, binding = 11) uniform sampler3D atlases[3];
-layout(set = 0, binding = 12) uniform sampler2D environment_maps[2]; // GGX specular, irradiance
+layout(set = 0, binding = 12) uniform sampler2DArray uEnvSpecular; // layer zero is the environment
+layout(set = 0, binding = 13) uniform sampler2D uEnvIrradiance;
 #define uGiIrradiance atlases[0]
 #define uGiMoments atlases[1]
 #define uGiProbes atlases[2]
@@ -23,6 +24,10 @@ layout(set = 0, binding = 12) uniform sampler2D environment_maps[2]; // GGX spec
 #include "kin_gi.inc.glsl"
 const float PI = 3.14159265359;
 #include "kin_brdf.inc.glsl"
+struct LocalProbes {
+    vec4 probes;
+    vec4 probe[16 * 6];
+};
 struct Lamp {
     vec4 at, colour, axis, cone;
 };
@@ -40,7 +45,11 @@ layout(std430, set = 0, binding = 6) readonly buffer Params {
     KinGiProbes probes;
     Lamp lamps[32];
     KinRayPortal portals[8];
+    LocalProbes local;
 } params;
+#define KIN_PROBE_FRAME params.local
+#include "kin_reflection_probes.inc.glsl"
+#undef KIN_PROBE_FRAME
 #include "kin_depth.inc.glsl"
 #define p params
 float receiver_depth;

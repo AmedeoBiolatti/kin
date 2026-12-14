@@ -332,6 +332,7 @@ struct GpuRenderer3D::FrameCtx {
     // The reflection array (prepare_reflections; null: none) and the probes' records the light variants read.
     const GpuTexture* reflections = nullptr;
     u32 probe_count = 0;
+    u32 offscreen_probes = 0; // bit mask of records used only at native reflection hits
     std::array<f32, max_reflection_probes3d * 24> probe_records{};
     bool sky_env_used =
         false; // `environment` is the sky's own (Lights3D::sky_lights_scene): in world space, no rotation

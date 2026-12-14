@@ -282,7 +282,7 @@ public:
         probe_counts = counted;
         probe_maps = maps;
         reflection = reflections;
-        VkDescriptorSetLayoutBinding bindings[13] = {
+        VkDescriptorSetLayoutBinding bindings[14] = {
             {0, VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
             {2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
@@ -317,8 +317,9 @@ public:
         if (reflection) {
             bindings[si.bindingCount++] = {11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 3,
                                            VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-            bindings[si.bindingCount++] = {12, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2,
-                                           VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            for (uint32_t slot : {12u, 13u})
+                bindings[si.bindingCount++] = {slot, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+                                               VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
         si.pBindings = bindings;
         native_vkcheck(vkCreateDescriptorSetLayout(context.device, &si, nullptr, &set_layout),

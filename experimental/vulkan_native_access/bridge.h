@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define KIN_VK_BRIDGE_ABI 10
+#define KIN_VK_BRIDGE_ABI 11
 #define KIN_VK_REFLECTION_TEXTURES 5
 #define KIN_VK_PROBE_MAPS 128
 typedef struct KinVkContext {
@@ -42,7 +42,7 @@ typedef struct KinVkRayOutput {
     Uint32 width, height, depth;
     const VkDescriptorImageInfo* maps; /* callback-only sampler/image pairs */
     Uint32 map_count;
-    /* Reflections only, in binding order: three GI volumes, environment specular and irradiance. */
+    /* Reflections only, in binding order: three GI volumes, specular array and irradiance. */
     const VkDescriptorImageInfo* lighting;
 } KinVkRayOutput;
 typedef bool (*KinVkRayRecorder)(const KinVkContext*, const KinVkRayOutput*, void*);
