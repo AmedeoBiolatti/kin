@@ -1,5 +1,6 @@
 // Optional external workload. Like scene_bench, uses the stock renderer's source-frame GPU times.
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,7 @@
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
 #include <stdexcept>
+#include <thread>
 #include <unordered_set>
 
 using namespace kin;
@@ -95,7 +97,18 @@ void submit(Scene3D& scene, Assets3D& assets, const std::filesystem::path& root)
 
 int run_material_bench(int argc, char** argv) {
     const bool track = argc == 6 && std::string_view(argv[5]) == "--track";
-    require(argc == 5 || track, "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--track]");
+    std::chrono::nanoseconds interval{};
+    if (argc == 7 && std::string_view(argv[5]) == "--fps") {
+        const std::string_view text = argv[6];
+        unsigned fps = 0;
+        const auto end = text.data() + text.size();
+        const auto result = std::from_chars(text.data(), end, fps);
+        require(result.ec == std::errc{} && result.ptr == end && fps > 0, "--fps requires a positive integer");
+        interval = std::chrono::ceil<std::chrono::nanoseconds>(std::chrono::duration<double>(1.0 / fps));
+        std::cout << "Bistro frame rate limit " << fps << " fps\n";
+    } else {
+        require(argc == 5 || track, "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--track | --fps N]");
+    }
     const std::filesystem::path root = argv[2];
     const std::string mode = argv[3], prefix = argv[4];
     require(mode == "rt" || mode == "voxel" || mode == "off", "invalid GI mode");
@@ -187,6 +200,9 @@ int run_material_bench(int argc, char** argv) {
                 gpu << ',' << frame << '\n';
             }
             renderer.present();
+            // Pace submissions outside cpu_ms. A slow frame never starts a catch-up burst.
+            if (interval.count())
+                std::this_thread::sleep_until(start + interval);
             // The sweep crosses the same positions at i and 606-i. Keep readbacks out of timing runs.
             if (track && ((i >= 255 && i <= 351 && i != 303 && (i - 255) % 4 == 0) || i == 375 || i == 379))
                 capture(shot.name + "-" + std::to_string(i));

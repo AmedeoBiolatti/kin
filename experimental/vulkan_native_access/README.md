@@ -1146,6 +1146,35 @@ In `kin_render3d_tests test_gpu_gi_scene_scrolls`, moving one slab in
 each direction must reproduce a fresh build byte for byte, including
 distances and material data in a 96 × 64 × 96 window.
 
+### Q6.8 pacing the Bistro comparison
+
+The Q6.2 commands run uncapped by default. To compare GPU work at a
+similar submission rate on a laptop with variable clocks, add `--fps N`
+to the benchmark. Use a positive integer. For example, run both modes
+with the same limit and separate output prefixes.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt paced-rt --fps 240
+"$BENCH" --gi-bistro "$CONTENT" voxel paced-voxel --fps 240
+```
+
+After presenting, the benchmark waits until one frame period has passed
+since the start of the render call. A frame that overruns its period
+does not borrow time from the next frame. The wait is outside `cpu_ms`
+and the GPU timestamps. Frame numbers, camera motion, GI settings and
+CSV columns are unchanged. Keep `--track` in a separate run.
+
+Check the actual spacing of consecutive `start_unix_us` samples. A cap
+sets a minimum interval and the wait can overshoot. Report that spacing
+alongside the GPU view time. A lower GPU time under a cap can coexist
+with fewer frames per second. Interleave capped and uncapped runs, and
+record both core and memory clocks, power limits and temperature.
+
+For the street motion check, frames 641 through 734 exclude the two
+slab updates. Compare these same 94 source frames across runs. Keep the
+updates in the ordinary motion window. The clock readings near a frame
+are approximate and several frames can share a reading.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
