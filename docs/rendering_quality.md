@@ -44,6 +44,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.18](#q618-voxel-reuse-during-lamp-animation) checks voxel rebuilds and frame times during the same fades.
 [Q6.19](#q619-a-1080p-walk-with-taa-and-animated-lamps) repeats the comparison with camera motion and TAA at 1920×1080.
 [Q6.20](#q620-voxel-grid-crossings) measures the voxel passes when the moving grid crosses a block boundary.
+[Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) spreads predictable crossings over two frames.
 
 ## What was measured
 
@@ -3310,6 +3311,102 @@ The native worktree's `out/runs/renderer-q620/index.html` lets you
 inspect each crossing. The adjacent `measurements.zip` contains
 the timings, image and voxel hashes, selected captures, test logs
 and analysis scripts.
+
+## Q6.21 preparing voxel coverage before a crossing
+
+**The busiest frame spent 36% less GPU time rebuilding voxels**
+in the repeated crossing test. Total GPU time for the same voxel
+work rose 3%. The aim is to spread out the cost as the camera moves.
+
+### What can safely run early
+
+On an unchanged frame the renderer extrapolates two camera steps
+when the last step was at most one base cell. If that would bring
+in a single slab, it selects the owning triangles and records which
+directions their faces point. The view already has two scratch
+buffers for these results. The old slab is still visible.
+
+At the actual crossing, Kin clears and writes the surface textures,
+then updates distances, lighting and probes. It uses the prepared
+coverage only if all window origins and the ordered voxel inputs
+still match. A different crossing, edits or pending changes cause
+a normal rebuild. The benchmark CSV separates coverage prepared
+early (`prepared`), visible blocks (`blocks`) and the subset of
+visible blocks that used prepared owners (`reused`).
+
+### Repeated café and street crossings
+
+The 512×320 single-level diagnostic moves in 10 cm steps. Each
+eight-frame segment crosses one boundary on frame five. With
+preparation enabled, coverage runs on frame three. The diagnostic
+alternates preparation on and off every round trip, reversing the
+order in two of four runs. GPU timestamps isolate the voxel passes.
+Each mode contributed 96 crossings.
+
+| Median per eight-frame segment, ms | Off | On |
+|---|---:|---:|
+| Peak voxel work on one frame | 1.610 | 1.026 |
+| Total voxel work | 1.610 | 1.659 |
+| Peak full GPU view | 3.926 | 3.343 |
+| Mean full GPU view | 2.518 | 2.540 |
+| CPU render time on frames three and five combined | 7.383 | 7.611 |
+
+Peak voxel work fell in each run, by 37–40%. The pooled comparison
+above takes the median across all approaches. Splitting the work
+requires a second visit to the scene and a second clear dispatch.
+A reversal can waste a preparation.
+
+### The two-level 1080p walk
+
+Both lighting modes on the [Q6.19 route](#q619-a-1080p-walk-with-taa-and-animated-lamps)
+rebuilt the same ten 96-block slabs. Seven crossings used prepared
+coverage. Motion started with an immediate crossing at 384. The
+outer slabs at 424 and 584 had no candidate triangles. The CPU
+checked those empty slabs on both leading frames and skipped GPU
+preparation. The turnaround left one unused prediction at 622,
+covering 11,625 candidate triangles.
+
+| GPU time, ms | Q6.20 | Q6.21 |
+|---|---:|---:|
+| Peak across the crossing and two leading frames | 8.063 | 7.458 |
+| Peak above the local baseline | 2.237 | 1.153 |
+| Three-frame sum above the local baseline | 2.714 | 2.156 |
+| Median over all motion | 5.493 | 5.636 |
+| Mean over all motion | 6.031 | 6.769 |
+| p95 over all motion | 8.630 | 11.369 |
+
+The first three rows compare the same seven events where Q6.21
+reused coverage. For each event, use the median of the five frames
+immediately before the three-frame window as a local baseline.
+The sum subtracts that baseline from each of the three frames.
+Whole-walk statistics include all 480 moving frames. Each row
+reports the median of three run statistics per build, alternating
+builds in pairs and reversing the middle pair.
+
+**The whole walk showed no consistent speedup.** Other compute
+work shared the RTX 4080 Laptop GPU on every run. The first Q6.21
+run hit a thermal limit and had a 20.50 ms median even on frames
+with no grid work. The next two gave 5.61 and 4.37 ms on those
+same frames. Peak time above the local baseline improved in two of
+three pairs. The repeated test gives a clearer estimate of the
+change in voxel work.
+
+All 134 animated-lamp captures and 134 steady controls matched
+Q6.20 byte for byte. The ray budget stayed at 32,768 and measured
+native storage stayed at 553 MiB. All eight comparisons of the raw
+voxel fields matched with preparation on and off, covering both
+directions and both views before and at the crossing.
+
+The scroll regression checks a hit, a wrong prediction and a new
+pillar in a prepared slab against fresh builds. It passed on NVIDIA
+and lavapipe, as did the Vulkan access checks. All 16 stock GI tests
+and four focused GI suites passed on NVIDIA.
+
+See `1a1fe198` on `experiment/renderer3d-ray-slab-prefetch`.
+The native worktree's `out/runs/renderer-q621/index.html` marks
+preparations and crossings. The adjacent `measurements.zip` contains
+the frame data, image and voxel hashes, selected captures, test logs
+and diagnostic scripts.
 
 ## What to improve and how to check it
 
