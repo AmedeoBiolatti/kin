@@ -37,6 +37,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.11](#q611-outer-grid-motion-and-sunlight-changes) follows the camera across grid boundaries and measures how long old light persists.
 [Q6.12](#q612-adaptive-sunlight-history) shortens probe history after sudden changes in sunlight and checks recovery noise.
 [Q6.13](#q613-moving-sun-and-repeated-lighting-changes) tests sun motion, repeated switches and full-strength emissive materials.
+[Q6.14](#q614-separate-sunlight-history) measures the effect of keeping emission and sky history stable as sunlight changes.
 
 ## What was measured
 
@@ -2612,9 +2613,10 @@ the new captures, checks and timings. It reuses Q6.11's archived controls.
 
 ## Q6.13 moving sun and repeated lighting changes
 
-Use the revised `probes.native_adaptive_history` for moving sunlight on
-the daytime Bistro street. Leave it off where steady emissive surfaces
-dominate. The moving sun settled about three times faster in one direction
+The Q6.13 version of `probes.native_adaptive_history` worked well for
+moving sunlight on the daytime Bistro street. Where steady emission
+dominates, see [Q6.14](#q614-separate-sunlight-history).
+The moving sun settled about three times faster in one direction
 and 2.4 times faster on the way back. Bright signs and lamps exposed a
 limit of applying the same history weight to every light source.
 
@@ -2707,6 +2709,78 @@ to the street benchmark. `0dd89827` updates the opt-in history. Open
 `out/runs/renderer-q613/index.html` to compare frames, cycles and
 curves. The adjacent `measurements.zip` includes the controls, trial
 patch, timings, checks and analysis scripts.
+
+## Q6.14 separate sunlight history
+
+Use `probes.native_adaptive_history` when sunlight changes around
+steady lamps and signs. On the [same 20,712 shaded pixels](#strong-emission),
+the new version reached 90% recovery in **all ten switches**. With the
+shared history in Q6.13, none reached that threshold before the next
+switch. The option remains off by default.
+
+### Mixed illumination
+
+Each native lighting ray supplies combined radiance and the contribution
+from emission, sky light and their diffuse bounces. Both estimates use
+the same hit, material and visibility. Store the second estimate with
+the usual history in another 8 × 8 tile. During a response, subtract
+it from combined light in both the current sample and the previous
+history, apply the shorter history to sunlight, then add the normally
+filtered contribution back. Surface shading still reads a single tile.
+
+| Five cycles with full emission | Fixed | Q6.13 | Q6.14 |
+|---|---:|---:|---:|
+| Mean error, dim / bright | 13.88 / 9.71 | 15.29 / 16.03 | 4.23 / 5.43 |
+| Variation, dim / bright | 1.03 / 0.55 | 1.73 / 1.15 | 0.94 / 0.89 |
+| Error remaining at +112 frames | 46.54% / 31.26% | 50.32% / 44.52% | 2.76% / 6.95% |
+| Frames to 90%, dim / bright | Unreached | Unreached | 16–32 / 64–96 |
+
+The mean absolute RGB error fell by 72% on dimming and 66% on
+restoration relative to Q6.13. The [variation measure](#variation-during-recovery)
+fell by 45% and 23%. After restoration the image still fluctuated
+more than fixed history (0.89 versus 0.55). The held-bright control
+measured 0.67. The experiment keeps emission steady throughout.
+Changes to the emitters themselves still use ordinary history.
+
+### Daytime controls
+
+On the daytime street, both versions took 14 frames to dim and 80
+to brighten after isolated switches. Over five cycles, both took
+16–32 frames to dim and 64–80 to brighten. The moving sun took 128
+frames to settle westward and 160 on return in both versions.
+
+Each transition run matched its own held-bright control byte for byte
+over the 127 camera travel samples before the sun changed. Across builds,
+individual channels differed by at most one encoded level, with mean
+absolute error below 0.001. Each build therefore uses its own held
+controls. These tests measure temporal response against steady lighting.
+They do not measure physical accuracy or faster flicker between captures.
+
+### Cost and reproducibility
+
+The two grids held 18,432 probes. The extra RGBA16F tiles cost **9 MiB**
+and the second answer per lighting slot cost **0.5 MiB**. During the sweeps,
+peak reported GPU payload went from 1,850.02 to 1,859.52 MiB. All 32,768 lighting slots
+were preserved. The extra work consists of feedback texture reads,
+buffer writes and filtering. It adds no rays.
+
+On the RTX 4080 Laptop GPU the median full view went from 1.222 to
+1.231 ms during the first 256 frames of each hold. During the two
+128-frame sweeps it went from 2.641 to 4.343 ms. These are medians
+of three interleaved uncapped runs per build without tracking readbacks.
+
+**The timing comparison is inconclusive.** All six runs hit the power
+limit. Other GPU compute processes appeared in all three Q6.13 runs
+and one Q6.14 run. Even the sun shadow pass, which was unchanged,
+ranged from 1.03 to 2.15 ms across the six moving medians. A dedicated
+GPU run is needed to isolate the cost of the second history.
+
+The native change is `330084b7` on
+`experiment/renderer3d-ray-split-history`, based on `0dd89827`.
+Open `out/runs/renderer-q614/index.html` in that worktree to compare
+frames and curves. The adjacent `measurements.zip` contains the new
+captures, controls, timings and analysis scripts. The scripts read
+the prior captures and masks from the Q6.13 archive.
 
 ## What to improve and how to check it
 
