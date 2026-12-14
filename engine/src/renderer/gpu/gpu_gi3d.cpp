@@ -145,7 +145,7 @@ struct GiUpdateUniforms {
     GiProbeUniforms probes;
     u32 batch[4];
     f32 rotation[16];
-    f32 misc[4];                         // hysteresis, the farthest distance kept (in spacings), changing openings
+    f32 misc[4]; // hysteresis, the farthest distance kept (in spacings), changing openings
     struct Opening {
         Vec4f area;                 // centre and reach
         f32 history[max_gi_levels]; // irradiance history cap per level

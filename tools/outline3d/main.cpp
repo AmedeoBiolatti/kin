@@ -24,17 +24,18 @@ int main(int argc, char** argv) {
             app.create_window({.title = "Kin depth/normal graph", .width = 640, .height = 448, .hidden = test});
         Renderer2D renderer{make_render_backend(window, false, true)};
         Renderer3D r3d{renderer};
+        const bool stock = test || (argc > 1 && std::string_view(argv[1]) == "--stock");
+        if (stock && !r3d.capabilities().camera_filter) {
+            std::cerr << "The stock outline requires a native camera filter and sampled depth and normals\n";
+            return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
+        }
         const auto bytes = outline3d_shader("outline.frag.spv");
         auto cube = r3d.create_mesh(meshes::box({2, 2, 2})).value_or({});
         check(bool(cube), "mesh unavailable");
         Scene3D scene;
         scene.camera = Camera3D::look_at({4, 3, 6}, {});
         // --stock reuses the view's prepass. The standalone graph below owns its attachments.
-        if (test || (argc > 1 && std::string_view(argv[1]) == "--stock")) {
-            if (!r3d.capabilities().camera_filter) {
-                std::cerr << "The stock outline requires a native camera filter and sampled depth and normals\n";
-                return std::getenv("KIN_REQUIRE_GPU_TESTS") ? 1 : 77;
-            }
+        if (stock) {
             auto view = r3d.create_view({640, 448}, {.samples = 1, .hdr = true}).value_or({});
             ViewEffects3D effects{.filter = outline3d_shader("ink.frag.spv"), .filter_params = {2, .04f, .8f, 1}};
             scene.ambient_occlusion.enabled = false;

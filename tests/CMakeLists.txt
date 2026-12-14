@@ -612,7 +612,8 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     kin_add_test(kin_render3d_planar_tests kin-render3d-planar SOURCES render3d_planar_tests.cpp)
     target_compile_definitions(kin_render3d_planar_tests PRIVATE
         KIN_ENGINE_SHADERS="${PROJECT_SOURCE_DIR}/engine/shaders")
-    set_tests_properties(kin-render3d-planar PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    # Software Vulkan also renders the moving portal lights, fog and GI sequences in this suite.
+    set_tests_properties(kin-render3d-planar PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     # Reflection probes: weights and box projection, and a capture read by a mirror floor.
     kin_add_test(kin_render3d_reflection_probe_tests kin-render3d-reflection-probes
                  SOURCES render3d_reflection_probe_tests.cpp)

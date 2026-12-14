@@ -618,7 +618,7 @@ private:
             u32 channels = 0; // RGB bits of the beams affected by a moving blocker
         };
         std::array<LampChange, 2 * max_portal_sun_maps> lamp_changes{}; // old and new receiving regions
-        u32 ticks = 0; // renders that had the GI scene
+        u32 ticks = 0;                                                  // renders that had the GI scene
         u64 renders = 0;
         GpuTexture irradiance, moments, probe_data;
         // The probes' light on the view (gi_resolve.comp's; RGBA16F, half its size), and the render before's, which it
@@ -1794,7 +1794,7 @@ private:
         u32 slot = ~0u;
         u64 frame = 0, tests = 0;
         bool observed = false, valid = false;
-        bool rigid = false; // every saved direct row has immutable opaque depth inputs
+        bool rigid = false;             // every saved direct row has immutable opaque depth inputs
         std::optional<u64> fog_casters; // content of those rows, independent of retention and map slots
         struct Row {
             u32 ref, first, count;
