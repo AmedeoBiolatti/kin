@@ -8,6 +8,24 @@
 namespace kin::gpu {
 
 constexpr SDL_GPUTextureFormat hdr_format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+inline SDL_GPUSampleCount sample_count(u32 samples) {
+    return samples >= 8   ? SDL_GPU_SAMPLECOUNT_8
+           : samples >= 4 ? SDL_GPU_SAMPLECOUNT_4
+           : samples >= 2 ? SDL_GPU_SAMPLECOUNT_2
+                          : SDL_GPU_SAMPLECOUNT_1;
+}
+
+inline constexpr SDL_GPUTextureFormat pick_format = SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT; // position, id
+// Ambient occlusion: the pre-pass's world normals (octahedral, two floats), and the result.
+inline constexpr SDL_GPUTextureFormat ao_normal_format = SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+inline constexpr SDL_GPUTextureFormat ao_format = SDL_GPU_TEXTUREFORMAT_R8G8_UNORM; // full/detail AO
+inline constexpr SDL_GPUTextureFormat contact_format = SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+inline constexpr u64 ao_chain_min_pixels =
+    1'500'000; // the linear depth chain pays from about 1080p up (1280 x 720 is 0.92 M, 1920 x 1080 2.07 M)
+inline constexpr u32 ao_chain_levels = 5; // the occlusion's linear depth chain
+inline constexpr SDL_GPUTextureFormat hiz_format =
+    SDL_GPU_TEXTUREFORMAT_R32_FLOAT; // the depth pyramid (Lod3D::occlusion)
+
 // ViewOptions3D::auto_exposure's state (exposure_histogram/adapt.comp): 128 bins, then the exposure and its target.
 constexpr u32 exposure_state_bytes = (128 + 4) * sizeof(u32);
 constexpr SDL_GPUBufferUsageFlags exposure_buffer_usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ |
