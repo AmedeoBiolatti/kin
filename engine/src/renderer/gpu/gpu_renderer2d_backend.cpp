@@ -1466,26 +1466,20 @@ Texture GpuRenderer2DBackend::create_texture(Vec2i size, TextureFormat format, c
 }
 
 #if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
-static u8 bc3_tail_alpha(const CompressedImage& image) {
-    if ((image.format != TextureFormat::Bc3RgbaUnorm && image.format != TextureFormat::Bc3RgbaSrgb) ||
-        image.size.x != image.size.y || !std::has_single_bit(u32(image.size.x)) || image.levels.size() < 2 ||
-        image.levels.back().size.x != 1)
-        return 255;
-    u8 bound = 0;
-    for (const auto& level : std::span(image.levels).last(2)) {
-        // Both levels fit in one block. Interpolated alpha is bounded by the
-        // endpoints except for selector 7 in the six-alpha palette (always 1).
-        const auto& b = level.bytes;
-        bound = std::max({bound, b[0], b[1]});
-        if (b[0] <= b[1]) {
-            const u32 indices = b[2] | (u32(b[3]) << 8) | (u32(b[4]) << 16);
-            for (int y = 0; y < level.size.y; ++y)
-                for (int x = 0; x < level.size.x; ++x)
-                    if (((indices >> (3 * (4 * y + x))) & 7) == 7)
-                        return 255;
-        }
+static u8 bc3_block_alpha_bound(const CompressedImage::Level& level) {
+    // The last three mips fit in one block each. Interpolated alpha is bounded
+    // by the endpoints except for selector 7 in the six-alpha palette (always 1).
+    const auto& b = level.bytes;
+    if (b[0] <= b[1]) {
+        u64 indices = 0;
+        for (int i = 0; i < 6; ++i)
+            indices |= u64(b[2 + i]) << (8 * i);
+        for (int y = 0; y < level.size.y; ++y)
+            for (int x = 0; x < level.size.x; ++x)
+                if (((indices >> (3 * (4 * y + x))) & 7) == 7)
+                    return 255;
     }
-    return bound;
+    return std::max(b[0], b[1]);
 }
 #endif
 
@@ -1501,7 +1495,15 @@ Texture GpuRenderer2DBackend::create_texture_compressed(const CompressedImage& i
     auto backend = std::make_shared<gpu::GpuTextureBackend>(std::move(tex), false, ScaleMode::Nearest, image.format,
                                                            image.levels.size() > 1);
 #if defined(KIN_EXPERIMENTAL_VULKAN_ACCESS) && defined(KIN_EXPERIMENTAL_3D)
-    backend->native_tail_alpha = bc3_tail_alpha(image);
+    if ((image.format == TextureFormat::Bc3RgbaUnorm || image.format == TextureFormat::Bc3RgbaSrgb) &&
+        image.size.x == image.size.y && std::has_single_bit(u32(image.size.x)) && image.levels.size() >= 2 &&
+        image.levels.back().size.x == 1) {
+        const auto n = image.levels.size();
+        backend->native_tail_alpha = std::max(bc3_block_alpha_bound(image.levels[n - 2]),
+                                              bc3_block_alpha_bound(image.levels[n - 1]));
+        if (n >= 3)
+            backend->native_4x4_alpha = bc3_block_alpha_bound(image.levels[n - 3]);
+    }
 #endif
     return Texture{std::move(backend)};
 }

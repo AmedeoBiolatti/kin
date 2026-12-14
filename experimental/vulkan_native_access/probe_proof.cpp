@@ -585,7 +585,23 @@ void check_native_probes(App& app) {
             need(sunlight(MipFilter3D::None) == 0 && std::abs(sunlight(MipFilter3D::Linear) - cosine) < .001f,
                  "secondary rays respect the selected cutout mip");
             params = base_params;
+            // Between the 4x4 and 2x2 levels, nearest can keep a leaf that
+            // trilinear filtering has already made transparent.
+            bc3.levels.front().bytes[0] = 132;
+            cutout.texture = renderer.create_texture_compressed(bc3);
+            cutout.texture_samplers[0]->mip = MipFilter3D::Linear;
+            need(through(.35f).w > 4, "filtered cutout reveals the emitter");
+            cutout.texture_samplers[0]->mip = MipFilter3D::Nearest;
+            need(through(.35f).w < .4f, "nearest mip retains coverage before the halfway point");
             // In BC3's six-alpha palette, selector 7 is opaque even with zero endpoints.
+            // Sample the final texel of the 4x4 block, in the high selector bits.
+            bc3.levels.front().bytes[0] = 0;
+            bc3.levels.front().bytes[7] = 7 << 5;
+            cutout.texture = renderer.create_texture_compressed(bc3);
+            cutout.texture_samplers[0]->mip = MipFilter3D::Linear;
+            cutout.uv_offset = {.375f, .375f};
+            need(through(.35f).w < .4f, "opaque BC3 selector keeps the partially filtered leaf");
+            cutout.uv_offset = {};
             bc3.levels.back().bytes[2] = 7;
             cutout.texture = renderer.create_texture_compressed(bc3);
             need(through(2).w < 3, "opaque BC3 selector in the last mip prevents distance culling");

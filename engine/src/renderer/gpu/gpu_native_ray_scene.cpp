@@ -296,6 +296,11 @@ double determinant(const Mat4f& m) {
     native_require(det != 0 && std::isfinite(det), "singular native instance transform");
     return det;
 }
+// Reserve two UNORM8 codes for rounding in alpha decoding and filtering.
+float cutout_alpha_limit(float cutoff) {
+    return cutoff * 255.f - 2;
+}
+
 // Lower bound on UV area per unit mesh area, shared by every instance.
 // A single bad triangle rules out skipping this mesh. Pad both cross products
 // for float rounding, especially for nearly parallel edges.
@@ -531,10 +536,9 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             const bool masked = material.blend == Blend3D::Mask;
             const auto* texture = masked ? GpuRenderer3D::gpu_texture(material.texture) : nullptr;
             float density = 0;
-            // Opacity and tint can only decrease alpha. Leave room for filtering
-            // and endpoint rounding, including at the cutoff itself.
+            // Opacity and tint can only decrease alpha.
             if (texture && texture->native_tail_alpha < 255 &&
-                texture->native_tail_alpha + 2 < material.alpha_cutoff * 255.f) {
+                texture->native_tail_alpha < cutout_alpha_limit(material.alpha_cutoff)) {
                 if (cached.uv_density < 0)
                     cached.uv_density = minimum_uv_density(*mesh);
                 density = cached.uv_density;
@@ -768,7 +772,19 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             const auto bound = state.maps[base - 1].sampler;
             const bool known = std::any_of(renderer->_samplers.begin(), renderer->_samplers.end(),
                                            [bound](const auto& s) { return s.second == bound; });
-            return known ? std::abs(m.uv_scale.x * m.uv_scale.y) : 0.f;
+            if (!known)
+                return 0.f;
+            // How far before the 2x2 mip is every sample already below cutoff?
+            // Nearest switches halfway. Linear can mix in a bounded fraction of
+            // the 4x4 mip while retaining the two-code margin from prepare_scene.
+            const float tail = gpu->native_tail_alpha;
+            const float fine = gpu->native_4x4_alpha;
+            const float cutoff = cutout_alpha_limit(m.alpha_cutoff);
+            float earlier = .5f;
+            if (sampler.mip == MipFilter3D::Linear)
+                earlier = fine <= cutoff ? 1.f : (cutoff - tail) / (fine - tail);
+            // One mip earlier halves the distance, equivalent to 4x UV area.
+            return std::abs(m.uv_scale.x * m.uv_scale.y) * std::exp2(2 * earlier);
         };
         float min_density = std::numeric_limits<float>::max();
         for (const auto& draw : scene.draws()) {
@@ -924,7 +940,7 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
         d->query_log = query_log;
         d->source_render = source_render;
         d->probe_counter = state.pool->probe_counters[slot];
-        // sample_map reaches the 2x2 mip when density * pi * distance^2 >= rays.
+        // The filtered alpha bound holds when adjusted density * pi * distance^2 >= rays.
         // Add a margin for LOD precision. No split when any near-only draw is unsafe.
         const float split = state.cutout_density > 0
                                 ? 1.125f * std::sqrt(float(params.batch[2]) / (3.14159265f * state.cutout_density))

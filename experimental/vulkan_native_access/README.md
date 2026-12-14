@@ -1096,6 +1096,32 @@ settings and budget. The native proof covers near leaves, opaque surfaces
 behind cutouts, changes to tiling, scale and mip filtering, secondary sun
 blockers and the opaque BC3 selector.
 
+### Q6.6 filtered cutout distance and frame timing
+
+For the Q6.5 group, the CPU now also bounds the 4 × 4 mip. Let `a` be the
+previous upper bound across 2 × 2 and 1 × 1, `b` the 4 × 4 bound and
+`k = 255 * cutoff - 2`. Membership already guarantees `a < k`. With
+linear mip filtering, a blend with weight `w` on the finer level has
+alpha at most `a + w * (b - a)`. The cutoff is therefore safe one mip
+earlier when `b <= k`, or `(k - a) / (b - a)` mips earlier otherwise.
+Nearest mip filtering switches half a level earlier. A missing 4 × 4
+level uses 255 as the upper bound.
+
+For an advance of `f` levels, multiply each draw's UV density by
+`2^(2*f)` before taking the group minimum. This scales its required
+distance by `2^-f`. The two-code allowance, distance headroom, overlapping
+queries and sampler restrictions still apply. The native proof checks
+the different coverage of nearest and linear filtering and an opaque
+selector in the last texel of the 4 × 4 block.
+
+To compare frame pacing, run the Q6.2 commands while sampling GPU clocks
+and power limits. The CPU CSV appends `start_unix_us` just before the timed
+render call. The GPU CSV appends `reported_frame`, the CPU frame in which
+the timing became available. Use the source frame's start and the end
+of the reporting render call to locate nearby telemetry. These times
+bound the work only approximately. Keep using the source frame for
+camera windows and GPU durations.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
