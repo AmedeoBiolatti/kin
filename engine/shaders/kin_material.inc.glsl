@@ -314,7 +314,7 @@ ivec2 kin_ssr_prior_grid() {
     return packed > 0.5 ? ivec2(int(mod(packed, 4096.0)), int(packed / 4096.0)) : (ivec2(frame.ssr.yz) + 1) / 2;
 }
 // A texel of the previous frame's picture at `level` of its pyramid (ssr_pyramid.comp), clamped to the level.
-vec3 kin_ssr_texel(int level, ivec2 q) {
+vec4 kin_ssr_texel(int level, ivec2 q, float depth) {
     const ivec2 grid = kin_ssr_prior_grid();
     uint first = uint(frame.ssr_pyramid.z);
     ivec2 size = grid;
@@ -324,21 +324,51 @@ vec3 kin_ssr_texel(int level, ivec2 q) {
     }
     q = clamp(q, ivec2(0), size - 1);
     const uint at = first + uint(q.y * size.x + q.x) * 2u;
-    return vec3(unpackHalf2x16(kin_ssr[at]), unpackHalf2x16(kin_ssr[at + 1u]).x);
+    const vec4 sample_value = vec4(unpackHalf2x16(kin_ssr[at]), unpackHalf2x16(kin_ssr[at + 1u]));
+    if (depth <= 0.0)
+        return sample_value;
+    // Reject coarse texels across a depth edge or with too many missing rays.
+    const float weight = 1.0 - smoothstep(0.03, 0.12, abs(sample_value.a - depth) / depth);
+    return vec4(sample_value.rgb * weight, weight);
 }
 // The picture at `uv` (0..1, top row first), bilinear in a level, mixed between two levels.
-vec3 kin_ssr_picture(vec2 uv, float level) {
-    vec3 c[2];
+vec4 kin_ssr_filtered(vec2 uv, float level, float depth) {
+    vec4 c[2];
     for (int i = 0; i < 2; ++i) {
         const int l = min(int(level) + i, int(frame.ssr_pyramid.x) - 1);
         const ivec2 size = max(kin_ssr_prior_grid() >> l, ivec2(1));
         const vec2 at = uv * vec2(size) - 0.5;
         const ivec2 base = ivec2(floor(at));
         const vec2 f = at - vec2(base);
-        c[i] = mix(mix(kin_ssr_texel(l, base), kin_ssr_texel(l, base + ivec2(1, 0)), f.x),
-                   mix(kin_ssr_texel(l, base + ivec2(0, 1)), kin_ssr_texel(l, base + ivec2(1, 1)), f.x), f.y);
+        c[i] = mix(mix(kin_ssr_texel(l, base, depth), kin_ssr_texel(l, base + ivec2(1, 0), depth), f.x),
+                   mix(kin_ssr_texel(l, base + ivec2(0, 1), depth), kin_ssr_texel(l, base + ivec2(1, 1), depth), f.x), f.y);
     }
     return mix(c[0], c[1], fract(level));
+}
+vec3 kin_ssr_picture(vec2 uv, float level) {
+    return kin_ssr_filtered(uv, level, 0.0).rgb;
+}
+// Native hits carry current linear radiance and distance. Keep sharp reflections at full resolution.
+vec4 kin_ray_reflection(float depth, float roughness) {
+    const ivec2 grid = ivec2(frame.ssr.yz);
+    const ivec2 at = clamp(ivec2(gl_FragCoord.xy), ivec2(0), grid - 1);
+    const bool glossy = frame.ssr_pyramid.x < 0.0;
+    const uint i = uint(at.y * grid.x + at.x) * (glossy ? 4u : 3u);
+    if (depth <= 0.0 || abs(uintBitsToFloat(kin_ssr[i + 2u]) - depth) > 0.002 * depth + 0.001)
+        return vec4(0.0);
+    const vec4 hit = vec4(unpackHalf2x16(kin_ssr[i]), unpackHalf2x16(kin_ssr[i + 1u]));
+    if (hit.w <= 0.0)
+        return vec4(0.0);
+    if (glossy)
+        return vec4(hit.rgb / max(hit.w, 1e-5), hit.w * (frame.ssr.x - 2.0));
+    const float width = roughness * roughness * hit.w / (depth + hit.w) * frame.ssr_pyramid.y * 0.5 * float(grid.y);
+    vec3 colour = hit.rgb;
+    if (width > 0.5 && frame.ssr_pyramid.x > 0.5) {
+        const float level = clamp(log2(width * 0.5), 0.0, frame.ssr_pyramid.x - 1.0);
+        const vec4 blurred = kin_ssr_filtered(gl_FragCoord.xy / vec2(grid), level, depth);
+        colour = mix(colour, blurred.rgb / max(blurred.a, 1e-4), smoothstep(0.5, 2.0, width) * blurred.a);
+    }
+    return vec4(colour, frame.ssr.x - 2.0);
 }
 // The reflection at `p` (world) along `r` (this fragment's own: its normal map's) and its share (a). The grid texels
 // round the pixel (its own: the trace is a texel a pixel) that traced this fragment's surface (by their depth: an edge's other side, or what glass is in
@@ -1430,7 +1460,8 @@ vec3 kin_lit_surface(KinSurface surface) {
     if (frame.ssr.x > 0.5 && roughness < frame.ssr.w) {
         const float depth = dot(vWorld - frame.eye.xyz, frame.cascade_forward.xyz);
         const vec3 r = reflect(-v, n);
-        const vec4 screen = kin_ssr_reflection(depth, vWorld, r, roughness);
+        const vec4 screen = frame.ssr.x > 1.5 ? kin_ray_reflection(depth, roughness)
+                                              : kin_ssr_reflection(depth, vWorld, r, roughness);
         // The hit's distance was found along the face's own reflection: followed along one the normal map turned much
         // further (past about 20 degrees) it is no guide, and those keep the probes'.
         const float follows = smoothstep(0.8, 0.95, dot(r, reflect(-v, flat_normal)));

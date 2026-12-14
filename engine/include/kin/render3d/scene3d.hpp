@@ -589,6 +589,12 @@ struct ScreenSpaceReflections3D {
     f32 max_distance = 40.0f; // how far (world units) a ray goes
     u32 steps = 48;           // marching steps a ray (8 to 128), then a refinement
     f32 intensity = 1.0f;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // With SSR enabled, prefer one native mirror ray per covered pixel. Unsupported views keep SSR.
+    bool native_ray_query = false;
+    bool native_glossy = false; // GGX samples and reflection history with TAA, mirror rays otherwise
+    u64 max_native_bytes = 32ull * 1024 * 1024; // standalone scene only, native GI shares its own arena
+#endif
 };
 
 struct TemporalAA3D {
@@ -1016,6 +1022,9 @@ public:
         u32 group_first = 0, group_count = 0; // into instance_groups(); ungrouped gaps use per-copy culling
         InstanceBatch3D batch{};              // if set, first/count refer to batch.instances(), not instances()
         DrawClip3D clip = DrawClip3D::camera; // draw_instanced(..., clip)
+        // Within draw_identity(), the draw_revision() at submission, extension or material replacement.
+        // Poses, edits through exposed instance spans, batch contents and texture updates are independent.
+        u64 revision = 0;
     };
     using InstanceGroup = InstanceGroup3D;
     // A batch of particles (draw_particles): its look and sprites [first, first + count) of particle_sprites().

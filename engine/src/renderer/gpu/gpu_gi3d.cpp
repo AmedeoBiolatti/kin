@@ -72,6 +72,7 @@ static_assert(sizeof(GiVoxelizeUniforms) == 176);
 // gi_clear.comp's.
 struct GiClearUniforms {
     u32 size[4]; // voxels a window, blocks in the list
+    u32 clear[4]; // coverage scratch, visible surfaces
 };
 
 // gi_flood.comp's.
@@ -182,7 +183,8 @@ constexpr u32 gi_light_turns = 8;
 constexpr std::array<i32, 5> gi_flood_rounds{8, 4, 2, 1, 1};
 
 constexpr u32 gi_threads = 64;                 // the GI compute shaders' workgroup (gi_probe_update's is 16 x 16)
-static_assert(gi_run_triangles == gi_threads); // the voxelizer's workgroup takes a run
+constexpr u32 gi_voxel_lanes = 16; // threads per triangle in kin_gi_voxelize.inc.glsl
+static_assert(gi_run_triangles == gi_threads && gi_threads % gi_voxel_lanes == 0);
 
 SDL_GPUComputePipeline* make_gi_compute(SDL_GPUDevice* device, std::string_view file, u32 samplers,
                                         u32 readonly_buffers, u32 readwrite_textures, u32 readwrite_buffers,
@@ -869,6 +871,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     u32 levels = 0;
     bool fixed_outer = false;
     const Vec3f camera = scene.camera.position;
+    const auto snap = [&](f32 position, f32 c, int a) {
+        return 8 * static_cast<i32>(std::lround((position / c - size[a] * 0.5f) / 8.0f));
+    };
     for (u32 k = 0; k < wanted; ++k) {
         const f32 c = cell * static_cast<f32>(1u << k);
         std::array<i32, 3> lo{}, need{};
@@ -890,7 +895,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             break;
         }
         for (int a = 0; a < 3; ++a) {
-            origin[k][a] = 8 * static_cast<i32>(std::lround((axis_of(camera, a) / c - size[a] * 0.5f) / 8.0f));
+            origin[k][a] = snap(axis_of(camera, a), c, a);
         }
     }
     const bool decode =
@@ -951,6 +956,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         return false;
     }
 
+    const Vec3f motion = camera - g.centre;
+    const f32 travel_squared = length_squared(motion);
     g.centre = camera;
     g.fixed_outer = fixed_outer;
 
@@ -974,6 +981,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     };
     std::vector<Job> jobs;
     std::vector<Copy> copies;
+    jobs.reserve(scene.draws().size());
+    copies.reserve(g.copy_order.size());
+    if (whole || g.draw_scene != scene.draw_identity()) {
+        g.static_draws.clear();
+        g.draw_scene = scene.draw_identity();
+    }
+    g.static_draws.resize(scene.instances_exposed() ? 0 : scene.draws().size());
     // The emitters: numbered afresh with a whole build (every voxel is made again), else kept.
     if (whole) {
         g.emitter_of.clear();
@@ -1018,6 +1032,39 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         const bool skinned = draw.skinned && mesh->skin && !joints.empty();
         const MeshInstance3D* instances =
             draw.batch ? draw.batch.instances().data() : scene.instances().data() + draw.first;
+        const u32 job = static_cast<u32>(jobs.size());
+        const auto add_job = [&](u32 emitter, bool live_tint, const GiProxy* proxy) {
+            jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
+                            static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
+                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, live_tint,
+                            proxy});
+        };
+
+        // Direct copies are immutable until their draw changes. An edit to another draw (e.g. a lamp
+        // fading) leaves them alone. Read mutable texture state even when the draw itself is unchanged.
+        const std::size_t first_copy = copies.size();
+        if (!g.static_draws.empty() && !draw.batch && !draw.skinned && !mesh->dynamic && !m.surface.backend() &&
+            !m.emits_light()) {
+            auto& saved = g.static_draws[&draw - scene.draws().data()];
+            const auto* base = gpu_texture(m.texture);
+            const auto* emission = gpu_texture(m.emissive_texture);
+            const auto stable = [](const GpuTextureBackend* texture) { return !texture || !texture->premultiplied(); };
+            if (stable(base) && stable(emission)) {
+                const std::array<u64, 2> versions{base ? base->version() : 0, emission ? emission->version() : 0};
+                const std::array<ScaleMode, 2> scales{base ? base->scale_mode() : ScaleMode{},
+                                                       emission ? emission->scale_mode() : ScaleMode{}};
+                if (saved.revision == draw.revision && saved.versions == versions && saved.scales == scales) {
+                    for (u32 i = 0; i < draw.count; ++i) {
+                        const auto& [hash, box] = g.copy_order[saved.first + i];
+                        copies.push_back({job, &instances[i], 0, box, hash});
+                    }
+                    saved.first = first_copy; // earlier draws may have entered or left the area
+                    add_job(0, false, nullptr);
+                    continue;
+                }
+                saved = {draw.revision, first_copy, versions, scales};
+            }
+        }
         GiKey material;
         material.add(mesh->serial);
         material.add(m.color);
@@ -1084,9 +1131,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             }
             material.add(strength);
         }
-        const u32 job = static_cast<u32>(jobs.size());
         const Bounds3D rest = draw.mesh.bounds();
-        bool used = false;
         for (u32 i = 0; i < draw.count; ++i) {
             const MeshInstance3D& copy = instances[i];
             const Mat4f& t = copy.transform;
@@ -1130,14 +1175,14 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             }
             c.hash = key.value;
             copies.push_back(c);
-            used = true;
         }
-        if (used) {
+        if (!g.static_draws.empty() && copies.size() - first_copy != draw.count) {
+            // A partial range would need a separate mapping back to the original instance indices.
+            g.static_draws[&draw - scene.draws().data()].revision = 0;
+        }
+        if (copies.size() != first_copy) {
             any_skinned = any_skinned || skinned;
-            jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
-                            static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
-                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, live_tint,
-                            proxy});
+            add_job(emitter, live_tint, proxy);
         }
     }
     // A copy as the voxelizer reads it (made only for those voxelized).
@@ -1174,15 +1219,15 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     // What changed: the copies that came or went (a copy that moved or changed is one of each), by their hashes.
     const bool same_copies = !whole && copies.size() == g.copy_order.size() &&
                              std::equal(copies.begin(), copies.end(), g.copy_order.begin(),
-                                        [](const Copy& c, u64 previous) { return c.hash == previous; });
+                                        [](const Copy& c, const auto& previous) { return c.hash == previous.first; });
     std::vector<std::pair<u64, Bounds3D>> now;
     std::vector<Bounds3D> changed;
     if (!same_copies) {
         now.reserve(copies.size());
-        g.copy_order.reserve(copies.size());
         for (const Copy& c : copies) {
             now.emplace_back(c.hash, c.box);
         }
+        g.copy_order = now;
         std::sort(now.begin(), now.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         if (!whole) {
             std::size_t i = 0, j = 0;
@@ -1199,6 +1244,37 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             gather_boxes(changed, 64);
         }
     }
+
+    // Only the coverage pass can run early: it writes the view's two scratch buffers. The textures, probes and
+    // lighting must keep the actual window until the crossing. An edit (including a change in draw order) can
+    // change the triangle numbers. Pending edits can add other blocks to the crossing, so exclude them too.
+    const auto visible_origin = origin;
+    if (!same_copies || std::any_of(g.waiting_changes.begin(), g.waiting_changes.end(),
+                                    [](const auto& waiting) { return !waiting.empty(); })) {
+        g.prepared.reset();
+    } else if (origin == g.origin && travel_squared > 0.0f && travel_squared <= cell * cell) {
+        // On a quiet frame look two steps ahead. Bound speculative work to one slab, even on a diagonal.
+        auto ahead = origin;
+        int shifts = 0;
+        for (u32 k = 0; k < levels - (fixed_outer ? 1u : 0u); ++k) {
+            const f32 c = cell * static_cast<f32>(1u << k);
+            for (int a = 0; a < 3; ++a) {
+                ahead[k][a] = snap(axis_of(camera, a) + 2.0f * axis_of(motion, a), c, a);
+                shifts += ahead[k][a] != origin[k][a];
+            }
+        }
+        if (shifts == 1 && (!g.prepared || g.prepared->target != ahead)) {
+            origin = ahead;
+        }
+    }
+    const bool prepare = origin != visible_origin;
+    // The same ordered copies can be grouped into different draws. Cached jobs and copy numbers in the
+    // work list are relative to that grouping, so check the selected copies before using either.
+    const bool reuse_selection =
+        !prepare && g.prepared && g.prepared->target == origin &&
+        std::all_of(g.prepared->selected.begin(), g.prepared->selected.end(),
+                    [&](const auto& entry) { return copies[entry.index].job == entry.job; });
+    const bool reuse = reuse_selection && !g.prepared->work.empty();
 
     // The blocks to make again, each level's: all of them on a whole build, else those its window gained (the camera
     // moved) and those a change reaches into (its box, a voxel more each way). Each as a bit a stored block, a list
@@ -1322,13 +1398,11 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const u64 total_voxels = window_voxels * levels;
     stats.gi_voxels = static_cast<u32>(total_voxels);
     stats.gi_levels = levels;
-    g.origin = origin;
+    g.origin = visible_origin;
     g.cell = cell;
     g.key = settings.value;
     if (!same_copies) {
         g.copies = std::move(now);
-        g.copy_order.resize(copies.size());
-        std::transform(copies.begin(), copies.end(), g.copy_order.begin(), [](const Copy& c) { return c.hash; });
     }
     // Area lights (emitters Exact): the copies' triangles and emitters, made again when the copies change; nothing
     // without a copy that can be one (an emitter the GI numbers, without emissive or base-colour maps), so that such a
@@ -1631,17 +1705,37 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         return true; // nothing it is made of changed, and the windows stayed
     }
 
+    if (prepare) {
+        g.prepared.emplace().target = origin;
+    }
+
     // Each level's jobs: the copies that reach into one of its cores (a voxel more each way), numbered in draw order,
     // and of each the runs of triangles that do (`pairs`: the copy in the job, the run; a skinned copy's all of them,
     // its runs' boxes being at rest).
-    struct LevelJob {
-        u32 job, copy_first, copies, item_first, pair_first, pairs;
-    };
+    using LevelJob = GpuView3D::Gi::LevelJob;
     std::array<std::vector<LevelJob>, max_gi_levels> level_jobs;
     std::vector<GiCopy> records;
     std::vector<u32> pairs;
     u64 voxelized = 0;
     for (u32 k = 0; k < levels; ++k) {
+        if (cores[k].empty()) {
+            continue;
+        }
+        if (reuse_selection) {
+            // A prediction covers exactly one level. Rebuild only its selected instance records,
+            // using this frame's joint offsets and material bindings.
+            auto& slab = *g.prepared;
+            records.reserve(slab.selected.size());
+            for (const auto& entry : slab.selected) {
+                records.push_back(record_of(copies[entry.index]));
+            }
+            level_jobs[k] = std::move(slab.jobs);
+            voxelized = slab.triangles;
+            if (reuse) {
+                dirty = std::move(slab.work);
+            }
+            continue;
+        }
         const f32 c = cell * static_cast<f32>(1u << k);
         std::vector<Bounds3D> regions;
         for (const GiBlocks& b : cores[k]) {
@@ -1698,6 +1792,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                         voxelized += std::min(gi_run_triangles, j.triangles - r * gi_run_triangles);
                     }
                 }
+                if (prepare) {
+                    g.prepared->selected.push_back({at, job});
+                }
                 records.push_back(record_of(copies[at]));
                 ++lj.copies;
                 items += j.triangles;
@@ -1707,6 +1804,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 level_jobs[k].push_back(lj);
             }
         }
+    }
+
+    if (!prepare) {
+        g.prepared.reset(); // the crossing consumed the selection or a different update overwrote scratch
+    } else if (pairs.empty()) {
+        made.clear();
+        return true;
     }
 
     // The uploads: the copies, the poses, each level's dirty blocks' bits and the list of the blocks.
@@ -1721,16 +1825,18 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         _device->upload_storage_buffer(_gi_joints->handle(), 0, bytes, joints.data(), /*cycle=*/true);
     }
     {
-        const u32 pairs_first = static_cast<u32>(dirty.size());
-        dirty.insert(dirty.end(), pairs.begin(), pairs.end()); // the runs to voxelize, after the bits
+        if (!reuse_selection) {
+            const u32 pairs_first = static_cast<u32>(dirty.size());
+            dirty.insert(dirty.end(), pairs.begin(), pairs.end()); // the runs to voxelize, after the bits
+            for (auto& list : level_jobs) {
+                for (LevelJob& lj : list) {
+                    lj.pair_first = pairs_first + lj.pair_first * 2; // in words
+                }
+            }
+        }
         const u32 bytes = static_cast<u32>(dirty.size() * sizeof(u32));
         ensure_buffer(_gi_dirty, bytes, 1024, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(_gi_dirty->handle(), 0, bytes, dirty.data(), /*cycle=*/true);
-        for (std::vector<LevelJob>& list : level_jobs) {
-            for (LevelJob& lj : list) {
-                lj.pair_first = pairs_first + lj.pair_first * 2; // in words
-            }
-        }
         const u32 list = static_cast<u32>(made.size() * sizeof(u32));
         ensure_buffer(_gi_blocks, list, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(_gi_blocks->handle(), 0, list, made.data(), /*cycle=*/true);
@@ -1752,7 +1858,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             g.valid = false;
             return false;
         }
-        const GiClearUniforms u{{size[0], size[1], size[2], static_cast<u32>(made.size())}};
+        const GiClearUniforms u{{size[0], size[1], size[2], static_cast<u32>(made.size())},
+                                {reuse ? 0u : 1u, prepare ? 0u : 1u}};
         SDL_GPUBuffer* list = _gi_blocks->handle();
         SDL_BindGPUComputePipeline(pass, _gi_clear);
         SDL_BindGPUComputeStorageBuffers(pass, 0, &list, 1);
@@ -1768,11 +1875,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     std::array<GiBlocks, max_gi_levels> voxel_bounds{};
     for (u32 k = 0; k < levels; ++k) {
         std::vector<LevelJob>& list = level_jobs[k];
-        std::stable_sort(list.begin(), list.end(), [&](const LevelJob& a, const LevelJob& b) {
-            const Job &x = jobs[a.job], &y = jobs[b.job];
-            return std::tuple{x.mesh->vertices, x.mesh->indices, x.skinned ? x.mesh->skin : nullptr} <
-                   std::tuple{y.mesh->vertices, y.mesh->indices, y.skinned ? y.mesh->skin : nullptr};
-        });
+        if (!reuse_selection) {
+            std::stable_sort(list.begin(), list.end(), [&](const LevelJob& a, const LevelJob& b) {
+                const Job &x = jobs[a.job], &y = jobs[b.job];
+                return std::tuple{x.mesh->vertices, x.mesh->indices, x.skinned ? x.mesh->skin : nullptr} <
+                       std::tuple{y.mesh->vertices, y.mesh->indices, y.skinned ? y.mesh->skin : nullptr};
+            });
+        }
         GiBlocks& round = voxel_bounds[k];
         for (const GiBlocks& b : cores[k]) {
             round = round.empty() ? b : round_both(round, b);
@@ -1843,7 +1952,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 u.first[2] = lj.pair_first;
                 u.first[3] = lj.pairs;
                 SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
-                const std::array<u32, 2> groups = gi_groups(static_cast<u64>(lj.pairs) * gi_run_triangles);
+                const auto groups = gi_groups(static_cast<u64>(lj.pairs) * gi_run_triangles * gi_voxel_lanes);
                 SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
                 ++dispatches;
             }
@@ -1853,7 +1962,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         const std::array<SDL_GPUStorageBufferReadWriteBinding, 2> words_rw{
             SDL_GPUStorageBufferReadWriteBinding{.buffer = g.owners->handle()},
             SDL_GPUStorageBufferReadWriteBinding{.buffer = g.seeds->handle()}};
-        {
+        if (!reuse) {
             const GiMarker marker{commands, _gpu_markers, "kin3d.gi_voxelize"};
             SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, words_rw.data(), 2);
             if (!pass) {
@@ -1863,6 +1972,20 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             SDL_BindGPUComputePipeline(pass, _gi_voxelize);
             voxelize(pass, false);
             SDL_EndGPUComputePass(pass);
+        }
+        if (prepare) {
+            g.prepared->work = std::move(dirty);
+            g.prepared->triangles = voxelized;
+            for (auto& list : level_jobs) {
+                if (!list.empty()) {
+                    g.prepared->jobs = std::move(list);
+                    break;
+                }
+            }
+            stats.gi_prepared_blocks = static_cast<u32>(made.size());
+            stats.gi_dispatches = dispatches;
+            made.clear(); // no lighting, probe placement or history invalidation until the real crossing
+            return true;
         }
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_attributes"};
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
@@ -1914,7 +2037,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
     SDL_GPUBuffer* source = g.owners->handle();
     SDL_GPUBuffer* target = g.seeds->handle();
-    const auto flood_pass = [&](i32 mode, i32 reach) {
+    const auto flood_pass = [&](i32 mode, i32 reach, i32 margin) {
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_flood"};
         const SDL_GPUStorageTextureReadWriteBinding distance{.texture = g.distance.handle()};
         const SDL_GPUStorageBufferReadWriteBinding to{.buffer = target};
@@ -1929,6 +2052,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         for (GiFloodUniforms& u : flood_list) {
             u.mode[0] = mode;
             u.mode[1] = reach;
+            u.mode[2] = margin;
             SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
             const std::array<u32, 2> groups = gi_groups(static_cast<u64>(u.extent[0]) * u.extent[1] * u.extent[2]);
             SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
@@ -1941,7 +2065,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     if (!flood_list.empty()) {
         bool ok = true;
         for (std::size_t r = 0; r < gi_flood_rounds.size(); ++r) {
-            ok = ok && flood_pass((r == 0 ? 1 : 0) | (r + 1 == gi_flood_rounds.size() ? 2 : 0), gi_flood_rounds[r]);
+            const i32 margin = std::accumulate(gi_flood_rounds.begin() + r + 1, gi_flood_rounds.end(), 0);
+            const i32 mode = (r == 0 ? 1 : 0) | (r + 1 == gi_flood_rounds.size() ? 2 : 0);
+            ok = ok && flood_pass(mode, gi_flood_rounds[r], margin);
         }
         if (!ok) {
             g.valid = false;
@@ -1951,6 +2077,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     g.valid = true;
     stats.gi_built = true;
     stats.gi_blocks = static_cast<u32>(made.size());
+    stats.gi_reused_blocks = reuse ? stats.gi_blocks : 0;
     stats.gi_copies = static_cast<u32>(records.size());
     stats.gi_triangles = voxelized;
     stats.gi_dispatches = dispatches;
@@ -2320,12 +2447,14 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
         gi.enabled && settings.enabled && _gi_available && _lights_available && !_gi_off && !_gi_borrowed;
     const bool previous_backend = g.ray_selected;
     g.ray_selected = false;
+    // prepare_probes validates every frame. Preflight only before allocating a new scene.
+    const bool new_scene = !g.ray_scene || g.ray_budget != settings.max_native_bytes;
     if (wanted && valid_area && settings.native_ray_query &&
-        NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback)) {
+        (!new_scene || NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback))) {
         try {
             if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
                 throw std::runtime_error("native GI ray queries were not enabled on this device");
-            if (!g.ray_scene || g.ray_budget != settings.max_native_bytes) {
+            if (new_scene) {
                 g.ray_scene.reset();
                 g.ray_budget = settings.max_native_bytes;
                 g.ray_scene = std::make_shared<NativeRayScene>(

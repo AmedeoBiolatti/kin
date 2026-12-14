@@ -28,7 +28,13 @@ vec4 sample_map(uint index, Surface hit, float distance, bool decode) {
     // Use a quarter of the probe ray angular spacing for the linear footprint.
     // The UV/world area ratio includes both instance scale and material tiling.
     vec2 size = vec2(textureSize(maps[nonuniformEXT(index - 1u)], 0));
+#ifdef KIN_REFLECTIONS
+    // A mirror sees a pixel cone over both legs of the ray.
+    float radius = (receiver_depth + distance) * p.sizes.x;
+    float area = 3.14159265 * radius * radius;
+#else
     float area = 0.78539816 * distance * distance / float(p.batch.z);
+#endif
     float lod = 0.5 * log2(max(hit.uv_area * size.x * size.y * area, 1e-20));
     vec4 texel = textureLod(maps[nonuniformEXT(index - 1u)], hit.uv, lod);
     if (decode)

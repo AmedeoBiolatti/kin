@@ -876,7 +876,8 @@ void check_native_probes(App& app) {
 #endif
             const auto& stats = raster.debug_stats();
             const bool native = stock.global_illumination.probes.native_ray_query && stock.lights.points.empty() &&
-                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native;
+                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native &&
+                                glow.receives_shadow;
             need(stats.gi_lit && stats.gi_resolved && stats.ray_gi_active == native, "lighting-pass backend selection");
             need(stats.ray_gi_fallback.empty() == (!stock.global_illumination.probes.native_ray_query || native),
                  "lighting-pass fallback reason");
@@ -954,6 +955,12 @@ void check_native_probes(App& app) {
     need(draw(live, 1) == fresh_picture(1), "exact-area fallback initializes radiance and its area cache");
     stock.global_illumination.emitters = GiEmitters3D::Probes;
     need(draw(live, 1) == fresh_picture(1), "probe-only lighting resumes native gathering");
+    glow.receives_shadow = false;
+    submit({.5f, 0, 0});
+    need(draw(live, 1) == fresh_picture(1), "a material edit on a warm native scene selects voxel lighting");
+    glow.receives_shadow = true;
+    submit({.5f, 0, 0});
+    need(draw(live, 1) == fresh_picture(1), "restoring the material resumes native gathering");
     refuse_native = true;
     submit({.5f, 0, 0});
     std::string admission;
