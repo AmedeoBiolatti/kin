@@ -34,6 +34,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.8](#q68-frame-pacing-and-sustained-street-slowdowns) compares paced and uncapped street sweeps.
 [Q6.9](#q69-bistro-gi-in-motion) checks both directions of the sweep against Cycles at 36 camera positions.
 [Q6.10](#q610-probe-coverage-on-the-street) measures why the far façade goes dark and compares four probe grids.
+[Q6.11](#q611-outer-grid-motion-and-sunlight-changes) follows the camera across grid boundaries and measures how long old light persists.
 
 ## What was measured
 
@@ -2406,6 +2407,109 @@ grid. Run `--track` separately from timing. All 324 tracking images
 matched the corresponding experiments byte for byte. The native worktree's
 `out/runs/renderer-q610/index.html` compares the images, crops and coverage
 maps. The adjacent `measurements.zip` contains the data and scripts.
+
+## Q6.11 outer grid motion and sunlight changes
+
+**The second level kept the distant wall lit but responded slowly when
+the sun changed.** Across the shaded surfaces, the two-level setup took
+480 frames to complete 90% of the change after dimming and 512 after
+brightening. The [single grid](#q610-probe-coverage-on-the-street)
+took 192 and 224. Keep the two-level setup as a static lighting reference.
+For changing light, test a temporary reduction in irradiance history and
+check how much noise it adds once the light stops changing.
+
+### Returning to the same street positions
+
+The street camera moved 12 m along X and back in 5 cm steps. Both hardware
+GI configurations updated 1,024 probes per frame with 32 rays each. The
+inner window scrolled six times and the outer window four times. Each
+move rebuilt 96 voxel blocks. Both runs reused all 960 mesh acceleration
+structures and the scene structure throughout travel and lighting changes.
+
+| Grid | Mean return Δ | Worst return Δ | Inner step / nearby | Outer step / nearby |
+|---|---:|---:|---:|---:|
+| 48 m | 0.83 | 1.14 | 1.74 / 1.74 | 1.82 / 1.80 |
+| 48 and 96 m | 0.81 | 1.04 | 2.36 / 2.36 | 2.39 / 2.41 |
+
+Return Δ compares 24 matching positions at 0.5 m intervals, in mean
+absolute RGB levels. All GI-off pairs matched exactly. For each step,
+we subtracted the matching GI-off image from each GI image before
+measuring the difference across consecutive frames. This includes
+parallax and shading changes. The single grid serves as a control at
+the four positions where only the two-level run moved its outer window.
+
+The two-level run showed no clear jump at the outer crossings. Each
+step was within 2% of the mean of the two steps on either side. The
+95th percentile of mean changes in 16 × 16 pixel tiles was within 3%.
+This checks the sampled crossings on this street. It can miss flicker
+on small objects. The inner crossings at the start and end use only
+the two adjacent moving steps.
+
+### Dimming the sun and restoring it
+
+After returning to the starting pose, the camera stayed still. The sun
+dropped to 10% at frame 1280 and returned to full strength at frame 2560.
+Each grid also ran the same path under constant full and constant dim sun.
+GI-off lighting switched immediately. All step images captured before
+dimming matched their constant bright controls.
+
+| Region | One level, dim / restore | Two levels, dim / restore |
+|---|---:|---:|
+| Whole image | 80 / 64 | 208 / 192 |
+| Shaded surfaces | 192 / 224 | 480 / 512 |
+| Near façade | 192 / 224 | 400 / 432 |
+| Far façade | 176 / 224 | 592 / 592 |
+
+Each entry is the first frame offset where mean absolute RGB error
+against the new constant-light control fell to 10% of the difference
+between controls and stayed below that threshold at all later samples
+in the hold. Offset zero is the first frame with the new sun. We
+sampled the first 16 frames, then every 16 frames and the last frame
+of each 1,280-frame hold. At 60 renders per second, 480–512 frames
+would take 8.0–8.5 seconds.
+
+The [Q6.9 shaded subset](#where-the-error-changed) contained 35,672
+pixels at this pose. The two façade crops retained only pixels with
+all GI-off channels at or below 5. The single grid's far wall barely
+reacted at all, changing just 1.08 levels against 26–27 for two levels.
+Its shorter settling time there reflects a much smaller signal.
+
+With 90% history, a mature probe keeps about 10% of its old value after
+22 updates. The single grid refreshes each probe every nine frames.
+After new probes have been serviced, two levels divide the same budget
+roughly 2 to 1, stretching that interval to about 13.5 and 27 frames.
+This accounts for much of the delay on the distant wall.
+
+### What a scroll costs
+
+| Grid | Cap, fps | Motion median | Motion p95 | Inner | Outer | Near outer | Frame spacing |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 48 m | 240 | 1.529 | 2.089 | 3.615 | 1.631 | 1.417 | 4.233 |
+| 48 and 96 m | 240 | 1.519 | 1.924 | 3.620 | 2.280 | 1.393 | 4.231 |
+| 48 m | None | 1.549 | 2.063 | 3.720 | 1.615 | 1.391 | 3.962 |
+| 48 and 96 m | None | 1.565 | 2.110 | 3.803 | 2.260 | 1.400 | 3.601 |
+
+Times are milliseconds for the full GPU view during frames 384–863,
+except frame spacing, which measures CPU render starts. Inner and outer
+are the median times at the six inner and four outer crossing positions.
+Near outer pools two frames on either side of each outer crossing.
+Four updates among 480 moving frames can be invisible in p95.
+
+On the RTX 4080 Laptop GPU, another compute process appeared during
+three of the first four motion windows. The table uses medians of the
+next three interleaved rounds. The other process returned intermittently
+during six of those twelve windows. In the one round with no observed
+overlap during motion, two levels took 2.28 ms at outer crossings versus
+1.39 ms nearby at the cap, and 2.26 versus 1.40 ms uncapped. The extra
+work at crossings is clear. Clock and load variation prevent a reliable
+overall speed ranking.
+
+In the native worktree, `1694ed0a` on `experiment/renderer3d-ray-response`
+adds `--response step|bright|dim` to `kin_vulkan_scene_bench --gi-bistro`.
+Use `--grid base` or `--grid two-level`. Capture with `--track` and time
+separately. Open `out/runs/renderer-q611/index.html` for the street views
+and interactive light curves. The adjacent `measurements.zip` contains
+the controls, raw timings, analysis and checks.
 
 ## What to improve and how to check it
 
