@@ -174,6 +174,8 @@ struct RenderDebugStats3D : RenderStats3D {
     u32 gi_levels = 0;
     bool gi_built = false;
     u32 gi_blocks = 0;
+    u32 gi_prepared_blocks = 0; // coverage only, without changing the visible grid
+    u32 gi_reused_blocks = 0;   // blocks in gi_blocks whose coverage was already prepared
     u32 gi_copies = 0;
     u64 gi_triangles = 0;
     u32 gi_dispatches = 0;

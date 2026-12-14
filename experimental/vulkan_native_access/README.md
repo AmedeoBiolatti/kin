@@ -1598,6 +1598,21 @@ the transition into the final hold and the last frame. Omit it for
 timings. Use GPU timestamps by source frame and report the 480 moving
 frames separately from the warm-up and stationary frames.
 
+### Q6.21 preparing voxel coverage before a crossing
+
+Repeat the [1080p walk](#q619-fading-lamps-on-a-1080p-walk). The last
+two columns of the frame CSV, `prepared` and `reused`, count blocks.
+A preparation selects triangle owners in scratch storage on a frame
+with no visible rebuild. A crossing can use those owners when every
+window matches the prediction and the scene inputs are unchanged.
+The `blocks` column still counts only the visible rebuild.
+
+Compare the highest GPU view time across a crossing and the two
+preceding frames. Check the sum too, since the renderer visits the
+scene on two frames. Include the first step and turnaround in the
+whole-walk statistics. The first step has no prior motion to predict
+it, and an approach to a boundary can reverse before crossing it.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

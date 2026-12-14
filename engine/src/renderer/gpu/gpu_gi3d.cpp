@@ -72,6 +72,7 @@ static_assert(sizeof(GiVoxelizeUniforms) == 176);
 // gi_clear.comp's.
 struct GiClearUniforms {
     u32 size[4]; // voxels a window, blocks in the list
+    u32 clear[4]; // coverage scratch, visible surfaces
 };
 
 // gi_flood.comp's.
@@ -870,6 +871,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     u32 levels = 0;
     bool fixed_outer = false;
     const Vec3f camera = scene.camera.position;
+    const auto snap = [&](f32 position, f32 c, int a) {
+        return 8 * static_cast<i32>(std::lround((position / c - size[a] * 0.5f) / 8.0f));
+    };
     for (u32 k = 0; k < wanted; ++k) {
         const f32 c = cell * static_cast<f32>(1u << k);
         std::array<i32, 3> lo{}, need{};
@@ -891,7 +895,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             break;
         }
         for (int a = 0; a < 3; ++a) {
-            origin[k][a] = 8 * static_cast<i32>(std::lround((axis_of(camera, a) / c - size[a] * 0.5f) / 8.0f));
+            origin[k][a] = snap(axis_of(camera, a), c, a);
         }
     }
     const bool decode =
@@ -952,6 +956,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         return false;
     }
 
+    const Vec3f motion = camera - g.centre;
+    const f32 travel_squared = length_squared(motion);
     g.centre = camera;
     g.fixed_outer = fixed_outer;
 
@@ -1201,6 +1207,31 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         }
     }
 
+    // Only the coverage pass can run early: it writes the view's two scratch buffers. The textures, probes and
+    // lighting must keep the actual window until the crossing. An edit (including a change in draw order) can
+    // change the triangle numbers. Pending edits can add other blocks to the crossing, so exclude them too.
+    const auto visible_origin = origin;
+    if (!same_copies || std::any_of(g.waiting_changes.begin(), g.waiting_changes.end(),
+                                    [](const auto& waiting) { return !waiting.empty(); })) {
+        g.prepared_origin.reset();
+    } else if (origin == g.origin && travel_squared > 0.0f && travel_squared <= cell * cell) {
+        // On a quiet frame look two steps ahead. Bound speculative work to one slab, even on a diagonal.
+        auto ahead = origin;
+        int shifts = 0;
+        for (u32 k = 0; k < levels - (fixed_outer ? 1u : 0u); ++k) {
+            const f32 c = cell * static_cast<f32>(1u << k);
+            for (int a = 0; a < 3; ++a) {
+                ahead[k][a] = snap(axis_of(camera, a) + 2.0f * axis_of(motion, a), c, a);
+                shifts += ahead[k][a] != origin[k][a];
+            }
+        }
+        if (shifts == 1 && g.prepared_origin != ahead) {
+            origin = ahead;
+        }
+    }
+    const bool prepare = origin != visible_origin;
+    const bool reuse = !prepare && g.prepared_origin == origin;
+
     // The blocks to make again, each level's: all of them on a whole build, else those its window gained (the camera
     // moved) and those a change reaches into (its box, a voxel more each way). Each as a bit a stored block, a list
     // entry (stored x, y, z and the level), and a box of window blocks (a core). And the floods that give the distances
@@ -1323,7 +1354,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const u64 total_voxels = window_voxels * levels;
     stats.gi_voxels = static_cast<u32>(total_voxels);
     stats.gi_levels = levels;
-    g.origin = origin;
+    g.origin = visible_origin;
     g.cell = cell;
     g.key = settings.value;
     if (!same_copies) {
@@ -1632,6 +1663,9 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         return true; // nothing it is made of changed, and the windows stayed
     }
 
+    // Any actual work below overwrites scratch, whether or not the camera went where we expected.
+    g.prepared_origin.reset();
+
     // Each level's jobs: the copies that reach into one of its cores (a voxel more each way), numbered in draw order,
     // and of each the runs of triangles that do (`pairs`: the copy in the job, the run; a skinned copy's all of them,
     // its runs' boxes being at rest).
@@ -1710,6 +1744,11 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         }
     }
 
+    if (prepare && pairs.empty()) {
+        made.clear();
+        return true;
+    }
+
     // The uploads: the copies, the poses, each level's dirty blocks' bits and the list of the blocks.
     if (!records.empty()) {
         const u32 bytes = static_cast<u32>(records.size() * sizeof(GiCopy));
@@ -1753,7 +1792,8 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             g.valid = false;
             return false;
         }
-        const GiClearUniforms u{{size[0], size[1], size[2], static_cast<u32>(made.size())}};
+        const GiClearUniforms u{{size[0], size[1], size[2], static_cast<u32>(made.size())},
+                                {reuse ? 0u : 1u, prepare ? 0u : 1u}};
         SDL_GPUBuffer* list = _gi_blocks->handle();
         SDL_BindGPUComputePipeline(pass, _gi_clear);
         SDL_BindGPUComputeStorageBuffers(pass, 0, &list, 1);
@@ -1854,7 +1894,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         const std::array<SDL_GPUStorageBufferReadWriteBinding, 2> words_rw{
             SDL_GPUStorageBufferReadWriteBinding{.buffer = g.owners->handle()},
             SDL_GPUStorageBufferReadWriteBinding{.buffer = g.seeds->handle()}};
-        {
+        if (!reuse) {
             const GiMarker marker{commands, _gpu_markers, "kin3d.gi_voxelize"};
             SDL_GPUComputePass* pass = SDL_BeginGPUComputePass(commands, nullptr, 0, words_rw.data(), 2);
             if (!pass) {
@@ -1864,6 +1904,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             SDL_BindGPUComputePipeline(pass, _gi_voxelize);
             voxelize(pass, false);
             SDL_EndGPUComputePass(pass);
+        }
+        if (prepare) {
+            g.prepared_origin = origin;
+            stats.gi_prepared_blocks = static_cast<u32>(made.size());
+            stats.gi_dispatches = dispatches;
+            made.clear(); // no lighting, probe placement or history invalidation until the real crossing
+            return true;
         }
         const GiMarker marker{commands, _gpu_markers, "kin3d.gi_attributes"};
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
@@ -1955,6 +2002,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     g.valid = true;
     stats.gi_built = true;
     stats.gi_blocks = static_cast<u32>(made.size());
+    stats.gi_reused_blocks = reuse ? stats.gi_blocks : 0;
     stats.gi_copies = static_cast<u32>(records.size());
     stats.gi_triangles = voxelized;
     stats.gi_dispatches = dispatches;

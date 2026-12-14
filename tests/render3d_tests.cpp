@@ -3817,6 +3817,7 @@ void test_gpu_gi_scene_scrolls() {
         const kin::Mesh3D ball = r3d.create_mesh(kin::meshes::sphere(0.6f, 32, 16)).value_or({});
         kin::u32 side = 128;
         float camera_z = 0.0f;
+        bool extra_pillar = false;
         const auto scene_of = [&](float x) {
             kin::Scene3D scene;
             scene.camera = kin::Camera3D::look_at({x, 1.5f, camera_z}, {x + 1.0f, 1.5f, camera_z}, 60.0f);
@@ -3834,6 +3835,9 @@ void test_gpu_gi_scene_scrolls() {
                 }
             }
             (void)scene.draw(ball, Mat4f::translation({4.1f, 0.9f, 0.4f}), {.color = Color::rgb(200, 60, 60)});
+            if (extra_pillar) {
+                (void)scene.draw(pillar, Mat4f::translation({5.1f, 1.5f, 0.0f}), {.color = Color::rgb(30, 200, 50)});
+            }
             return scene;
         };
         kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
@@ -3879,6 +3883,32 @@ void test_gpu_gi_scene_scrolls() {
             assert(stats.gi_built && stats.gi_blocks == 8u * 12u);
             (void)same_as_afresh(x);
         }
+
+        // A short stride toward the 0.4 boundary prepares coverage once. The old slab is still visible,
+        // including the pillar that occupies the same storage as part of the future slab.
+        assert(!step(view, 0.25f).gi_built);
+        stats = step(view, 0.31f);
+        assert(!stats.gi_built && !stats.gi_blocks && stats.gi_prepared_blocks == 96);
+        (void)same_as_afresh(0.31f);
+        stats = step(view, 0.37f);
+        assert(!stats.gi_built && !stats.gi_prepared_blocks);
+        stats = step(view, 0.43f);
+        assert(stats.gi_built && stats.gi_blocks == 96 && stats.gi_reused_blocks == 96);
+        (void)same_as_afresh(0.43f);
+
+        // A reversal predicts the opposite slab. Jump past the next positive boundary instead.
+        assert(step(view, 0.41f).gi_prepared_blocks == 96);
+        stats = step(view, 1.3f);
+        assert(stats.gi_built && !stats.gi_reused_blocks);
+        (void)same_as_afresh(1.3f);
+
+        // A new draw in the predicted slab invalidates the previously selected owners.
+        assert(step(view, 0.25f).gi_built);
+        assert(step(view, 0.31f).gi_prepared_blocks == 96);
+        extra_pillar = true;
+        stats = step(view, 0.43f);
+        assert(stats.gi_built && !stats.gi_reused_blocks);
+        (void)same_as_afresh(0.43f);
 
         // Scroll past the row of pillars at z = -2. The inner level gains
         // intersecting X and Z slabs, the outer one only a Z slab.

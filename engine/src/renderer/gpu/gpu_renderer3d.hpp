@@ -23,6 +23,7 @@
 #include <kin/renderer/resource_graph.hpp>
 #include <kin/renderer/shader_reflect.hpp>
 #include <memory>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -526,6 +527,7 @@ private:
         u32 levels = 0;
         f32 cell = 0.0f;
         std::array<std::array<i32, 3>, max_gi_levels> origin{};
+        std::optional<decltype(origin)> prepared_origin; // owners and face bits for one future slab
         u64 key = 0;
         bool valid = false; // the textures hold a built scene
         std::vector<std::pair<u64, Bounds3D>> copies;

@@ -1178,7 +1178,14 @@ the plan's G5b results.
   changed is made in the first level at once after a render in which nothing changed there, else (something that
   keeps moving: an animated character, a falling prop) every fourth render; in level k every 4 x 2^k renders, the
   levels in different renders (the light it bounces is low and slow, the probes' kept over many renders).
-  `debug_stats()`: `gi_built` (anything made this render), `gi_blocks`.
+  On a quiet frame, if the camera moved at most one base cell, the renderer checks whether two more such steps
+  would bring in a single slab. It can select that slab's triangle owners and facing bits early in the view's
+  existing scratch buffers. The current textures, distances, lighting and probes stay on the actual window.
+  The crossing still writes all the slab's surfaces and floods the distances. Changes to the voxel inputs, pending
+  edits or a different crossing discard the prediction. A turn can leave some coverage work unused.
+  In `debug_stats()`, `gi_built` and `gi_blocks` count visible updates. `gi_prepared_blocks` counts coverage work
+  done early, and `gi_reused_blocks` counts how many of the visible blocks used that work. `gi_dispatches` includes
+  early dispatches.
 - **Emitters:** how strongly a material emits is not part of its voxels. An emissive draw's voxels hold its emission at
   a strength of one and the number of its emitter (the draw's material, its strength left out: up to
   `max_gi_emitters`, 2048, numbered afresh with each whole build), and the GI's light multiplies by the emitter's
@@ -1339,7 +1346,8 @@ the plan's G5b results.
   jumps the distances allow, to the first one a surface is in; `Radiance` is the light leaving it, `Irradiance` the
   probes' light there. `r3d.read_gi_scene(view, out)` reads the first level's voxels back (a `GiScene3D`, in its
   window's order), waiting for the GPU. `debug_stats()` has `gi_voxels` (all the levels', 0 without), `gi_levels`,
-  `gi_built`, `gi_blocks`, `gi_copies`, `gi_triangles`, `gi_dispatches`, `gi_probes`, `gi_probes_updated`, `gi_rays`,
+  `gi_built`, `gi_blocks`, `gi_prepared_blocks`, `gi_reused_blocks`, `gi_copies`, `gi_triangles`, `gi_dispatches`,
+  `gi_probes`, `gi_probes_updated`, `gi_rays`,
   `gi_lit` and `gi_resolved`. With `debug.gpu_pass_markers` each of its passes is a debug group (`kin3d.gi_clear`,
   `_voxelize`, `_attributes`, `_flood`, `_place`, `_light`, `_trace`, `_update`, `_resolve`, `_area`).
 - **Cost:** see the plan's G5a to G5c results: the Bistro at 2844 x 1600 on an RTX 4080 laptop, its mannequin

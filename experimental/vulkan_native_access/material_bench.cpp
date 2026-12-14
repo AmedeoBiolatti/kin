@@ -289,7 +289,7 @@ int run_material_bench(int argc, char** argv) {
                           {"street", {-14, 1.655f, 6}, {.877f, 0, -.4805f}},
                           {"terrace", {-1.9f, 1.655f, -5.9f}, {0, .08716f, -.99619f}}};
     std::ofstream cpu(prefix + ".csv"), gpu(prefix + ".gpu.csv");
-    cpu << "frame,cpu_ms,payload,native_bytes,probes,rays,active,blas,tlas,blocks,shadow_cached,start_unix_us\n";
+    cpu << "frame,cpu_ms,payload,native_bytes,probes,rays,active,blas,tlas,blocks,shadow_cached,start_unix_us,prepared,reused\n";
     gpu << "frame,blas,tlas,sun,geometry,blas_ms,tlas_ms,gather,main,output,view,reported_frame\n";
     auto target = renderer.create_render_target({width, height});
     const auto capture = [&](const std::string& name) {
@@ -372,7 +372,8 @@ int run_material_bench(int argc, char** argv) {
             cpu << frame << ',' << ms << ',' << renderer.backend_stats().gpu_memory.payload_bytes() << ','
                 << s.ray_gi_native_bytes << ',' << s.gi_probes << ',' << s.gi_rays << ',' << s.ray_gi_active << ',' << s.ray_gi_blas_builds << ','
                 << s.ray_gi_tlas_builds << ',' << s.gi_blocks << ',' << s.shadow_cached
-                << ',' << std::chrono::duration_cast<std::chrono::microseconds>(wall).count() << '\n';
+                << ',' << std::chrono::duration_cast<std::chrono::microseconds>(wall).count()
+                << ',' << s.gi_prepared_blocks << ',' << s.gi_reused_blocks << '\n';
             for (u32 j = 0; j < s.native_gpu_timing_count; ++j) {
                 const auto& t = s.native_gpu_timings[j];
                 gpu << t.source_render - 1 << ',' << t.blas_builds << ',' << t.tlas_builds;
