@@ -140,8 +140,8 @@ int run_material_bench(int argc, char** argv) {
                           {"street", {-14, 1.655f, 6}, {.877f, 0, -.4805f}},
                           {"terrace", {-1.9f, 1.655f, -5.9f}, {0, .08716f, -.99619f}}};
     std::ofstream cpu(prefix + ".csv"), gpu(prefix + ".gpu.csv");
-    cpu << "frame,cpu_ms,payload,native_bytes,probes,rays,active,blas,tlas,blocks,shadow_cached\n";
-    gpu << "frame,blas,tlas,sun,geometry,blas_ms,tlas_ms,gather,main,output,view\n";
+    cpu << "frame,cpu_ms,payload,native_bytes,probes,rays,active,blas,tlas,blocks,shadow_cached,start_unix_us\n";
+    gpu << "frame,blas,tlas,sun,geometry,blas_ms,tlas_ms,gather,main,output,view,reported_frame\n";
     auto target = renderer.create_render_target({width, height});
     const auto capture = [&](const std::string& name) {
         Image image;
@@ -163,6 +163,9 @@ int run_material_bench(int argc, char** argv) {
                 eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;
             scene.camera = Camera3D::look_at(eye, eye + shot.direction, 75);
             scene.camera.z_far = 250;
+            // Bound asynchronous GPU execution between submitting this frame
+            // and seeing its timestamps. Keep wall-clock reads outside cpu_ms.
+            const auto wall = std::chrono::system_clock::now().time_since_epoch();
             const auto start = std::chrono::steady_clock::now();
             require(bool(r3d.render(view, scene)), "render failed");
             const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
@@ -174,13 +177,14 @@ int run_material_bench(int argc, char** argv) {
                         !s.native_gpu_timing_skipped && !s.device_waits, "timing or device wait");
             cpu << frame << ',' << ms << ',' << renderer.backend_stats().gpu_memory.payload_bytes() << ','
                 << s.ray_gi_native_bytes << ',' << s.gi_probes << ',' << s.gi_rays << ',' << s.ray_gi_active << ',' << s.ray_gi_blas_builds << ','
-                << s.ray_gi_tlas_builds << ',' << s.gi_blocks << ',' << s.shadow_cached << '\n';
+                << s.ray_gi_tlas_builds << ',' << s.gi_blocks << ',' << s.shadow_cached
+                << ',' << std::chrono::duration_cast<std::chrono::microseconds>(wall).count() << '\n';
             for (u32 j = 0; j < s.native_gpu_timing_count; ++j) {
                 const auto& t = s.native_gpu_timings[j];
                 gpu << t.source_render - 1 << ',' << t.blas_builds << ',' << t.tlas_builds;
                 for (auto v : t.ms)
                     gpu << ',' << v;
-                gpu << '\n';
+                gpu << ',' << frame << '\n';
             }
             renderer.present();
             // The sweep crosses the same positions at i and 606-i. Keep readbacks out of timing runs.
