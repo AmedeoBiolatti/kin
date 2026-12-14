@@ -1632,6 +1632,23 @@ stationary frames 256–383 and 928–991. Compare the same frames
 with tracking disabled for both builds. For the image check use
 `--track` on both `groups-fade` and `groups-on`.
 
+### Q6.24 profiling native scene preparation
+
+Use the same Q6.23 walk and compare the same source frames. Time
+`select_ray_gi` separately from frame graph recording. It includes
+scene validation, preparing geometry for ray queries and packing the
+probe materials. The first frame checks support before allocating
+the scene. On subsequent frames with the same budget,
+`prepare_probes` performs the only validation. Changing a material
+can still select voxel lighting before sun shadows are planned.
+
+For CPU submission costs, use `RenderDebugStats3D::graph_pass_ms`
+with the pass indices from `stock_frame_graph3d()`. The main, sun
+shadow and prepass times include recording draw commands. Use the
+GPU timestamps in the benchmark CSV for the cost on the device.
+Run the benchmark without extra timers for the full `cpu_ms`
+comparison.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled

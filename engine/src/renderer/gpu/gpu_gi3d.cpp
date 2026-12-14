@@ -2447,12 +2447,14 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
         gi.enabled && settings.enabled && _gi_available && _lights_available && !_gi_off && !_gi_borrowed;
     const bool previous_backend = g.ray_selected;
     g.ray_selected = false;
+    // prepare_probes validates every frame. Preflight only before allocating a new scene.
+    const bool new_scene = !g.ray_scene || g.ray_budget != settings.max_native_bytes;
     if (wanted && valid_area && settings.native_ray_query &&
-        NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback)) {
+        (!new_scene || NativeRayScene::validate_probe_scene(scene, stats.ray_gi_fallback))) {
         try {
             if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
                 throw std::runtime_error("native GI ray queries were not enabled on this device");
-            if (!g.ray_scene || g.ray_budget != settings.max_native_bytes) {
+            if (new_scene) {
                 g.ray_scene.reset();
                 g.ray_budget = settings.max_native_bytes;
                 g.ray_scene = std::make_shared<NativeRayScene>(

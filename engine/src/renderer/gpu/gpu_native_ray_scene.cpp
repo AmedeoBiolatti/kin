@@ -585,7 +585,7 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             native_require(!draw.skinned && !draw.mesh.skinned() && !draw.mesh.morph_target_count(),
                            "native skinned/morphed casters unsupported");
             native_require(draw.clip != DrawClip3D::whole_if_cut, "native portal-conditional caster unsupported");
-            auto mesh = std::dynamic_pointer_cast<GpuMesh3D>(draw.mesh.backend());
+            const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
             native_require(mesh && mesh->device && *mesh->device == *state.alive && !mesh->dynamic &&
                                !mesh->gi_triangles.empty(),
                            "native caster is foreign, dynamic or lacks retained level-zero triangles");
@@ -596,12 +596,12 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             const bool mapped = probes && (draw.material.texture || draw.material.emissive_texture);
             // Map nodes keep stable addresses across rehashes. The index is valid
             // only if this prepare has already put this node in the ordered list.
-            auto& cached = state.cache[mesh.get()];
+            auto& cached = state.cache[mesh];
             auto& entry = cached.entry;
             if (cached.index >= wanted.size() || wanted[cached.index].entry != &entry) {
                 native_require(wanted.size() < state.limits.meshes, "native mesh budget exhausted");
                 if (entry.mesh.expired() || entry.serial != mesh->serial || entry.content != mesh->content) {
-                    entry = {mesh.get(), mesh, mesh->serial, mesh->content, {}};
+                    entry = {mesh, draw.mesh.backend(), mesh->serial, mesh->content, {}};
                     cached.uv_density = -1;
                 }
                 cached.index = wanted.size();
@@ -765,7 +765,7 @@ bool NativeRayScene::validate_probe_scene(const Scene3D& scene, std::string& err
             if (!draw.count)
                 continue;
             const auto& m = draw.material;
-            auto mesh = std::dynamic_pointer_cast<GpuMesh3D>(draw.mesh.backend());
+            const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
             native_require(m.casts_shadow && m.receives_shadow && !m.unlit && !m.wireframe &&
                                (m.blend == Blend3D::Opaque || (m.blend == Blend3D::Mask && m.texture)) &&
                                !m.shader && !m.surface && !m.graph_maps && mesh && mesh->native_uniform_colour,
@@ -863,6 +863,11 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             // One mip earlier halves the distance, equivalent to 4x UV area.
             return std::abs(m.uv_scale.x * m.uv_scale.y) * std::exp2(2 * earlier);
         };
+        const auto channel = [renderer](u8 a, u8 b) {
+            if (renderer)
+                return renderer->_srgb_to_linear[a] * renderer->_srgb_to_linear[b];
+            return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
+        };
         const bool history = scene.global_illumination.probes.native_adaptive_history;
         bool grouped = false;
         float min_density = std::numeric_limits<float>::max();
@@ -882,9 +887,6 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
                 if (density > 0)
                     draw_density = std::min(draw_density, density);
                 const auto tint = rows[draw.first + i].tint;
-                const auto channel = [](u8 a, u8 b) {
-                    return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
-                };
                 ProbeMaterial material;
                 material.triangles = {u32(entry->blas->input.offset / sizeof(f32)), entry->blas->count,
                                       u32(entry->blas->attributes.offset / sizeof(f32)), 0};
