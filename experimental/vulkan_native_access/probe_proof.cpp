@@ -291,6 +291,37 @@ void check_native_probes(App& app) {
     need(std::abs(bounced[3].x - srgb_to_linear(128.f / 255) * .25f) < .0002f &&
              std::abs(bounced[3].y - .25f) < .0002f && bounced[3].z == 0,
          "analytic previous-probe bounce feedback");
+    {
+        // A distinct second feedback tile separates emission and sky bounces from sunlight.
+        auto wide = device.create_volume(32, 16, 2, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, use);
+        std::vector<u16> tiles(32 * 16 * 2 * 4);
+        for (u32 i = 0; i < tiles.size(); ++i)
+            tiles[i] = i % 4 == 3 ? 0x3c00 : ((i / 4) % 32 < 16 ? 0x3400 : 0x3000);
+        upload(device, wide, 32, 16, 2, tiles);
+        auto dual = device.create_buffer(
+            SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 512);
+        material.set_emission({0, .5f, 0});
+        params.sun_colour.y = 1;
+        source(2);
+        need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+        auto frame = device.begin_frame();
+        need(!cache.record_probes(frame, rays, list, probes, wide, moments, params, error),
+             "split gather refuses a single answer buffer");
+        need(cache.record_probes(frame, dual, list, probes, wide, moments, params, error), error);
+        frame.submit();
+        std::vector<u8> bytes;
+        need(device.read_buffer(dual.handle(), 0, 512, bytes), "split ray readback");
+        std::array<Vec4f, 32> answers;
+        std::memcpy(answers.data(), bytes.data(), 512);
+        need(std::abs(answers[3].y - 1.75f) < .0002f && std::abs(answers[19].y - .625f) < .0002f &&
+                 answers[3].w == bounced[3].w,
+             "combined and non-solar answers include emission and distinct previous bounces");
+        need(answers[15].w == 1e4f && std::abs(answers[15].y - .1f) < .0001f && answers[31].y == answers[15].y,
+             "sky miss contributes to both answers");
+        material.set_emission({0, 0, 0});
+        params.sun_colour.y = 0;
+        source(2);
+    }
     params.probes[1].z = .5f;
     const auto reduced = gather();
     need(std::abs(reduced[3].x - bounced[3].x * .5f) < .0002f && std::abs(reduced[3].y - bounced[3].y * .5f) < .0002f,
@@ -434,6 +465,7 @@ void check_native_probes(App& app) {
         const auto across = gather();
         need(across[0].y == 1 && across[1].x == 1, "barycentric UVs cross the middle of the plane");
         material.uv_scale = {0, 0};
+        scene.global_illumination.probes.native_adaptive_history = true;
         material.uv_offset = {1.25f, .5f};
         source(2);
         auto hit = gather()[0];
@@ -474,6 +506,9 @@ void check_native_probes(App& app) {
         source(2);
         hit = gather()[0];
         need(hit.x == 0 && hit.y == 1, "opaque surface samples RGB independently of alpha");
+        need(cache.stats().emission_change == 1, "base-relative emission follows UV edits");
+        gather();
+        need(cache.stats().emission_change == 0, "unchanged emitter does not repeat the transition");
         material.texture_samplers[0] = TextureSampler3D{.mip = MipFilter3D::None};
         material.uv_offset.x = .5f;
         source(2);
@@ -494,6 +529,9 @@ void check_native_probes(App& app) {
         source(2);
         need(gather()[0].w == 1e4f, "cutout primary sees the sky");
         const auto masked = cache.stats();
+        need(renderer.update_texture(material.emissive_texture, {0, 0}, {1, 1}, blue), "emissive texture update");
+        gather();
+        need(cache.stats().emission_change == 1, "texture version triggers emission response");
         material.uv_offset.x = .25f;
         source(2);
         need(std::abs(gather()[0].w - 2 / .9375f) < .001f, "cutout primary sees the plane");
@@ -502,6 +540,82 @@ void check_native_probes(App& app) {
         need(renderer.update_texture(texture, {0, 0}, {1, 1}, hole), "punch hole in current backing");
         need(gather()[0].w == 1e4f && cache.stats().tlas_builds == masked.tlas_builds,
              "updated mask is visible without a TLAS rebuild");
+        need(cache.stats().emission_change == 0, "independent emission ignores base map edits");
+        const auto ambient = scene.lights.ambient;
+        scene.lights.ambient = {0, 0, 0};
+        const auto prepare_lamp = [&](float strength) {
+            material.emissive = strength;
+            source(2);
+            need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+            return cache.stats();
+        };
+        const auto lit_lamp = prepare_lamp(2);
+        const auto muted = prepare_lamp(0);
+        need(muted.emission_reference == -lit_lamp.emission_reference && muted.emission_change == 0 &&
+                 muted.probe_revision != lit_lamp.probe_revision, "switch-off retains transport and wakes the grid");
+        need(prepare_lamp(0).probe_revision == muted.probe_revision, "muted state stays settled");
+        const auto restored = prepare_lamp(2);
+        need(restored.emission_reference == lit_lamp.emission_reference && restored.emission_change == 0 &&
+                 restored.probe_revision != muted.probe_revision, "restore the matching emission history");
+        prepare_lamp(0);
+        const auto replacement = prepare_lamp(1);
+        need(replacement.emission_reference != lit_lamp.emission_reference && replacement.emission_change == .5f,
+             "a different brightness invalidates the muted history");
+        scene.lights.ambient = {.1f, 0, 0};
+        prepare_lamp(1);
+        const auto with_sky = prepare_lamp(0);
+        need(with_sky.emission_reference > 0 && with_sky.emission_change == 1, "preserve ambient on lamp changes");
+        using Group = Material3D::EmissionGroup;
+        const auto banks = [&](float a, float b, Group second = Group::B) {
+            material.native_emission_group = Group::A;
+            material.emissive = a;
+            source(2);
+            auto other = material;
+            other.native_emission_group = second;
+            other.emissive = b;
+            need(bool(scene.draw(mesh, Mat4f::translation({0, 0, 4}) * Mat4f::rotation_x(-90), other)), "second bank");
+            need(cache.prepare_probes(scene, shader, error, false, false, gpu), error);
+            return cache.stats();
+        };
+        const auto both = banks(1, 2);
+        const auto only_b = banks(0, 2);
+        const auto only_a = banks(1, 0);
+        const auto neither = banks(0, 0);
+        const auto again = banks(1, 2);
+        const Vec3f unit{1, 1, 1};
+        need(both.emission_groups && only_b.emission_scale[0].xyz() == Vec3f{} &&
+                 only_b.emission_scale[1].xyz() == unit && only_a.emission_scale[0].xyz() == unit &&
+                 only_a.emission_scale[1].xyz() == Vec3f{} && neither.emission_scale[0].xyz() == Vec3f{} &&
+                 neither.emission_scale[1].xyz() == Vec3f{} && again.emission_scale == both.emission_scale,
+             "independent banks share a stable material snapshot under ambient light");
+        need(only_a.probe_revision == only_b.probe_revision && only_a.emission_change == 0 &&
+                 only_b.emission_change == 0 && neither.emission_change == 0 && again.emission_change == 0,
+             "gain edits preserve settled probes and steady light");
+        banks(0, 2);
+        material.emission_color = {.5f, 0, .5f};
+        const auto tinted = banks(.5f, 3);
+        need(tinted.emission_scale[0].xyz() == Vec3f{.25f, 0, 1} &&
+                 tinted.emission_scale[1].xyz() == Vec3f{.75f, 0, 3} &&
+                 tinted.probe_revision == both.probe_revision, "dim, brighten and tint from the lit reference");
+        material.emission_color = {1, 1, .25f};
+        need(banks(1, 2).emission_scale == both.emission_scale, "zero channels can return without drift");
+        const auto shared = banks(1, 2, Group::A);
+        const auto dimmed = banks(.25f, .5f, Group::A);
+        need(dimmed.emission_scale[0].xyz() == Vec3f{.25f, .25f, .25f} &&
+                 dimmed.probe_revision == shared.probe_revision, "different lamps share proportional gains");
+        const auto subset = banks(0, 2, Group::A);
+        need(subset.emission_scale[0].xyz() == unit && subset.emission_change == 1 &&
+                 subset.emission_reference != shared.emission_reference, "partial edits retire scaled samples");
+        const auto cold = banks(1, 2, Group::A);
+        need(cold.probe_revision != subset.probe_revision && cold.emission_change == 1,
+             "a previously dark emitter needs its own samples");
+        banks(0, 0, Group::A);
+        material.uv_offset.x += .1f;
+        const auto remapped = banks(0, 0, Group::A);
+        need(remapped.emission_reference != cold.emission_reference && remapped.emission_scale[0].xyz() == unit,
+             "UV changes cannot revive the hidden group");
+        scene.lights.ambient = ambient;
+        scene.global_illumination.probes.native_adaptive_history = false;
         material = {};
         params.sun_direction = {.70710678f, 0, -.70710678f, 1};
         params.sun_colour = {1, 1, 1, 0};
@@ -762,7 +876,8 @@ void check_native_probes(App& app) {
 #endif
             const auto& stats = raster.debug_stats();
             const bool native = stock.global_illumination.probes.native_ray_query && stock.lights.points.empty() &&
-                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native;
+                                stock.global_illumination.emitters == GiEmitters3D::Probes && !refuse_native &&
+                                glow.receives_shadow;
             need(stats.gi_lit && stats.gi_resolved && stats.ray_gi_active == native, "lighting-pass backend selection");
             need(stats.ray_gi_fallback.empty() == (!stock.global_illumination.probes.native_ray_query || native),
                  "lighting-pass fallback reason");
@@ -840,6 +955,12 @@ void check_native_probes(App& app) {
     need(draw(live, 1) == fresh_picture(1), "exact-area fallback initializes radiance and its area cache");
     stock.global_illumination.emitters = GiEmitters3D::Probes;
     need(draw(live, 1) == fresh_picture(1), "probe-only lighting resumes native gathering");
+    glow.receives_shadow = false;
+    submit({.5f, 0, 0});
+    need(draw(live, 1) == fresh_picture(1), "a material edit on a warm native scene selects voxel lighting");
+    glow.receives_shadow = true;
+    submit({.5f, 0, 0});
+    need(draw(live, 1) == fresh_picture(1), "restoring the material resumes native gathering");
     refuse_native = true;
     submit({.5f, 0, 0});
     std::string admission;

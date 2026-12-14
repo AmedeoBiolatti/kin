@@ -40,6 +40,10 @@ struct NativeGiQuerySample3D {
 // snapshot never triggers a GPU readback.
 struct RenderDebugStats3D : RenderStats3D {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool ray_reflections_active = false, ray_reflections_shared = false;
+    bool ray_glossy_active = false, ray_glossy_history = false;
+    std::string ray_reflections_fallback;
+    u64 ray_reflections_blas_builds = 0, ray_reflections_tlas_builds = 0, ray_reflections_native_bytes = 0;
     bool ray_shadow_active = false;
     bool ray_gi_active = false;
     std::string ray_gi_fallback;
@@ -174,6 +178,8 @@ struct RenderDebugStats3D : RenderStats3D {
     u32 gi_levels = 0;
     bool gi_built = false;
     u32 gi_blocks = 0;
+    u32 gi_prepared_blocks = 0; // coverage only, without changing the visible grid
+    u32 gi_reused_blocks = 0;   // blocks in gi_blocks whose coverage was already prepared
     u32 gi_copies = 0;
     u64 gi_triangles = 0;
     u32 gi_dispatches = 0;

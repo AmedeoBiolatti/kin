@@ -23,7 +23,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     ivec4 extent; // xyz: its voxels a side
     ivec4 write;  // xyz: the write box's first voxel, w: 0
     ivec4 write_extent;
-    ivec4 mode;   // x: bit 0 the first round, bit 1 the last; y: the round's reach
+    ivec4 mode;   // x: bit 0 the first round, bit 1 the last; y: this jump; z: total remaining reach
 } p;
 
 const uint none = 0xffffffffu;
@@ -49,10 +49,6 @@ ivec3 stored_at(ivec3 local) {
     return ivec3(st.xy, st.z + int(p.size.w) * size.z);
 }
 
-uint seed_at(ivec3 local) {
-    return texelFetch(uGiAlbedo, stored_at(local), 0).a > 0.0 ? pack(local) : none;
-}
-
 uint index_of(ivec3 local) {
     return uint(local.x) + p.size.x * (uint(local.y) + p.size.y * (uint(local.z) + p.size.w * p.size.z));
 }
@@ -66,24 +62,40 @@ void main() {
     const ivec3 local =
         p.box.xyz + ivec3(int(i) % extent.x, (int(i) / extent.x) % extent.y, int(i) / (extent.x * extent.y));
     const bool last = (p.mode.x & 2) != 0;
-    // No next round reads the margin or needs another copy of the seeds.
-    if (last && (any(lessThan(local, p.write.xyz)) ||
-                 any(greaterThanEqual(local, p.write.xyz + p.write_extent.xyz)))) {
+    // A seed farther out cannot reach the write box in the remaining jumps.
+    // Still read the full source box, including the previous round's margin.
+    const int margin = p.mode.z;
+    if (any(lessThan(local, p.write.xyz - margin)) ||
+        any(greaterThanEqual(local, p.write.xyz + p.write_extent.xyz + margin))) {
         return;
     }
     const uint at = index_of(local);
     const bool first = (p.mode.x & 1) != 0;
-    uint best = first ? seed_at(local) : source[at];
-    float best_d = best != none ? squared(local, unpack(best)) : 1e30;
+    uint best = none;
+    float best_d = 1e30;
     const int reach = p.mode.y;
+    // The 27 taps use just three coordinates per axis. Wrap each once, including
+    // the centre, then combine the components for each in-bounds neighbour.
+    ivec3 locations[3];
+    if (first) {
+        for (int j = 0; j < 3; ++j) {
+            locations[j] = stored_at(local + (j - 1) * reach);
+        }
+    }
     for (int z = -1; z <= 1; ++z) {
         for (int y = -1; y <= 1; ++y) {
             for (int x = -1; x <= 1; ++x) {
                 const ivec3 q = local + ivec3(x, y, z) * reach;
-                if ((x | y | z) == 0 || any(lessThan(q, p.box.xyz)) || any(greaterThanEqual(q, p.box.xyz + extent))) {
+                if (any(lessThan(q, p.box.xyz)) || any(greaterThanEqual(q, p.box.xyz + extent))) {
                     continue;
                 }
-                const uint s = first ? seed_at(q) : source[index_of(q)];
+                uint s;
+                if (first) {
+                    const ivec3 texel = ivec3(locations[x + 1].x, locations[y + 1].y, locations[z + 1].z);
+                    s = texelFetch(uGiAlbedo, texel, 0).a > 0.0 ? pack(q) : none;
+                } else {
+                    s = source[index_of(q)];
+                }
                 if (s == none) {
                     continue;
                 }

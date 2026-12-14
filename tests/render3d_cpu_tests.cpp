@@ -37,6 +37,34 @@ Mesh3D test_mesh() {
     return Mesh3D{std::make_shared<Fake>(), 24, 36, {{-0.5f, -1.0f, -0.25f}, {0.5f, 1.0f, 0.25f}}};
 }
 
+void test_draw_revisions() {
+    const auto mesh = test_mesh();
+    Scene3D scene;
+    assert(scene.draw(mesh, Mat4f::identity()));
+    const auto first = scene.draws()[0].revision;
+    assert(first == scene.draw_revision());
+    assert(scene.draw(mesh, Mat4f::translation({1, 0, 0})));
+    const auto merged = scene.draws()[0].revision;
+    assert(scene.draws().size() == 1 && merged > first);
+    assert(scene.draw(mesh, Mat4f::identity(), {.unlit = true}));
+    const auto second = scene.draws()[1].revision;
+    assert(scene.draws()[0].revision == merged && second > merged);
+    assert(scene.set_draw_material(1, {.unlit = true}));
+    assert(scene.draws()[1].revision == second);
+
+    Scene3D moved = std::move(scene);
+    assert(moved.set_draw_material(1, {.emissive = 1.0f}));
+    assert(moved.draws()[0].revision == merged && moved.draws()[1].revision > second);
+    const auto edited = moved.draws()[1].revision;
+    scene = std::move(moved);
+    assert(scene.set_draw_material(0, {.unlit = true}));
+    assert(scene.draws()[0].revision > edited && scene.draws()[1].revision == edited);
+    const auto before_clear = scene.draw_revision();
+    scene.clear();
+    assert(scene.draw(mesh, Mat4f::identity()));
+    assert(scene.draws()[0].revision > before_clear);
+}
+
 void test_scene_instance_exposure() {
     const auto mesh = test_mesh();
     Scene3D scene;
@@ -724,6 +752,7 @@ void test_sun_times_at_the_poles() {
 
 int main() {
     test_unbounded_skin_pose();
+    test_draw_revisions();
     test_scene_instance_exposure();
     test_affine_bounds();
     test_bounds_follow_edits();

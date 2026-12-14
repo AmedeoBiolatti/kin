@@ -53,7 +53,9 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 6, including queue-family identity, timestamp-only recording, persistent probe buffers and sampled material maps).
+and callback are internal experiment interfaces. ABI 8 accepts the two
+prepass textures and an optional RGBA8 material guide as an alternative
+to the three GI atlases for the storage buffer output.
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -1248,6 +1250,505 @@ PNG is frame 3839. Compare each step image with the constant-light
 control for that frame, using the same grid. The control images retain
 the same camera and probe update sequence. Measure timing separately
 without `--track`, with and without the cap.
+
+### Q6.12 adaptive sunlight history
+
+Set `scene.global_illumination.probes.native_adaptive_history` to respond
+to changes in sunlight and [emission](#q615-changing-emission). It defaults off, requires
+native gathering and works with or without `native_adaptive_updates`.
+The latter controls classification and skipping. The history option
+preserves the schedule, ray budget, visibility moments and probe age.
+Voxel fallback always uses normal history.
+
+The first native render with the option enabled establishes a baseline.
+Divide the largest absolute channel change in linear sun RGB since the
+last render by the largest channel in either colour (at least 0.0001).
+A fraction above 0.1 starts a new response. Q6.12 initially used the
+fraction directly as the weight of the new light. Q6.13 also responds
+to direction and adjusts recovery as described below.
+
+Compare against the [same street controls](#q611-street-travel-and-lighting-response)
+with the option off. The only extra benchmark argument is `--adaptive-history`
+for `rt`. For example, run the following in a fresh output directory.
+
+```sh
+"$BENCH" --gi-bistro "$CONTENT" rt fixed --grid two-level --response step --track
+"$BENCH" --gi-bistro "$CONTENT" rt adaptive --grid two-level --response step --adaptive-history --track
+```
+
+Compare pre-step images byte for byte. Measure the error against the
+matching held-light images throughout each transition. Check variation
+during recovery and late in each hold. Omit `--track` for timing.
+
+### Q6.13 changing sunlight and mixed illumination
+
+The direction trigger compares the normalized direction to its value
+at the last trigger or initialization. A chord longer than 0.1 (about
+5.7 degrees) with a peak channel above 0.0001 counts as a turn. Small
+rotations accumulate. Changing only the length of the vector has no effect.
+
+The initial weight of the new light is the smoothstep of the colour
+fraction between 0 and 1, with a minimum of 0.5 on a turn. For weight
+`w`, the old irradiance counts as `1/w - 1` samples. Add one per full
+level of round-robin slots, then two per level after the first two
+sweeps. New-probe priority slots do not advance the count. With `n`
+prior samples, the level retains at most `n/(n+1)` of the old light,
+subject to the usual young-probe and hysteresis limits. The cap applies
+to a whole batch on that level. In Q6.13 it also shortened the history of
+steady lamps and signs. [Q6.14](#q614-separate-sunlight-history) limits
+the sunlight cap to indirect sunlight. Changes to ambient light or
+emission alone do not trigger this cap.
+
+The [street benchmark](#q611-street-travel-and-lighting-response) keeps
+the same captures, camera, sample schedule and 3,840 frames. These extra
+`--response` values use zero-based frame numbers.
+
+| Value | Sun |
+|---|---|
+| `pulse` | Alternate 10% and full light every 128 frames from 1280 through 2559 for five cycles, then hold full light |
+| `sweep` | Move the X component from +0.6 to −0.6 in 128 linear steps over frames 1280–1407, then back over 2560–2687 |
+| `west` | Hold the mirrored direction throughout |
+
+For `pulse`, compare each interval with `bright` or `dim`. For `sweep`,
+compare with `west` from frame 1408 and `bright` from 2688, after each
+move. Pass `--baked-emission` to keep the lamps and signs at their
+original strengths instead of the 0.02 daytime scale. Apply the same
+option to both controls. For example, to run the mixed test use
+
+```sh
+for light in pulse bright dim
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "mixed-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+### Q6.14 separate sunlight history
+
+With `native_adaptive_history` enabled and no [group tags](#q616-independent-lamp-groups), each native lighting ray supplies
+two answers. The first carries combined light and distance. The second
+carries emission, sky light and their diffuse bounces. They share the
+same hit, material evaluation, probe weights and visibility. A sky miss
+contributes to both. The sun visibility ray is still issued at most once.
+One-sided back hits contribute no light to either history.
+
+The left half of the RGBA16F irradiance atlas stores combined light.
+The right half stores the second contribution using normal hysteresis
+unless an [emission change](#q615-changing-emission) shortens it.
+During a sunlight response, subtract that contribution from each of
+the new and previous combined values, clamp negative differences to zero,
+then blend the two sunlight estimates using the level cap. Add the normally
+filtered contribution back. When the weights agree, blend combined light
+directly. The surface resolve always reads the combined tile. Feedback
+reads both tiles in the same direction. Saturation and half precision
+can hide weak sunlight beside very strong emission.
+
+The second tile adds 512 bytes per stored probe. The second answer
+array follows all primary answers in the same buffer and adds 16 bytes
+per lighting slot. Classification rays have no second answer. With
+adaptive updates, persistent state follows both arrays and convergence
+requires both histories to settle. Placement and recovery reset both.
+Switching atlas widths, including on voxel fallback, starts fresh probes.
+The default and voxel paths keep a single tile.
+
+Use the [mixed benchmark](#q613-changing-sunlight-and-mixed-illumination)
+and its two held controls with the same build. Check the pre-switch
+captures for equality. Compare error and variation in shaded regions
+where steady emitters contribute, then repeat at the daytime emission
+scale. Include the atlas and answer buffer in GPU payload measurements.
+
+### Q6.15 changing emission
+
+With `native_adaptive_history` enabled, compare each instance's linear
+emission RGB with the previous native material snapshot. Divide the
+largest absolute channel change by the peak channel across both colours
+(with a floor of 0.0001). A change in the sampled emission texture,
+version, sampler or UV transform counts as a full change. A base-relative
+emitter without a separate emission map uses its base map for this check.
+
+When the maximum change exceeds 10%, apply the [same recovery curve](#q613-changing-sunlight-and-mixed-illumination)
+independently to the second tile on each level. The cap affects the
+whole grid, including other emitters and ambient light in that tile.
+The sunlight response has its own counter. Changing ambient light alone
+does not start an emission response.
+
+A switch from lit to completely dark has a faster path. It requires
+black sky and ground ambient, unchanged geometry, material order and
+maps, with only emission factors changing to zero. The gather keeps
+sampling the previous factors using the same rays. The combined tile
+shows sunlight alone as each probe updates. The second tile keeps the
+estimate for the lamps, including their bounces. When the same group
+returns, probes add that contribution back on their next visit.
+Both switches wake settled probes. A different material snapshot or
+geometry invalidates the hidden estimate. Untagged partial switches, a cold
+start with the lamps already off and scenes with ambient light use the
+ordinary emission response.
+
+The second tile's negative alpha marks a hidden estimate and identifies
+its material snapshot. Native feedback adds this estimate back only
+for a matching snapshot. The surface resolve still reads just the
+combined tile. The update stores the probe age in the combined alpha
+as before. This uses the Q6.14 atlas and ray buffers without growing
+either one.
+
+The street benchmark changes all emitting draw strengths with
+`Scene3D::set_draw_material`. Sunlight stays constant. With
+`--baked-emission`, the on state uses the original material strengths.
+The off state sets the strengths to zero, so voxel emitter membership
+also changes. Use `bright` and `lamps-off` as the held controls.
+
+| Response | Zero-based switch frames |
+|---|---|
+| `lamps` | Off at 1280, back on at 2560 |
+| `lamps-pulse` | Off at 1280, then alternate every 128 frames through 2432 |
+| `lamps-off` | Off from the first render |
+
+```sh
+for light in lamps lamps-pulse bright lamps-off
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "emission-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Compare against the held image at the same frame and check that
+`pulse` with steady lamps retains its existing sunlight response.
+Omit `--track` for timing.
+
+### Q6.16 independent lamp groups
+
+Use `native_ray_query` and `native_adaptive_history` with
+`GiEmitters3D::Probes`. Tag the materials before warming the view.
+The two groups may use different strengths, colours and emission maps.
+Untagged materials stay with skylight. For example, assign one material
+to a shop window and the other to a street lamp.
+
+```cpp
+using Group = Material3D::EmissionGroup;
+window_material.native_emission_group = Group::A;
+street_material.native_emission_group = Group::B;
+```
+
+Use `Scene3D::set_draw_material` to change `emissive` on every
+emitting draw in the group. Keep the tag when turning it off. Either
+group can turn off, both can turn off, or the groups can swap in one
+render. Sun, sky, ground ambient and untagged lamps keep contributing.
+Tags are experimental C++ inputs. They have no effect on voxel GI or
+when adaptive history is disabled.
+
+Q6.16 applied switches as each probe updated. [Q6.17](#q617-dimming-and-tinting-lamps)
+applies changes during shading, using the same four 8×8 tiles per
+probe. The top row holds ungrouped lighting and its non-solar part.
+The bottom row holds the two reference groups including their bounces.
+
+The extra row costs 1,024 bytes per stored probe beyond Q6.15. Two extra
+RGB answers in vec4 slots cost 32 bytes per scheduled lighting ray.
+Classification keeps its existing slots and adaptive state follows all
+four answer ranges. Placement clears the whole atlas entry. Changing
+between tagged and untagged layouts starts the volume over.
+
+The Bistro benchmark alternates the 96 emitting draws between A and B
+in submission order. It keeps sunlight and linear ambient RGB
+`(0.04, 0.05, 0.06)` fixed. Starting with both groups on, `groups`
+visits the following states at 128-frame intervals from frame 1280.
+
+| Frame | Active groups | Held control |
+|---:|---|---|
+| 1280 | B | `groups-b` |
+| 1408 | Both | `groups-on` |
+| 1536 | A | `groups-a` |
+| 1664 | Both | `groups-on` |
+| 1792 | B | `groups-b` |
+| 1920 | Neither | `groups-off` |
+| 2048 | A | `groups-a` |
+| 2176 | B | `groups-b` |
+| 2304 | A | `groups-a` |
+| 2432 | Both | `groups-on` |
+
+```sh
+for light in groups groups-on groups-a groups-b groups-off
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "bank-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Compare each switch with the held destination at the same frame.
+Omit `--track` for timing. Check `lamps-pulse` and `pulse` separately
+to cover untagged scenes.
+
+### Q6.17 dimming and tinting lamps
+
+Give each group a lit reference with the [Q6.16 tags](#q616-independent-lamp-groups).
+For independent emission, copy the authored material each frame before
+applying the new strength and colour. For example, with `t` between zero
+and one, repeat these operations on the original materials for all
+draws in their respective groups.
+
+```cpp
+auto dimmed = window_material;
+dimmed.emissive *= 1.f - .875f * t;
+scene.set_draw_material(window_draw, dimmed);
+
+auto tinted = street_material;
+tinted.emission_color = street_material.emission_color *
+                        LinearRgb{1.f - .75f * t, 1.f - .5f * t, 1.f + .5f * t};
+scene.set_draw_material(street_draw, tinted);
+```
+
+The renderer compares each instance's linear emission with its stored
+reference. Within a group, all emitting instances must have the same
+multiplier for each channel to within floating-point rounding. This
+works with different colours, strengths and maps. A reference channel
+of zero can stay zero. A nonzero channel can fade to zero and return.
+Changes to the base colour of a base-relative lamp also affect its
+albedo and require an ordinary material update.
+
+The geometry, draw order, textures, samplers, UVs and other material
+inputs must stay fixed. Inconsistent multipliers, a newly lit channel
+without a reference, or a multiplier beyond 65,504 cause a fresh
+snapshot. When replacing a scaled reference the renderer retires
+the old generation for both groups. Its contribution is unavailable
+until the updated probes gather new samples. Ordinary edits at unit
+gain retain the existing change filter. Very high radiance can saturate
+the half-precision tiles, limiting the accuracy of rescaling.
+
+While the snapshot matches, native rays and bounce feedback keep
+estimating both reference groups. Gain changes leave settled probes
+on their existing update schedule. Each group's tile stores its generation
+in alpha. The surface resolve, irradiance debug view and voxel lighting
+feedback read the two matching groups and apply the current multipliers.
+A view borrowing another view's probes also uses its multipliers.
+Every grouped lookup reads three tiles per direction. No additional
+probe or ray storage is needed beyond Q6.16. Changing gains discards
+the previous resolved GI for that frame when temporal antialiasing is
+active. This does not reset the probe volume.
+
+The `groups-fade` benchmark uses the formulas above under the same
+sunlight and ambient lighting as `groups`. From frame 1280, `t` rises
+from zero to one over 128 frames and returns over the next 128.
+Five cycles finish at frame 2560. Compare frames every 32 steps with
+the matching held light at 0%, 25%, 50%, 75% or 100% of the fade.
+
+```sh
+for light in groups-fade groups-on groups-fade25 groups-fade50 groups-fade75 groups-fade100
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "fade-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Omit `--track` for timing. Include the full view in the comparison.
+The gather interval excludes the extra texture reads during resolve.
+
+### Q6.18 voxel reuse during lamp animation
+
+Use the same materials and benchmark as [Q6.17](#q617-dimming-and-tinting-lamps).
+Keep the draw list stable and use `scene.set_draw_material` to change a
+lamp's strength or linear emission colour. While a tagged lamp uses
+independent emission and stays lit, the voxelizer keeps the uncoloured
+emissive map sample, or white for an unmapped lamp. A numbered emitter
+supplies the current colour times strength. Each draw gets its own slot,
+so even lamps in the same group can diverge. In that case the native
+gather may replace the reference as described above.
+
+The emission and radiance views and `read_gi_scene` use those live
+values. The emitter buffer now holds four floats per entry. RGB scales
+the voxel sample and the fourth component retains the scalar strength
+for exact area lights. At the 2,048-entry limit this uses 32 KiB,
+up from 8 KiB. Draws without a slot still bake their full emission.
+A mapped lamp can differ slightly from the old readback because
+half-precision rounding now precedes the colour multiplication.
+
+A fully dark material loses emissive priority when triangles share
+a voxel. Crossing that boundary still invalidates the affected blocks.
+Merging or splitting draws can change their slots. Entering or leaving
+grouped native GI rebuilds every level together, including on the first
+frame of voxel fallback.
+
+In the `groups-fade` CSV, check the `blocks` column. The initial build
+and camera motion still do work. Expect zero blocks from frame 1280
+through the final hold. Use `groups` as a separate on/off control.
+
+### Q6.19 fading lamps on a 1080p walk
+
+The ordinary street response separates camera travel from lamp edits.
+Add `--walk-1080p` to `--response groups-fade` or `--response groups-on`
+to combine the Q6.11 route with a 1920×1080 view and default temporal
+anti-aliasing. The benchmark checks for a TAA dispatch each frame
+and a history reset only on the first frame.
+
+```sh
+for light in groups-fade groups-on
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "walk-$light" --grid two-level --response "$light" \
+        --walk-1080p --baked-emission --adaptive-history --track
+done
+```
+
+Frames 0–383 warm the stationary view. During frames 384–863 the camera
+travels 12 m along X and back in 5 cm steps. In `groups-fade` the lamps
+follow two [Q6.17](#q617-dimming-and-tinting-lamps) cycles. They reach
+the strongest tint at frames 511 and 767 and return to the original
+light at 639 and 895. Frames 896–1023 hold the original light.
+`groups-on` follows the same camera path with steady lamps.
+
+Compare the `blocks` column frame by frame across both responses.
+The two-level grid still has to build new slabs as the camera moves.
+`--track` keeps the samples around grid crossings, the ramp endpoints,
+the transition into the final hold and the last frame. Omit it for
+timings. Use GPU timestamps by source frame and report the 480 moving
+frames separately from the warm-up and stationary frames.
+
+### Q6.21 preparing voxel coverage before a crossing
+
+Repeat the [1080p walk](#q619-fading-lamps-on-a-1080p-walk). The last
+two columns of the frame CSV, `prepared` and `reused`, count blocks.
+A preparation selects triangle owners in scratch storage on a frame
+with no visible rebuild. A crossing can use those owners when every
+window matches the prediction and the scene inputs are unchanged.
+The `blocks` column still counts only the visible rebuild.
+
+Compare the highest GPU view time across a crossing and the two
+preceding frames. Check the sum too, since the renderer visits the
+scene on two frames. Include the first step and turnaround in the
+whole-walk statistics. The first step has no prior motion to predict
+it, and an approach to a boundary can reverse before crossing it.
+
+### Q6.22 reusing the selection for a predicted slab
+
+Use the same walk and frame counters as Q6.21. The view keeps the
+CPU selection for one predicted slab, including a search that found
+no runs. An empty result has no GPU coverage to count in `prepared`
+or `reused`. At the crossing it still contributes to `blocks`.
+Compare `cpu_ms` at preparation and delivery separately and as a
+pair. The walk includes two empty crossings at frames 424 and 584.
+
+### Q6.23 extracting the GI scene during lamp fades
+
+Use the [1080p walk](#q619-fading-lamps-on-a-1080p-walk) with
+`groups-fade`. The draw revision of the scene changes with every
+lamp edit. The static draws keep their own revisions. Check the
+CPU render time in `cpu_ms` over moving frames 384–863 and on
+stationary frames 256–383 and 928–991. Compare the same frames
+with tracking disabled for both builds. For the image check use
+`--track` on both `groups-fade` and `groups-on`.
+
+### Q6.24 profiling native scene preparation
+
+Use the same Q6.23 walk and compare the same source frames. Time
+`select_ray_gi` separately from frame graph recording. It includes
+scene validation, preparing geometry for ray queries and packing the
+probe materials. The first frame checks support before allocating
+the scene. On subsequent frames with the same budget,
+`prepare_probes` performs the only validation. Changing a material
+can still select voxel lighting before sun shadows are planned.
+
+For CPU submission costs, use `RenderDebugStats3D::graph_pass_ms`
+with the pass indices from `stock_frame_graph3d()`. The main, sun
+shadow and prepass times include recording draw commands. Use the
+GPU timestamps in the benchmark CSV for the cost on the device.
+Run the benchmark without extra timers for the full `cpu_ms`
+comparison.
+
+### Native ray reflections
+
+Create a [ray-capable renderer](#experimental-stock-renderer-selection)
+and enable [ray reflections](../../docs/rendering_3d.md#experimental-vulkan-ray-reflections).
+The option defaults off. It needs a full-size, single-sample perspective
+view, sampled D32F depth and octahedral RG16F normals. TAA uses the same
+normal channels in an RGBA16F texture with velocity. Reconstruction uses
+the current jittered projection. The default mirror mode traces one
+closest hit per covered prepass pixel, including for receivers that
+may later reject it.
+
+The ray scene accepts static stock opaque and base-masked meshes with
+white vertex colours, shadow casting and reception, retained triangles
+and up to 2,048 meshes and instances. Rigid transforms can change.
+Base and emission maps use the same material descriptors and alpha
+tests as GI, with mip selection based on the reflected pixel footprint.
+Hits return diffuse sun and ambient light plus emission. Sun visibility
+uses a second ray over the configured distance. This pass has no
+recursive specular or indirect diffuse evaluation at the hit. It does
+not trace normal-map detail. Sky maps, local or fill lights, skinning,
+transparent or custom surfaces, particles, weather, fog, decals,
+overlays and borrowed GI fall back to ordinary SSR.
+
+The main pass reads two packed half pairs (linear RGB and hit distance)
+and the receiver depth in the existing three-word trace buffer.
+Misses have zero distance. Before the main pass, the renderer builds
+a pyramid of current hit colours and receiver depths in the space
+normally used for the previous picture. A sharp mirror keeps its
+full-resolution hit. A glossy receiver reads adjacent levels based
+on roughness and hit distance, reducing the contribution of texels
+whose average depth disagrees with its own. After temporal resolve
+the renderer replaces this pyramid with the lit picture for possible
+SSR fallback on the next frame.
+`ssr_traces` counts only screen-space traces.
+
+The dispatch uses its own fence-retired parameters, material upload
+and descriptors. A view with active native GI uses that scene's arena
+and acceleration structures. A pending build may be reused only when
+its recording is retained by the same frame. GI may gather against a
+reference emission when the lamps change. Reflection hits always read
+the current emission. Without native GI the view owns a separate scene.
+The debug fields `ray_reflections_shared`, `ray_reflections_native_bytes`,
+`ray_reflections_blas_builds` and `ray_reflections_tlas_builds` describe
+the scene used. Count a shared arena only once.
+
+For a paired measurement add `--reflections ssr` or `--reflections rt`
+to the same [Bistro walk](#q619-fading-lamps-on-a-1080p-walk). Compare
+the GPU `view` times and CPU render calls over frames 384–863. The
+benchmark checks the selected backend and sharing on each frame.
+
+### Glossy reflections
+
+Set `scene.ssr.native_glossy` alongside native ray reflections and TAA,
+or select `--reflections glossy --walk-1080p`. The two existing benchmark
+modes, `rt` and `ssr`, keep the mirror and screen-space paths respectively.
+
+The rigid velocity prepass writes an extra RGBA8 target containing
+octahedral world normals and the roughness factor times the green
+channel of the metallic-roughness map. This lets the ray pass skip
+rough receivers outside the reflection range. It samples one visible
+GGX microfacet normal per traced pixel with a spatially rotated sequence,
+using squared perceptual roughness for the GGX width. The fourth half
+of each trace holds the outgoing Smith masking weight with a negative
+sign for misses. Samples below the surface have zero weight.
+
+The first frame after a history reset traces every eligible pixel.
+Later frames rotate the sampled corner of each 2×2 block. Receivers
+with roughness below 0.18 still trace every pixel. From 0.18 to below
+0.32 the opposite corner also traces. At 0.32 and above a single
+corner suffices on a uniform surface. Each candidate for skipping
+checks the selected corner's depth, packed normal and roughness.
+An incompatible or absent corner forces a local ray. Skipped pixels
+write their own receiver depth and zero weight, so they contribute
+neither hits nor misses. The resolve and both histories stay full size.
+Sparse sampling can increase noise and lose small highlights.
+
+The resolve filters incident radiance and hit coverage together. It
+uses the local depth, normal and roughness to select neighbours. The
+main pass fills uncovered directions from probes or the environment
+and applies its usual specular BRDF. This approximation factorises the
+BRDF and the incoming radiance. It can miss narrow highlights.
+
+Motion vectors and the change in jitter locate the previous sample.
+Each camera owns its own history. A cut, skipped frame, resize, large
+camera step, changed trace distance or roughness limit discards it.
+Switching a draw's emission on or off resets the view's reflection
+history, including offscreen changes. Continuous lamp fades retain
+history and can lag behind rapid changes. Moving geometry,
+depth edges, changed normals and changed roughness reject history
+locally. A sharp mirror at roughness 0.06 or below skips both filters.
+The history still precedes the ordinary full-view TAA pass.
+
+Two four-word histories and the material guide cost 36 bytes per pixel
+(71.2 MiB at 1920×1080) in addition to the mirror path. They live
+outside the acceleration structure arena. Each history has a 128 MiB
+limit. Unavailable guides, missing TAA or larger views keep the
+deterministic native path when possible. Check `ray_glossy_active`
+and `ray_glossy_history` alongside the ordinary reflection status.
 
 ### Native probe recording
 
