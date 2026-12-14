@@ -46,6 +46,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.20](#q620-voxel-grid-crossings) measures the voxel passes when the moving grid crosses a block boundary.
 [Q6.21](#q621-preparing-voxel-coverage-before-a-crossing) spreads predictable crossings over two frames.
 [Q6.22](#q622-reusing-triangle-selections) measures how much CPU time a second search for the same triangles costs.
+[Q6.23](#q623-reusing-static-draws-during-lamp-fades) checks the cost of extracting the GI scene on every frame.
 
 ## What was measured
 
@@ -3494,6 +3495,84 @@ The native worktree's `out/runs/renderer-q622/index.html` shows
 the CPU time at each frame and the lamp comparison. The adjacent
 `measurements.zip` contains the timings, search traces, image
 and voxel hashes, selected captures, test logs and scripts.
+
+## Q6.23 reusing static draws during lamp fades
+
+**Kin reused 932 of 1,028 draws on every frame after startup.**
+The other 96 draws are the lamps. Draw extraction took 39.9%
+less CPU time during motion on the [1080p Bistro walk](#q619-a-1080p-walk-with-taa-and-animated-lamps).
+
+### What stays the same when a lamp changes
+
+Each material edit advances the scene revision. A fade edits every
+lamp each frame. Previously the renderer hashed all the materials,
+transforms and tints and recomputed every instance's bounds to learn
+that the voxel inputs were unchanged.
+
+Each draw now records the scene revision when it was submitted,
+extended or given a new material. A view can reuse the previous
+hashes and boxes of a static draw when the scene identity, draw
+revision, GI settings and both maps' versions and scale modes match.
+The view still takes the instances and bindings from this submission.
+It updates each range's start when an earlier draw enters or leaves.
+
+The full check handles partial ranges, emitters, skinned or dynamic
+meshes, surface shaders, render targets, shared batches and scenes
+with exposed instance spans. The extra CPU storage on this walk was
+65,840 bytes per view for the two vectors, plus eight bytes per draw
+in the scene. The native GPU allocation remained 553 MiB.
+
+### Render times at 1920×1080
+
+| Time | Q6.22 | Q6.23 |
+|---|---:|---:|
+| Extraction during motion, µs | 189.4 | 113.8 |
+| Extraction before motion, µs | 190.0 | 114.6 |
+| Extraction after motion, µs | 188.9 | 122.6 |
+| CPU render call during motion, ms | 3.057 | 2.857 |
+| CPU render call during motion, 95th percentile, ms | 3.861 | 3.454 |
+| CPU render call without a crossing or preparation, ms | 3.045 | 2.848 |
+| CPU render call before motion, ms | 2.615 | 2.492 |
+| CPU render call after motion, ms | 2.766 | 2.460 |
+| GPU view during motion, ms | 4.679 | 4.708 |
+
+The extraction profiles time the draw loop and its setup separately
+from the later comparison, grid update and GPU uploads. We ran each
+build twice, switching the order for the second pair. The timings
+for full render calls come from six separate runs without diagnostic
+logging or tracking readbacks. Each row gives the median of per-run
+statistics. Within each run we used the median unless marked otherwise.
+Motion covers frames 384–863, with stationary windows at 256–383
+and 928–991. The render call excludes the game's material edits.
+
+The median CPU render call during motion fell by **6.5%**. The
+three paired reductions were 4.3%, 8.1% and 4.2%. The profiles
+measure extraction directly. Timing the whole call adds other
+renderer work and scheduling noise, so the two savings need not
+be equal. There was no consistent GPU improvement. Other compute
+work shared the RTX 4080 Laptop GPU on three of the six production
+runs and all six reached a power limit.
+
+### Validation
+
+All 134 animated-lamp images and 134 steady controls matched Q6.22
+byte for byte with TAA enabled. Shadow-cache decisions, all ten grid
+crossings, eight preparations and seven uses of prepared coverage
+matched. Each frame retained 32,768 ray slots.
+
+The edit regression compared all four voxel fields against fresh
+builds after draw removal and restoration, merging, partial culling,
+texture writes, pose edits, shared batch changes and unannounced
+instance writes. It passed on NVIDIA and lavapipe, as did the Vulkan
+access checks. The 16 stock GI tests, four GI suites, CPU draw tests,
+direct cache, geometry and prepared-scene lifetime checks passed.
+The foreign-device case ran on lavapipe.
+
+See `898c9772` on `experiment/renderer3d-ray-scene-extraction`.
+The native worktree's `out/runs/renderer-q623/index.html` switches
+between full CPU render times and draw extraction. Its adjacent
+`measurements.zip` contains the frame data, profiles, test logs,
+image hashes, selected captures and replay scripts.
 
 ## What to improve and how to check it
 
