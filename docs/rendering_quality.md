@@ -31,6 +31,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.5](#q65-distant-cutouts) checks when probe rays can skip distant foliage.
 [Q6.6](#q66-filtered-cutouts-and-frame-timing) measures filtering and slow frames during camera motion.
 [Q6.7](#q67-voxel-block-updates) measures the cost of updating voxel blocks as the camera moves.
+[Q6.8](#q68-frame-pacing-and-sustained-street-slowdowns) compares paced and uncapped street sweeps.
 
 ## What was measured
 
@@ -2202,6 +2203,75 @@ on both NVIDIA and lavapipe.
 The native worktree's `out/runs/renderer-q67/measurements.zip` contains
 the normal runs, repeated crossings, GPU telemetry, image comparisons,
 analysis scripts and test results.
+
+## Q6.8 frame pacing and sustained street slowdowns
+
+**The Q6.7 hardware p95 increase did not repeat.** Across five interleaved
+rounds, the full moving view took 3.80 ms at p95 on both versions uncapped.
+At the same 240 fps limit the difference was 0.07 ms in Q6.7's favor.
+The [Q6.7 block-update improvement](#q67-voxel-block-updates) held in both
+comparisons.
+
+| Path | Limit, fps | Motion p95, ms | Block updates, ms | Street GPU, ms | Street frame spacing, ms |
+|---|---:|---:|---:|---:|---:|
+| Q6.6 hardware | None | 3.798 | 4.803 | 3.405 | 3.390 |
+| Q6.7 hardware | None | 3.801 | 4.049 | 3.499 | 3.496 |
+| Q6.6 hardware | 240 | 2.041 | 4.031 | 1.899 | 4.280 |
+| Q6.7 hardware | 240 | 1.975 | 3.163 | 1.831 | 4.277 |
+| Q6.7 voxel | None | 2.385 | 3.871 | 2.246 | 2.241 |
+| Q6.7 voxel | 240 | 1.919 | 3.642 | 1.806 | 4.295 |
+
+Each column reports the median of five run statistics. Motion p95 includes
+all 288 moving frames per run. Block updates are median full-view GPU times
+for the four 96-block updates. The street columns use the 94 frames between
+the two updates. GPU time measures the full view. Frame spacing measures
+the interval between CPU render starts, including presentation and waiting.
+
+### What the cap changed
+
+Q6.7 hardware used less GPU time per street view with pacing, but frames
+started farther apart. The cap trades throughput for a steadier load. It
+is a benchmark control. Games keep their existing frame pacing.
+
+In the standard street window, the GPU reported a power cap in every
+nearby uncapped sample and in none of the paced samples. Sun, geometry,
+gather and main shading all took longer uncapped. The reported power
+state and clock rates are
+approximate. The runs do not establish which device limit caused an
+individual slow frame. In the 111 paired paced street frames with equal
+memory clocks and core clocks within 3%, the median GPU time difference
+between shader versions was 0.008 ms. Those pairs came from two rounds.
+
+### Repeating the street motion
+
+A separate Q6.7 diagnostic repeated the same street sweep eight times
+after the usual warm-up. Two uncapped runs spent 3.49–3.56 ms per view
+on the first sweep and 3.81–3.83 ms on the second at the median. On
+sweeps three through eight those medians settled at 2.17–2.39 ms.
+All 16 street frames above 4.5 ms outside block updates occurred on
+the first two sweeps. Both paced runs stayed near 1.8 ms, even when
+the power cap flag became active on later sweeps.
+
+The pattern suggests recent load matters. Camera position alone did
+not predict the slowdown. The long 5–6 ms stretches in the earlier, hotter
+Q6.7 runs did not recur here. For future comparisons, keep the first
+sweep and the sustained motion results separate and report both
+uncapped throughput and paced GPU times.
+
+### Reproducing the measurements
+
+On 14 December 2026 the RTX 4080 Laptop GPU ran 30 timed processes with
+the same cameras, CPU affinity and 32,768 ray slots per update. The two
+hardware builds differed only in the three Q6.7 shaders. We sampled GPU
+telemetry every 25 ms and compute processes every second. No competing
+compute process appeared. Clock, power and cooling settings were unchanged.
+
+The optional Bistro benchmark in `94db8c01` on
+`experiment/renderer3d-ray-pacing` accepts `--fps 240`. Omit the option for
+uncapped measurements. Run `--track` separately. All 90 final captures and
+81 tracking images matched the Q6.7 reference hashes. The native worktree's
+`out/runs/renderer-q68/measurements.zip` contains the results, scripts,
+telemetry, image checks and repeated-sweep diagnostic.
 
 ## What to improve and how to check it
 
