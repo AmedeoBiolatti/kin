@@ -29,6 +29,9 @@ struct KinGiProbes {
                     // strength; w: levels
     vec4 level[4];  // xyz: the window's first probe (whole numbers, in probe steps); w: the spacing (world)
     vec4 centre;    // xyz: unsnapped camera; abs(w): half a voxel block in probe steps; negative: last level is fixed
+#if defined(KIN_GI_PROBES) && !defined(KIN_GI_SPLIT_FEEDBACK)
+    vec4 emission_scale[2]; // surface reads only: RGB gains and matching lamp history generation
+#endif
 };
 
 #include "kin_gi_address.inc.glsl"
@@ -202,26 +205,33 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
                 combined += other.rgb;
             }
             if (groups) {
-                // Remove the banks that were visible when this probe was written. Feed
-                // each bank back independently, even during a switch or a direct swap.
+                // Bounce each group's unscaled radiance, regardless of its current gain.
                 for (int j = 0; j < 2; ++j) {
                     vec4 bank = textureLod(uGiIrradiance, uv + vec3(0.5 * j, 0.5, 0), 0.0);
-                    if (bank.a > 0.0) combined -= bank.rgb;
-                    if (bank.a > 0.0 || abs(bank.a + g.counts.w) < 0.25)
+                    if (abs(bank.a - g.counts.w) < 0.25)
                         sum[2 + j] += weight * bank.rgb;
                 }
-                combined = max(combined, other.rgb);
             }
             sum[1] += weight * other.rgb;
         }
         sum[0] += weight * combined;
 #else
-        // Surface resolve reads only combined irradiance, in each requested direction.
+        // Compose groups at lookup so even unvisited probes respond on the current render.
         for (int j = 0; j < count; ++j) {
             vec3 uv = kin_gi_atlas(stored, ways[j], 8.0, g.counts.xyz, g.bias.w);
             if (split) uv.x *= 0.5;
             if (groups) uv.y *= 0.5;
-            sum[j] += weight * textureLod(uGiIrradiance, uv, 0.0).rgb;
+            vec3 radiance = textureLod(uGiIrradiance, uv, 0.0).rgb;
+            if (groups) {
+                for (int bank = 0; bank < 2; ++bank) {
+                    const vec4 gain = g.emission_scale[bank];
+                    const vec4 reference = textureLod(uGiIrradiance, uv + vec3(0.5 * bank, 0.5, 0), 0.0);
+                    if (abs(reference.a - gain.w) < 0.25)
+                        radiance += reference.rgb * gain.rgb;
+                }
+                radiance = min(radiance, vec3(65504));
+            }
+            sum[j] += weight * radiance;
         }
 #endif
         total += weight;

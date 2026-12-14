@@ -38,9 +38,10 @@ struct Probes {
 struct Params {
     float to_world[16]{}, unproject_xy[4]{}, unproject_zw[4]{}, sizes[4]{}, eye[4]{}, forward[4]{};
     Probes probes;
+    std::array<Vec4f, 2> emission_scale{};
     float previous[16]{}, previous_eye[4]{}, previous_forward[4]{};
 };
-static_assert(sizeof(Params) == 352);
+static_assert(sizeof(Params) == 384);
 float half(u16 v) {
     const int e = (v >> 10) & 31;
     if (e == 31)
@@ -388,8 +389,7 @@ void update_contracts(Window& window) {
             banks.params.adaptive[1] = 1;
         }
         banks.reset();
-        const auto visit = [&](int muted, float a, float b, Vec4f expected) {
-            banks.params.misc[3] = float(muted);
+        const auto visit = [&](float a, float b, float expected_a, float expected_b, float age) {
             auto first = banks.rays.begin() + start;
             std::fill_n(first, 16, Vec4f{1, 2, 3, 1}); // sunlight plus steady light
             std::fill_n(first + 16, 16, Vec4f{1, 0, 1, 0});
@@ -398,21 +398,21 @@ void update_contracts(Window& window) {
             banks.run();
             for (int y = 0; y < 8; ++y)
                 for (int x = 0; x < 8; ++x) {
-                    near(banks.texel(x, y), expected.x, "red group including borders");
-                    near(banks.texel(x, y, 1), expected.y, "steady sunlight");
-                    near(banks.texel(x, y, 2), expected.z, "blue group including borders");
-                    near(banks.texel(x, y, 3), expected.w, "age survives group changes");
+                    near(banks.texel(x, y), 1, "base excludes red lamp");
+                    near(banks.texel(x, y, 1), 2, "steady sunlight");
+                    near(banks.texel(x, y, 2), 3, "base excludes blue lamp");
+                    near(banks.texel(x, y, 3), age, "age survives group changes");
                     near(banks.texel(8 + x, y), 1, "ambient remains separate");
+                    near(banks.texel(x, 8 + y), expected_a, "unscaled red group including borders");
+                    near(banks.texel(8 + x, 8 + y, 2), expected_b, "unscaled blue group including borders");
+                    near(banks.texel(x, 8 + y, 3), banks.params.misc[2], "lamp reference generation");
                 }
         };
-        visit(0, 4, 8, {5, 2, 11, 1});
-        visit(1, 4, 8, {1, 2, 11, 2});
-        visit(2, 4, 8, {5, 2, 3, 3}); // direct swap
-        visit(3, 4, 8, {1, 2, 3, 4});
-        visit(0, 0, 0, {4.2f, 2, 9.4f, 5}); // missed both lamps on the restoration visit
-        visit(3, 4, 8, {1, 2, 3, 6});
+        visit(4, 8, 4, 8, 1);
+        visit(0, 0, 2, 4, 2); // missed both lamps, preserve their unscaled estimates
+        visit(2, 4, 2, 4, 3);
         banks.params.misc[2] = 8;
-        visit(0, 0, 0, {1, 2, 3, 7}); // replacement cannot restore either old lamp
+        visit(0, 0, 0, 0, 4); // replacement cannot restore either old lamp
     }
     {
         UpdateFixture a(device, true);
@@ -694,6 +694,34 @@ float coverage_at(Fixture& f) {
 void resolve_contracts(Window& window) {
     gpu::GpuDevice device(window);
     gpu_ready = true;
+    {
+        Fixture f(device, 8, 8);
+        f.params.previous_eye[3] = 0;
+        f.inputs[2] = device.create_volume(64, 64, 4, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
+                                           SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        std::vector<float> ir(64 * 64 * 4 * 4, 1);
+        for (int z = 0; z < 4; ++z)
+            for (int y = 32; y < 64; ++y)
+                for (int x = 0; x < 64; ++x) {
+                    const int at = ((z * 64 + y) * 64 + x) * 4;
+                    ir[at] = ir[at + 1] = ir[at + 2] = x < 32 ? 2 : 4;
+                    ir[at + 3] = 7;
+                }
+        f.upload(2, 64, 64, 4, ir);
+        const auto check = [&](Vec4f a, Vec4f b, std::array<float, 3> expected) {
+            f.params.emission_scale = {a, b};
+            const auto light = f.run();
+            for (int c = 0; c < 3; ++c)
+                // Filtered sums can round down to the adjacent RGBA16F value.
+                need(std::abs(light[c] - expected[c]) <= expected[c] / 1024.f,
+                     "resolve lamp gains, channel " + std::to_string(c) + " expected " + std::to_string(expected[c]) +
+                         ", got " + std::to_string(light[c]));
+            need(std::abs(coverage_at(f) - 1) < .001f, "gains preserve probe coverage");
+        };
+        check({1, 1, 1, 7}, {1, 1, 1, 7}, {7, 7, 7});
+        check({.5f, 0, 2, 7}, {.25f, 1, .5f, 7}, {3, 5, 7});
+        check({0, 0, 0, 7}, {1, 1, 1, 8}, {1, 1, 1}); // one dark, one stale
+    }
     for (const std::string name : {"visible", "blocked", "dark", "missing", "background"}) {
         Fixture f(device, 8, 8);
         f.params.previous_eye[3] = 0;
@@ -837,7 +865,11 @@ u64 hash_code(const void* code, size_t size) {
 }
 
 void history_contracts(Window& window) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    auto backend = make_render_backend(window, false, true, true);
+#else
     auto backend = make_render_backend(window, false, true);
+#endif
     need(backend && backend->name() == "SDL_GPU", "SDL_GPU renderer required");
     Renderer2D renderer{std::move(backend)};
     Renderer3D r3d{renderer};
@@ -914,6 +946,26 @@ void history_contracts(Window& window) {
     need(!observer.fail_main, "main-pass failure was not exercised");
     draw(view, 0);
     draw(view, 1);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    scene.global_illumination.emitters = GiEmitters3D::Probes;
+    scene.global_illumination.probes.native_ray_query = true;
+    scene.global_illumination.probes.native_adaptive_history = true;
+    Material3D lamp;
+    lamp.native_emission_group = Material3D::EmissionGroup::A;
+    lamp.set_emission({1, 1, 1});
+    need(scene.set_draw_material(0, lamp).ok(), "add grouped lamp");
+    view.reset_history();
+    draw(view, 0);
+    if (r3d.debug_stats().ray_gi_active) {
+        draw(view, 1);
+        lamp.set_emission({1, .5f, .25f});
+        need(scene.set_draw_material(0, lamp).ok(), "change grouped lamp colour");
+        draw(view, 0); // previous resolved GI already contains untinted light
+        draw(view, 1);
+        need(r3d.debug_stats().ray_gi_active, "retained native GI after tint");
+        std::cout << "GI history discards old group gains for one frame\n";
+    }
+#endif
     std::cout << "GI history: reset, cut, toggles, resize, two views, failed resolve and failed frame pass\n";
 }
 #endif

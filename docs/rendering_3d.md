@@ -1268,13 +1268,15 @@ the plan's G5b results.
   shared by emission and sky light. When all emitters turn off together with no ambient light, native GI
   keeps estimating their indirect light without displaying it, ready for the same lamps to turn back on.
   Adaptive history adds 512 bytes per stored probe and 16 bytes per lighting slot in the batch.
-  For independent lamp switches under ambient light, assign `Material3D::native_emission_group` to
-  `Material3D::EmissionGroup::A` or `B`. Keep the tags fixed and switch a whole group between its
-  original strength and zero. Having any tagged materials adds a further 1,024 bytes per stored probe
-  and 32 bytes per lighting slot. Switching layouts resets the native volume. Adaptive history defaults
-  off and works independently of update skipping. Probe age, distance moments and the ray budget stay
-  intact across compatible switches. See the
-  [group benchmark and reuse conditions](../experimental/vulkan_native_access/README.md#q616-independent-lamp-groups).
+  To animate two groups independently, set `Material3D::native_emission_group` to
+  `Material3D::EmissionGroup::A` or `B`. Keep the tags fixed and multiply every lamp in a group by
+  the same linear RGB factors relative to its original emission. This covers dimming, tinting and
+  switching off. Shading applies the factors on the current render even if a probe skips its update.
+  Having any tagged materials adds a further 1,024 bytes per stored probe and 32 bytes per lighting
+  slot. Each surface lookup then reads two additional tiles. Switching layouts resets the volume.
+  Adaptive history defaults off and works independently of update skipping. Probe age, distance
+  moments and the ray budget stay intact across compatible edits. See the
+  [animation example and reuse conditions](../experimental/vulkan_native_access/README.md#q617-dimming-and-tinting-lamps).
   Optional `scene.debug.native_gi_query_counts` diagnostics report asynchronous,
   source-render-attributed primary/secondary query counts; `gi_rays` remains scheduled slots. See the
   [experimental GI contract and comparison](../experimental/vulkan_native_access/README.md#experimental-triangle-hit-probe-gi).

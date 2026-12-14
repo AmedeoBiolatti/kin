@@ -582,19 +582,38 @@ void check_native_probes(App& app) {
         const auto only_a = banks(1, 0);
         const auto neither = banks(0, 0);
         const auto again = banks(1, 2);
-        need(both.emission_groups && !both.muted_groups && only_b.muted_groups == 1 && only_a.muted_groups == 2 &&
-                 neither.muted_groups == 3 && !again.muted_groups && again.emission_reference == both.emission_reference,
+        const Vec3f unit{1, 1, 1};
+        need(both.emission_groups && only_b.emission_scale[0].xyz() == Vec3f{} &&
+                 only_b.emission_scale[1].xyz() == unit && only_a.emission_scale[0].xyz() == unit &&
+                 only_a.emission_scale[1].xyz() == Vec3f{} && neither.emission_scale[0].xyz() == Vec3f{} &&
+                 neither.emission_scale[1].xyz() == Vec3f{} && again.emission_scale == both.emission_scale,
              "independent banks share a stable material snapshot under ambient light");
-        need(only_a.probe_revision != only_b.probe_revision && only_a.emission_change == 0 &&
+        need(only_a.probe_revision == only_b.probe_revision && only_a.emission_change == 0 &&
                  only_b.emission_change == 0 && neither.emission_change == 0 && again.emission_change == 0,
-             "bank switches wake the grid without resetting steady light");
+             "gain edits preserve settled probes and steady light");
         banks(0, 2);
-        const auto changed = banks(.5f, 2);
-        need(!changed.muted_groups && changed.emission_reference != both.emission_reference &&
-                 changed.emission_change == .5f, "brightness edit invalidates the hidden bank");
-        banks(1, 2, Group::A);
+        material.emission_color = {.5f, 0, .5f};
+        const auto tinted = banks(.5f, 3);
+        need(tinted.emission_scale[0].xyz() == Vec3f{.25f, 0, 1} &&
+                 tinted.emission_scale[1].xyz() == Vec3f{.75f, 0, 3} &&
+                 tinted.probe_revision == both.probe_revision, "dim, brighten and tint from the lit reference");
+        material.emission_color = {1, 1, .25f};
+        need(banks(1, 2).emission_scale == both.emission_scale, "zero channels can return without drift");
+        const auto shared = banks(1, 2, Group::A);
+        const auto dimmed = banks(.25f, .5f, Group::A);
+        need(dimmed.emission_scale[0].xyz() == Vec3f{.25f, .25f, .25f} &&
+                 dimmed.probe_revision == shared.probe_revision, "different lamps share proportional gains");
         const auto subset = banks(0, 2, Group::A);
-        need(!subset.muted_groups && subset.emission_change == 1, "never mute a partly lit bank");
+        need(subset.emission_scale[0].xyz() == unit && subset.emission_change == 1 &&
+                 subset.emission_reference != shared.emission_reference, "partial edits retire scaled samples");
+        const auto cold = banks(1, 2, Group::A);
+        need(cold.probe_revision != subset.probe_revision && cold.emission_change == 1,
+             "a previously dark emitter needs its own samples");
+        banks(0, 0, Group::A);
+        material.uv_offset.x += .1f;
+        const auto remapped = banks(0, 0, Group::A);
+        need(remapped.emission_reference != cold.emission_reference && remapped.emission_scale[0].xyz() == unit,
+             "UV changes cannot revive the hidden group");
         scene.lights.ambient = ambient;
         scene.global_illumination.probes.native_adaptive_history = false;
         material = {};

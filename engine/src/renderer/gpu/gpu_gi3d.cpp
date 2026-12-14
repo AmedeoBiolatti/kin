@@ -93,8 +93,9 @@ struct GiViewUniforms {
     f32 target[4];
     GiSceneUniforms scene;
     GiProbeUniforms probes;
+    std::array<Vec4f, 2> emission_scale;
 };
-static_assert(sizeof(GiViewUniforms) == 304);
+static_assert(sizeof(GiViewUniforms) == 336);
 
 // gi_light.comp's Params, and a light as it reads them.
 struct GiLightUniforms {
@@ -105,6 +106,7 @@ struct GiLightUniforms {
     f32 fill_direction[4];
     f32 fill_colour[4];
     GiProbeUniforms probes;
+    std::array<Vec4f, 2> emission_scale;
     f32 sun_matrix[16]; // the GI's sun map's view and projection (GpuRenderer3D::_gi_sun_matrix)
     f32 sun_map[4];     // x: 1 with the map, y: its depth bias, z: a texel (uv), w: a texel (world)
     f32 area[4];        // area-light emitters, 1 with area lights, GI emitters in the explicit flags
@@ -163,11 +165,12 @@ struct GiResolveUniforms {
     f32 eye[4];
     f32 forward[4];
     GiProbeUniforms probes;
+    std::array<Vec4f, 2> emission_scale;
     f32 last_view_projection[16];
     f32 last_eye[4]; // w: 1 with a render before
     f32 last_forward[4];
 };
-static_assert(sizeof(GiResolveUniforms) == 352);
+static_assert(sizeof(GiResolveUniforms) == 384);
 
 // Renders a copy stays unchanged before it joins the area lights' settled hierarchy (GpuView3D::Gi::area_seen).
 constexpr u32 area_settle = 8;
@@ -2236,6 +2239,7 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     std::memcpy(u.eye, eye, sizeof(eye));
     std::memcpy(u.forward, way, sizeof(way));
     gi_uniforms(from, scene.global_illumination.probes.intensity, true, nullptr, u.probes.counts);
+    u.emission_scale = probes.emission_scale;
     std::memcpy(u.last_view_projection, g.last_view_projection.m, sizeof(u.last_view_projection));
     const f32 last_eye[4] = {g.last_eye.x, g.last_eye.y, g.last_eye.z, keep ? 1.0f : 0.0f};
     const f32 last_way[4] = {g.last_forward.x, g.last_forward.y, g.last_forward.z, 0.0f};
@@ -2340,7 +2344,12 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     adaptive = g.ray_selected && settings.native_adaptive_updates;
     split_history = g.ray_selected && settings.native_adaptive_history;
-    grouped = split_history && g.ray_scene->stats().emission_groups;
+    const auto native = split_history ? g.ray_scene->stats() : NativeRaySceneStats{};
+    grouped = native.emission_groups;
+    if (g.emission_scale != native.emission_scale) {
+        g.emission_scale = native.emission_scale;
+        g.has_last = false; // a jittered surface history already contains the previous gains
+    }
 #endif
     if (!g.valid || !settings.enabled) {
         g.lit = false;
@@ -2614,6 +2623,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 put4(u.fill_direction, to_fill.x, to_fill.y, to_fill.z, 0.0f);
                 put4(u.fill_colour, fill.r, fill.g, fill.b, fill_shines ? 1.0f : 0.0f);
                 u.probes = probes_u;
+                u.emission_scale = g.emission_scale;
                 if (_gi_sun_on && _gi_sun_map) {
                     std::memcpy(u.sun_matrix, _gi_sun_matrix.m, sizeof(u.sun_matrix));
                     put4(u.sun_map, 1.0f, _gi_sun_bias, 1.0f / static_cast<f32>(_gi_sun_side), _gi_sun_texel);
@@ -2699,15 +2709,12 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     std::array<f32, max_gi_levels> light_history, emission_history;
     light_history.fill(1.f);
     emission_history.fill(1.f);
-    f32 emission_reference = 1.f, group_mask = 0.f;
+    f32 emission_reference = 1.f;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     const auto sun = scene.lights.sun;
     const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
     const auto sunlight = sun.color;
-    const auto native = split_history ? g.ray_scene->stats() : NativeRaySceneStats{};
     emission_reference = f32(native.emission_reference);
-    if (grouped)
-        group_mask = f32(native.muted_groups);
     if (fresh || !split_history || !g.sun_history_valid) {
         g.sun_direction_anchor = toward;
         // Already at the maximum supported history (0.99).
@@ -2937,7 +2944,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.light_history = light_history;
         u.emission_history = emission_history;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
-        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, emission_reference, group_mask);
+        put4(u.misc, std::clamp(settings.hysteresis, 0.0f, 0.99f), 1.5f * 1.7320508f, emission_reference, 0.f);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> textures{
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.irradiance.handle()},
             SDL_GPUStorageTextureReadWriteBinding{.texture = g.moments.handle()},
@@ -3020,6 +3027,7 @@ void GpuRenderer3D::draw_gi_view(SDL_GPUCommandBuffer* commands, SDL_GPURenderPa
     const bool lit = view._gi.lit && view._gi.irradiance;
     u.target[3] = lit ? 1.0f : 0.0f;
     gi_uniforms(view, scene.global_illumination.probes.intensity, lit, u.scene.size, u.probes.counts);
+    u.emission_scale = view._gi.emission_scale;
     const std::array<SDL_GPUTextureSamplerBinding, 3> probes = gi_atlases(view, lit);
     const std::array<SDL_GPUTextureSamplerBinding, 9> textures{
         SDL_GPUTextureSamplerBinding{view._gi.distance.handle(), _gi_sampler},

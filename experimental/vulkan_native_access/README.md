@@ -1427,30 +1427,17 @@ window_material.native_emission_group = Group::A;
 street_material.native_emission_group = Group::B;
 ```
 
-Change `emissive` on every emitting draw in the group using
-`Scene3D::set_draw_material`. Keep the tag when turning it off.
-A switch between the original strength and zero takes effect on each
-probe's next visit. Either group can turn off, both can turn off, or
-the groups can swap in one render. Sun, sky, ground ambient and untagged
-lamps keep contributing. Tags are experimental C++ inputs. They have
-no effect on voxel GI or when adaptive history is disabled.
+Use `Scene3D::set_draw_material` to change `emissive` on every
+emitting draw in the group. Keep the tag when turning it off. Either
+group can turn off, both can turn off, or the groups can swap in one
+render. Sun, sky, ground ambient and untagged lamps keep contributing.
+Tags are experimental C++ inputs. They have no effect on voxel GI or
+when adaptive history is disabled.
 
-The renderer recognizes a switch by comparing every instance with
-the previous lit snapshot. It requires the same geometry, ordering,
-material inputs and map identities as [Q6.15](#q615-changing-emission).
-A partial edit within a bank, an incompatible strength or an unrelated
-material edit replaces the snapshot. A cold bank has no prior estimate
-to restore. The ordinary change filter handles these edits. A group
-must have been lit before it can retain its contribution in the dark.
-
-With either tag present, the atlas has four 8×8 tiles per probe. The top
-row holds displayed light and steady non-solar light. The bottom row
-holds A and B including their bounces. Each group's signed alpha records
-the material generation and whether the probe displayed that group on
-its last visit. Feedback and update subtract only the groups previously
-displayed before recovering sunlight. A hidden estimate with a different
-generation is discarded. Surface shading still samples one tile.
-Half precision and saturation can obscure weaker contributions.
+Q6.16 applied switches as each probe updated. [Q6.17](#q617-dimming-and-tinting-lamps)
+applies changes during shading, using the same four 8×8 tiles per
+probe. The top row holds ungrouped lighting and its non-solar part.
+The bottom row holds the two reference groups including their bounces.
 
 The extra row costs 1,024 bytes per stored probe beyond Q6.15. Two extra
 RGB answers in vec4 slots cost 32 bytes per scheduled lighting ray.
@@ -1487,6 +1474,70 @@ done
 Compare each switch with the held destination at the same frame.
 Omit `--track` for timing. Check `lamps-pulse` and `pulse` separately
 to cover untagged scenes.
+
+### Q6.17 dimming and tinting lamps
+
+Give each group a lit reference with the [Q6.16 tags](#q616-independent-lamp-groups).
+For independent emission, copy the authored material each frame before
+applying the new strength and colour. For example, with `t` between zero
+and one, repeat these operations on the original materials for all
+draws in their respective groups.
+
+```cpp
+auto dimmed = window_material;
+dimmed.emissive *= 1.f - .875f * t;
+scene.set_draw_material(window_draw, dimmed);
+
+auto tinted = street_material;
+tinted.emission_color = street_material.emission_color *
+                        LinearRgb{1.f - .75f * t, 1.f - .5f * t, 1.f + .5f * t};
+scene.set_draw_material(street_draw, tinted);
+```
+
+The renderer compares each instance's linear emission with its stored
+reference. Within a group, all emitting instances must have the same
+multiplier for each channel to within floating-point rounding. This
+works with different colours, strengths and maps. A reference channel
+of zero can stay zero. A nonzero channel can fade to zero and return.
+Changes to the base colour of a base-relative lamp also affect its
+albedo and require an ordinary material update.
+
+The geometry, draw order, textures, samplers, UVs and other material
+inputs must stay fixed. Inconsistent multipliers, a newly lit channel
+without a reference, or a multiplier beyond 65,504 cause a fresh
+snapshot. When replacing a scaled reference the renderer retires
+the old generation for both groups. Its contribution is unavailable
+until the updated probes gather new samples. Ordinary edits at unit
+gain retain the existing change filter. Very high radiance can saturate
+the half-precision tiles, limiting the accuracy of rescaling.
+
+While the snapshot matches, native rays and bounce feedback keep
+estimating both reference groups. Gain changes leave settled probes
+on their existing update schedule. Each group's tile stores its generation
+in alpha. The surface resolve, irradiance debug view and voxel lighting
+feedback read the two matching groups and apply the current multipliers.
+A view borrowing another view's probes also uses its multipliers.
+Every grouped lookup reads three tiles per direction. No additional
+probe or ray storage is needed beyond Q6.16. Changing gains discards
+the previous resolved GI for that frame when temporal antialiasing is
+active. This does not reset the probe volume.
+
+The `groups-fade` benchmark uses the formulas above under the same
+sunlight and ambient lighting as `groups`. From frame 1280, `t` rises
+from zero to one over 128 frames and returns over the next 128.
+Five cycles finish at frame 2560. Compare frames every 32 steps with
+the matching held light at 0%, 25%, 50%, 75% or 100% of the fade.
+
+```sh
+for light in groups-fade groups-on groups-fade25 groups-fade50 groups-fade75 groups-fade100
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "fade-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
+
+Omit `--track` for timing. Include the full view in the comparison.
+The gather interval excludes the extra texture reads during resolve.
 
 ### Native probe recording
 

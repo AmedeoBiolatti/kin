@@ -310,7 +310,8 @@ void check_native_adaptive_probes(App& app) {
         const auto on = lamp(.98f, 2);
         need(on.first < on.second, "indirect emission returns faster after switch-on");
 
-        // The entire volume is visited every frame. Isolate each bank and the sky by colour.
+        // Warm both groups, then update just one probe per frame. The other 511
+        // probes must reflect the current lamp gains without a new gather.
         using Group = Material3D::EmissionGroup;
         glow.native_emission_group = Group::A;
         scene.lights.sun.color = {0, 0, 0};
@@ -325,8 +326,9 @@ void check_native_adaptive_probes(App& app) {
             for (int i = 0; i < frames; ++i) {
                 need(bool(r3d.render(responsive, scene)), "grouped adaptive render");
                 const auto& s = r3d.debug_stats();
-                need(s.ray_gi_active && s.ray_gi_adaptive_active && s.gi_rays == 512 * 16 &&
-                         s.ray_gi_classification_slots == 512 * 16 && !s.device_waits, "grouped adaptive budgets");
+                const auto slots = gi.probes.per_render * 16;
+                need(s.ray_gi_active && s.ray_gi_adaptive_active && s.gi_rays == slots &&
+                         s.ray_gi_classification_slots == slots && !s.device_waits, "grouped adaptive budgets");
                 renderer.present();
             }
             const auto pixels = capture(renderer, responsive);
@@ -337,19 +339,24 @@ void check_native_adaptive_probes(App& app) {
             return rgb;
         };
         const auto both = groups(1, 1, 24);
+        gi.probes.per_render = 1;
+        const auto dimmed = groups(.25f, .5f, 1);
         const auto blue = groups(0, 1, 1);
         const auto red = groups(1, 0, 1);
         const auto sky = groups(0, 0, 1);
         const auto restored = groups(1, 1, 1);
         // The irradiance debug view has a non-black background even when all illumination is zero.
         scene.lights.ambient = {0, 0, 0};
+        gi.probes.per_render = 512;
         responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
         const auto dark = groups(0, 0, 1);
         need(blue[0] == dark[0] && red[2] == dark[2] && sky[0] == dark[0] && sky[2] == dark[2],
-             "a direct swap removes each muted lamp on the first visit");
+             "a direct swap removes muted lamps even on unvisited probes");
+        need(dimmed[0] > dark[0] && dimmed[0] < both[0] && dimmed[2] > dark[2] && dimmed[2] < both[2],
+             "both groups dim before the next sweep");
         need(red[0] > dark[0] && blue[2] > dark[2] && both[0] > dark[0] && both[2] > dark[2] &&
                  restored[0] > dark[0] && restored[2] > dark[2], "only active lamps contribute");
-        for (const auto& rgb : {both, blue, red, sky, restored})
+        for (const auto& rgb : {both, dimmed, blue, red, sky, restored})
             need(rgb[1] > dark[1], "the sky survives each lamp switch");
         glow = {};
         glow.color = colors::black;

@@ -47,7 +47,7 @@ struct NativeRaySceneStats {
     f32 emission_change = 0; // largest relative change to the gathered emission since the previous preparation
     i32 emission_reference = 1; // negative for the untagged blackout, magnitude identifies the material snapshot
     bool emission_groups = false;
-    u32 muted_groups = 0; // bits 0/1 hide A/B while their indirect light continues to accumulate
+    std::array<Vec4f, 2> emission_scale{}; // RGB gains per group, w identifies the unscaled history
 };
 // Must match the camera that produced the unjittered geometry attachments.
 // Distances and normal offset are world units; direction points toward the selected light.

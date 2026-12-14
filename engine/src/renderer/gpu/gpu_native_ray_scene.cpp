@@ -51,24 +51,57 @@ f32 emission_change(const ProbeMaterial& a, const ProbeMaterial& b, std::span<co
     return std::max({std::abs(x.x - y.x), std::abs(x.y - y.y), std::abs(x.z - y.z)}) / std::max(peak, 1e-4f);
 }
 
-// Reuse a lit snapshot only when each bank is either unchanged or completely dark.
-// Untagged lamps can share a bank only when the non-solar tile contains emission alone.
-u32 switched_off(std::span<const ProbeMaterial> previous, std::span<const ProbeMaterial> current, bool grouped) {
-    u32 muted = 0, lit = 0;
+// Linear diffuse transport lets each channel of a group share one gain, even across bounces.
+// A zero reference cannot predict a newly lit channel. All other material inputs must match.
+bool group_scales(std::span<const ProbeMaterial> previous, std::span<const ProbeMaterial> current,
+                  std::array<Vec4f, 2>& scales) {
+    const auto channel = [](f32 before, f32 now, f32& gain) {
+        if (before == 0)
+            return now == 0;
+        const f32 ratio = now / before;
+        if (!std::isfinite(ratio) || ratio < 0 || ratio > 65504.f)
+            return false;
+        if (gain < 0)
+            gain = ratio;
+        return std::abs(ratio - gain) <= 8 * std::numeric_limits<f32>::epsilon() * std::max(gain, ratio);
+    };
+    scales.fill({-1, -1, -1, 0});
     for (std::size_t i = 0; i < current.size(); ++i) {
         const auto& now = current[i];
         auto before = previous[i];
-        const u32 bank = !grouped ? 1u : now.maps[3]; // A = 1, B = 2, steady = 0
-        if (now.emission != Vec4f{}) {
-            lit |= bank;
-        } else if (bank && before.emission != Vec4f{}) {
-            muted |= bank;
-            before.emission = {};
+        if (const u32 group = now.maps[3]) {
+            auto& g = scales[group - 1];
+            if (!channel(before.emission.x, now.emission.x, g.x) ||
+                !channel(before.emission.y, now.emission.y, g.y) ||
+                !channel(before.emission.z, now.emission.z, g.z))
+                return false;
+            before.emission = now.emission;
         }
         if (std::memcmp(&before, &now, sizeof(ProbeMaterial)) != 0)
-            return 0;
+            return false;
     }
-    return (lit & muted) ? 0 : muted;
+    for (auto& g : scales) {
+        if (g.x < 0) g.x = 1;
+        if (g.y < 0) g.y = 1;
+        if (g.z < 0) g.z = 1;
+    }
+    return true;
+}
+
+// An untagged blackout can retain the whole non-solar tile only with black ambient light.
+bool lamps_switched_off(std::span<const ProbeMaterial> previous, std::span<const ProbeMaterial> current) {
+    bool lit = false;
+    for (std::size_t i = 0; i < current.size(); ++i) {
+        const auto& now = current[i];
+        if (now.emission != Vec4f{})
+            return false;
+        auto before = previous[i];
+        lit |= before.emission != Vec4f{};
+        before.emission = {};
+        if (std::memcmp(&before, &now, sizeof(ProbeMaterial)) != 0)
+            return false;
+    }
+    return lit;
 }
 
 constexpr u64 probe_material_offset = 512;
@@ -916,22 +949,27 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
         const auto black = [](LinearRgb c) { return c.r == 0 && c.g == 0 && c.b == 0; };
         const auto& ground = scene.lights.ground_ambient;
         const bool emission_only = history && black(scene.lights.ambient) && (!ground.enabled || black(ground.color));
-        const bool reusable = same_scene && (grouped || (emission_only && state.emission_only));
-        const u32 muted = reusable ? switched_off(old, now, grouped) : 0;
+        std::array<Vec4f, 2> scales{};
+        const bool reuse = grouped && same_scene && group_scales(old, now, scales);
+        const bool muted = !grouped && emission_only && state.emission_only && same_scene &&
+                           lamps_switched_off(old, now);
         auto& reference = state.stats->emission_reference;
-        if (muted != state.stats->muted_groups)
-            ++state.stats->probe_revision; // wake settled probes even when the effective gather stays constant
-        state.stats->muted_groups = muted;
-        reference = muted && !grouped ? -std::abs(reference) : std::abs(reference);
+        if (muted != (reference < 0))
+            ++state.stats->probe_revision;
+        reference = muted ? -std::abs(reference) : std::abs(reference);
         state.emission_only = emission_only;
-        if (muted) {
+        if (reuse || muted) {
+            // Group gains are applied by the surface passes. Even settled probes can keep their schedule.
             state.materials = old;
         } else if ((adaptive || history) &&
                    (!same_scene || (!now.empty() && std::memcmp(old.data(), now.data(),
                                                                  now.size() * sizeof(ProbeMaterial)) != 0))) {
-            // Invalidate any still-hidden samples before using a different material set. Integers
-            // through 1024 are exact in the half-precision history tile.
-            reference = reference % 1024 + 1;
+            // Discard a scaled reference before reverting to actual radiance. Ordinary edits at unit
+            // gain keep the normal filter, so moving geometry cannot repeatedly clear a whole volume.
+            const auto scaled = [](Vec4f g) { return g.w != 0 && g.xyz() != Vec3f{1, 1, 1}; };
+            const auto& prior = state.stats->emission_scale;
+            if (!grouped || scaled(prior[0]) || scaled(prior[1]))
+                reference = reference % 1024 + 1; // exact in the half-precision history tile
             if (history) {
                 const ProbeMaterial dark{};
                 for (std::size_t i = 0; i < std::max(old.size(), now.size()); ++i) {
@@ -945,6 +983,13 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
             state.prior_probe_materials = state.materials;
             state.prior_map_ids = state.map_ids;
         }
+        if (grouped) {
+            if (!reuse)
+                scales.fill({1, 1, 1, 0});
+            for (auto& gain : scales)
+                gain.w = f32(reference);
+        }
+        state.stats->emission_scale = scales;
         state.probes_ready = recordable(error);
         return state.probes_ready;
     } catch (const std::exception& e) {

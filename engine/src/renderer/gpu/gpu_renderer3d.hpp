@@ -606,6 +606,7 @@ private:
         Mat4f last_view_projection{};
         Vec3f last_eye{}, last_forward{};
         bool has_last = false;
+        std::array<Vec4f, 2> emission_scale{}; // gains on this view's stored lamp groups
         std::shared_ptr<GpuBuffer> rays, place_list, batch_list, light_list;
         std::array<u32, 3> probe_counts{};
         u32 spacing = 0, probe_levels = 0;

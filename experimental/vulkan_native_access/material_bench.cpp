@@ -121,6 +121,18 @@ DirectionalLight3D street_sun(DirectionalLight3D sun, std::string_view response,
     return sun;
 }
 
+// Five triangular cycles. Held controls use the exact quarter points of both ramps.
+float lamp_fade(std::string_view response, int frame) {
+    if (response == "groups-fade25") return .25f;
+    if (response == "groups-fade50") return .5f;
+    if (response == "groups-fade75") return .75f;
+    if (response == "groups-fade100") return 1.f;
+    if (response != "groups-fade" || frame < light_hold || frame >= 2 * light_hold)
+        return 0.f;
+    const int phase = (frame - light_hold) % (2 * transition);
+    return float(std::min(phase, 2 * transition - phase)) / transition;
+}
+
 bool response_sample(int frame) {
     if (frame >= street_start - 3 && frame <= street_return + 3) {
         const int phase = (frame - street_start + 40) % 40;
@@ -138,7 +150,8 @@ bool response_sample(int frame) {
 int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
                            "[--response step|bright|dim|pulse|sweep|west|lamps|lamps-pulse|lamps-off|"
-                           "groups|groups-on|groups-a|groups-b|groups-off] [--baked-emission] "
+                           "groups|groups-on|groups-a|groups-b|groups-off|groups-fade[25|50|75|100]] "
+                           "[--baked-emission] "
                            "[--adaptive-history] [--track | --fps N]";
     require(argc >= 5, usage);
     std::string_view grid, response;
@@ -155,7 +168,8 @@ int run_material_bench(int argc, char** argv) {
                         response == "sweep" || response == "west" || response == "lamps" ||
                         response == "lamps-pulse" || response == "lamps-off" || response == "groups" ||
                         response == "groups-on" || response == "groups-a" || response == "groups-b" ||
-                        response == "groups-off",
+                        response == "groups-off" || response == "groups-fade" || response == "groups-fade25" ||
+                        response == "groups-fade50" || response == "groups-fade75" || response == "groups-fade100",
                     usage);
         } else if (arg == "--baked-emission" && !baked_emission) {
             baked_emission = true;
@@ -221,7 +235,12 @@ int run_material_bench(int argc, char** argv) {
         std::cout << "Bistro full baked emission\n";
     submit(scene, assets, root, baked_emission);
     // Keep geometry and textures fixed, including during a true zero-strength switch.
-    std::vector<std::pair<std::size_t, float>> lamps;
+    struct Lamp {
+        std::size_t index;
+        float strength;
+        LinearRgb colour;
+    };
+    std::vector<Lamp> lamps;
     const bool groups = response.starts_with("groups");
     if (groups)
         scene.lights.ambient = {.04f, .05f, .06f};
@@ -236,12 +255,13 @@ int run_material_bench(int argc, char** argv) {
                 tagged.native_emission_group = lamps.size() % 2 ? Group::B : Group::A;
                 require(bool(scene.set_draw_material(i, tagged)), "assign lamp group");
             }
-            lamps.emplace_back(i, m.emissive);
+            lamps.push_back({i, m.emissive, m.emission_color});
         }
         require(!lamps.empty(), "no emitting draws to switch");
         std::cout << "Bistro switching " << lamps.size() << " emitting draws" << std::endl;
     }
     unsigned muted = 0;
+    float fade = 0;
     auto view = r3d.create_view({width, height}, {.samples = 1, .background = colors::black, .hdr = true}).value_or({});
     require(bool(view), "create material benchmark view");
     struct Shot {
@@ -290,17 +310,27 @@ int run_material_bench(int argc, char** argv) {
                     constexpr unsigned sequence[] = {1, 0, 2, 0, 1, 3, 2, 1, 2, 0};
                     next = sequence[(i - light_hold) / transition];
                 }
-                if (next != muted) {
+                const float t = lamp_fade(response, i);
+                if (next != muted || t != fade) {
                     for (std::size_t j = 0; j < lamps.size(); ++j) {
                         const unsigned bank = 1u << (j % 2);
-                        if (!((next ^ muted) & bank))
+                        if (t == fade && !((next ^ muted) & bank))
                             continue;
-                        const auto [index, strength] = lamps[j];
+                        const auto [index, strength, colour] = lamps[j];
                         auto m = scene.draws()[index].material;
                         m.emissive = (next & bank) ? 0.f : strength;
+                        if (t != fade) {
+                            if (bank == 1)
+                                m.emissive *= 1.f - .875f * t;
+                            else {
+                                require(m.emission_mode == EmissionMode3D::Independent, "expected independent colour");
+                                m.emission_color = colour * LinearRgb{1.f - .75f * t, 1.f - .5f * t, 1.f + .5f * t};
+                            }
+                        }
                         require(bool(scene.set_draw_material(index, m)), "change lamp strength");
                     }
                     muted = next;
+                    fade = t;
                 }
             } else if (i >= 256 && i < 352) {
                 eye.x += 1.6f * float(std::min(i - 255, 351 - i)) / 48.f;
