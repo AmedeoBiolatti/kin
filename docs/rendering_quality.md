@@ -35,6 +35,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.9](#q69-bistro-gi-in-motion) checks both directions of the sweep against Cycles at 36 camera positions.
 [Q6.10](#q610-probe-coverage-on-the-street) measures why the far façade goes dark and compares four probe grids.
 [Q6.11](#q611-outer-grid-motion-and-sunlight-changes) follows the camera across grid boundaries and measures how long old light persists.
+[Q6.12](#q612-adaptive-sunlight-history) shortens probe history after sudden changes in sunlight and checks recovery noise.
 
 ## What was measured
 
@@ -2510,6 +2511,103 @@ Use `--grid base` or `--grid two-level`. Capture with `--track` and time
 separately. Open `out/runs/renderer-q611/index.html` for the street views
 and interactive light curves. The adjacent `measurements.zip` contains
 the controls, raw timings, analysis and checks.
+
+## Q6.12 adaptive sunlight history
+
+On the [Q6.11 street](#q611-outer-grid-motion-and-sunlight-changes), two
+levels of probes now reached 90% of the change in shaded areas in **32
+frames after dimming and 80 after brightening**, down from 480 and 512.
+At 60 renders per second that is about 0.53 and 1.33 seconds. The cost
+in image quality was a short burst of variation when the sun returned.
+Keep this option off by default while evaluating other lighting setups.
+
+### Keeping visibility stable
+
+With native ray queries, `probes.native_adaptive_history` temporarily
+reduces the weight of old irradiance. A change in one linear sun RGB
+channel must exceed 10% of the larger peak channel in the two renders.
+For the 100% to 10% switch and its reverse, mature probes initially
+retain 10% of their old lighting. Each level returns to the benchmark's
+90% ceiling over nine sweeps of its round-robin slots. New probes still
+go first. Probe age and distance moments keep their usual update rules.
+The option works independently of `native_adaptive_updates`, which was
+off in these measurements.
+
+| Region | One level, fixed | One level, adaptive | Two levels, fixed | Two levels, adaptive |
+|---|---:|---:|---:|---:|
+| Whole image | 80 / 64 | 3 / 1 | 208 / 192 | 12 / 32 |
+| Shaded surfaces | 192 / 224 | 11 / 64 | 480 / 512 | 32 / 80 |
+| Near façade | 192 / 224 | 12 / 80 | 400 / 432 | 32 / 80 |
+| Far façade | 176 / 224 | 11 / 64 | 592 / 592 | 48 / 80 |
+
+Entries give the first sampled frame offset for dimming / brightening
+at which the RGB error stayed within 10% of the bright-to-dim change
+for the rest of the hold. The reference is the same frame and grid
+under constant destination lighting. Samples after the first 16 frames
+are up to 16 frames apart. The single grid still misses most of the
+far wall's indirect light, with only 1.08 levels of change. Shorter
+history cannot correct that coverage loss.
+
+### Variation during recovery
+
+For each channel of each of the 35,672 shaded pixels, sum absolute
+changes between samples, subtract the absolute change from first to
+last, then divide by the number of intervals. This gives zero for a
+steady rise or fall. The table averages this measure in encoded RGB
+levels per 16-frame interval after restoring full sun on two levels.
+
+| Frame offsets | Fixed | Adaptive | Held bright |
+|---|---:|---:|---:|
+| 32–160 | 0.029 | 0.716 | 0.371 |
+| 80–256 | 0.080 | 0.410 | 0.349 |
+| 256–512 | 0.299 | 0.369 | 0.372 |
+| 1024–1264 | 0.366 | 0.370 | 0.370 |
+
+Fixed history is still catching up in the first two intervals. The
+adaptive result briefly fluctuates about twice as much as the held
+bright control. Late in each hold, the mean absolute change between
+16-frame samples was 0.070 levels when dim and 0.478 when bright,
+within 0.001 of each held control. The sampling can miss faster flicker.
+The same build with history adaptation off reproduced every one of
+Q6.11's 319 two-level step images exactly. With it on, all 319 two-level
+constant-dim images and all 127 pre-step images on each grid matched.
+
+### Cost and scope
+
+Both grids still scheduled 1,024 probes × 32 rays per render. Peak
+reported GPU payload stayed at 1,812.37 MiB for one level and
+1,850.02 MiB for two. The change adds one four-float update uniform
+and a small amount of per-view CPU state. The benchmark counts scheduled
+ray slots. It does not instrument the actual number of intersections.
+
+| Two levels | Fixed median / p95 | Adaptive median / p95 |
+|---|---:|---:|
+| 240 fps cap | 1.418 / 1.703 ms | 1.444 / 1.767 ms |
+| Uncapped | 1.293 / 1.547 ms | 1.315 / 1.642 ms |
+
+These are full GPU view times on the RTX 4080 Laptop GPU. Each run
+combines the first 256 renders of each switch without capture readbacks.
+The table takes medians across three interleaved rounds per setting
+using the same binary. One interrupted timed run was repeated in full.
+No other compute process was sampled during the measured windows.
+The medians rose by 0.022–0.026 ms and p95 also rose. The differences
+are small relative to run-to-run variation, and the GPU reached its
+power limit in every uncapped run. These figures cannot isolate the
+cost of the history calculation.
+
+This tests two isolated intensity steps with a stationary camera and
+one sun. Changing only its direction, slowly fading it or changing only
+emission does not trigger this response. The whole volume shares the
+trigger, including surfaces lit chiefly by emission. Check local
+variation under mixed lighting and repeated changes before broadening
+the default.
+
+In the native worktree, `98d71674` on `experiment/renderer3d-ray-history`
+adds `--adaptive-history` to `kin_vulkan_scene_bench --gi-bistro` in
+`rt` mode. Repeat the Q6.11 command with `--response step` with and
+without that flag. Open `out/runs/renderer-q612/index.html` to compare
+the two-level images and curves. The adjacent `measurements.zip` contains
+the new captures, checks and timings. It reuses Q6.11's archived controls.
 
 ## What to improve and how to check it
 
