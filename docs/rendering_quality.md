@@ -30,6 +30,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.4](#q64-gpu-memory-for-probe-hits) measures the effect of keeping hit data in video memory.
 [Q6.5](#q65-distant-cutouts) checks when probe rays can skip distant foliage.
 [Q6.6](#q66-filtered-cutouts-and-frame-timing) measures filtering and slow frames during camera motion.
+[Q6.7](#q67-voxel-block-updates) measures the cost of updating voxel blocks as the camera moves.
 
 ## What was measured
 
@@ -2121,6 +2122,86 @@ linear coverage and the last texel of a 4 × 4 BC3 block. Four GI tests
 passed on NVIDIA. The 2D backend passed a syntax check with the experiment
 disabled. The native worktree's `out/runs/renderer-q66/measurements.zip`
 contains the CSVs, captures, scripts, checks and telemetry.
+
+## Q6.7 voxel block updates
+
+**Rebuilding a 96-block slab cost 28% less GPU time in a repeated
+crossing test.** Both hardware and voxel GI use the same distance field
+to position probes. Even a hardware ray query view pays to rebuild that
+field when the camera moves into a new slab.
+
+### Measuring the two passes
+
+The [Q6.6 camera sweep](#q66-filtered-cutouts-and-frame-timing) updates
+blocks on just four of 288 moving frames per run. A separate diagnostic
+alternated the camera between the two ends of the 1.6 m sweep every
+frame in the café and on the street. Every measured frame updated
+96 blocks. Three paired runs used the same executable with either set
+of shaders, measuring the middle 64 of 96 frames in each view.
+
+| GPU time, ms | Q6.6 | Q6.7 |
+|---|---:|---:|
+| Clear, voxel coverage and materials | 2.101 | 1.540 |
+| Distance field | 0.379 | 0.236 |
+| Combined, measured per frame | 2.479 | 1.773 |
+| Full view | 4.347 | 3.733 |
+| Full view p95 | 4.812 | 4.012 |
+| Main shading pass | 0.545 | 0.550 |
+
+The table shows medians of the three run medians or run p95s. The diagnostic
+reused the two acceleration structure timing slots after the initial
+build. All 384 measured frames per version had zero acceleration builds.
+
+In `ffa1c066` on `experiment/renderer3d-ray-blocks`, up to four wide
+triangles share a workgroup. One wide triangle can still use all 64
+threads. The material pass relies on the winning triangle recorded during
+coverage, saving a second overlap test. Jump flooding uses window-local
+scratch indices and skips the margin in the final round. The stored
+textures still wrap at the window edges.
+
+### Normal Bistro sweep
+
+In five interleaved rounds, **19 of 20 block-update frames were faster
+on each path** when paired by round and source frame. The median paired
+saving was 0.94 ms for hardware and 1.32 ms for voxel GI. Both paths went
+from 15 to 9 such frames above 4.5 ms.
+
+| Bistro path | Update frames, ms | All motion, ms | Motion p95, ms |
+|---|---:|---:|---:|
+| Q6.6 hardware | 5.466 | 1.990 | 2.543 |
+| Q6.7 hardware | 4.399 | 1.958 | 2.949 |
+| Q6.6 voxel | 6.938 | 1.958 | 3.127 |
+| Q6.7 voxel | 4.454 | 1.881 | 3.016 |
+
+All times measure the full GPU view. The first column takes the median
+of frames 287, 320, 640 and 735 in each run, then the median across runs.
+The other columns use the same method for the median and p95 of all
+288 moving frames. The paired savings above use individual frame
+differences.
+
+**Hardware p95 rose across the whole sweep.** Even excluding the four
+updates, it went from 2.54 to 2.90 ms. The two changed shaders run only
+when blocks update. Other passes varied substantially on the street,
+including long runs of slow frames on both versions. The laptop reported
+thermal and power limits during the comparison. The repeated crossings
+give a clearer estimate of the shader savings than the whole sweep.
+
+The RTX 4080 Laptop GPU ran the tests on 14 December 2026. All paths
+scheduled 32,768 ray slots per update. Native storage stayed at 553 MiB.
+One-second samples found no competing GPU compute job.
+
+### Validation
+
+The 81 hardware captures and 81 voxel captures each matched their own
+Q6.6 references byte for byte. The renderer GI tests now compare scrolling
+one 96-block slab in both directions with fresh builds, checking distance,
+albedo, normals and emission. All 16 renderer GI cases and the four GI
+suites passed on NVIDIA. The scrolling test and native Vulkan test passed
+on both NVIDIA and lavapipe.
+
+The native worktree's `out/runs/renderer-q67/measurements.zip` contains
+the normal runs, repeated crossings, GPU telemetry, image comparisons,
+analysis scripts and test results.
 
 ## What to improve and how to check it
 
