@@ -32,6 +32,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.6](#q66-filtered-cutouts-and-frame-timing) measures filtering and slow frames during camera motion.
 [Q6.7](#q67-voxel-block-updates) measures the cost of updating voxel blocks as the camera moves.
 [Q6.8](#q68-frame-pacing-and-sustained-street-slowdowns) compares paced and uncapped street sweeps.
+[Q6.9](#q69-bistro-gi-in-motion) checks both directions of the sweep against Cycles at 36 camera positions.
 
 ## What was measured
 
@@ -2272,6 +2273,67 @@ uncapped measurements. Run `--track` separately. All 90 final captures and
 81 tracking images matched the Q6.7 reference hashes. The native worktree's
 `out/runs/renderer-q68/measurements.zip` contains the results, scripts,
 telemetry, image checks and repeated-sweep diagnostic.
+
+## Q6.9 Bistro GI in motion
+
+**Hardware GI cut mean RGB error by 30% and FLIP by 28% across the sweep.**
+It scored better than voxel GI on both measures in all 72 views. When the
+camera returned to the same position, the image changed 61% less on average.
+Both paths used the [Q6.2 settings](#q62-textured-bistro) and 32,768 rays
+per update. In the [Q6.8 timing runs](#q68-frame-pacing-and-sustained-street-slowdowns),
+the 95th percentile GPU time during motion was 3.801 ms with hardware GI
+and 2.385 ms with voxels uncapped. At the 240 fps limit the gap narrowed
+to 0.056 ms.
+
+| View | GI off RGB | Voxel RGB | Hardware RGB | Voxel FLIP | Hardware FLIP | Voxel return Δ | Hardware return Δ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Café | 14.44 | 15.04 | 9.84 | 0.179 | 0.121 | 1.19 | 0.38 |
+| Street | 13.02 | 14.41 | 9.65 | 0.186 | 0.129 | 1.30 | 0.39 |
+| Terrace | 16.68 | 12.53 | 9.82 | 0.171 | 0.133 | 1.06 | 0.61 |
+| Mean | 14.71 | 14.00 | 9.77 | 0.179 | 0.128 | 1.18 | 0.46 |
+
+RGB is the full-frame mean absolute error against Cycles in 0–255 levels.
+Each shot averages frames `i` and `606 - i` for `i = 255, 259, …, 299`.
+Return Δ compares the two Kin images in each pair. It includes probe history
+and sampling noise. The GI-off images were byte-identical in all 36 pairs.
+Cycles used two 128-sample seeds per position, averaged in linear light
+before tone mapping. The seeds differed by 2.77–3.37 levels. Either seed
+alone gave the same RGB ranking of hardware and voxel GI in every view.
+
+### Where the error changed
+
+Pixels with all GI-off channels at or below 5 covered 79% of the image
+and accounted for 97% of the reduction in total absolute error. That set
+includes the black sky. For a closer look at shaded surfaces, we required
+a whole 5 × 5 neighbourhood to pass the same test and both Cycles seeds
+to average 8–64 across RGB at the centre. This retained 24% of pixels.
+Mean error there fell from 14.87 to 9.82, but hardware GI averaged 5.47
+levels too dark. The street alone was 9.84 levels too dark in this subset.
+
+The following crops use the settled image at frame 383, separate from the
+sweep averages. Coordinates are x, y, width and height from the top left.
+
+| Crop | Rectangle | Voxel RGB error | Hardware RGB error |
+|---|---|---:|---:|
+| Street paving in shade | 270, 228, 116, 82 | 21.82 | 1.60 |
+| Street far façade | 266, 65, 56, 108 | 26.59 | 27.41 |
+| Street hedge | 431, 238, 77, 79 | 25.91 | 25.52 |
+| Terrace awning | 110, 48, 145, 54 | 5.36 | 2.64 |
+| Terrace flowers | 356, 234, 105, 66 | 20.87 | 16.63 |
+
+Hardware GI removed most of the purple spill on the road. Both paths
+left the far façade nearly black. Its mean level was 28.63 in Cycles,
+2.62 with voxels and 1.41 with hardware queries. Check probe coverage and
+visibility on that wall before changing overall intensity. The hedge still
+differs substantially from Cycles. Both Kin paths share raster shadows,
+material shading and sampling, which also contribute to the error.
+
+In the native worktree, `5121b567` on `experiment/renderer3d-ray-quality`
+extends `off --track` to the full 384 frames per shot. Without tracking,
+the GI-off run still takes 16 frames. All 162 hardware and voxel captures
+matched the earlier runs byte for byte. Open `out/runs/renderer-q69/index.html`
+to inspect the pairs and crops. The adjacent `measurements.zip` contains
+the captures, linear references, scores and reproduction scripts.
 
 ## What to improve and how to check it
 
