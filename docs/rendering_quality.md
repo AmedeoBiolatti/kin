@@ -29,6 +29,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.3](#q63-native-memory-and-cpu-cost) measures the cost of sizing the native buffers and indexing meshes.
 [Q6.4](#q64-gpu-memory-for-probe-hits) measures the effect of keeping hit data in video memory.
 [Q6.5](#q65-distant-cutouts) checks when probe rays can skip distant foliage.
+[Q6.6](#q66-filtered-cutouts-and-frame-timing) measures filtering and slow frames during camera motion.
 
 ## What was measured
 
@@ -2052,6 +2053,74 @@ The native Vulkan test passed on NVIDIA and lavapipe. Four GI tests passed
 on NVIDIA. The 2D backend passed a syntax check with the experiment disabled.
 The native worktree's `out/runs/renderer-q65/measurements.zip` contains
 the timing CSVs, diagnostic counts, captures, comparison scripts and checks.
+
+## Q6.6 filtered cutouts and frame timing
+
+**Median GPU gather time fell 36% at rest and 39% in motion.**
+The full view took 18% less GPU time at rest and 19% less in motion.
+The remaining gap to voxel GI was 0.115 ms at rest and 0.100 ms in
+motion. All 81 [Bistro captures](#q62-textured-bistro) matched Q6.5
+byte for byte. The full view includes the gather.
+
+| Bistro path | Gather still / moving, ms | Full view still / moving, ms | Moving view p95, ms |
+|---|---:|---:|---:|
+| Q6.5 hardware | 0.344 / 0.328 | 1.343 / 1.995 | 3.090 |
+| Q6.6 hardware | 0.220 / 0.202 | 1.106 / 1.619 | 2.329 |
+| Voxel control | 0.064 / 0.069 | 0.991 / 1.518 | 2.078 |
+
+### How much foliage can a ray skip?
+
+On Q6.5, the longest primary and sun rays encountered 168 and 177
+cutout candidates in the near query. In the second query the maxima
+were 30 and 29. Reducing the overlap between queries made little
+difference in a shader trial. Kin keeps that overlap.
+
+In `4e91f680` on `experiment/renderer3d-ray-stability`, the CPU also
+checks the 4 × 4 BC3 mip. For linear mip filtering it calculates how much
+of this level can still mix with the 2 × 2 level before a leaf can pass
+the alpha test. Nearest mip filtering switches halfway between levels.
+Both paths keep the two-code alpha allowance, 12.5% distance margin
+and [Q6.5 fallback rules](#q65-distant-cutouts). The ray budget remains
+32,768 slots per update. Native storage remains 553 MiB.
+
+### What happens on the street?
+
+The moving view p95 improved in four of five rounds. **The cost of
+updating GI blocks still shows up in individual frames.** Each hardware
+version had 11 of 1,440 moving frames above 4.5 ms. All 11 coincided with
+96 blocks updating together, ten of them on the street. Q6.6 spent
+a median 4.77 ms on the 20 moving views with block updates, including
+just 0.14 ms in gather. Profiling those updates separately is the next
+step.
+
+The sustained [Q6.5 slowdown](#q65-distant-cutouts) did not recur on
+either hardware version in these rounds. It did recur in one voxel run.
+There, 39 street frames with no block updates exceeded 4.5 ms. The GPU
+clock fell from 1,710 to 1,050 MHz. Sun, geometry and main pass times rose
+together. The power cap flag was active during both fast and slow frames.
+
+Clocks also differed between hardware runs. Excluding block updates,
+the median sampled street clock in motion was 1,080 MHz for Q6.5 and
+1,260 MHz for Q6.6. Some of the full-view gain may reflect that difference.
+To check, we paired frames by round, camera position, frame number and
+equal sampled clock. For the 437 moving pairs, 428 of them in the café,
+the median saving was 0.077 ms in gather and 0.063 ms in the full view.
+Telemetry sampled every 50 ms only approximates the clock during a frame.
+
+### Reproducing the comparison
+
+On 14 December 2026 the RTX 4080 Laptop GPU ran five interleaved rounds
+using the Q6.2 cameras and frame windows. The table reports medians of
+run medians and run p95s. The Q6.5 baseline includes the same timing
+columns as Q6.6 (`49b43cd5`). All paths used the same CPU affinity.
+Other work occupied sibling threads, so compare within this table.
+One-second samples found no competing GPU compute job.
+
+The Vulkan test passed on NVIDIA and lavapipe, including nearest versus
+linear coverage and the last texel of a 4 × 4 BC3 block. Four GI tests
+passed on NVIDIA. The 2D backend passed a syntax check with the experiment
+disabled. The native worktree's `out/runs/renderer-q66/measurements.zip`
+contains the CSVs, captures, scripts, checks and telemetry.
 
 ## What to improve and how to check it
 
