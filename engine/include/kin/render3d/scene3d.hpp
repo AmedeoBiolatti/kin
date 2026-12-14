@@ -589,6 +589,12 @@ struct ScreenSpaceReflections3D {
     f32 max_distance = 40.0f; // how far (world units) a ray goes
     u32 steps = 48;           // marching steps a ray (8 to 128), then a refinement
     f32 intensity = 1.0f;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // With SSR enabled, prefer one native mirror ray per covered pixel. Unsupported views keep SSR.
+    bool native_ray_query = false;
+    bool native_glossy = false; // GGX samples and reflection history with TAA, mirror rays otherwise
+    u64 max_native_bytes = 32ull * 1024 * 1024; // standalone scene only, native GI shares its own arena
+#endif
 };
 
 struct TemporalAA3D {

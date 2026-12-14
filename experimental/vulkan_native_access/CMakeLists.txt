@@ -28,7 +28,7 @@ if(KIN_EXPERIMENTAL_3D)
         target_compile_definitions(kin_vulkan_access_probe PRIVATE KIN_TEST_GI_MARKERS)
     endif()
     kin_compile_glsl(shadow_shaders OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}"
-        SOURCES shadow.comp.glsl shadow.frag.glsl probe.comp.glsl probe_adaptive.comp.glsl)
+        SOURCES shadow.comp.glsl shadow.frag.glsl probe.comp.glsl probe_adaptive.comp.glsl reflection.comp.glsl)
     foreach(probe IN ITEMS probe probe_adaptive)
         set(counted_shader "${CMAKE_CURRENT_BINARY_DIR}/${probe}_counted.comp.spv")
         set(counted_depfile "${counted_shader}.d")
@@ -42,8 +42,11 @@ if(KIN_EXPERIMENTAL_3D)
         list(APPEND shadow_shaders "${counted_shader}")
     endforeach()
     # Devices without non-uniform sampler indexing keep the existing plain shaders.
-    foreach(probe IN ITEMS probe probe_adaptive)
+    foreach(probe IN ITEMS probe probe_adaptive reflection)
         foreach(variant IN ITEMS maps maps_counted)
+            if(probe STREQUAL "reflection" AND variant STREQUAL "maps_counted")
+                continue()
+            endif()
             set(defines -DKIN_PROBE_MAPS)
             if(variant STREQUAL "maps_counted")
                 list(APPEND defines -DKIN_PROBE_COUNTS)
@@ -61,6 +64,7 @@ if(KIN_EXPERIMENTAL_3D)
     target_sources(kin_vulkan_access_probe PRIVATE ${shadow_shaders} ${mapped_shaders})
     kin_embed_files(kin_engine NAME native_ray_shader FILES "${CMAKE_CURRENT_BINARY_DIR}/shadow.comp.spv")
     kin_embed_files(kin_engine NAME native_probe_shader FILES ${mapped_shaders}
+        "${CMAKE_CURRENT_BINARY_DIR}/reflection.comp.spv"
         "${CMAKE_CURRENT_BINARY_DIR}/probe.comp.spv" "${CMAKE_CURRENT_BINARY_DIR}/probe_counted.comp.spv"
         "${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive.comp.spv" "${CMAKE_CURRENT_BINARY_DIR}/probe_adaptive_counted.comp.spv")
     # The engine target lives in another CMake directory; give its generated source an explicit producer.

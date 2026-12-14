@@ -363,6 +363,14 @@ private:
     friend class GpuRenderer3D;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     std::unique_ptr<NativeRayScene> _ray_scene;
+    std::unique_ptr<NativeRayScene> _reflection_scene;
+    u64 _reflection_budget = 0;
+    GpuTexture _glossy_material;
+    std::shared_ptr<GpuBuffer> _glossy_current, _glossy_previous;
+    u64 _glossy_serial = 0;
+    Vec2f _glossy_jitter{};
+    Vec3f _glossy_eye{}, _glossy_forward{};
+    u64 _glossy_key = 0;
     GpuTexture _ray_visibility;
     u64 _ray_budget = 0;
     bool _ray_fast_build = false;
@@ -390,7 +398,7 @@ private:
     GpuTexture _depth;
     GpuTexture _scene; // HDR: the resolved float picture
     // Screen-space reflections (ssr_trace): the half-size grid's results (three words a texel), then the previous
-    // frame's picture as a pyramid (ssr_keep_picture: two words a texel, half size down), and the camera it was seen
+    // frame's picture as a pyramid (ssr_pyramid: two words a texel, half size down), and the camera it was seen
     // with (unjittered); `_ssr_seen` when the pyramid holds one.
     std::shared_ptr<GpuBuffer> _ssr_buffer;
     Mat4f _ssr_prior{};
@@ -959,8 +967,15 @@ private:
     void prepare_reflections(FrameCtx& ctx);
     // Screen-space reflections: the trace (after the pre-pass, its compute with the others), and the copy of the
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bool trace_ray_reflections(FrameCtx&);
+    bool prepare_glossy(FrameCtx&);
+    bool resolve_glossy(FrameCtx&);
+    GpuShader _glossy_shader;
+    SDL_GPUComputePipeline* _glossy_pipeline = nullptr;
+#endif
     bool ssr_trace(FrameCtx& ctx);
-    void ssr_keep_picture(FrameCtx& ctx);
+    void ssr_pyramid(FrameCtx& ctx, bool reflection);
     // G5, global illumination (gpu_gi3d.cpp). make_gi: the GI scene's pipelines, with the renderer (where the device
     // cannot, absent and RendererCapabilities3D::global_illumination false). gi_scene: the view's GI scene for `scene`,
     // built (compute passes into `commands`) when it has none or what it is made of changed; true when the view has one

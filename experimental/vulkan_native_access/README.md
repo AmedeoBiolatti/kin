@@ -53,7 +53,9 @@ unit as Kin's existing sampler-barrier correction. Both transformations retain
 source identity guards. Dependency upgrades require review.
 
 Only the appended bridge knows SDL's private structures. Its versioned context
-and callback are internal experiment interfaces (ABI 6, including queue-family identity, timestamp-only recording, persistent probe buffers and sampled material maps).
+and callback are internal experiment interfaces. ABI 8 accepts the two
+prepass textures and an optional RGBA8 material guide as an alternative
+to the three GI atlases for the storage buffer output.
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -1648,6 +1650,105 @@ shadow and prepass times include recording draw commands. Use the
 GPU timestamps in the benchmark CSV for the cost on the device.
 Run the benchmark without extra timers for the full `cpu_ms`
 comparison.
+
+### Native ray reflections
+
+Create a [ray-capable renderer](#experimental-stock-renderer-selection)
+and enable [ray reflections](../../docs/rendering_3d.md#experimental-vulkan-ray-reflections).
+The option defaults off. It needs a full-size, single-sample perspective
+view, sampled D32F depth and octahedral RG16F normals. TAA uses the same
+normal channels in an RGBA16F texture with velocity. Reconstruction uses
+the current jittered projection. The default mirror mode traces one
+closest hit per covered prepass pixel, including for receivers that
+may later reject it.
+
+The ray scene accepts static stock opaque and base-masked meshes with
+white vertex colours, shadow casting and reception, retained triangles
+and up to 2,048 meshes and instances. Rigid transforms can change.
+Base and emission maps use the same material descriptors and alpha
+tests as GI, with mip selection based on the reflected pixel footprint.
+Hits return diffuse sun and ambient light plus emission. Sun visibility
+uses a second ray over the configured distance. This pass has no
+recursive specular or indirect diffuse evaluation at the hit. It does
+not trace normal-map detail. Sky maps, local or fill lights, skinning,
+transparent or custom surfaces, particles, weather, fog, decals,
+overlays and borrowed GI fall back to ordinary SSR.
+
+The main pass reads two packed half pairs (linear RGB and hit distance)
+and the receiver depth in the existing three-word trace buffer.
+Misses have zero distance. Before the main pass, the renderer builds
+a pyramid of current hit colours and receiver depths in the space
+normally used for the previous picture. A sharp mirror keeps its
+full-resolution hit. A glossy receiver reads adjacent levels based
+on roughness and hit distance, reducing the contribution of texels
+whose average depth disagrees with its own. After temporal resolve
+the renderer replaces this pyramid with the lit picture for possible
+SSR fallback on the next frame.
+`ssr_traces` counts only screen-space traces.
+
+The dispatch uses its own fence-retired parameters, material upload
+and descriptors. A view with active native GI uses that scene's arena
+and acceleration structures. A pending build may be reused only when
+its recording is retained by the same frame. GI may gather against a
+reference emission when the lamps change. Reflection hits always read
+the current emission. Without native GI the view owns a separate scene.
+The debug fields `ray_reflections_shared`, `ray_reflections_native_bytes`,
+`ray_reflections_blas_builds` and `ray_reflections_tlas_builds` describe
+the scene used. Count a shared arena only once.
+
+For a paired measurement add `--reflections ssr` or `--reflections rt`
+to the same [Bistro walk](#q619-fading-lamps-on-a-1080p-walk). Compare
+the GPU `view` times and CPU render calls over frames 384–863. The
+benchmark checks the selected backend and sharing on each frame.
+
+### Glossy reflections
+
+Set `scene.ssr.native_glossy` alongside native ray reflections and TAA,
+or select `--reflections glossy --walk-1080p`. The two existing benchmark
+modes, `rt` and `ssr`, keep the mirror and screen-space paths respectively.
+
+The rigid velocity prepass writes an extra RGBA8 target containing
+octahedral world normals and the roughness factor times the green
+channel of the metallic-roughness map. This lets the ray pass skip
+rough receivers outside the reflection range. It samples one visible
+GGX microfacet normal per traced pixel with a spatially rotated sequence,
+using squared perceptual roughness for the GGX width. The fourth half
+of each trace holds the outgoing Smith masking weight with a negative
+sign for misses. Samples below the surface have zero weight.
+
+The first frame after a history reset traces every eligible pixel.
+Later frames rotate the sampled corner of each 2×2 block. Receivers
+with roughness below 0.18 still trace every pixel. From 0.18 to below
+0.32 the opposite corner also traces. At 0.32 and above a single
+corner suffices on a uniform surface. Each candidate for skipping
+checks the selected corner's depth, packed normal and roughness.
+An incompatible or absent corner forces a local ray. Skipped pixels
+write their own receiver depth and zero weight, so they contribute
+neither hits nor misses. The resolve and both histories stay full size.
+Sparse sampling can increase noise and lose small highlights.
+
+The resolve filters incident radiance and hit coverage together. It
+uses the local depth, normal and roughness to select neighbours. The
+main pass fills uncovered directions from probes or the environment
+and applies its usual specular BRDF. This approximation factorises the
+BRDF and the incoming radiance. It can miss narrow highlights.
+
+Motion vectors and the change in jitter locate the previous sample.
+Each camera owns its own history. A cut, skipped frame, resize, large
+camera step, changed trace distance or roughness limit discards it.
+Switching a draw's emission on or off resets the view's reflection
+history, including offscreen changes. Continuous lamp fades retain
+history and can lag behind rapid changes. Moving geometry,
+depth edges, changed normals and changed roughness reject history
+locally. A sharp mirror at roughness 0.06 or below skips both filters.
+The history still precedes the ordinary full-view TAA pass.
+
+Two four-word histories and the material guide cost 36 bytes per pixel
+(71.2 MiB at 1920×1080) in addition to the mirror path. They live
+outside the acceleration structure arena. Each history has a 128 MiB
+limit. Unavailable guides, missing TAA or larger views keep the
+deterministic native path when possible. Check `ray_glossy_active`
+and `ray_glossy_history` alongside the ordinary reflection status.
 
 ### Native probe recording
 
