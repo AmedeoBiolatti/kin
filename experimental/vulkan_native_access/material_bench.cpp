@@ -103,6 +103,9 @@ constexpr int street_start = 383;
 constexpr int street_return = street_start + 2 * 240;
 constexpr int light_hold = 1280;
 constexpr int transition = 128;
+// Two fades start with the camera move and finish just after it returns. Keep a final steady hold.
+constexpr int walk_end = street_start + 4 * transition;
+constexpr int walk_frames = walk_end + 1 + transition;
 
 DirectionalLight3D street_sun(DirectionalLight3D sun, std::string_view response, int frame) {
     // Five dim/restore cycles in the middle hold, then a long bright recovery.
@@ -121,19 +124,24 @@ DirectionalLight3D street_sun(DirectionalLight3D sun, std::string_view response,
     return sun;
 }
 
-// Five triangular cycles. Held controls use the exact quarter points of both ramps.
-float lamp_fade(std::string_view response, int frame) {
+// Held controls use the exact quarter points of both ramps.
+float lamp_fade(std::string_view response, int frame, bool walk) {
     if (response == "groups-fade25") return .25f;
     if (response == "groups-fade50") return .5f;
     if (response == "groups-fade75") return .75f;
     if (response == "groups-fade100") return 1.f;
-    if (response != "groups-fade" || frame < light_hold || frame >= 2 * light_hold)
+    const int start = walk ? street_start : light_hold;
+    if (response != "groups-fade" || frame < start || frame >= (walk ? walk_end : 2 * light_hold))
         return 0.f;
-    const int phase = (frame - light_hold) % (2 * transition);
+    const int phase = (frame - start) % (2 * transition);
     return float(std::min(phase, 2 * transition - phase)) / transition;
 }
 
-bool response_sample(int frame) {
+bool response_sample(int frame, bool walk) {
+    // Include each ramp extreme and both sides of the transition into the final hold.
+    if (walk && ((frame >= street_start && frame <= walk_end && (frame - street_start) % transition == 0) ||
+                 (frame >= walk_end - 1 && frame <= walk_end + 1)))
+        return true;
     if (frame >= street_start - 3 && frame <= street_return + 3) {
         const int phase = (frame - street_start + 40) % 40;
         return phase % 10 == 0 || phase <= 3 || phase >= 37;
@@ -151,11 +159,11 @@ int run_material_bench(int argc, char** argv) {
     constexpr auto usage = "--gi-bistro CONTENT rt|voxel|off OUTPUT_PREFIX [--grid base|coarse|wide|two-level] "
                            "[--response step|bright|dim|pulse|sweep|west|lamps|lamps-pulse|lamps-off|"
                            "groups|groups-on|groups-a|groups-b|groups-off|groups-fade[25|50|75|100]] "
-                           "[--baked-emission] "
+                           "[--baked-emission] [--walk-1080p] "
                            "[--adaptive-history] [--track | --fps N]";
     require(argc >= 5, usage);
     std::string_view grid, response;
-    bool track = false, adaptive_history = false, baked_emission = false;
+    bool track = false, adaptive_history = false, baked_emission = false, walk = false;
     unsigned fps = 0;
     for (int i = 5; i < argc; ++i) {
         const std::string_view arg = argv[i];
@@ -171,6 +179,8 @@ int run_material_bench(int argc, char** argv) {
                         response == "groups-off" || response == "groups-fade" || response == "groups-fade25" ||
                         response == "groups-fade50" || response == "groups-fade75" || response == "groups-fade100",
                     usage);
+        } else if (arg == "--walk-1080p" && !walk) {
+            walk = true;
         } else if (arg == "--baked-emission" && !baked_emission) {
             baked_emission = true;
         } else if (arg == "--adaptive-history" && !adaptive_history) {
@@ -195,13 +205,20 @@ int run_material_bench(int argc, char** argv) {
     const std::string mode = argv[3], prefix = argv[4];
     require(mode == "rt" || mode == "voxel" || mode == "off", "invalid GI mode");
     require(!adaptive_history || mode == "rt", "--adaptive-history requires rt");
-    constexpr int width = 512, height = 320;
+    require(!walk || response == "groups-fade" || response == "groups-on",
+            "--walk-1080p requires --response groups-fade or groups-on");
+    const int width = walk ? 1920 : 512, height = walk ? 1080 : 320;
     App app;
     auto& window = app.create_window({.title = "Kin material benchmark", .width = width, .height = height, .hidden = true});
     Renderer2D renderer(make_render_backend(window, false, true, true));
     Renderer3D r3d(renderer);
     Assets3D assets(r3d, root);
     Scene3D scene;
+    if (walk) {
+        scene.taa.enabled = true;
+        std::cout << "Bistro street walk 1920x1080 TAA, movement " << street_start + 1 << "-" << street_return
+                  << ", lamp interval " << street_start + 1 << "-" << walk_end << '\n';
+    }
     scene.lights.sun = {.direction = {.6f, .8f, .15f}, .color = {2.5f, 2.3f, 2.f}};
     scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
     scene.lights.shadow_area = {{-150, -30, -150}, {150, 100, 150}};
@@ -281,7 +298,7 @@ int run_material_bench(int argc, char** argv) {
             auto scope = renderer.scoped_render_target(target);
             renderer.clear(colors::black);
             renderer.draw_texture(view.texture(), {0, 0, float(width), float(height)});
-            require(renderer.read_rgba({0, 0, width, height}, image.rgba, image.size), "capture");
+            require(renderer.read_rgba({0, 0, float(width), float(height)}, image.rgba, image.size), "capture");
         }
         renderer.present();
         require(save_image(image, prefix + "-" + name + ".png"), "write capture");
@@ -294,7 +311,7 @@ int run_material_bench(int argc, char** argv) {
     for (const auto& shot : shots) {
         if (long_run && shot.name != "street")
             continue;
-        const int frames = long_run ? 3 * light_hold : (gi.enabled || track) ? 384 : 16;
+        const int frames = walk ? walk_frames : long_run ? 3 * light_hold : (gi.enabled || track) ? 384 : 16;
         for (int i = 0; i < frames; ++i, ++frame) {
             Vec3f eye = shot.eye;
             if (long_run) {
@@ -310,7 +327,7 @@ int run_material_bench(int argc, char** argv) {
                     constexpr unsigned sequence[] = {1, 0, 2, 0, 1, 3, 2, 1, 2, 0};
                     next = sequence[(i - light_hold) / transition];
                 }
-                const float t = lamp_fade(response, i);
+                const float t = lamp_fade(response, i, walk);
                 if (next != muted || t != fade) {
                     for (std::size_t j = 0; j < lamps.size(); ++j) {
                         const unsigned bank = 1u << (j % 2);
@@ -350,6 +367,8 @@ int run_material_bench(int argc, char** argv) {
                     "GI grid or probe budget changed");
             require(s.native_gpu_timing_supported && s.native_gpu_timing_error.empty() &&
                         !s.native_gpu_timing_skipped && !s.device_waits, "timing or device wait");
+            if (walk)
+                require(s.taa_dispatches > 0 && s.taa_reset == (i == 0), "TAA inactive or history reset during walk");
             cpu << frame << ',' << ms << ',' << renderer.backend_stats().gpu_memory.payload_bytes() << ','
                 << s.ray_gi_native_bytes << ',' << s.gi_probes << ',' << s.gi_rays << ',' << s.ray_gi_active << ',' << s.ray_gi_blas_builds << ','
                 << s.ray_gi_tlas_builds << ',' << s.gi_blocks << ',' << s.shadow_cached
@@ -367,7 +386,7 @@ int run_material_bench(int argc, char** argv) {
                 std::this_thread::sleep_until(start + interval);
             // The short sweep repeats positions at i and 606-i. Keep readbacks out of timing runs.
             const bool short_sample = (i >= 255 && i <= 351 && i != 303 && (i - 255) % 4 == 0) || i == 375 || i == 379;
-            if (track && (long_run ? response_sample(i) : short_sample))
+            if (track && (long_run ? response_sample(i, walk) : short_sample))
                 capture(shot.name + "-" + std::to_string(i));
         }
         capture(shot.name);

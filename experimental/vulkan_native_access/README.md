@@ -1568,6 +1568,36 @@ In the `groups-fade` CSV, check the `blocks` column. The initial build
 and camera motion still do work. Expect zero blocks from frame 1280
 through the final hold. Use `groups` as a separate on/off control.
 
+### Q6.19 fading lamps on a 1080p walk
+
+The ordinary street response separates camera travel from lamp edits.
+Add `--walk-1080p` to `--response groups-fade` or `--response groups-on`
+to combine the Q6.11 route with a 1920×1080 view and default temporal
+anti-aliasing. The benchmark checks for a TAA dispatch each frame
+and a history reset only on the first frame.
+
+```sh
+for light in groups-fade groups-on
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "walk-$light" --grid two-level --response "$light" \
+        --walk-1080p --baked-emission --adaptive-history --track
+done
+```
+
+Frames 0–383 warm the stationary view. During frames 384–863 the camera
+travels 12 m along X and back in 5 cm steps. In `groups-fade` the lamps
+follow two [Q6.17](#q617-dimming-and-tinting-lamps) cycles. They reach
+the strongest tint at frames 511 and 767 and return to the original
+light at 639 and 895. Frames 896–1023 hold the original light.
+`groups-on` follows the same camera path with steady lamps.
+
+Compare the `blocks` column frame by frame across both responses.
+The two-level grid still has to build new slabs as the camera moves.
+`--track` keeps the samples around grid crossings, the ramp endpoints,
+the transition into the final hold and the last frame. Omit it for
+timings. Use GPU timestamps by source frame and report the 480 moving
+frames separately from the warm-up and stationary frames.
+
 ### Native probe recording
 
 The probe entry point takes two SDL storage buffers and three sampled
