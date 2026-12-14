@@ -59,6 +59,18 @@ struct CustomFogUniforms {
 };
 static_assert(sizeof(CustomFogUniforms) == 3280 && sizeof(CustomFogUniforms) <= 4096);
 
+// A scattering material's fields of its block (kin_material_uniforms.inc.glsl's subsurface, subsurface_radius): its
+// share, its profile's number in `table`, its fallback thickness, whether light goes through it; its radius.
+void subsurface_uniforms(std::array<LinearRgb, 16>& table, u32& count, const Material3D& m, f32* sss, f32* radius) {
+    sss[0] = std::clamp(m.subsurface, 0.0f, 1.0f);
+    // (Its light's mask is this plus one; negative, the same of a material that receives no decals.)
+    const f32 profile = static_cast<f32>(subsurface_profile(table, count, m.subsurface_radius));
+    sss[1] = m.receives_decals ? profile : -profile - 2.0f;
+    sss[2] = std::max(m.subsurface_thickness, 0.0f);
+    sss[3] = m.subsurface_transmission ? 1.0f : 0.0f;
+    put_color(radius, m.subsurface_radius, 0.0f);
+}
+
 } // namespace
 
 u64 GpuRenderer3D::draw_plan_bytes() const {
@@ -67,7 +79,7 @@ u64 GpuRenderer3D::draw_plan_bytes() const {
            _main_draw_list.capacity() * sizeof(u32);
 }
 
-void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
+bool GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
     const u32 budget = ctx.scene.debug.cache_draw_commands && _refused_draws.empty()
                            ? std::min<u32>(ctx.scene.debug.draw_command_budget, 4 * 1024 * 1024)
                            : 0;
@@ -83,7 +95,7 @@ void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
     };
     if (!budget || _refs.size() * (sizeof(DrawCommand) + sizeof(DrawBindingKey) + sizeof(u32)) > budget) {
         clear();
-        return;
+        return false;
     }
     if (draw_plan_bytes() > budget)
         clear();
@@ -119,10 +131,11 @@ void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
     if (keys != _draw_plan_keys) {
         // Rebuilt immediate-mode scenes must not pay packet interning/sorting
         // every frame. Observe an unchanged command revision before admission.
+        const bool rebuilt = keys[0].identity == _draw_plan_keys[0].identity;
         _draw_plan_keys = keys;
         _draw_plan_valid = false;
         ctx.stats.draw_plan_bytes = draw_plan_bytes();
-        return;
+        return rebuilt;
     }
     if (_draw_plan_valid && keys == _draw_plan_keys && _draw_commands.size() == _refs.size()) {
         ++ctx.stats.draw_plan_hits;
@@ -211,9 +224,10 @@ void GpuRenderer3D::prepare_draw_plan(FrameCtx& ctx) {
     const u64 bytes = draw_plan_bytes();
     if (bytes > budget) {
         clear();
-        return;
+        return false;
     }
     ctx.stats.draw_plan_bytes = bytes;
+    return false;
 }
 
 GpuRenderer3D::DrawCommand* GpuRenderer3D::main_command(FrameCtx& ctx, u32 r, bool materials) {
@@ -384,13 +398,11 @@ void GpuRenderer3D::retain_draw_materials(FrameCtx& ctx) {
     ctx.stats.draw_material_gpu_bytes = _draw_material_bytes + _draw_material_surface_bytes;
 }
 
-bool GpuRenderer3D::prepare_main_indices(FrameCtx& ctx) {
+bool GpuRenderer3D::prepare_main_indices(FrameCtx& ctx, u32 streamed_rows) {
     retain_draw_materials(ctx);
     _main_draw_list.clear();
     ctx.stats.draw_index_gpu_bytes = _main_draw_indices ? _main_draw_indices->size() : 0;
-    if (!_draw_plan_valid)
-        return false;
-    u32 rows = 0;
+    u32 rows = streamed_rows;
     for (u32 slot : _draw_material_slots)
         if (slot != ~0u)
             rows += _draw_material_tables[slot].buffer->size() / sizeof(MaterialUniforms);
@@ -500,7 +512,7 @@ void GpuRenderer3D::emit_draw_span(FrameCtx& ctx, const DrawSpan& span, bool mat
 void GpuRenderer3D::order_draws(FrameCtx& ctx) {
     _composition_active = false;
     _composition_count = _composition_segments = 0;
-    prepare_draw_plan(ctx);
+    const bool rebuilt = prepare_draw_plan(ctx);
     // The draws in order: the scene, then the overlay; in each, opaque, then
     // alpha-blended (furthest first), then additive; then pipeline and mesh.
     const auto pass_of = [](const Material3D& m) {
@@ -551,14 +563,14 @@ void GpuRenderer3D::order_draws(FrameCtx& ctx) {
     }
     const auto composition_started = std::chrono::steady_clock::now();
     prepare_particle_composition(ctx);
-    const auto append_opaque = [&] {
-        u32 world = 0;
+    const auto append_opaque = [&](bool batch_streams) {
         // With decals: the world's meshes that receive them first, then those that do not
         // (Material3D::receives_decals), drawn after the decals and so over them; the overlay's after both. Rounds: 0
         // everything (without decals), or 1 the world's receivers, 2 its others, 3 the overlay.
         for (const int round : {0, 1, 2, 3}) {
             if ((round == 0) == ctx.decals)
                 continue;
+            const DrawRef* previous = nullptr;
             for (const u32 r : _order) {
                 const auto& ref = _refs[r];
                 const auto pass = pass_of(ref.draw->material);
@@ -569,12 +581,30 @@ void GpuRenderer3D::order_draws(FrameCtx& ctx) {
                 if (round != 0 && round != mine)
                     continue;
                 if (ref.draw->material.blend != Blend3D::Alpha && ref.draw->material.blend != Blend3D::Additive) {
+                    // Sorting can put many identical draws together even though their packed instances
+                    // are interleaved. Index only actual runs, leaving other passes in their original order.
+                    const bool eligible = batch_streams && ref.retainable && ref.retained == ~0u && ref.copies == 1 &&
+                                          !ref.subsurface && !ref.mesh->dynamic &&
+                                          !ref.draw->material.surface.backend();
+                    if (eligible && previous && previous->mesh == ref.mesh && previous->scene == ref.scene &&
+                        previous->draw->clip == ref.draw->clip && previous->draw->material == ref.draw->material) {
+                        auto& item = _main_order.back();
+                        if (!item.streamed_batch) {
+                            item.streamed_batch = true;
+                            item.first = static_cast<u32>(_main_draw_list.size());
+                            item.count = 1;
+                            _main_draw_list.push_back(previous->out_first());
+                        }
+                        _main_draw_list.push_back(ref.out_first());
+                        ++item.count;
+                        ++ctx.stats.main_merged_draws;
+                        continue;
+                    }
                     _main_order.push_back({r, 0, 0, ref.scene, 0, false, false});
-                    world += ref.scene == 0;
+                    previous = eligible ? &ref : nullptr;
                 }
             }
         }
-        return world;
     };
     const auto append_particles = [&] {
         const auto& camera = ctx.scene.camera;
@@ -625,18 +655,19 @@ void GpuRenderer3D::order_draws(FrameCtx& ctx) {
             _main_order.insert(_main_order.end(), begin, transparent);
         }
         _main_transparent.clear();
-        if (!_main_draw_list.empty()) {
-            const u32 bytes = static_cast<u32>(_main_draw_list.size() * sizeof(u32));
-            ensure_buffer(_main_draw_indices, bytes, 4096, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
-            _device->upload_storage_buffer(_main_draw_indices->handle(), 0, bytes, _main_draw_list.data(), true);
-            ctx.stats.draw_index_upload_bytes = bytes;
-        }
-        ctx.stats.draw_index_gpu_bytes = _main_draw_indices ? _main_draw_indices->size() : 0;
     } else {
-        prepare_main_indices(ctx);
-        append_opaque();
+        const bool can_index = rebuilt && _retained_enabled && (!ctx.taa || _taa_retained_available) && !ctx.baked &&
+                               !ctx.prepared && !ctx.surface_only && _order.size() > 1;
+        append_opaque(prepare_main_indices(ctx, can_index ? static_cast<u32>(_order.size()) : 0));
         append_particles();
         std::stable_sort(_main_order.begin(), _main_order.end(), composition_less);
+    }
+    if (!_main_draw_list.empty()) {
+        const u32 bytes = static_cast<u32>(_main_draw_list.size() * sizeof(u32));
+        ensure_buffer(_main_draw_indices, bytes, 4096, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
+        _device->upload_storage_buffer(_main_draw_indices->handle(), 0, bytes, _main_draw_list.data(), true);
+        ctx.stats.draw_index_upload_bytes = bytes;
+        ctx.stats.draw_index_gpu_bytes = _main_draw_indices->size();
     }
     std::size_t runs = 0;
     for (const auto item : _main_order) {
@@ -1743,13 +1774,14 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                 continue;
             }
             const Unlit unlit = selection.unlit;
+            const bool indexed = ref.retained != ~0u || item.streamed_batch;
             SDL_GPUGraphicsPipeline* p =
                 command
                     ? command->pipeline
                     : pipeline(MeshPipelineRequest{sss || ctx.taa ? hdr_format : view->_format,
                                                    sss || ctx.taa ? 1u : view->_samples, selection, ctx.main_velocity,
                                                    ref.skinned, ctx.fog && !custom, ctx.lights_variant && !custom,
-                                                   ref.retained != ~0u, item.materials, baked_variant(ctx, ref)});
+                                                   indexed, item.materials, baked_variant(ctx, ref)});
             if (!p) {
                 continue;
             }
@@ -1772,24 +1804,25 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
                                material.normal.backend().get(),           material.occlusion.backend().get(),
                                material.emissive_texture.backend().get(), material.graph_maps.backend().get()};
             // (Its velocity variant, TAA with no pre-pass: then the table's rows of the frame before.)
-            const bool retained_velocity = ref.retained != ~0u && ctx.main_velocity && !custom;
-            const std::array<SDL_GPUBuffer*, 3> retained_buffers{
-                ref.retained != ~0u ? _retained[ref.retained].buffer->handle() : nullptr,
-                item.materials      ? _main_draw_indices->handle()
-                : _retained_indices ? _retained_indices->handle()
-                                    : nullptr,
-                retained_velocity && _retained[ref.retained].previous ? _retained[ref.retained].previous->handle()
-                                                                      : nullptr};
-            if (retained_velocity && !retained_buffers[2])
+            const bool indexed_velocity = indexed && ctx.main_velocity && !custom;
+            const std::array<SDL_GPUBuffer*, 3> indexed_buffers{
+                ref.retained != ~0u ? _retained[ref.retained].buffer->handle() : storage,
+                item.materials || item.streamed_batch ? _main_draw_indices->handle()
+                : _retained_indices                   ? _retained_indices->handle()
+                                                      : nullptr,
+                item.streamed_batch                                    ? ctx.previous_storage
+                : indexed_velocity && _retained[ref.retained].previous ? _retained[ref.retained].previous->handle()
+                                                                       : nullptr};
+            if (indexed_velocity && !indexed_buffers[2])
                 continue;
             // Baked lighting: a lightmapped draw's placements follow its other vertex storage buffers.
             const BakedVariant baked = baked_variant(ctx, ref);
             const bool lightmapped = baked == BakedVariant::Lightmap;
-            SDL_GPUBuffer* const* vertex_storage = ref.retained != ~0u ? retained_buffers.data()
-                                                   : skinned_velocity  ? skinned_velocity_buffers.data()
-                                                   : ref.skinned       ? skinned_buffers.data()
-                                                                       : buffers.data();
-            u32 vertex_storage_count = ref.retained != ~0u            ? (retained_velocity ? 3u : 2u)
+            SDL_GPUBuffer* const* vertex_storage = indexed            ? indexed_buffers.data()
+                                                   : skinned_velocity ? skinned_velocity_buffers.data()
+                                                   : ref.skinned      ? skinned_buffers.data()
+                                                                      : buffers.data();
+            u32 vertex_storage_count = indexed                        ? (indexed_velocity ? 3u : 2u)
                                        : skinned_velocity             ? 6
                                        : ref.skinned                  ? 3
                                        : ctx.main_velocity && !custom ? 2
@@ -2038,16 +2071,17 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
             }
             // A draw for each level of detail the copies are at (the one, without).
             for (u32 l = 0; l < ref.levels; ++l) {
-                const u32 count = item.transparent || item.materials ? item.count : ref.level_seen[l];
+                const bool range = item.transparent || item.materials || item.streamed_batch;
+                const u32 count = range ? item.count : ref.level_seen[l];
                 if (count == 0) {
                     continue;
                 }
                 const GpuMesh3D::Level& level = ref.mesh->levels[l];
-                draw_uniforms.first[0] = item.transparent || item.materials ? item.first : ref.level_first[l];
+                draw_uniforms.first[0] = range ? item.first : ref.level_first[l];
                 SDL_PushGPUVertexUniformData(commands, 0, &draw_uniforms, sizeof(draw_uniforms));
                 (void)binder.draw(level.index_count, count, level.first_index);
                 ++stats.draws;
-                stats.main_batched_draws += item.materials;
+                stats.main_batched_draws += item.materials || item.streamed_batch;
                 stats.unlit_draws += unlit != Unlit::Off ? 1u : 0u;
                 stats.unlit_textured_draws += unlit == Unlit::Textured ? 1u : 0u;
                 stats.skinned_draws += ref.skinned ? 1u : 0u;

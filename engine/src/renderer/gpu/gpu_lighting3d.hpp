@@ -6,15 +6,35 @@
 
 namespace kin::gpu {
 
+// An image of a lamp in the receiving room. Its distance to the receiver is the length of the
+// two real segments together. Even a point needs only one shadow projection through the opening.
+struct PortalLamp {
+    SpotLightSource3D image;
+    u32 link;
+    bool point;
+    u64 key; // link, lamp kind and source id (or list index)
+    f32 importance;
+    i32 slot = -1;
+
+    GridLight packed() const;
+};
+
+// Voxel lighting also needs lamp images outside the frustum (camera == nullptr).
+std::vector<PortalLamp> portal_lamps(const Scene3D& scene, const PortalSunPlan& plan, const GpuFrustum* camera,
+                                     bool baked, std::size_t limit);
+
+u64 portal_lamp_image_hash(const GridLight& image);
+PortalLampRegions portal_lamp_regions(const PortalSunPlan& plan, std::span<const GridLight> images);
+bool contains_region(const PortalLampRegions& regions, const PortalLampRegion& region);
+
 // The shaders' output flag (FrameUniforms flags.x): 0 as it is, 1 sRGB-encoded (a gamma target), 2 compressed
 // (ViewOptions3D::compress: x / (1 + x)) then encoded, 3 compressed only.
 inline f32 output_flag(bool encode, bool compress) {
     return compress ? (encode ? 2.0f : 3.0f) : (encode ? 1.0f : 0.0f);
 }
 
-// Where the screen-space reflections' buffer keeps what: the trace's grid (half the view's size, three words a texel),
-// then the previous frame's picture as a pyramid from the grid's size down (each level half the one before, at most
-// six), two words a texel.
+// The screen reflection buffer holds a full-size trace (three words per pixel), then the previous
+// picture from half size down (up to six levels, two words per texel, including depth at level zero).
 struct SsrLayout {
     u32 w = 1, h = 1;   // the trace's grid: a texel a pixel of the part rendered
     u32 pw = 1, ph = 1; // the pyramid's level 0: half that

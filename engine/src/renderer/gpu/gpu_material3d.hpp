@@ -1,8 +1,10 @@
 #pragma once
 
-#include "gpu_frame3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
+#include "gpu_renderer3d.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <optional>
@@ -108,19 +110,6 @@ inline u32 subsurface_profile(std::array<LinearRgb, 16>& table, u32& count, Line
         return count++;
     }
     return nearest;
-}
-
-// A scattering material's fields of its block (kin_material_uniforms.inc.glsl's subsurface, subsurface_radius): its
-// share, its profile's number in `table`, its fallback thickness, whether light goes through it; its radius.
-inline void subsurface_uniforms(std::array<LinearRgb, 16>& table, u32& count, const Material3D& m, f32* sss,
-                                f32* radius) {
-    sss[0] = std::clamp(m.subsurface, 0.0f, 1.0f);
-    // (Its light's mask is this plus one; negative, the same of a material that receives no decals.)
-    const f32 profile = static_cast<f32>(subsurface_profile(table, count, m.subsurface_radius));
-    sss[1] = m.receives_decals ? profile : -profile - 2.0f;
-    sss[2] = std::max(m.subsurface_thickness, 0.0f);
-    sss[3] = m.subsurface_transmission ? 1.0f : 0.0f;
-    put_color(radius, m.subsurface_radius, 0.0f);
 }
 
 } // namespace kin::gpu

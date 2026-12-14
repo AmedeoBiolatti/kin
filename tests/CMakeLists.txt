@@ -584,9 +584,12 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
         SOURCES "${PROJECT_SOURCE_DIR}/engine/shaders/gi_resolve.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_surface.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_trace.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_place.comp.glsl")
     kin_embed_files(kin_render3d_gi_tests NAME gi_test_shaders FILES ${_gi_test_spv})
     set_tests_properties(kin-render3d-gi-resolve PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
+    add_test(NAME kin-render3d-gi-update COMMAND kin_render3d_gi_tests update)
+    set_tests_properties(kin-render3d-gi-update PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME kin-render3d-gi-placement COMMAND kin_render3d_gi_tests placement)
     set_tests_properties(kin-render3d-gi-placement PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME kin-render3d-gi-surface-hits COMMAND kin_render3d_gi_tests surface-hits)
