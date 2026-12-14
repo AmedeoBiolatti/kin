@@ -233,7 +233,7 @@ void check_native_adaptive_probes(App& app) {
         auto fixed = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
         auto responsive = r3d.create_view({64, 64}, {.samples = 1, .hdr = true}).value_or({});
         scene.debug.gi_view = GiView3D::Irradiance;
-        auto compare = [&](float sunlight, int frames) {
+        auto compare = [&](float sunlight, int frames, bool turned = false) {
             scene.lights.sun.color = {sunlight, sunlight, sunlight};
             for (int i = 0; i < frames; ++i) {
                 for (auto* v : {&fixed, &responsive}) {
@@ -247,7 +247,9 @@ void check_native_adaptive_probes(App& app) {
                 renderer.present();
             }
             const auto a = capture(renderer, fixed), b = capture(renderer, responsive);
-            if (sunlight > 0) {
+            if (turned) {
+                need(a != b, "accumulated sun motion shortens history");
+            } else if (sunlight > 0) {
                 need(a == b, "static sun and small changes preserve normal history");
             } else {
                 u64 baseline = 0, reduced = 0;
@@ -258,9 +260,17 @@ void check_native_adaptive_probes(App& app) {
                 need(baseline > 0 && reduced < baseline, "less indirect light remains after the sun turns off");
             }
         };
+        const auto initial_direction = scene.lights.sun.direction;
+        scene.lights.sun.direction = {0, 1, 0};
         compare(2.f, 24);
+        scene.lights.sun.direction = {0, 5, 0}; // magnitude alone cannot trigger a turn
         compare(1.95f, 1);
+        scene.lights.sun.direction = {.06f, 1, 0};
+        compare(1.95f, 1);
+        scene.lights.sun.direction = {.12f, 1, 0};
+        compare(1.95f, 1, true); // two small turns together exceed the threshold
         compare(0.f, 2);
+        scene.lights.sun.direction = initial_direction;
         gi.probes.native_adaptive_history = false;
         scene.debug.gi_view = GiView3D::Off;
     }

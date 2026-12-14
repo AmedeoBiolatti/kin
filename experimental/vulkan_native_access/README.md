@@ -1252,29 +1252,18 @@ without `--track`, with and without the cap.
 ### Q6.12 adaptive sunlight history
 
 Set `scene.global_illumination.probes.native_adaptive_history` to shorten
-irradiance history after an abrupt change in the sun's linear RGB. It
-defaults off, requires native gathering and works with or without
-`native_adaptive_updates`. The latter controls classification and skipping.
-The history option does not change ray counts, scheduling, visibility
-moments or probe age. Voxel fallback always uses normal history.
+irradiance history after a change in sunlight. It defaults off, requires
+native gathering and works with or without `native_adaptive_updates`.
+The latter controls classification and skipping. The history option
+preserves the schedule, ray budget, visibility moments and probe age.
+Voxel fallback always uses normal history.
 
 The first native render with the option enabled establishes a baseline.
-On later renders, divide the largest absolute channel change by the
-largest channel in either sun colour (denominator at least 0.0001). A
-fraction `d` above 0.1 starts a new response. The old light then counts
-as `max(0.1, 1/d - 1)` samples. Add one sample per full level's worth
-of round-robin slots since that step, excluding slots used to bring in
-new probes. A batch with `n` such prior samples keeps at most `n/(n+1)`
-of its previous irradiance. The normal young-probe and hysteresis limits
-still apply. A 90% step therefore starts at 10% retention and recovers
-to the benchmark's 90% ceiling after nine sweeps of that level.
-
-This is a per-level approximation. All probes in a batch on one level
-share a cap, including at a sweep boundary. All sources of indirect
-light share the same history, so a change in the sun can briefly
-increase variation even on a surface lit by other sources. Changes in
-direction alone, gradual fades below the threshold and changes in
-ambient or emissive light alone do not trigger it.
+Divide the largest absolute channel change in linear sun RGB since the
+last render by the largest channel in either colour (at least 0.0001).
+A fraction above 0.1 starts a new response. Q6.12 initially used the
+fraction directly as the weight of the new light. Q6.13 also responds
+to direction and adjusts recovery as described below.
 
 Compare against the [same street controls](#q611-street-travel-and-lighting-response)
 with the option off. The only extra benchmark argument is `--adaptive-history`
@@ -1288,6 +1277,48 @@ for `rt`. For example, run the following in a fresh output directory.
 Compare pre-step images byte for byte. Measure the error against the
 matching held-light images throughout each transition. Check variation
 during recovery and late in each hold. Omit `--track` for timing.
+
+### Q6.13 changing sunlight and mixed illumination
+
+The direction trigger compares the normalized direction to its value
+at the last trigger or initialization. A chord longer than 0.1 (about
+5.7 degrees) with a peak channel above 0.0001 counts as a turn. Small
+rotations accumulate. Changing only the length of the vector has no effect.
+
+The initial weight of the new light is the smoothstep of the colour
+fraction between 0 and 1, with a minimum of 0.5 on a turn. For weight
+`w`, the old irradiance counts as `1/w - 1` samples. Add one per full
+level of round-robin slots, then two per level after the first two
+sweeps. New-probe priority slots do not advance the count. With `n`
+prior samples, the level retains at most `n/(n+1)` of the old light,
+subject to the usual young-probe and hysteresis limits. The cap applies
+to a whole batch on that level. All contributions share the same history.
+Keep this option off when strong steady emission dominates. Ambient and
+emissive changes alone do not trigger it.
+
+The [street benchmark](#q611-street-travel-and-lighting-response) keeps
+the same captures, camera, sample schedule and 3,840 frames. These extra
+`--response` values use zero-based frame numbers.
+
+| Value | Sun |
+|---|---|
+| `pulse` | Alternate 10% and full light every 128 frames from 1280 through 2559 for five cycles, then hold full light |
+| `sweep` | Move the X component from +0.6 to −0.6 in 128 linear steps over frames 1280–1407, then back over 2560–2687 |
+| `west` | Hold the mirrored direction throughout |
+
+For `pulse`, compare each interval with `bright` or `dim`. For `sweep`,
+compare with `west` from frame 1408 and `bright` from 2688, after each
+move. Pass `--baked-emission` to keep the lamps and signs at their
+original strengths instead of the 0.02 daytime scale. Apply the same
+option to both controls. For example, to run the mixed test use
+
+```sh
+for light in pulse bright dim
+do
+    "$BENCH" --gi-bistro "$CONTENT" rt "mixed-$light" --grid two-level --response "$light" \
+        --baked-emission --adaptive-history --track
+done
+```
 
 ### Native probe recording
 

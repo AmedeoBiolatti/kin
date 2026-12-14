@@ -2693,18 +2693,27 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     light_history.fill(1.f);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     const bool respond = g.ray_selected && settings.native_adaptive_history;
-    const auto sunlight = scene.lights.sun.color;
+    const auto sun = scene.lights.sun;
+    const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
+    const auto sunlight = sun.color;
     if (fresh || !respond || !g.sun_history_valid) {
+        g.sun_direction_anchor = toward;
         g.sun_slots.fill(100 * per_level); // already at the maximum supported history (0.99)
     } else {
         const auto old = g.previous_sun;
         const f32 peak = std::max({old.r, old.g, old.b, sunlight.r, sunlight.g, sunlight.b, 1e-4f});
         const f32 change = std::max({std::abs(sunlight.r - old.r), std::abs(sunlight.g - old.g),
                                      std::abs(sunlight.b - old.b)});
-        if (change > .1f * peak) {
-            // A 90% step keeps 10% on the first visit. Treat that old light as a fractional
-            // sample and resume the running mean as each level completes its own sweeps.
-            g.sun_prior = std::max(.1f, peak / change - 1.f);
+        // Accumulate small turns against an anchor, independent of direction magnitude.
+        // After about six degrees, limit the next sweep to half the old light.
+        const bool turned = peak > 1e-4f && length_squared(toward - g.sun_direction_anchor) > .01f;
+        if (change > .1f * peak || turned) {
+            // Smoothstep gives strong changes more weight on the first visit and
+            // leaves small fluctuations closer to the configured history.
+            const f32 d = std::min(change / peak, 1.f);
+            const f32 fraction = std::max(d * d * (3.f - 2.f * d), turned ? .5f : 0.f);
+            g.sun_prior = 1.f / fraction - 1.f;
+            g.sun_direction_anchor = toward;
             g.sun_slots.fill(0);
         }
     }
@@ -2738,7 +2747,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             u32& next = g.next[k];
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             if (respond && g.sun_slots[k] < 100 * per_level) {
-                const f32 age = g.sun_prior + f32(g.sun_slots[k] / per_level);
+                // Keep the first three visits responsive, then damp sampling noise by
+                // returning to the configured history twice as fast.
+                const u32 sweeps = g.sun_slots[k] / per_level;
+                const f32 age = g.sun_prior + f32(sweeps + (sweeps > 2 ? sweeps - 2 : 0));
                 light_history[k] = age / (age + 1.f);
                 g.sun_slots[k] += std::min(share, per_level);
             }
@@ -2808,8 +2820,6 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         std::memcpy(params.probes.data(), &probes_u, sizeof(probes_u));
         params.batch = {0, u32(batch.size()), rays, 0};
         params.rotation = rotation;
-        const auto sun = scene.lights.sun;
-        const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
         params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(scene.lights.sun_shadow_strength, 0.f, 1.f)};
         params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, 0};
         const auto up = scene.lights.ambient;

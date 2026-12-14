@@ -513,6 +513,7 @@ private:
         u64 adaptive_key = 0;
         bool sun_history_valid = false;
         LinearRgb previous_sun{};
+        Vec3f sun_direction_anchor{}; // unit direction at the last history change
         f32 sun_prior = 0;
         std::array<u32, max_gi_levels> sun_slots{}; // round-robin slots since the last sun step, per level
 #endif

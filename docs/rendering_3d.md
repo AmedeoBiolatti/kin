@@ -1263,7 +1263,8 @@ the plan's G5b results.
   refreshes converged probes. Scene/camera/lighting changes wake the entire volume.
   It defaults off; voxel fallback retains continuous updates.
   Optional `probes.native_adaptive_history` temporarily reduces irradiance history after a large
-  frame-to-frame change in sun colour or intensity. Each level recovers at its own update rate.
+  frame-to-frame change in sun colour or intensity, or about six degrees of accumulated sun motion.
+  Each level recovers at its own update rate. Prefer normal history where bright emitters dominate.
   It defaults off, needs native gathering and works independently of update skipping.
   Probe age, distance moments and the ray budget are unchanged. See the
   [sunlight response benchmark](../experimental/vulkan_native_access/README.md#q612-adaptive-sunlight-history).
