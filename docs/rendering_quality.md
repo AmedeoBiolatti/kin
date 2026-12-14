@@ -33,6 +33,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.7](#q67-voxel-block-updates) measures the cost of updating voxel blocks as the camera moves.
 [Q6.8](#q68-frame-pacing-and-sustained-street-slowdowns) compares paced and uncapped street sweeps.
 [Q6.9](#q69-bistro-gi-in-motion) checks both directions of the sweep against Cycles at 36 camera positions.
+[Q6.10](#q610-probe-coverage-on-the-street) measures why the far façade goes dark and compares four probe grids.
 
 ## What was measured
 
@@ -2334,6 +2335,77 @@ the GI-off run still takes 16 frames. All 162 hardware and voxel captures
 matched the earlier runs byte for byte. Open `out/runs/renderer-q69/index.html`
 to inspect the pairs and crops. The adjacent `measurements.zip` contains
 the captures, linear references, scores and reproduction scripts.
+
+## Q6.10 probe coverage on the street
+
+**Use a second level for the hardware GI quality comparison.** Keeping the
+48 m grid and adding a 96 m outer grid cut mean RGB error by 11.8% and FLIP
+by 10.7% across the [Q6.9 sweep](#q69-bistro-gi-in-motion). Both improved
+in all 72 views. The two levels share the original 32,768 rays per frame
+and used 37.6 MiB more tracked GPU memory. Renderer defaults are unchanged.
+
+### Why the far façade went dark
+
+The [street crop](#where-the-error-changed) sits near the positive X edge
+of the grid. The median surface was 20.03 m along X from the camera.
+In the original grid, the probe lookup starts fading at 14 m in that
+direction and reaches zero at 20 m. This leaves room for the grid to
+scroll without a visible jump. The environment supplying the rest of the
+light is black in this test.
+
+A diagnostic build recorded the probe weights before the main pass at
+frame 383. Of 1,511 half-resolution samples with a surface in the crop,
+71.87% had a lookup inside the stored grid. After the edge fade, mean
+coverage was only 10.69%. Probe readiness and visibility confidence left
+that mean unchanged. With two levels, final coverage reached 99.98%.
+The near wall went from 79.99% to 100%. These are blend weights.
+Visibility still affects how much light each neighbour contributes.
+
+| Hardware grid | Far coverage | Far mean | Far RGB error | Sweep RGB error | FLIP | Return Δ |
+|---|---:|---:|---:|---:|---:|---:|
+| Base, 48 m | 10.69% | 1.41 | 27.41 | 9.77 | 0.128 | 0.46 |
+| Coarse, 72 m | 99.91% | 27.90 | 7.60 | 8.88 | 0.117 | 0.59 |
+| Wide, 64 m | 91.79% | 25.41 | 9.10 | 9.14 | 0.120 | 0.37 |
+| Two levels, 48 and 96 m | 99.98% | 28.42 | 7.81 | 8.62 | 0.114 | 0.41 |
+
+Cycles averaged 28.63 levels on the far façade. The coarse grid kept
+9,216 probes but increased spacing from 2 to 3 m. It helped the wall
+and hurt the terrace. The wide grid kept 2 m spacing and had the best
+repeatability. The two-level grid kept the same near spacing with 4 m
+between outer probes. Its mean error on the shaded subset fell from
+9.82 to 6.40. The street hedge barely changed, from 25.52 to 25.44.
+
+**Keep the voxel comparison separate.** A two-level voxel control raised
+the far wall to 44.77 levels and increased full-sweep RGB error from
+14.00 to 14.17. Hardware GI still scored better on RGB and FLIP in all
+72 views when both paths used two levels.
+
+### Cost at the same ray budget
+
+| Hardware grid | Cap, fps | GPU still, ms | Motion median, ms | Motion p95, ms | Frame spacing, ms | Peak MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Base | 240 | 1.096 | 1.602 | 2.168 | 4.298 | 1,812.3 |
+| Coarse | 240 | 1.063 | 1.703 | 1.971 | 4.288 | 1,812.4 |
+| Wide | 240 | 1.041 | 1.560 | 2.171 | 4.283 | 1,841.3 |
+| Two levels | 240 | 1.075 | 1.592 | 2.157 | 4.245 | 1,850.0 |
+| Base | None | 1.071 | 1.898 | 4.058 | 2.361 | 1,812.3 |
+| Two levels | None | 1.087 | 1.814 | 4.178 | 2.263 | 1,850.0 |
+
+Each row reports medians of three interleaved runs on the RTX 4080 Laptop
+GPU. Full-view GPU timings use frames 128–255 and 256–351 of each shot,
+including all block updates. Frame spacing measures render starts in
+motion. Peak memory is Kin's tracked GPU payload. Clocks varied and the
+GPU reported power limits in every uncapped run. The p95 ranges overlap
+at both rates, so these runs establish no speed advantage. This short
+sweep never scrolled the outer grid. Check longer travel and changes
+in lighting before choosing a game preset.
+
+The native benchmark at `5e3d749a` on `experiment/renderer3d-ray-coverage`
+accepts `--grid base|coarse|wide|two-level`. Omit it for the original
+grid. Run `--track` separately from timing. All 324 tracking images
+matched the corresponding experiments byte for byte. The native worktree's
+`out/runs/renderer-q610/index.html` compares the images, crops and coverage
+maps. The adjacent `measurements.zip` contains the data and scripts.
 
 ## What to improve and how to check it
 
