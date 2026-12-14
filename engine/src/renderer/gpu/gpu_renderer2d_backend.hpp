@@ -61,6 +61,7 @@ public:
     // Alpha bounds for immutable square BC3 textures, in UNORM8 codes.
     u8 native_tail_alpha = 255; // maximum across 2x2 and 1x1
     u8 native_4x4_alpha = 255;
+    bool native_reflection_finish = false; // stand-in with signed tangent XY, roughness and metallic
 #endif
     // Render targets store premultiplied alpha; sampling them out uses the
     // premultiplied blend (matches the SDL backend's BLEND_PREMULTIPLIED).

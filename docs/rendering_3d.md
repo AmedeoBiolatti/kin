@@ -1230,7 +1230,8 @@ the plan's G5b results.
   way it faces (world-aligned maps, a slope's rock over a flat ground's sand) is seen as on flat ground facing up,
   and one that uses the vertex colour as a mask, not a tint, is seen through a white one times it; an animated one
   at the time of its stand-in; its emission is the voxels' (an emissive map's, not an area light); a World Position
-  Offset does not move its voxels.
+  Offset does not move its voxels. Hardware reflections can add roughness, metallic and tangent-space normal
+  detail to the same stand-in. GI alone skips those extra draws and uses the triangle normal for voxel lighting.
 - **How it is built:** in compute, before the passes that draw. Every voxel a triangle touches (Schwarz and Seidel's
   conservative surface voxelization), so a wall of no thickness has no gap a ray can pass. A voxel's owner, which
   writes its colour, normal and emission, is the touching triangle drawn first, an emissive one before any other (a
@@ -3893,10 +3894,14 @@ current reflections. The approximation works best on smooth surfaces.
 With MSAA, fog, local lights or a mix of stock and surface materials,
 the renderer first looks for a reliable screen-space hit. This keeps
 the visible character, material detail and lighting in the reflection.
-Hardware rays fill gaps using rigid meshes. Eligible opaque material
-graphs supply their cached GI base colour and emission plus the
-material's scalar roughness and metallic factors. Changes to those
-factors or normals made inside a graph are absent from its stand-in.
+Hardware rays fill gaps using rigid meshes. Opaque graphs and surface
+shaders with a GI stand-in and no vertex offsets supply baked base
+colour, emission, roughness, metallic and tangent-space normal detail.
+The 64×64 bake captures one UV square at the time the stand-in was
+first needed, even if GI ran before reflections. Fine features can
+soften. World-space and view-dependent effects see the bake's flat
+square from above. If the extra map cannot be baked or bound, the hit
+uses the material's scalar factors and the mesh normal.
 Skinned meshes and planar pictures remain screen-space contributions.
 The first frame after a cut has only the hardware contribution.
 

@@ -1157,6 +1157,7 @@ private:
     };
     std::vector<ReflectionScene> _reflection_scenes;
     void select_reflection_scene(GpuView3D&, const Scene3D& source, const Scene3D& geometry);
+    static const GpuMesh3D* reflection_mesh(const Scene3D::Draw& draw);
     void reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies);
     void ensure_glossy_pipeline();
     bool prepare_glossy(FrameCtx&);
@@ -1259,12 +1260,17 @@ private:
     struct GiProxy {
         Texture base, emission;
         u64 used = 0; // the 2D frame that last asked for it
+        f32 time = 0; // a later reflection view may need more channels at the original bake time
+        bool tried_finish = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        Texture finish;
+#endif
     };
     static bool gi_proxied(const Material3D& material);
     static u64 gi_proxy_key(const Material3D& material);
     const GiProxy* gi_proxy(const Material3D& material); // null: none (not a surface material, or none made)
     void bake_gi_proxies(const Scene3D& scene);
-    bool bake_gi_proxy(const Material3D& material, f32 time, GiProxy& out);
+    bool bake_gi_proxy(const Material3D& material, GiProxy& out, bool finish);
     void release_gi_proxies();
     std::unordered_map<u64, GiProxy> _gi_proxies;
     Mesh3D _gi_proxy_quad;                                    // the UV square, facing +y

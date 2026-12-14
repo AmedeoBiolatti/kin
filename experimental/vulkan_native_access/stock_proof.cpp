@@ -392,15 +392,21 @@ void check_reflection_materials(Fixture& f) {
     Material3D wall{.color = {255, 0, 0, 255}, .metallic = 1, .roughness = .35f};
     Mesh3D sample = f.blocker;
     mirror.double_sided = wall.double_sided = true;
-    const auto reflected = [&] {
+    const auto submit = [&] {
         scene.clear();
         check(bool(scene.draw(f.receiver, f.face, mirror)) &&
                   bool(scene.draw(sample, Mat4f::translation({0, 0, 8}) * f.face, wall)),
               "reflection material fixture");
+    };
+    const auto read = [&] {
         const auto pixels = f.picture(view);
         check(stats.ray_reflections_active, stats.ray_reflections_fallback);
         const auto i = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
         return std::array<int, 3>{pixels[i], pixels[i + 1], pixels[i + 2]};
+    };
+    const auto reflected = [&] {
+        submit();
+        return read();
     };
     const auto polished = reflected();
     wall.metallic = 0;
@@ -468,6 +474,63 @@ void check_reflection_materials(Fixture& f) {
               "shared GI geometry keeps reflection-only normal maps");
         wall.normal_scale = 0;
         check(reflected() == flat && stats.ray_reflections_shared, "shared geometry uses current material factors");
+
+        if (shader_compiler_available()) {
+            const auto path = std::filesystem::path{KIN_TEST_MATERIAL_SHADERS} / "reflection_finish.kingraph";
+            const auto graph = f.raster.compile_material_graph(path);
+            check(bool(graph), diagnostics3d_text(graph.diagnostics));
+            const auto stock = wall;
+            wall.surface = graph->surface;
+            wall.normal = {};
+            wall.roughness = .35f;
+            wall.shader_params[0] = .1f;
+            wall.shader_params[1] = wall.shader_params[6] = 1;
+            scene.lights.sun = {.direction = {0, 0, -1}, .color = {.15f, .15f, .15f}};
+
+            // Bake GI at time .25 (roughness .35), then ask for reflections when the graph would be rough.
+            scene.ssr.native_ray_query = false;
+            scene.time = .25f;
+            submit();
+            f.picture(view);
+            check(stats.gi_built && !stats.ray_reflections_active, "GI-only stand-in");
+            gi.enabled = false;
+            scene.ssr.native_ray_query = true;
+            scene.time = .9f;
+            const auto matches = [](auto a, auto b) {
+                return std::abs(a[0] - b[0]) <= 2 && std::abs(a[1] - b[1]) <= 2 && std::abs(a[2] - b[2]) <= 2;
+            };
+            check(matches(reflected(), polished) && stats.ray_reflection_proxies == 1,
+                  "graph metallic and roughness use original GI bake time");
+
+            // Leave room for the graph's base colour alone. Later stock maps still have priority.
+            submit();
+            for (int i = 0; i < 127; ++i) {
+                Material3D extra;
+                extra.texture = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, packed);
+                check(extra.texture && scene.draw(sample, Mat4f::translation({40.f + i, 0, 8}) * f.face, extra),
+                      "fill reflection map table");
+            }
+            check(matches(read(), plastic) && stats.ray_reflection_instances == 129,
+                  "full reflection map table keeps scalar shading and native rays");
+            scene.time = 0;
+            wall.shader_params[0] = 1;
+            check(matches(reflected(), rough), "changed graph parameters rebake roughness");
+            scene.lights.sun = {.direction = {-1, 0, -.2f}, .color = {1, 1, 1}};
+            wall.shader_params[1] = 0;
+            wall.shader_params[4] = .8f;
+            wall.shader_params[6] = .6f;
+            check(matches(reflected(), bent), "graph-generated normal follows the reflected face");
+            wall.uv_scale.x = -1;
+            check(reflected()[0] < 8, "graph normal includes mirrored UVs once");
+            wall.uv_scale.x = 1;
+            wall.shader_params[4] = 0;
+            wall.shader_params[5] = .8f;
+            scene.lights.sun.direction = {0, -1, -.2f};
+            check(matches(reflected(), bent), "graph normal preserves the bitangent sign on a rotated face");
+            wall = stock;
+            scene.lights.sun.direction = {-1, 0, -.2f};
+            std::cout << "PASS reflected graph channels, cached GI upgrade and full map table\n";
+        }
     }
     scene.global_illumination.enabled = false;
     scene.taa.enabled = scene.ssr.native_glossy = true;

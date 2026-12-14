@@ -678,12 +678,13 @@ const GpuRenderer3D::GiProxy* GpuRenderer3D::gi_proxy(const Material3D& material
 void GpuRenderer3D::bake_gi_proxies(const Scene3D& scene) {
     const u64 frame = _owner->_frame_serial;
     std::erase_if(_gi_proxies, [&](const auto& entry) { return entry.second.used + gi_proxy_idle < frame; });
-    bool wanted = scene.global_illumination.enabled && !_gi_off;
+    bool reflections = false;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    wanted |= scene.ssr.enabled && scene.ssr.native_ray_query &&
-              SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+    reflections = scene.ssr.enabled && scene.ssr.native_ray_query &&
+                  SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
 #endif
-    if (!wanted || !_gi_available || !_capabilities.surface_pass || _gi_proxy_broken) {
+    const bool gi = scene.global_illumination.enabled && !_gi_off;
+    if ((!reflections && !gi) || !_gi_available || !_capabilities.surface_pass || _gi_proxy_broken) {
         return;
     }
     u32 baked = 0;
@@ -691,24 +692,36 @@ void GpuRenderer3D::bake_gi_proxies(const Scene3D& scene) {
         if (draw.count == 0 || !gi_proxied(draw.material)) {
             continue;
         }
+        bool finish = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        finish = reflections && reflection_mesh(draw);
+#endif
+        if (!gi && !finish)
+            continue;
         const auto [it, fresh] = _gi_proxies.try_emplace(gi_proxy_key(draw.material));
-        it->second.used = frame;
-        if (!fresh) {
+        auto& proxy = it->second;
+        proxy.used = frame;
+        finish = finish && !proxy.tried_finish && (fresh || proxy.base);
+        if (!fresh && !finish) {
             continue;
         }
         if (baked == gi_proxy_bakes) {
-            _gi_proxies.erase(it); // the next render's
+            if (fresh)
+                _gi_proxies.erase(it); // defer the bake, keeping any existing GI channels
             continue;
         }
         ++baked;
-        // One that cannot be made stays, empty (the material's maps then, as without): not tried again each render.
-        if (!bake_gi_proxy(draw.material, scene.time, it->second) && _gi_proxy_broken) {
+        if (fresh)
+            proxy.time = scene.time;
+        proxy.tried_finish = finish;
+        // Keep a failed bake until eviction instead of retrying it every render.
+        if (!bake_gi_proxy(draw.material, proxy, finish) && _gi_proxy_broken) {
             return;
         }
     }
 }
 
-bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy& out) {
+bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool finish) {
     constexpr SDL_GPUTextureUsageFlags target = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
     constexpr SDL_GPUTextureFormat linear = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     const SDL_GPUTextureFormat colour = _owner->_color_texture_format;
@@ -756,8 +769,9 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy&
     // The material drawn into `into` over the square, seen from above, lit by nothing: unlit, its base colour plus its
     // emission; lit, its emission alone (nothing reaches it to reflect).
     RenderDebugStats3D stats;
-    const auto draw = [&](bool unlit, const Texture& into) {
+    const auto draw = [&](bool unlit, const Texture& into, SurfaceChannel3D channel = SurfaceChannel3D::Lit) {
         Scene3D scene;
+        scene.debug.surface_channel = channel;
         scene.camera = Camera3D::look_at({0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 60.0f, {0.0f, 0.0f, -1.0f});
         scene.camera.projection = Projection3D::Orthographic;
         scene.camera.height = gi_proxy_extent;
@@ -767,7 +781,7 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy&
         scene.lights.fill.color = {0.0f, 0.0f, 0.0f};
         scene.lights.ambient = {0.0f, 0.0f, 0.0f};
         scene.lights.ground_ambient.enabled = false;
-        scene.time = time;
+        scene.time = out.time;
         Material3D look = material;
         look.unlit = unlit;
         look.double_sided = true;
@@ -780,54 +794,77 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy&
         return prepared &&
                render_surface({.depth = _gi_proxy_depth, .linear_colour = into}, *prepared, SurfaceOptions3D{}, stats);
     };
-    // The emission is kept (with its mips) only for a material that emits, by its own fields or its surface's
-    // (SurfaceTraits3D::emission); else drawn in scratch.
-    const bool emits = material.emits_light() || material.surface.traits().emission;
-    GpuTexture base =
-        _device->create_target(gi_proxy_side, gi_proxy_side, colour, target, SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
-    Texture lit = _gi_proxy_dark;
-    if (emits) {
-        GpuTexture emission = _device->create_target(gi_proxy_side, gi_proxy_side, linear, target,
-                                                     SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
-        if (!emission) {
+    // Resolve the two scratch images into a single mipmapped texture, either base colour or reflection data.
+    const auto resolve = [&](GpuTexture& output, const Texture& second, bool pack) {
+        _owner->ensure_frame();
+        _owner->flush_to_frame();
+        SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
+        SDL_GPUColorTargetInfo info{};
+        info.texture = output.handle();
+        info.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        info.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, &info, 1, nullptr);
+        if (!pass) {
             return false;
         }
-        lit = Texture{std::make_shared<GpuTextureBackend>(std::move(emission), false, ScaleMode::Mipmapped,
-                                                          TextureFormat::Rgba16Float, true)};
+        const auto* unlit = static_cast<const GpuTextureBackend*>(_gi_proxy_unlit.backend().get());
+        const auto* dark = static_cast<const GpuTextureBackend*>(second.backend().get());
+        SDL_BindGPUGraphicsPipeline(pass, fullscreen(_gi_proxy_shader.handle(), output.format()));
+        const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
+            SDL_GPUTextureSamplerBinding{unlit->texture().handle(), _gi_sampler},
+            SDL_GPUTextureSamplerBinding{dark->texture().handle(), _gi_sampler}};
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
+        const std::array<f32, 4> flags{colour == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f, pack ? 1.0f : 0.0f,
+                                       0.0f, 0.0f};
+        SDL_PushGPUFragmentUniformData(commands, 0, flags.data(), sizeof(flags));
+        SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+        SDL_GenerateMipmapsForGPUTexture(commands, output.handle());
+        return true;
+    };
+    if (!out.base) {
+        // The emission is kept (with its mips) only for a material that emits, by its own fields or its surface's
+        // (SurfaceTraits3D::emission); else drawn in scratch.
+        const bool emits = material.emits_light() || material.surface.traits().emission;
+        GpuTexture base = _device->create_target(gi_proxy_side, gi_proxy_side, colour, target, SDL_GPU_SAMPLECOUNT_1,
+                                                 gi_proxy_levels);
+        Texture lit = _gi_proxy_dark;
+        if (emits) {
+            GpuTexture emission = _device->create_target(gi_proxy_side, gi_proxy_side, linear, target,
+                                                         SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
+            if (!emission) {
+                return false;
+            }
+            lit = Texture{std::make_shared<GpuTextureBackend>(std::move(emission), false, ScaleMode::Mipmapped,
+                                                              TextureFormat::Rgba16Float, true)};
+        }
+        if (!base || !draw(true, _gi_proxy_unlit) || !draw(false, lit) || !resolve(base, lit, false)) {
+            return false;
+        }
+        if (emits) {
+            SDL_GenerateMipmapsForGPUTexture(_owner->_frame->command_buffer(), gpu_texture(lit)->texture().handle());
+            out.emission = std::move(lit);
+        }
+        out.base = Texture{std::make_shared<GpuTextureBackend>(std::move(base), false, ScaleMode::Mipmapped,
+                                                               TextureFormat::Rgba8, true)};
     }
-    if (!base || !draw(true, _gi_proxy_unlit) || !draw(false, lit)) {
-        return false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (finish) {
+        GpuTexture packed = _device->create_target(gi_proxy_side, gi_proxy_side, linear, target, SDL_GPU_SAMPLECOUNT_1,
+                                                   gi_proxy_levels);
+        if (!packed || !draw(false, _gi_proxy_unlit, SurfaceChannel3D::Normal) ||
+            !draw(false, _gi_proxy_dark, SurfaceChannel3D::OcclusionRoughnessMetallic) ||
+            !resolve(packed, _gi_proxy_dark, true)) {
+            return false; // the colour and emission are still usable
+        }
+        auto texture = std::make_shared<GpuTextureBackend>(std::move(packed), false, ScaleMode::Mipmapped,
+                                                           TextureFormat::Rgba16Float, true);
+        texture->native_reflection_finish = true;
+        out.finish = Texture{std::move(texture)};
     }
-    // The base colour: the one less the other, a texel each; then both pictures' mips.
-    _owner->ensure_frame();
-    _owner->flush_to_frame();
-    SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
-    SDL_GPUColorTargetInfo info{};
-    info.texture = base.handle();
-    info.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    info.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, &info, 1, nullptr);
-    if (!pass) {
-        return false;
-    }
-    const auto* unlit = static_cast<const GpuTextureBackend*>(_gi_proxy_unlit.backend().get());
-    const auto* dark = static_cast<const GpuTextureBackend*>(lit.backend().get());
-    SDL_BindGPUGraphicsPipeline(pass, fullscreen(_gi_proxy_shader.handle(), colour));
-    const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
-        SDL_GPUTextureSamplerBinding{unlit->texture().handle(), _gi_sampler},
-        SDL_GPUTextureSamplerBinding{dark->texture().handle(), _gi_sampler}};
-    SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
-    const std::array<f32, 4> flags{colour == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
-    SDL_PushGPUFragmentUniformData(commands, 0, flags.data(), sizeof(flags));
-    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(pass);
-    SDL_GenerateMipmapsForGPUTexture(commands, base.handle());
-    if (emits) {
-        SDL_GenerateMipmapsForGPUTexture(commands, dark->texture().handle());
-        out.emission = std::move(lit);
-    }
-    out.base = Texture{
-        std::make_shared<GpuTextureBackend>(std::move(base), false, ScaleMode::Mipmapped, TextureFormat::Rgba8, true)};
+#else
+    (void)finish;
+#endif
     return true;
 }
 

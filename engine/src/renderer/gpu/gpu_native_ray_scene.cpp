@@ -966,7 +966,7 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                 break;
             case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
                 native_require(reflections, "native GI unsupported colour map format");
-                break; // a baked surface's linear emission
+                break; // a baked surface's linear emission or reflection channels
             case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB:
             case SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM_SRGB:
             case SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM_SRGB:
@@ -982,6 +982,8 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             auto pos = std::find(state.map_ids.begin(), state.map_ids.end(), key);
             if (pos != state.map_ids.end())
                 return u32(pos - state.map_ids.begin()) + 1;
+            if (gpu->native_reflection_finish && state.maps.size() == KIN_VK_PROBE_MAPS)
+                return 0; // keep the authored scalar factors
             native_require(state.maps.size() < KIN_VK_PROBE_MAPS, "native GI map limit exceeded");
             state.map_ids.push_back(key);
             state.textures.push_back(texture);
@@ -1018,6 +1020,8 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
         };
         const bool history = !reflections && scene.global_illumination.probes.native_adaptive_history;
+        // Bind optional surface data last. Even a full descriptor table can still reflect the baked colour.
+        std::vector<std::pair<const Scene3D::Draw*, std::size_t>> finishes;
         bool grouped = false;
         float min_density = std::numeric_limits<float>::max();
         for (const auto& draw : scene.draws()) {
@@ -1035,9 +1039,14 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                 native_require(std::isfinite(m.metallic) && std::isfinite(m.roughness) && std::isfinite(m.normal_scale),
                                "invalid reflection material factors");
                 static_assert(KIN_VK_PROBE_MAPS <= 255);
-                const auto mr = bind(m.metallic_roughness, m, 1, decode);
-                const auto normal = bind(m.normal, m, 2, decode);
-                surface_maps = mr | (normal << 8);
+                const auto* mr = GpuRenderer3D::gpu_texture(m.metallic_roughness);
+                if (mr && mr->native_reflection_finish) {
+                    finishes.emplace_back(&draw, state.materials.size());
+                } else {
+                    const auto factors = bind(m.metallic_roughness, m, 1, decode);
+                    const auto normal = bind(m.normal, m, 2, decode);
+                    surface_maps = factors | (normal << 8);
+                }
                 if (reuse_gi && (surface_maps || entry->smooth))
                     state.pool->hit_attributes(*entry->blas, *entry->key);
             }
@@ -1086,6 +1095,13 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                 const float scaled = draw_density * cutout_scale(m, base);
                 min_density = std::isfinite(scaled) ? std::min(min_density, scaled) : 0;
             }
+        }
+        for (const auto& [draw, first] : finishes) {
+            const auto& m = draw->material;
+            u32 decode = 0;
+            const auto finish = bind(m.metallic_roughness, m, 1, decode);
+            for (u32 i = 0; i < draw->count; ++i)
+                state.materials[first + i].triangles[3] = finish << 16;
         }
         state.cutout_density = min_density < std::numeric_limits<float>::max() ? min_density : 0;
         if (!reflections)

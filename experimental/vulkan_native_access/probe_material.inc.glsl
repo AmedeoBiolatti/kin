@@ -75,22 +75,33 @@ void apply_maps(inout Material m, HitAttributes hit, float distance) {
 #ifdef KIN_REFLECTIONS
 vec3 reflection_maps(inout Material m, HitAttributes hit, float distance, vec3 n, float front) {
     uint mr = m.triangles.w & 255u;
-    uint normal = m.triangles.w >> 8u;
-    if (mr != 0u) {
-        vec2 factors = sample_map(mr, hit, distance, false).bg;
-        m.mask.w *= factors.x;
-        m.emission.w *= factors.y;
+    uint normal = (m.triangles.w >> 8u) & 255u;
+    uint finish = m.triangles.w >> 16u;
+    vec3 v;
+    if (finish != 0u) {
+        // gi_proxy.frag has already applied the graph, including UV transforms, factors and normal strength.
+        vec4 baked = sample_map(finish, hit, distance, false);
+        m.emission.w = baked.z;
+        m.mask.w = baked.w;
+        v = vec3(baked.xy, -1.0);
+    } else {
+        if (mr != 0u) {
+            vec2 factors = sample_map(mr, hit, distance, false).bg;
+            m.mask.w *= factors.x;
+            m.emission.w *= factors.y;
+        }
+        if (normal == 0u || uintBitsToFloat(m.maps.w) == 0.0)
+            return n;
+        v = sample_map(normal, hit, distance, false).xyz * 2.0 - 1.0;
     }
-    if (normal == 0u || uintBitsToFloat(m.maps.w) == 0.0)
-        return n;
     vec3 t = hit.tangent - n * dot(n, hit.tangent);
     vec3 b = hit.bitangent - n * dot(n, hit.bitangent);
     if (min(dot(t, t), dot(b, b)) < 1e-20)
         return n;
-    vec3 v = sample_map(normal, hit, distance, false).xyz * 2.0 - 1.0;
-    if (v.z < 0.0) // BC5 has only two channels.
+    if (v.z < 0.0) // BC5 and baked normals have only two channels.
         v.z = sqrt(max(1.0 - dot(v.xy, v.xy), 0.0));
-    v.xy *= uintBitsToFloat(m.maps.w);
+    if (finish == 0u)
+        v.xy *= uintBitsToFloat(m.maps.w);
     vec3 mapped = front * (normalize(t) * v.x - normalize(b) * v.y) + n * v.z;
     return dot(mapped, mapped) > 1e-20 ? normalize(mapped) : n;
 }

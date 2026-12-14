@@ -59,6 +59,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.33](#q633-hardware-reflections-with-borrowed-gi) checks the linked cameras when the main view supplies their diffuse lighting.
 [Q6.34](#q634-lighting-at-reflection-hits) checks direct and indirect lighting on the surfaces seen by hardware rays.
 [Q6.35](#q635-materials-at-reflection-hits) compares reflected material finishes on spheres and in the Atrium.
+[Q6.36](#q636-material-graphs-in-reflections) checks graph outputs against stock materials and replays the portals.
 
 ## What was measured
 
@@ -4367,6 +4368,70 @@ vertex data uses space inside the fixed ray arena.
 
 The adjacent `measurements.zip` contains both sets of images, the
 viewer, replay scripts, timing tables and focused test logs.
+
+## Q6.36 Material graphs in reflections
+
+Hardware reflection hits now read the roughness, metallic and normal
+outputs of eligible opaque graphs and surface shaders. The renderer
+adds one mipmapped 64×64 texture to the existing GI stand-in on demand.
+The [native path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+keeps scalar shading if this extra map cannot fit. The Vulkan test
+covers a full map table, a GI bake reused at a later time, parameter
+changes, mirrored UVs and both tangent axes on a rotated back face.
+
+### Comparing a graph with stock materials
+
+Open `out/runs/renderer-q636/atrium.html` in the native worktree.
+Six spheres behind the camera share an orange base colour. Only the
+graph specifies the finish. It makes the lower row metallic, increases
+roughness from 0.29 to 0.72 in the middle column and adds ripples at
+right. **Stock reference** shows the same mirror with these values
+and the original 256×256 normal map supplied directly to stock materials.
+
+Mean absolute error per 8-bit RGB channel across six 95-pixel-radius
+discs inside the spheres fell from 29.23 to 0.70. The four constant
+finishes matched the reference to within one code value. The two
+rippled spheres averaged 2.06, with local errors up to 120 around
+sharp highlights. The bake smooths fine normal detail.
+
+### Atrium portal replay
+
+In the 960×540 replay, 56 of 59 main-view ray instances used stand-ins.
+The clearest change is the bright curved highlight on the left side of
+the turquoise portal frame in **Portal trim** at frame 197. Across 12
+hybrid main images, 10,464 of 6,220,800 pixels changed by more than ten
+values in any channel versus Q6.35. The six linked portal images had
+125 such pixels across 935,424 active pixels. These counts measure the
+extent of the change. The sphere test measures accuracy.
+
+Nine of twelve SSR-only frames matched Q6.35 exactly. Frames 103,
+405 and 439 differed at 41 pixels in total, all on the bottom row,
+by at most 12 values. A control replay retained the new cache while
+using Q6.35 shading. It also showed small edge differences, including
+ten pixels on the last row of frame 405. The cause remains unresolved.
+Comparing Q6.36 against this control instead gave 10,460 hybrid main
+pixels over the same threshold.
+
+### Atrium performance
+
+The RTX 4080 Laptop GPU replay alternated Q6.35 and Q6.36 in one
+process over 1,808 frames without readbacks. Each mode contributed
+576 moving samples after warmup. Both retained the new cache. The
+comparison measures steady shading and map binding, excluding the
+first bake. All 4,702 linked renders requesting hybrid reflections
+used them, including 2,867 with partial viewports.
+
+| Time in ms | Q6.35 median | Q6.36 median | Q6.35 p95 | Q6.36 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.56 | 1.58 | 2.90 | 2.95 |
+| Scene step through present | 6.62 | 6.72 | 11.85 | 11.43 |
+| Through present with four linked views | 6.98 | 6.95 | 12.74 | 11.92 |
+
+Three of six paired moves were faster on the GPU and three slower.
+The separate capture runs showed 0.42 MiB more tracked texture data
+after enabling reflections, equivalent to ten additional maps. The
+adjacent `measurements.zip` contains captures, comparison scripts,
+timing tables and focused test logs.
 
 ## What to improve and how to check it
 

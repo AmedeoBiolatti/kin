@@ -570,34 +570,45 @@ bool GpuRenderer3D::resolve_glossy(FrameCtx& ctx) {
 
 static constexpr u32 reflection_instance_limit = 2048;
 
+const GpuMesh3D* GpuRenderer3D::reflection_mesh(const Scene3D::Draw& draw) {
+    const auto& m = draw.material;
+    if (!draw.count || draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
+        draw.clip == DrawClip3D::whole_if_cut || m.wireframe || m.shader || !m.casts_shadow || !m.receives_shadow ||
+        m.unlit || (m.blend != Blend3D::Opaque && m.blend != Blend3D::Mask))
+        return nullptr;
+    const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
+    if (!mesh || mesh->dynamic || mesh->gi_triangles.empty() || !mesh->native_uniform_colour)
+        return nullptr;
+    if (m.surface) {
+        const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get());
+        if (!surface || surface->offsets() || m.blend != Blend3D::Opaque || mesh->native_vertices.empty())
+            return nullptr;
+    }
+    return mesh;
+}
+
 // Keep the full authored scene in the raster passes. The secondary rays can only shade rigid geometry.
 // Use the same colour and emission stand-ins as voxel GI. A portal picture or deformed mesh stays screen-only.
 void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies) {
     for (const auto& draw : scene.draws()) {
         const auto& m = draw.material;
-        if (!draw.count || draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
-            draw.clip == DrawClip3D::whole_if_cut || m.wireframe || m.shader || !m.casts_shadow || !m.receives_shadow ||
-            m.unlit || (m.blend != Blend3D::Opaque && m.blend != Blend3D::Mask))
-            continue;
-        const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
-        if (!mesh || mesh->dynamic || mesh->gi_triangles.empty() || !mesh->native_uniform_colour)
+        const auto* mesh = reflection_mesh(draw);
+        if (!mesh)
             continue;
         const auto rows = draw.batch ? draw.batch.instances() : scene.instances();
         if (draw.first > rows.size() || draw.count > rows.size() - draw.first)
             throw std::runtime_error("invalid hybrid reflection instance range");
         Material3D look;
         if (m.surface) {
-            const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get());
-            if (!surface || surface->offsets() || m.blend != Blend3D::Opaque)
-                continue;
             const auto* proxy = gi_proxy(m);
-            if (!proxy || mesh->native_vertices.empty())
+            if (!proxy)
                 continue;
             look.double_sided = m.double_sided;
             look.texture = proxy->base;
-            // The stand-in bakes base colour and emission only. Keep the authored scalar PBR factors.
+            // The additional map holds evaluated values. Keep the scalars for a missing bake or a full map table.
             look.roughness = m.roughness;
             look.metallic = m.metallic;
+            look.metallic_roughness = proxy->finish;
             if (proxy->emission) {
                 look.emissive_texture = proxy->emission;
                 look.set_emission({1, 1, 1});

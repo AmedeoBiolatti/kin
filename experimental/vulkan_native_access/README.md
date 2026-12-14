@@ -1714,9 +1714,7 @@ the mirror filter, even when `native_glossy` is requested.
 
 Only the ray scene is reduced. Opaque surfaces with a GI stand-in and
 no vertex offsets can supply baked base colour and linear emission
-when material descriptors are available. Their stand-ins carry scalar
-roughness and metallic from the submitted material. Graph-computed
-normals and finish are unavailable. The raster passes keep the
+when material descriptors are available. The raster passes keep the
 original scene. Deformation, transparency, portal pictures and
 the full material response can appear in the screen result. The
 ray hit applies distance fog along the reflected path.
@@ -1725,6 +1723,17 @@ ordinary SSR.
 `ray_reflections_hybrid` identifies the combined mode.
 `ray_reflection_instances` and `ray_reflection_proxies` count all
 native instances and the subset using baked stand-ins respectively.
+
+For these stand-ins the first hardware reflection request also draws
+the normal and occlusion/roughness/metallic channels at the original
+bake time. The two draws reuse the GI scratch textures. One 64×64
+linear RGBA16F texture with mips stores signed tangent XY, roughness
+and metallic. This costs 43,688 bytes of texels per distinct material.
+The hit reconstructs positive tangent Z and uses the triangle's UV
+frame. The graph already applied its UV transform and normal strength.
+The third byte of `triangles.w` indexes the map. Required maps take
+priority in the 128-entry table. A zero index leaves the original
+scalar factors and mesh normal in use. GI alone skips this bake.
 
 Reflection rays use the same eight one-way apertures as voxel probes.
 Each query ends at the nearest front-facing opening or the remaining
