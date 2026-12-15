@@ -5733,6 +5733,48 @@ Reducing large shares increased the north error at (968, 565) from
 the original column shadow at (209, 524) at frame 180 (6.31 → 6.30,
 versus 8.28 in Cycles). The production weights remain unchanged.
 
+### Atrium short-range light at ledges
+
+The baseline is Kin `7d16d49c` with gallery `ecb0053`. The two north
+panels provide a useful control. The terrazzo ledge blocks light on
+the right and reflects some onto the shaded left panel. The table shows
+the change in display luma when removing just the ledge at frame 180.
+Each strip covers the bottom 28 rows of its original wall mask.
+
+| Area | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| North right strip | +1.49 | +5.21 | +6.01 |
+| North left strip | −1.36 | −0.43 | −0.54 |
+| North patch (968, 565) | +0.14 | +2.43 | +2.08 |
+
+The first trial gathered all nearby facing voxels. It darkened some
+continuous surfaces twice and increased west patch RMS from 0.651 to
+0.679 at frame 180. The [surface filter](rendering_3d.md#global-illumination)
+now checks where a face ends, estimates the light that it replaces from
+the probe's directional fit and limits the adjustment to strong contrasts.
+This keeps the left strip's mean signed error near zero at frame 180
+(+0.90 → −0.02), though its mean absolute error rose from 1.83 to 1.86.
+
+| Wall | Mean absolute error | Patch RMS | MAE in the change from frame 300 to 360 | Mean absolute frame change |
+| --- | ---: | ---: | ---: | ---: |
+| North | 2.091 → 1.965 | 1.113 → 0.901 | 1.071 → 1.067 | 0.020 → 0.020 |
+| West | 2.364 → 2.364 | 0.632 → 0.632 | 3.007 → 3.007 | 0.093 → 0.093 |
+
+The first two columns average frames 180, 300, 360 and 540 against Cycles.
+The last covers transitions ending at frames 111–540, including the moving
+light. Mean absolute error in the north right strip fell from 7.02 to 3.73
+and in the left strip from 2.34 to 2.25. The north patch at (209, 524)
+and the dark west patch at (95, 208) remain at +2.59 and −4.84 respectively.
+The rebuilt game's frame 180 captures matched the diagnostic renders
+byte for byte on both walls.
+
+The probe budget stayed at 65,360 rays per frame. In two runs per version
+at 1280 × 720 on an RTX 4080 Laptop GPU, the median GPU time for the
+half-resolution surface pass went from 0.183–0.185 ms to 0.372–0.399 ms.
+Vulkan timestamps bracketed the surface pass only, with 35 samples per
+run after warm-up. GPU clocks varied under load, so these numbers give
+an approximate cost.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

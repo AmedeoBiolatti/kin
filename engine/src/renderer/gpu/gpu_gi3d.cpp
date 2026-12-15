@@ -182,8 +182,9 @@ struct GiResolveUniforms {
 static_assert(sizeof(GiResolveUniforms) == 384);
 struct GiSurfaceUniforms {
     f32 to_world[16], unproject_xy[4], unproject_zw[4], sizes[4], repair[4];
+    GiSceneUniforms scene;
 };
-static_assert(sizeof(GiSurfaceUniforms) == 128);
+static_assert(sizeof(GiSurfaceUniforms) == 208);
 
 // Renders a copy stays unchanged before it joins the area lights' settled hierarchy (GpuView3D::Gi::area_seen).
 constexpr u32 area_settle = 8;
@@ -574,7 +575,7 @@ void GpuRenderer3D::make_gi() {
         _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 9, 3, 0, 1);
         _gi_update = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16);
         _gi_resolve = make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8);
-        _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 5, 0, 3, 0, 8, 8);
+        _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 8, 0, 3, 0, 8, 8);
         _gi_area = make_gi_compute(handle, "gi_area.comp.spv", 3, 6, 1, 0, 8, 8);
         _gi_area_fill = make_gi_compute(handle, "gi_area_fill.comp.spv", 7, 0, 1, 2, 8, 8);
         if (!_gi_clear || !_gi_voxelize || !_gi_attributes || !_gi_flood || !_gi_light || !_gi_place || !_gi_trace ||
@@ -2587,7 +2588,8 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     const f32 way[4] = {forward.x, forward.y, forward.z, 0.0f};
     std::memcpy(u.eye, eye, sizeof(eye));
     std::memcpy(u.forward, way, sizeof(way));
-    gi_uniforms(from, scene.global_illumination.probes.intensity, true, nullptr, u.probes.counts);
+    GiSurfaceUniforms surface{};
+    gi_uniforms(from, scene.global_illumination.probes.intensity, true, surface.scene.size, u.probes.counts);
     u.emission_scale = probes.emission_scale;
     std::memcpy(u.last_view_projection, g.last_view_projection.m, sizeof(u.last_view_projection));
     const f32 last_eye[4] = {g.last_eye.x, g.last_eye.y, g.last_eye.z, keep ? 1.0f : 0.0f};
@@ -2626,13 +2628,6 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     pass = SDL_BeginGPUComputePass(commands, surface_out.data(), static_cast<u32>(surface_out.size()), nullptr, 0);
     if (!pass)
         return false;
-    const std::array<SDL_GPUTextureSamplerBinding, 5> surface_samples{
-        SDL_GPUTextureSamplerBinding{view._ao_depth.handle(), _gi_sampler},
-        SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _gi_sampler},
-        SDL_GPUTextureSamplerBinding{g.light.handle(), _gi_sampler},
-        SDL_GPUTextureSamplerBinding{g.slope.handle(), _gi_sampler},
-        SDL_GPUTextureSamplerBinding{g.raw_coverage.handle(), _gi_sampler}};
-    GiSurfaceUniforms surface{};
     std::memcpy(surface.to_world, u.to_world, sizeof(surface.to_world));
     std::memcpy(surface.unproject_xy, u.unproject_xy, sizeof(surface.unproject_xy));
     std::memcpy(surface.unproject_zw, u.unproject_zw, sizeof(surface.unproject_zw));
@@ -2640,6 +2635,21 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     surface.repair[0] = 2.0f * u.probes.level[0][3];
     surface.repair[1] = std::max(0.005f, 0.02f * u.probes.level[0][3]);
     surface.repair[2] = std::clamp(scene.global_illumination.probes.filter_radius, 0.0f, 2.0f) * u.probes.level[0][3];
+    // A borrowed view must use the same voxel window as its probes. Native gathers skip voxel lighting.
+    bool local = surface.repair[2] > 0 && u.probes.bias[2] > 0 && probes.albedo && probes.normal && probes.radiance;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    local = local && !probes.ray_selected;
+#endif
+    surface.repair[3] = local ? u.probes.bias[2] : 0.0f;
+    const std::array<SDL_GPUTextureSamplerBinding, 8> surface_samples{
+        SDL_GPUTextureSamplerBinding{view._ao_depth.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{g.light.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{g.slope.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{g.raw_coverage.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{local ? probes.albedo.handle() : _gi_none.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{local ? probes.normal.handle() : _gi_none.handle(), _gi_sampler},
+        SDL_GPUTextureSamplerBinding{local ? probes.radiance.handle() : _gi_none.handle(), _gi_sampler}};
     SDL_BindGPUComputePipeline(pass, _gi_surface);
     SDL_BindGPUComputeSamplers(pass, 0, surface_samples.data(), static_cast<u32>(surface_samples.size()));
     SDL_PushGPUComputeUniformData(commands, 0, &surface, sizeof(surface));

@@ -1245,8 +1245,11 @@ void surface_reconstruction_contracts(Window& window) {
           "normal_boundary", "depth_boundary", "disconnected", "world_bound", "legitimate_dark", "no_donor",
           "partial_confidence", "weak_visibility", "odd_edge", "filter_off", "filter_plane", "filter_perspective",
           "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial",
-          "filter_edge_ramp", "filter_narrow_strip"}) {
+          "filter_edge_ramp", "filter_narrow_strip", "filter_contact_dark", "filter_contact_bright",
+          "filter_contact_equal", "filter_contact_floor", "filter_contact_back", "filter_contact_off",
+          "filter_contact_outside"}) {
         const bool filter = name.starts_with("filter_");
+        const bool contact = name.starts_with("filter_contact_");
         Fixture f(device, 65, 49);
         const int cx = name == "odd_edge" ? f.hw - 1 : f.hw / 2;
         const int cy = name == "odd_edge" ? f.hh - 1 : f.hh / 2;
@@ -1296,7 +1299,7 @@ void surface_reconstruction_contracts(Window& window) {
                     shares[i * 2] = shares[i * 2 + 1] = !missing && name == "filter_window" ? 0.0f : 1.0f;
                     if (name == "filter_partial")
                         shares[i * 2] = shares[i * 2 + 1] = missing ? .4f : .7f;
-                    if (missing)
+                    if (missing || contact)
                         for (int c = 0; c < 3; ++c)
                             raw[i * 4 + c] = (name == "filter_dark" ? .004f : .025f) * (c + 1);
                     // Opposing colour gradients make a brightness-only adjustment insufficient. The left edge
@@ -1347,7 +1350,7 @@ void surface_reconstruction_contracts(Window& window) {
         info.code_size = code.size();
         info.entrypoint = "main";
         info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-        info.num_samplers = 5;
+        info.num_samplers = 8;
         info.num_readwrite_storage_textures = 3;
         info.num_uniform_buffers = 1;
         info.threadcount_x = info.threadcount_y = 8;
@@ -1355,26 +1358,59 @@ void surface_reconstruction_contracts(Window& window) {
         f.pipeline = SDL_CreateGPUComputePipeline(f.d, &info);
         need(f.pipeline, "surface reconstruction pipeline unavailable");
         struct SurfaceParams {
-            float to_world[16], xy[4], zw[4], sizes[4], repair[4];
+            float to_world[16], xy[4], zw[4], sizes[4], repair[4], size[4], level[4][4];
         } params{};
-        static_assert(sizeof(params) == 128);
+        static_assert(sizeof(params) == 208);
         std::memcpy(&params, &f.params, 112);
         params.repair[0] = name == "world_bound" ? .01f : 2;
         params.repair[1] = .005f;
         if (filter && name != "filter_off")
             params.repair[2] = name == "filter_radius" ? .08f : name == "filter_perspective" ? .8f : .4f;
+        if (contact) {
+            // The centre looks at (0, 0, -1) facing +Z. An upward facing ledge below it ends 2 cells
+            // from the wall. The other cases use the same receiver and probe lighting.
+            params.repair[0] = 1;
+            params.repair[3] = name == "filter_contact_off" ? 0 : .5f;
+            constexpr int side = 16;
+            params.size[0] = params.size[1] = params.size[2] = side;
+            params.size[3] = 1;
+            params.level[0][0] = params.level[0][1] = -8;
+            params.level[0][2] = name == "filter_contact_outside" ? 0 : -16;
+            params.level[0][3] = .125f;
+            std::vector<float> albedo(4 * side * side * side), normal(albedo.size()), light(albedo.size());
+            const float radiance = name == "filter_contact_bright" ? .2f : name == "filter_contact_equal" ? .05f : 0;
+            for (int z = -8; z <= (name == "filter_contact_floor" ? -5 : -7); ++z) {
+                for (int x = 0; x < side; ++x) {
+                    const int i = 4 * (((z + side) * side + side - 2) * side + x);
+                    albedo[i + 3] = 128.0f / 255;
+                    normal[i] = normal[i + 2] = .5f;
+                    normal[i + 1] = name == "filter_contact_back" ? 0 : 1;
+                    normal[i + 3] = 1;
+                    for (int c = 0; c < 3; ++c)
+                        light[i + c] = radiance * (c + 1);
+                }
+            }
+            for (auto* volume : {&albedo, &normal, &light}) {
+                f.inputs.push_back(device.create_volume(side, side, side, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
+                                                        usage));
+                f.upload(int(f.inputs.size()) - 1, side, side, side, *volume);
+            }
+        }
         auto* cmd = SDL_AcquireGPUCommandBuffer(f.d);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> targets{
             {{.texture = f.light.handle()}, {.texture = f.slope.handle()}, {.texture = f.coverage.handle()}}};
         auto* pass = SDL_BeginGPUComputePass(cmd, targets.data(), 3, nullptr, 0);
         need(pass, "surface reconstruction pass unavailable");
-        const std::array<SDL_GPUTextureSamplerBinding, 5> samplers{{{f.inputs[0].handle(), f.sampler},
+        const std::array<SDL_GPUTextureSamplerBinding, 8> samplers{{{f.inputs[0].handle(), f.sampler},
                                                                     {f.inputs[1].handle(), f.sampler},
                                                                     {f.inputs[5].handle(), f.sampler},
                                                                     {f.inputs[6].handle(), f.sampler},
-                                                                    {f.inputs[8].handle(), f.sampler}}};
+                                                                    {f.inputs[8].handle(), f.sampler},
+                                                                    {f.inputs[contact ? 9 : 2].handle(), f.sampler},
+                                                                    {f.inputs[contact ? 10 : 2].handle(), f.sampler},
+                                                                    {f.inputs[contact ? 11 : 2].handle(), f.sampler}}};
         SDL_BindGPUComputePipeline(pass, f.pipeline);
-        SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), 5);
+        SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), u32(samplers.size()));
         SDL_PushGPUComputeUniformData(cmd, 0, &params, sizeof(params));
         SDL_DispatchGPUCompute(pass, (f.hw + 7) / 8, (f.hh + 7) / 8, 1);
         SDL_EndGPUComputePass(pass);
@@ -1392,6 +1428,10 @@ void surface_reconstruction_contracts(Window& window) {
                     need(std::abs(channel - .025f) < .001f, "edge shifted the ramp by a texel or more");
                 else if (name == "filter_narrow_strip")
                     need(channel >= .0249f && channel <= .0401f, "one-sided filter overshot its input range");
+                else if (name == "filter_contact_dark")
+                    need(channel >= .0199f && channel < .024f, "missing or excessive ledge shadow");
+                else if (name == "filter_contact_bright")
+                    need(channel > .026f && channel <= .0301f, "missing or excessive reflected light");
                 else
                     need(std::abs(channel - (name == "filter_dark" ? .004f : .025f)) < .0001f,
                          name + ": mixed incompatible lighting");

@@ -1487,7 +1487,22 @@ the plan's G5b results.
   influence. Each weight changes by at most two thirds so the light stays within the sampled range.
   Irradiance and its directional gradient use the same weights before material shading. Coverage, probe
   feedback, history and direct shadows stay unchanged. Wider radii can still soften real indirect shadow
-  detail, and thin gaps between depth samples can go undetected. The filter uses the existing taps and dispatch.
+  detail, and thin gaps between depth samples can go undetected.
+
+  With the filter enabled and voxel probes active, the same pass also corrects the light at short ledges
+  that a probe displaced from the receiver can see past. After smoothing, the shader looks for front faces
+  ending within the first two voxel layers in front of the receiver. It samples a 6 × 6 footprint on up to
+  two slices of the finest window, interpolating between them. A face that continues into the next voxel
+  along the dominant normal axis is treated as part of a larger surface already visible to the probes.
+  For each candidate, the shader estimates the solid angle from the face plane and compares its outgoing
+  radiance with the directional lighting it would replace. A dark ledge can cast a local shadow and a
+  bright one can return light. The correction fades in between brightness ratios of 2 and 4 and changes
+  each channel by at most 20%. It fades out for ambiguous axes and near the edge of the finest window.
+  This estimate cannot resolve multiple overlapping blockers or details smaller than a voxel. It uses
+  the existing voxel textures without tracing rays or writing back into history. Native triangle gathers,
+  receivers needing visibility repair and the default zero filter radius skip the correction.
+  See the [Atrium ledge measurements](rendering_quality.md#atrium-short-range-light-at-ledges).
+
   Extra half-size storage for the reconstruction pass is 20 bytes
   a texel (raw coverage plus repaired light/slope): about 4.4 MiB at 1280 x 720, 17.6 MiB at 2560 x 1440. A
   room the size of the atrium does best in one window (`side` x `height` x `side` cells over the whole area: it stays,

@@ -7,6 +7,10 @@ layout(set = 0, binding = 1) uniform sampler2D uNormals;
 layout(set = 0, binding = 2) uniform sampler2D uLight;
 layout(set = 0, binding = 3) uniform sampler2D uSlope;
 layout(set = 0, binding = 4) uniform sampler2D uCoverage; // visible share, domain/readiness share
+layout(set = 0, binding = 5) uniform sampler3D uAlbedo;
+layout(set = 0, binding = 6) uniform sampler3D uNormal;
+layout(set = 0, binding = 7) uniform sampler3D uRadiance;
+#include "kin_gi.inc.glsl"
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D uSurfaceLight;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D uSurfaceSlope;
 layout(set = 1, binding = 2, r16f) uniform writeonly image2D uSurfaceCoverage;
@@ -15,7 +19,8 @@ layout(std140, set = 2, binding = 0) uniform Params {
     vec4 unproject_xy;
     vec4 unproject_zw;
     vec4 sizes;
-    vec4 repair; // x: repair radius, y: plane tolerance, z: optional smoothing radius (world units)
+    vec4 repair; // xyz: repair radius, plane tolerance, smoothing radius (world units), w: voxel light gain
+    KinGiScene scene;
 } params;
 #include "kin_depth.inc.glsl"
 
@@ -113,6 +118,72 @@ void filter_light(ivec2 xy, vec3 p, vec3 n, float pixels, inout vec3 light, inou
     slope = gradient / dot(sum, luma);
 }
 
+// A probe moved away from a wall can see past a short lip on it. Replace the light from those directions
+// with the lip's outgoing radiance. A surface that continues beyond the probe is already in its hemisphere.
+void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
+    const float cell = params.scene.level[0].w;
+    const vec3 local = p / cell - params.scene.level[0].xyz;
+    const vec3 size = params.scene.size.xyz;
+    // Sample a slab across the dominant axis, fading out where the choice of axis or window is ambiguous.
+    // Limit the reach to the maximum relocation (0.4 spacings) and the first two layers of voxels.
+    const vec3 axis = abs(n);
+    const int d = axis.x > max(axis.y, axis.z) ? 0 : axis.y > axis.z ? 1 : 2;
+    const float reach = min(1.5, 0.2 * params.repair.x / cell);
+    const vec3 centre = local + n * reach;
+    const vec3 edge = min(centre, size - centre);
+    const float fade = smoothstep(0.71, 0.95, axis[d]) * smoothstep(3.0, 4.0, min(min(edge.x, edge.y), edge.z)) *
+                       smoothstep(0.0, reach, params.repair.z / cell);
+    if (fade <= 0.0) return;
+    const ivec3 forward = ivec3(d == 0, d == 1, d == 2) * int(sign(n[d]));
+    ivec3 base = ivec3(floor(centre + 0.5));
+    base[d] = int(floor(centre[d] - 0.5));
+    vec3 correction = vec3(0.0);
+    float total = 0.0;
+    for (int layer = 0; layer < 2; ++layer) {
+        // Interpolate between voxel centres so a moving receiver does not switch layers in a single frame.
+        const float share = 1.0 - abs(float(base[d] + layer) + 0.5 - centre[d]);
+        if (share <= 0.0) continue;
+        for (int y = -3; y < 3; ++y) {
+            for (int x = -3; x < 3; ++x) {
+                const ivec3 offset = d == 0 ? ivec3(layer, x, y) : d == 1 ? ivec3(x, layer, y) : ivec3(x, y, layer);
+                const ivec3 q = base + offset;
+                const ivec3 at = kin_gi_stored(params.scene, 0, q);
+                const vec4 normal = texelFetch(uNormal, at, 0);
+                if (normal.a == 0.0) continue;
+                const vec3 face = normalize(normal.xyz * 2.0 - 1.0);
+                if (abs(dot(face, n)) > 0.85) continue;
+                const vec4 next = texelFetch(uNormal, kin_gi_stored(params.scene, 0, q + forward), 0);
+                if (next.a > 0.0 && dot(face, next.xyz * 2.0 - 1.0) > 0.85) continue;
+
+                // Use the voxel owner's plane, as in gi_light. Approximate a strip one cell wide by a
+                // disk of equal area. The two cosines reject back faces and hits behind the receiver.
+                const float plane = (texelFetch(uAlbedo, at, 0).a * 255.0 - 128.0) / 127.0;
+                vec3 across = vec3(q) + 0.5 - centre;
+                across[d] = 0.0;
+                const vec3 delta = vec3(q) + 0.5 - local + face * plane;
+                const float r2 = max(dot(delta, delta), 1.0);
+                const float cosine = max(dot(n, delta), 0.0) * max(-dot(face, delta), 0.0) / r2;
+                const float weight = share * (1.0 - smoothstep(4.0, 9.0, dot(across, across))) *
+                                     cosine * reach / (3.14159265 * r2 + reach);
+                if (weight <= 0.0) continue;
+                // Cosine convolution scales the linear term in the directional fit by 2/3. Limit the
+                // inverse fit and the change per channel, especially near small bright emitters.
+                const float source = clamp(slope.w + 1.5 * dot(slope.xyz, delta) * inversesqrt(r2), 0.0, 1.5);
+                const vec3 reflected = texelFetch(uRadiance, at, 0).rgb * params.repair.w;
+                // The fit cannot reliably separate similar brightnesses. Fade in as the brighter estimate
+                // rises from twice to four times the darker one, with a single weight for all channels.
+                const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+                const float a = dot(reflected, luma), b = source * dot(light, luma);
+                const float contrast = abs(a - b) / max(max(a, b), 1e-6);
+                const vec3 change = clamp(reflected - source * light, -light, light);
+                correction += weight * smoothstep(0.5, 0.75, contrast) * change;
+                total += weight;
+            }
+        }
+    }
+    light = min(light + correction * (fade * min(1.0, 0.2 / max(total, 1e-6))), vec3(65000.0));
+}
+
 void main() {
     const ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
     if (any(greaterThanEqual(xy, ivec2(params.sizes.xy)))) return;
@@ -128,6 +199,7 @@ void main() {
         const float scale = params.unproject_zw.z == 0.0 ? 1.0 : light.a;
         const float pixels = params.repair.z * params.sizes.z / (4.0 * abs(params.unproject_xy.x) * scale);
         filter_light(xy, p, n, min(pixels, 64.0), light.rgb, slope);
+        if (params.repair.w > 0.0) contact_light(p, n, slope, light.rgb);
     } else if (light.a > 0.0 && confidence < 0.98 && receiver(xy, p, n)) {
         // Stop at the nearest ring with reliable lighting. The world-space bound keeps this local at every FOV and
         // resolution; intermediate receivers reject a shortcut across a silhouette or a gap between objects.
