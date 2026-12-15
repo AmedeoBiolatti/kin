@@ -110,7 +110,7 @@ vec3 area_lighting(Surface s, vec3 hit, vec3 n, float roughness, vec3 dielectric
 #undef KIN_LAMP_RAYS
 
 // The start is already biased. Stop short of the opening or the physical lamp.
-bool lamp_segment_clear(vec3 start, vec3 segment) {
+bool light_segment_clear(vec3 start, vec3 segment) {
     float len = length(segment);
     return len <= 2.0 * p.tuning.z || visibility(start, vec3(0), segment / len, len - p.tuning.z) > 0.0;
 }
@@ -126,7 +126,7 @@ bool lamp_visible(vec3 hit, vec3 n, vec3 light, int link, float crossing) {
         if (side > 0.0) {
             vec3 ray = light - start;
             vec3 segment = ray * (-side / dot(plane.xyz, ray));
-            if (!lamp_segment_clear(start, segment))
+            if (!light_segment_clear(start, segment))
                 return false;
             entry = start + segment;
         }
@@ -140,7 +140,39 @@ bool lamp_visible(vec3 hit, vec3 n, vec3 light, int link, float crossing) {
         if (kin_lamp_path(beyond, light - beyond, 0) < 0.0)
             return false;
     }
-    return lamp_segment_clear(start, light - start);
+    return light_segment_clear(start, light - start);
+}
+
+// Apertures bound the directional beam even beyond the geometry query range.
+// Both shadow segments share that range. The source direction is the original world sun.
+float portal_sun_visibility(vec3 hit, vec3 n, vec3 toward, int i) {
+    KinRayPortal portal = p.portals[i];
+    vec4 plane = transpose(portal.to_entry)[2];
+    float slope = -dot(plane.xyz, toward);
+    float crossing;
+    if (slope <= 1e-4 || !kin_portal_crossing(portal, hit, toward, 1e30, crossing))
+        return 0.0;
+    if (kin_light_path(hit, toward, i + 1, 1e30) < 0.0)
+        return 0.0;
+
+    // The biased ray stays parallel to the beam. Use the true crossing if the bias passed the entry.
+    vec3 start = hit + n * p.tuning.y;
+    float split = max(dot(plane, vec4(start, 1)) / slope, 0.0);
+    vec3 entry = split > 0.0 ? start + split * toward : hit + crossing * toward;
+    vec3 exit_point = (portal.through * vec4(entry, 1)).xyz;
+    vec3 sun = p.sun_direction.xyz;
+    if (kin_light_path(exit_point + sun * p.tuning.z, sun, 0, 1e30) < 0.0)
+        return 0.0;
+
+    float strength = p.sun_direction.w;
+    if (strength <= 0.0)
+        return 1.0;
+    if (!light_segment_clear(start, toward * min(split, p.tuning.x)))
+        return 1.0 - strength;
+    float remaining = p.tuning.x - split;
+    if (remaining > p.tuning.z && visibility(exit_point, vec3(0), sun, remaining) == 0.0)
+        return 1.0 - strength;
+    return 1.0;
 }
 
 // Use the incident ray in the final room as the view.
@@ -233,12 +265,25 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         light += area_lighting(s, hit, n, roughness, dielectric, coverage);
 
     vec3 sun = p.sun_direction.xyz;
-    if (dot(shading, sun) > 0.0 && any(greaterThan(p.sun_colour.rgb, vec3(0)))) {
+    if (any(greaterThan(p.sun_colour.rgb, vec3(0)))) {
         Surface disc = s;
         disc.alpha = max(s.alpha, p.sun_colour.w);
         disc.coat_alpha = max(s.coat_alpha, p.sun_colour.w);
-        float seen = mix(1.0, visibility(hit, n, sun, p.tuning.x), p.sun_direction.w);
-        light += shade(disc, sun, p.sun_colour.rgb * seen);
+        if (dot(shading, sun) > 0.0 && kin_light_path(hit, sun, 0, 1e30) > 0.0) {
+            float seen = 1.0;
+            if (p.sun_direction.w > 0.0)
+                seen = mix(1.0, visibility(hit, n, sun, p.tuning.x), p.sun_direction.w);
+            light += shade(disc, sun, p.sun_colour.rgb * seen);
+        }
+        for (int i = 0; i < int(p.portal_count); ++i) {
+            // Invert the rigid entry-to-exit rotation. A backlit hit can still see this image.
+            vec3 toward = transpose(mat3(p.portals[i].through)) * sun;
+            if (dot(shading, toward) <= 0.0)
+                continue;
+            float seen = portal_sun_visibility(hit, n, toward, i);
+            if (seen > 0.0)
+                light += shade(disc, toward, p.sun_colour.rgb * seen);
+        }
     }
     vec3 fill = p.fill_direction.xyz;
     if (dot(shading, fill) > 0.0 && any(greaterThan(p.fill_colour.rgb, vec3(0)))) {

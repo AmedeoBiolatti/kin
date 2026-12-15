@@ -1,8 +1,8 @@
-// The first opening on the finite receiver-to-lamp segment owns that ray. A real lamp (link 0)
-// needs a clear segment. A virtual lamp needs its own entry, approached from the front.
-// Returns the fraction to that opening (1 for an ordinary path), or -1 if this path cannot contribute.
-float kin_lamp_path(vec3 world, vec3 to, int link) {
-    float nearest = 1.0;
+// The nearest opening owns the ray. A straight path (link 0) needs no crossing.
+// A linked path must reach its own entry first, approached from the front.
+// Return the crossing parameter, the limit for a clear straight path, or -1 for a blocked path.
+float kin_light_path(vec3 world, vec3 to, int link, float limit) {
+    float nearest = limit;
     int hit = 0;
 #ifdef KIN_LAMP_RAYS
     const int count = int(KIN_LAMP_FRAME.portal_count);
@@ -32,6 +32,11 @@ float kin_lamp_path(vec3 world, vec3 to, int link) {
         }
     }
     return hit == link ? nearest : -1.0;
+}
+
+// A local lamp ends the segment at t = 1. The sun uses a unit direction and an unbounded path.
+float kin_lamp_path(vec3 world, vec3 to, int link) {
+    return kin_light_path(world, to, link, 1.0);
 }
 
 #ifdef KIN_LIGHTS_BINDING

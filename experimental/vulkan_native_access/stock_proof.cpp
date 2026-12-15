@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iostream>
 #include <kin/platform/app.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
 #include <kin/renderer/shader_compiler.hpp>
@@ -484,6 +485,94 @@ void check_reflection_portal_lamps(Fixture& f) {
     }
     check(sample(true, Path::Turned) < 8, "spot cone turns through the opening");
     std::cout << "PASS reflected portal lamps, finite paths, both shadow segments and light budget\n";
+}
+void check_reflection_portal_sun(Fixture& f) {
+    auto& scene = f.scene;
+    scene.lights = {};
+    scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    scene.lights.shadow_area = {{-4, -3, -5}, {20, 4, 14}};
+    scene.lights.shadow_resolution = 512;
+    scene.global_illumination = {};
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    Material3D wall{.color = colors::white, .roughness = 1};
+    mirror.double_sided = wall.double_sided = true;
+
+    // The sun faces the back of the wall at z=10. Its image through the entry faces the front.
+    const PortalPose3D entry{{1, 0, 9}, {}, {.8f, 1}};
+    const PortalPose3D exit{{10, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {.8f, 1}};
+    const Vec3f sun{1, 0, 1}, unfolded{1, 0, -1};
+    enum class Path { Open, Unlinked, Reference, Intercepted, Narrow, Turned, Before, After, Far, Baked };
+    const auto sample = [&](Path path, bool reflected = true, Vec3f blocker = {}, float strength = 1.f) {
+        scene.clear();
+        view.reset_history();
+        scene.camera = Camera3D::look_at({0, 0, reflected ? 6.f : -6.f}, {}, 40);
+        scene.ssr.enabled = reflected;
+        scene.ssr.max_distance = 11;
+        scene.lights.sun = {.direction = path == Path::Reference || path == Path::Intercepted ? unfolded : sun,
+                            .color = {.8f, .8f, .8f},
+                            .bake = path == Path::Baked ? LightBake3D::Baked : LightBake3D::Realtime};
+        scene.lights.sun_shadow_strength = strength;
+        if (reflected)
+            check(bool(scene.draw(f.receiver, f.face, mirror)), "portal sun mirror");
+        check(bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 10}) * Mat4f::rotation_x(-90), wall)),
+              "portal sun receiver");
+        if (path != Path::Reference && path != Path::Unlinked) {
+            PortalLink3D link{entry, exit};
+            if (path == Path::Narrow) {
+                link.entry.position.x += .25f;
+                link.exit.size.x = .2f;
+            }
+            if (path == Path::Turned)
+                link.exit.rotation = Quatf::axis_angle({0, 1, 0}, -90);
+            if (path == Path::Far)
+                link.entry.position = {9, 0, 1};
+            scene.portals.push_back(link);
+            scene.portals.push_back({link.exit, link.entry});
+        }
+        if (path == Path::Before || path == Path::After) {
+            const Vec3f pos = path == Path::Before ? Vec3f{.5f, 0, 9.5f} : Vec3f{10.5f, 0, .5f};
+            scene.portals.push_back({{pos, {}, {.5f, 1}}, {{50, 0, 0}, Quatf::axis_angle({0, 1, 0}, -90), {1, 1}}});
+        }
+        if (length_squared(blocker) > 0)
+            check(
+                bool(scene.draw(f.blocker, Mat4f::translation(blocker) * f.face * Mat4f::scaling({.4f, 1, .4f}), wall)),
+                "portal sun blocker");
+        const auto pixels = f.picture(view);
+        check(!reflected || stats.ray_reflections_active, "portal sun " + stats.ray_reflections_fallback);
+        return int(pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4]);
+    };
+    const int direct = sample(Path::Open, false);
+    const int linked = sample(Path::Open);
+    const int reference = sample(Path::Reference);
+    const Vec3f receiver{.5f, 0, 9.5f}, source{10.5f, 0, .5f};
+    const int near = sample(Path::Open, true, receiver);
+    const int far = sample(Path::Open, true, source);
+    const int half = sample(Path::Open, true, source, .5f);
+    std::cout << "portal sun direct=" << direct << " reflected=" << linked << " unfolded=" << reference
+              << " receiver=" << near << " source=" << far << " half=" << half << '\n';
+    check(linked > 90 && linked < 245 && std::abs(direct - linked) <= 10 && std::abs(reference - linked) <= 3,
+          "portal sun matches the main view and the unfolded direction");
+    check(near < 8 && far < 8, "block sunlight on either segment");
+    check(half > 40 && half < linked - 15 && std::abs(sample(Path::Open, true, source, 0) - linked) <= 3,
+          "portal sun shadow strength");
+    check(sample(Path::Unlinked) < 8 && sample(Path::Intercepted) < 8, "opening intercepts straight sunlight");
+    check(sample(Path::Narrow) < 8 && sample(Path::Turned) < 8, "exit size and orientation bound the sun");
+    check(sample(Path::Before) < 8 && sample(Path::After) < 8, "a second opening stops sunlight");
+    for (Vec3f behind : {Vec3f{1.5f, 0, 8.5f}, Vec3f{9.5f, 0, -.5f}})
+        check(std::abs(sample(Path::Open, true, behind) - linked) <= 3, "ignore casters behind the openings");
+    check(std::abs(sample(Path::Far) - linked) <= 3, "portal sunlight beyond shadow reach");
+    check(std::abs(sample(Path::Open, true, {17.5f, 0, 7.5f}) - linked) <= 3, "both segments share shadow reach");
+    check(std::abs(sample(Path::Baked) - linked) <= 3, "sun stays live without a bake");
+    BakedLightingData3D black;
+    black.pages.push_back({{1, 1}, {0, 0, 0}});
+    scene.baked_lighting = f.raster.create_baked_lighting(black).value_or({});
+    check(scene.baked_lighting && sample(Path::Baked) < 8, "skip baked sun through portals");
+    check(std::abs(sample(Path::Open) - linked) <= 3, "realtime sun still crosses with baked lighting");
+    scene.baked_lighting = {};
+    std::cout << "PASS reflected portal sunlight, aperture, direction, shadows and range\n";
 }
 void check_reflection_area_lights(Fixture& f) {
     auto& scene = f.scene;
@@ -1545,6 +1634,7 @@ void check_native_stock(App& app, bool bench) {
             check_hybrid_reflections(f, true);
             check_reflection_lighting(f);
             check_reflection_portal_lamps(f);
+            check_reflection_portal_sun(f);
             check_reflection_area_lights(f);
             check_reflection_materials(f);
             check_reflection_environment(f);

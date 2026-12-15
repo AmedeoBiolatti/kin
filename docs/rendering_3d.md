@@ -3886,8 +3886,16 @@ Enable a lamp's shadow to test visibility within its shadow range.
 A linked light tests both segments, from the hit to the opening and
 from the exit to the lamp. A second opening on that path stops the
 shadowed light. Ray tests use rigid geometry with hard edges, so a
-thin beam can differ from the main view's filtered shadow. The sun
-and fill still cast shadow rays only in the room of the final hit.
+thin beam can differ from the main view's filtered shadow.
+
+Direct sunlight also crosses one link at a reflected surface. The
+openings block straight sunlight and bound the redirected beam even
+when GI is off. A second opening stops that beam. The two segments
+share the shadow distance set by `ssr.max_distance`. A portal beyond
+that distance still redirects light, but distant geometry cannot
+shadow it. Set `lights.sun_shadow_strength` to zero to skip geometry
+tests. A sun marked `LightBake3D::Baked` contributes no direct light
+while a bake is active. The fill light stays in the room of the hit.
 
 When a view resolves `GiEmitters3D::Exact` area lights, reflected
 surfaces also receive their direct light. The same triangles and

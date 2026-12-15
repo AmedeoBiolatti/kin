@@ -4889,6 +4889,79 @@ machine load differed from the Q6.41 measurements.
 The viewer, raw images, timing data, scripts and test logs are in
 `out/runs/renderer-q642/measurements.zip`.
 
+## Q6.43 Sunlight through portals in reflections
+
+A reflected surface can now receive direct sunlight through one
+portal even if the ordinary sun faces its back. At each hit the
+[reflection shader](rendering_3d.md#experimental-vulkan-ray-reflections)
+rotates the sun direction through the link and uses the same solar
+disc for highlights on the base material and its clear coat. The
+nearest opening cuts the straight ray. Geometry on either side of
+the link can shadow the redirected beam.
+
+### A backlit wall and two side openings
+
+The [Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+lights a wall through a quarter turn. The centre of the wall measured
+196 in the red channel in the main view, in the mirror and with the
+sun turned directly toward the wall without portals. A blocker on
+either segment brought the reflection down to 1. Half shadow strength
+gave 143. The test also checks the smaller opening, geometry behind
+the openings, another intervening portal, the shared shadow distance
+and switching between real-time and baked sunlight.
+
+Open `out/runs/renderer-q643/atrium.html` in the native worktree.
+Two side openings redirect the same sun onto six spheres behind
+the camera. **Raster reference** compares the mirror with a direct
+view from the reflected eye. That camera clips the mirror out of
+its picture while keeping it in the shadow passes. Removing the
+mirror from the scene had erased two real shadows.
+
+| Mean absolute RGB error, 0–255 | Q6.42 | Q6.43 |
+|---|---:|---:|
+| Dielectric | 109.427 | 0.217 |
+| Copper | 51.233 | 0.118 |
+| All 170,070 interior pixels | 80.330 | 0.167 |
+
+With Q6.43, 97.5% of the pixels matched within one level per channel.
+The largest difference was 116. All 12 pixels with differences above
+64 were at edges where the direct image varied by more than 64 levels
+within a 5×5 neighbourhood. The raster pass filters the shadow map
+while the reflected surface has hard ray shadows.
+
+### Atrium and timing
+
+The original Atrium used hybrid reflections in all 588 requested
+linked views in each 464-frame replay, including 364 partial views.
+The mirror and pool images matched exactly. The six portal cameras
+changed by at most eight levels per channel. Across twelve hybrid
+main images, the mean absolute change was 0.021 out of 255. Only
+102 of 6,220,800 pixels changed by more than ten levels. The viewer's
+**Portal edge** crop shows the change on the trim. Repeating Q6.42
+also showed a few differences along viewport edges.
+
+On an RTX 4080 Laptop GPU at 960×540 the two openings raised median
+GPU time for the whole sphere view from 1.048 to 1.231 ms. All six
+pairs of timing blocks showed an increase, with a median difference
+of +0.164 ms. Each shader ran for 336 measured views. The timing runs
+alternated shaders in one process on the performance cores of the
+i9-13900HX and used no image readbacks.
+
+The 1,808-frame Atrium run used hybrid reflections on all 4,702
+requested linked views. Each shader contributed 576 moving frames
+after warmup. Both used 412.22 MiB of tracked resources.
+
+| Atrium time in ms | Q6.42 median | Q6.43 median | Q6.42 p95 | Q6.43 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 2.09 | 2.13 | 3.87 | 3.75 |
+| Scene step through present | 12.34 | 12.52 | 17.91 | 15.88 |
+
+Other work on the laptop affected these timings. The six paired GPU
+differences ranged from −0.08 to +0.34 ms, with a median of +0.023 ms.
+This variation makes the small change in the Atrium inconclusive.
+The viewer, raw images, timing data, scripts and test logs are in
+`out/runs/renderer-q643/measurements.zip`.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check

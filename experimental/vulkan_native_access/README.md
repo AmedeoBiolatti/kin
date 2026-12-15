@@ -1696,7 +1696,22 @@ metallic and `maps.w` stores the normal scale bits. A GI dispatch keeps
 its emission group in that last word and uses its own material upload.
 
 The sun and shadowed fill use visibility rays over the configured
-distance. Each dispatch packs up to 32 lamps, first points and then
+distance. At each hit the shader rotates the sun direction back
+through each link using the transposed rotation of `through`. The
+same solar disc sets the minimum width of base and coat highlights
+for both straight and linked paths. The fill stays local.
+
+`kin_light_path` checks the nearest aperture on a directional ray
+or a finite lamp segment. An opening on either side cuts the straight
+sun path. A linked path must reach the front of its entry first and
+leave the exit toward the sun without crossing another opening.
+These tests are independent of shadow range. The two geometry rays
+share `ssr.max_distance`. The first starts off the hit along its
+geometric normal, parallel to the beam, and stops before the entry.
+The second starts at the transformed crossing. Either blocker applies
+the sun shadow strength once. No additional buffer slots are needed.
+
+Each dispatch packs up to 32 lamps, first points and then
 spots in submission order, including offscreen lamps. As in voxel
 lighting, `portal_lamps` ranks one-link images for the remaining
 entries without camera culling. These records use the grid's size,
@@ -1842,7 +1857,7 @@ from the exit. Both bounces share the distance budget and a limit of
 four crossings. A fifth counts as a miss on the current bounce.
 Texture footprints, cutout tests and fog use the accumulated distance.
 Shading, probe lookups and shadow queries start at the final hit in
-world space. A projected lamp's own crossing is independent of the
+world space. A linked light's crossing is independent of the
 reflection's budget. Screen hits at or beyond an opening cannot override the
 linked result. Apertures come from the original scene even when the
 hybrid path filters out the portal surface. Link changes invalidate

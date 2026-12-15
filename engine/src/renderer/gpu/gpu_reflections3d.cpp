@@ -737,7 +737,8 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         params.sizes = {1.f / (ctx.main_projection.at(1, 1) * extent.y), 0, f32(extent.x), f32(extent.y)};
         params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
         const f32 sun_degrees = scene.sky.enabled ? std::clamp(scene.sky.sun_size, 0.f, 20.f) : .53f;
-        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, sun_degrees * (3.14159265f / 360.f)};
+        if (!(ctx.baked && sun.bake == LightBake3D::Baked))
+            params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, sun_degrees * (3.14159265f / 360.f)};
         params.ambient = {up.r, up.g, up.b, 0};
         params.ground = {down.r, down.g, down.b, 0};
         const auto& fill = lights.fill;
