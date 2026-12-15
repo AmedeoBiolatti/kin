@@ -240,6 +240,40 @@ void update_contracts(Window& window) {
         const double z = 1.0 - (2.0 * i + 1.0) / n, r = std::sqrt(1.0 - z * z), phi = 2.399963229728653 * i;
         return f.params.rotation.apply_vector({float(std::cos(phi) * r), float(std::sin(phi) * r), float(z)});
     };
+    // A black disk in uniform light. Its cosine-weighted fraction at a point on its axis is
+    // radius² / (radius² + depth²). The probe sees a larger disk than the receiver behind it.
+    {
+        constexpr float radius = .8f, depth = 2.f;
+        f.rays.assign(256, {1, 0, 1, 1e4f});
+        for (u32 i = 0; i < f.rays.size(); ++i) {
+            const float cosine = dot(normal, direction(i, u32(f.rays.size())));
+            if (cosine > depth / std::sqrt(depth * depth + radius * radius))
+                f.rays[i] = {0, 1, 1, depth / cosine};
+        }
+        // Red measures the unoccluded sky, green the complementary bright disk, blue a constant field.
+        const auto disk = [&](float behind) {
+            const float d = depth + behind;
+            const float fraction = radius * radius / (radius * radius + d * d);
+            need(std::abs(f.texel(3, 3) - (1 - fraction)) < .007f, "incorrect indirect disk shadow");
+            need(std::abs(f.texel(3, 3, 1) - fraction) < .007f, "incorrect indirect disk light");
+            near(f.texel(3, 3, 2), 1, "distance weighting changed a constant field");
+        };
+        f.reset();
+        f.run();
+        disk(0);
+        const auto moments = f.moments;
+        f.params.probes.bias[0] = .25f;
+        f.reset();
+        f.run();
+        disk(.25f);
+        f.reset();
+        // Relocation by (-1, -1, 4) / 16 along the atlas normal, stored as half floats.
+        f.seed(2, 1, std::array<u16, 4>{0xac00, 0xac00, 0x3400, 0x3c00});
+        f.run();
+        disk(.25f + std::sqrt(18.f) / 16);
+        need(f.moments == moments, "irradiance correction moved visibility distances");
+        f.params.probes.bias[0] = 0;
+    }
     f.params.rotation = Mat4f::rotation_y(37) * Mat4f::rotation_x(-23);
     f.rays.resize(64);
     double total = 0;

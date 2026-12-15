@@ -244,6 +244,11 @@ void main() {
         const vec3 dir = direction_of(t, 8);
         vec3 sum = vec3(0.0), non_solar_sum = vec3(0.0);
         vec3 group_sum[2] = vec3[2](vec3(0), vec3(0));
+        // A probe sits in front of the receiver by the lookup bias plus its relocation along this
+        // direction. A nearby blocker then covers too much of the hemisphere. Only compensate forward
+        // offsets, where moving back toward the receiver cannot bring a hit closer.
+        const float spacing = p.probes.level[k].w;
+        const float setback = max(p.probes.bias.x * spacing + dot(data.xyz, dir), 0.0);
         float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
             // A one-sided back hit is invalid lighting, not a black surface. Keep it in moments/classification,
@@ -251,7 +256,14 @@ void main() {
             if (found[r].w < 0.0) {
                 continue;
             }
-            const float w = max(0.0, dot(dir, ways[r]));
+            // Approximate a hit as a small patch facing the probe. In units of the hit distance,
+            // the receiver sees it along way + a*dir. Its solid angle scales by (1+a*c)/length^3
+            // (inverse square times foreshortening). Keep the sampled cosine so grazing rays still
+            // fade to zero. Clamp the distance to one spacing to bound the sub-grid correction.
+            const float c = max(0.0, dot(dir, ways[r]));
+            const float a = setback / max(found[r].w, spacing);
+            const float d2 = 1.0 + a * (2.0 * c + a);
+            const float w = c * (1.0 + a * c) * inversesqrt(d2) / d2;
             sum += w * found[r].rgb;
             if (split) non_solar_sum += w * non_solar[r];
             if (groups) {

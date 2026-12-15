@@ -1366,6 +1366,15 @@ the plan's G5b results.
   backs contribute to the distance moments and the inside test only. If more than a quarter of the rays hit
   such backs, the probe gives no light. Each irradiance texel averages the remaining rays by cosine weight, including
   genuine black surfaces. With no usable weight it keeps its previous light and update count.
+
+  A probe moved away from a wall sees a larger nearby blocker or emitter than the wall does. For each irradiance
+  direction, Kin estimates how far the probe sits in front of the receiver from the normal bias plus the projection
+  of the probe's relocation, clamped to zero behind the receiver. It scales each ray's cosine weight by the change
+  in solid angle of a small patch facing the probe. For hit distance `d` (at least one probe spacing), relative
+  offset `a = offset / d` and positive cosine `c`, the scale is `(1 + a*c) / (1 + 2*a*c + a*a)^(3/2)`.
+  Normalizing by the adjusted weight sum preserves constant incident light. The approximation keeps ray directions,
+  distance moments and probe classification unchanged. It cannot recover hidden surfaces or account for the actual
+  tilt of a hit. Both voxel and native gathers use this update.
   See the [indirect light measurements](rendering_quality.md#q2-indirect-light).
   With `KIN_EXPERIMENTAL_VULKAN_ACCESS`, `probes.native_ray_query` optionally replaces
   only the gather with triangle-hit radiance/distance for a restricted opaque diffuse

@@ -5173,6 +5173,42 @@ bloom and hybrid reflections at 1280 × 720 on the RTX 4080 Laptop GPU. Using th
 per block after 60 frames, the median paired difference across 34 block pairs was +0.15 ms
 (interquartile range +0.11 to +0.28 ms).
 
+### Atrium column occlusion
+
+The baseline is Kin `70e8157c` with gallery `f62a5af`. The update changes only the solid angle used in
+probe irradiance weights. Both captures keep the same lamps, surface filter, probe spacing and ray budget.
+The cameras, frames, Cycles settings and metrics are as above. The new Cycles frame 360 without column 4
+uses the same scene snapshot with the shaft, base and capital removed.
+
+Removing that column isolates its effect on the 44 × 44 pixel west patch at (1028, 236). The numbers
+below are increases in luma with the column removed. Disabling probe visibility for both lookup and
+feedback changed the original frame 180 result from 8.18 to 8.20, so the visibility tests stayed in place.
+
+| Frame | Cycles | Before | Updated | Excess before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 180 | 5.00 | 8.18 | 7.34 | 3.19 → 2.35 |
+| 360 | 5.50 | 6.81 | 6.42 | 1.31 → 0.92 |
+
+Differences use unrounded values. Over the surrounding 200 × 200 pixels (columns 905–1104, rows 145–344),
+mean absolute error in the column's effect fell from 2.16 to 1.62 at frame 180 and from 1.43 to 1.27 at
+frame 360. Over the whole west mask the same error fell from 0.90 to 0.74 at frame 180 but rose from 0.84 to 0.91 at
+frame 360. The remaining bias extends beyond the column.
+
+| Wall | Frame | Mean absolute error before → after | Patch RMS before → after |
+| --- | ---: | ---: | ---: |
+| West | 18 | 4.00 → 3.17 | 1.67 → 1.53 |
+| West | 180 | 3.44 → 2.73 | 0.75 → 0.72 |
+| West | 360 | 3.64 → 4.11 | 0.81 → 0.81 |
+| North | 18 | 6.52 → 6.56 | 1.44 → 1.42 |
+| North | 180 | 2.71 → 2.42 | 1.15 → 1.14 |
+| North | 360 | 3.61 → 3.41 | 1.15 → 1.14 |
+
+At frame 360 the signed west mean rose from +2.49 to +3.43. Across 250 transitions (frames 110–360),
+wall-wide changes still averaged 0.116 west and 0.024 north. The peak change at the west spot rose from
+2.83 to 3.01 and at (364, 565) on the north wall from 1.42 to 1.45. The two rebuilt Atrium frame 180
+captures matched the diagnostic renders byte for byte. The GPU update test also checks an analytic disk
+shadow, the complementary emitter, constant lighting and unchanged visibility distances.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
