@@ -272,6 +272,21 @@ void update_contracts(Window& window) {
         f.run();
         disk(.25f + std::sqrt(18.f) / 16);
         need(f.moments == moments, "irradiance correction moved visibility distances");
+
+        // A wall just behind the probe is the receiver. The bias and relocation together
+        // would put the receiver behind that wall and shrink the nearby disk too much.
+        constexpr float gap = .2f;
+        f.params.probes.level[0][3] = depth;
+        for (u32 i = 0; i < f.rays.size(); ++i) {
+            const float cosine = dot(normal, direction(i, u32(f.rays.size())));
+            if (cosine < 0)
+                f.rays[i].w = gap / -cosine;
+        }
+        f.reset();
+        f.seed(2, 1, std::array<u16, 4>{0xac00, 0xac00, 0x3400, 0x3c00});
+        f.run();
+        disk(gap);
+        f.params.probes.level[0][3] = 1;
         f.params.probes.bias[0] = 0;
     }
     f.params.rotation = Mat4f::rotation_y(37) * Mat4f::rotation_x(-23);

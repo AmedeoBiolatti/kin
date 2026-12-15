@@ -5464,6 +5464,52 @@ On the west wall it went from −5.46 to −5.15 at (95, 208) and +6.33 to +6.51
 at the portal edge (765, 436). At frame 18 during the initial fill, north
 mean absolute error rose from 5.810 to 5.872 and west fell from 2.700 to 2.675.
 
+### Limiting the probe offset near a wall
+
+The baseline is Kin `6c7e9438` with gallery `ecb0053`. At the north patch
+(209, 524), the closest four probes are 20 cm from the wall. Their relocation
+and the lookup bias together imply a receiver about 34 cm behind them in the
+four irradiance directions used by the wall. That shrinks the apparent size
+of the nearby column and gives distant light too much weight.
+
+At frame 180, a diagnostic traced 32,768 directions from each of the eight
+probes and from a point 7 cm in front of the wall at (−4.61, 1.244, −9.93).
+The original, black and removed column captures each matched the corresponding
+uninstrumented image byte for byte. With the black column, the interpolated
+probe estimate gave 0.1528 linear luma for irradiance divided by π, versus
+0.1427 at the wall sample. The excess came from sky (0.0048), floor (0.0015)
+and other surfaces (0.0038). Both estimates use the same voxel lighting.
+The Cycles comparison below also includes material and shading differences.
+
+The updated gather uses the opposite distance texel to limit the offset for
+nearby hits. Applying the limit at all distances, even with one voxel of
+allowance, raised west mean absolute error from 2.570 to 2.696 at frame 180.
+Fading it out over the visibility range gave 2.580. The GPU disk test places
+a plane 0.2 units behind the probe with the disk one spacing in front and
+checks the analytic shadow, complementary emitter and constant field.
+
+| North patch (209, 524), frame 180 | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| Original column | 47.15 | 46.56 | 44.79 |
+| Black column | 42.33 | 41.70 | 38.99 |
+| Removed column | 52.29 | 52.01 | 53.07 |
+
+The original column darkens the patch by 5.44 levels versus 8.28 in Cycles.
+The black column darkens it by 10.30 versus 14.08. Across the left rectangle,
+mean absolute error in the original column's effect fell from 2.12 to 2.06,
+and in the black column's effect from 1.41 to 1.27. Differences use unrounded
+values. Both versions use 65,360 rays per frame and the same surface filter.
+
+| Wall, frames 180, 300, 360 and 540 | Mean absolute error | Patch RMS | Mean absolute change per frame, 111–540 |
+| --- | ---: | ---: | ---: |
+| North | 2.243 → 2.179 | 1.111 → 1.106 | 0.023 → 0.022 |
+| West | 2.785 → 2.783 | 0.729 → 0.730 | 0.133 → 0.133 |
+
+North mean signed error fell from +2.85 to +2.29 at (209, 524), +5.39 to
++5.27 at (968, 565) and +5.29 to +4.91 at (234, 172). West portal edge
+error stayed at +6.51. At frame 18 during the initial fill, mean absolute
+error rose from 5.872 to 6.050 north and from 2.675 to 2.688 west.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

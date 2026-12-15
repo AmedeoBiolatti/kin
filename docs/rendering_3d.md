@@ -1381,8 +1381,12 @@ the plan's G5b results.
 
   A probe moved away from a wall sees a larger nearby blocker or emitter than the wall does. For each irradiance
   direction, Kin estimates how far the probe sits in front of the receiver from the normal bias plus the projection
-  of the probe's relocation, clamped to zero behind the receiver. It scales each ray's cosine weight by the change
-  in solid angle of a small patch facing the probe. For hit distance `d` (at least one probe spacing), relative
+  of the probe's relocation, clamped to zero behind the receiver. These offsets can add up to more than the
+  distance to a wall behind the probe. For hits within one probe spacing, the mean distance in the opposite
+  direction limits the offset. This limit fades out smoothly by the maximum distance stored in the visibility
+  moments. Kin reads the nearest texel of the updated distance tile without tracing extra rays.
+  It scales each ray's cosine weight by the change in solid angle of a small patch facing the probe.
+  For hit distance `d` (at least one probe spacing), relative
   offset `a = offset / d` and positive cosine `c`, the scale is `(1 + a*c) / (1 + 2*a*c + a*a)^(3/2)`.
   Normalizing by the adjusted weight sum preserves constant incident light. The approximation keeps ray directions,
   distance moments and probe classification unchanged. It cannot recover hidden surfaces or account for the actual

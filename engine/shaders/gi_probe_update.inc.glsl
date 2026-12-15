@@ -247,8 +247,11 @@ void main() {
         if (data.w < 0.0 && total <= 1e-6) imageStore(uMoments, at, vec4(0));
 #endif
         moments_inside[local] = value;
-    } else if (local < 232u) {
-        const uint i = local - 196u;
+    }
+    memoryBarrierShared();
+    barrier();
+    if (local < 36u) {
+        const uint i = local;
         const ivec2 t = ivec2(1 + int(i % 6u), 1 + int(i / 6u));
         const vec3 dir = direction_of(t, 8);
         vec3 sum = vec3(0.0), non_solar_sum = vec3(0.0);
@@ -258,6 +261,12 @@ void main() {
         // offsets, where moving back toward the receiver cannot bring a hit closer.
         const float spacing = p.probes.level[k].w;
         const float setback = max(p.probes.bias.x * spacing + dot(data.xyz, dir), 0.0);
+        // Bias plus relocation can put the estimated receiver behind a wall. For nearby hits
+        // bound the offset by the mean distance in the opposite direction. Read the nearest
+        // interior texel of the 14 x 14 distance map that this workgroup just updated.
+        const ivec2 rear = clamp(ivec2((kin_gi_octahedral(-dir) + 1.0) * 7.0), ivec2(0), ivec2(13));
+        const float gap = moments_inside[rear.y * 14 + rear.x].x;
+        const float local_setback = min(setback, gap);
         float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
             // A one-sided back hit is invalid lighting, not a black surface. Keep it in moments/classification,
@@ -270,7 +279,9 @@ void main() {
             // (inverse square times foreshortening). Keep the sampled cosine so grazing rays still
             // fade to zero. Clamp the distance to one spacing to bound the sub-grid correction.
             const float c = max(0.0, dot(dir, ways[r]));
-            const float a = setback / max(found[r].w, spacing);
+            // Fade out the local constraint over the range of the visibility moments.
+            const float offset = mix(local_setback, setback, smoothstep(spacing, farthest, found[r].w));
+            const float a = offset / max(found[r].w, spacing);
             const float d2 = 1.0 + a * (2.0 * c + a);
             const float w = c * (1.0 + a * c) * inversesqrt(d2) / d2;
             sum += w * found[r].rgb;
