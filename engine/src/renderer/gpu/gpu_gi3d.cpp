@@ -2762,9 +2762,18 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             probe_origin[k][a] = g.origin[k][a] / static_cast<i32>(spacing);
         }
     }
-    // Keep combined light on the left and non-solar feedback on the right. Switching
-    // layouts requires fresh probes, including the first voxel frame after fallback.
-    const u32 irradiance_width = counts[0] * (split_history ? 16u : 8u);
+    // Keep the lamp tile after the last link disappears so old light can drain
+    // without invalidating the rest of the grid. A backend switch invalidates it.
+    const Lights3D& lights = scene.lights;
+    const bool linked_lamps = portals.count && (!lights.points.empty() || !lights.spots.empty());
+    const bool retained = g.probes_valid && g.probe_counts == counts && g.probe_levels == levels && g.irradiance &&
+                          g.irradiance.width() == counts[0] * 16;
+    bool lamp_history = linked_lamps || retained;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    lamp_history = lamp_history && !g.ray_selected;
+#endif
+    const bool paired = split_history || lamp_history;
+    const u32 irradiance_width = counts[0] * (paired ? 16u : 8u);
     const u32 irradiance_height = counts[1] * (grouped ? 16u : 8u);
     const bool fresh = !g.probes_valid || !g.irradiance || g.probe_counts != counts || g.spacing != spacing ||
                        g.irradiance.width() != irradiance_width || g.irradiance.height() != irradiance_height ||
@@ -2929,7 +2938,6 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     // 2. The lit scene: the blocks made this render, and a share of all the blocks in turn (each lit every
     // gi_light_turns renders), lit by the sun, the fill, the lamps and the probes (as they were: the bounce of the
     // render before).
-    const Lights3D& lights = scene.lights;
     bool light_voxels = true, light_all = fresh;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     light_voxels = !g.ray_selected || scene.debug.gi_view == GiView3D::Radiance;
@@ -3052,6 +3060,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 u.scene = scene_u;
                 u.count[0] = static_cast<u32>(list.size());
                 u.count[1] = static_cast<u32>(lit_blocks.size());
+                u.count[3] = lamp_history;
                 const LinearRgb sun = lights.sun.color, fill = lights.fill.color;
                 const bool sun_shines = sun.r + sun.g + sun.b > 0.0f && length_squared(lights.sun.direction) > 0.0f;
                 const bool fill_shines =
@@ -3270,8 +3279,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         _device->upload_storage_buffer(g.batch_list->handle(), 0, bytes, batch.data(), /*cycle=*/true);
     }
     // The same lighting ray supplies all histories. Classification rays need only distance.
-    const u32 non_solar_offset = split_history ? u32(batch.size()) * stride : 0;
-    const u32 auxiliary = grouped ? 3 : split_history ? 1 : 0;
+    const u32 secondary_offset = paired ? u32(batch.size()) * stride : 0;
+    const u32 auxiliary = grouped ? 3 : paired ? 1 : 0;
     const u32 state_offset = (adaptive ? batch_size : u32(batch.size())) * (stride + auxiliary * rays);
     ensure_buffer(g.rays, (state_offset + (adaptive ? total : 0u)) * 16u, 4096,
                   SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
@@ -3356,6 +3365,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.batch[0] = 512;
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
+        u.batch[3] = secondary_offset;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
         if (environment) {
             put4(u.sky, lights.environment_intensity, 0.35f * static_cast<f32>(environment->levels - 1), 1.0f, 0.0f);
@@ -3412,7 +3422,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         u.probes = probes_u;
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
-        u.batch[3] = non_solar_offset;
+        u.batch[3] = secondary_offset;
         u.light_history = light_history;
         u.emission_history = emission_history;
         std::memcpy(u.rotation, rotation.m, sizeof(u.rotation));
@@ -3421,7 +3431,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         // at least two visits. Each bounce first waits for a probe and a light sweep.
         u32 changing = 0;
         for (auto& change : g.lamp_changes) {
-            if (!change.tick)
+            if (!lamp_history || !change.tick)
                 continue;
             const u32 age = g.ticks - change.tick;
             auto& opening = u.openings[changing];

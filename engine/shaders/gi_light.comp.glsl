@@ -59,12 +59,13 @@ layout(set = 1, binding = 2, rgba16f) uniform image3D uAreaCache;
 
 #define KIN_GI_SCENE
 #define KIN_GI_PROBES
+#define KIN_GI_LAMP_FEEDBACK
 #include "kin_gi.inc.glsl"
 
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiScene scene;
     uvec4 count;         // x: the lights in Lights, y: the blocks in Blocks, z: how many of them come first, made this
-                         // render (their area light is found afresh)
+                         // render (their area light is found afresh), w: separate local lamp history
     vec4 sun_direction;  // xyz: toward the sun (unit); w: its shadow's strength (0 to 1)
     vec4 sun_colour;     // rgb; w: 1 with a sun
     vec4 fill_direction; // xyz: toward the fill light (unit)
@@ -184,7 +185,7 @@ float sun_seen(vec3 world, float cell, vec3 n, vec3 l) {
 }
 
 // The light reaching the side facing `n` of the voxel at `world`, over pi.
-vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface) {
+vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface, out vec3 lamps) {
     vec3 light = vec3(0.0);
     if (p.sun_colour.w > 0.5) {
         float seen = p.sun_map.x > 0.5 ? sun_seen(surface, cell, n, p.sun_direction.xyz) : -1.0;
@@ -206,6 +207,7 @@ vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface) {
     if (p.fill_colour.w > 0.5) {
         light += p.fill_colour.rgb * reaches(world, cell, n, p.fill_direction.xyz);
     }
+    const vec3 before = light;
     const int count = int(p.count.x);
     for (int j = 0; j < count; ++j) {
         const Light s = lights[j];
@@ -228,13 +230,29 @@ vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface) {
         }
         light += s.colour.rgb * (k * reaches_point(world, cell, n, s.at.xyz, int(s.cone.z)));
     }
+    lamps = light - before;
     if (p.probes.counts.w > 0.5) {
-        vec3 around;
-        if (kin_gi_irradiance(p.probes, world, n, vec3(0.0), around)) {
-            light += around * p.probes.bias.z;
+        // Carry the lamp fraction through later bounces. Otherwise a blocked
+        // beam would survive in the ordinary history from the second bounce on.
+        vec3 around[4];
+        const int histories = p.count.w != 0u ? 2 : 1;
+        if (kin_gi_light(p.probes, world, n, vec3(0.0), vec3[4](n, n, n, n), histories, around)) {
+            light += around[0] * p.probes.bias.z;
+            if (histories == 2) lamps += around[1] * p.probes.bias.z;
         }
     }
     return light;
+}
+
+// Keep the full radiance for ordinary lookups. Encode the RGB fractions due
+// to point and spot lights in the unused alpha of each face. Four bits per
+// channel fit exactly in half-float as an integer in [-2048, 2047].
+vec4 face_radiance(vec3 albedo, vec3 light, vec3 emission, vec3 lamps) {
+    const vec3 total = albedo * light + emission;
+    const vec3 rgb = min(total, vec3(65000.0));
+    if (p.count.w == 0u) return vec4(rgb, 1.0);
+    const vec3 share = clamp(albedo * lamps / max(total, vec3(1e-8)), 0.0, 1.0);
+    return vec4(rgb, dot(round(share * 15.0), vec3(1, 16, 256)) - 2048.0);
 }
 
 // The area lights' light on the side facing `n` (over pi): shadow rays from a voxel out, past the surface it holds.
@@ -291,13 +309,14 @@ void main() {
         area *= p.probes.bias.z;
         area_back *= p.probes.bias.z;
     }
-    const vec3 front = reaching(world, cell, n, surface) + area;
-    imageStore(uRadiance, voxel, vec4(min(albedo.rgb * front + emission, vec3(65000.0)), 1.0));
+    vec3 lamps;
+    const vec3 front = reaching(world, cell, n, surface, lamps) + area;
+    imageStore(uRadiance, voxel, face_radiance(albedo.rgb, front, emission, lamps));
     // A voxel with faces both ways (a double-sided material, a wall thinner than a voxel): its back's own light.
     vec4 back = vec4(0.0);
     if (normal.a > 0.75) {
-        const vec3 light = reaching(world, cell, -n, surface) + area_back;
-        back = vec4(min(albedo.rgb * light + emission, vec3(65000.0)), 1.0);
+        const vec3 light = reaching(world, cell, -n, surface, lamps) + area_back;
+        back = face_radiance(albedo.rgb, light, emission, lamps);
     }
     imageStore(uRadianceBack, voxel, back);
 }

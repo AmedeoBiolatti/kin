@@ -5628,6 +5628,52 @@ its mean change was −0.00427 against a dense −0.00499. After, it was
 missed most of the net darkening over those 60 frames. A full grid
 rotation takes 55 frames.
 
+### Atrium lamp history
+
+Compared with Kin `a75f492f` and the same gallery scene (`ecb0053`),
+voxel probes in linked rooms now retain a separate estimate for point
+and spot lamps. A beam change can reduce the history of the affected
+lamp channels while keeping sunlight, sky, fill and emission at their
+ordinary weights. A voxel face records each channel's lamp share in
+steps of 1/15. Only this attribution is quantized. The combined radiance
+keeps its original precision.
+
+The shutter test exposed why this also matters after the first bounce.
+With just direct lamp lighting separated at each voxel, old light in
+later bounces kept the panel at 34 green levels after 24 frames closed.
+Passing the lamp estimate through each bounce reduced that to 7, from
+179 open. The panel returned to 180 after 24 frames open again. The
+previous combined estimate measured 179, 14 and 179 respectively.
+
+The Atrium used the same 817 probes per frame and 80 lighting rays per
+probe. The second tile for 44,928 probes and the additional ray answers
+cost 22.93 MiB per view. Feeding light back into voxels requires one
+extra irradiance sample per contributing probe, with the same visibility
+and interpolation weights.
+
+Using the same four rotation seeds, 768 receivers and 4,096-ray
+references as above, the mean absolute error in the change from frame
+300 to 360 went from 0.01074 to 0.01048 west and stayed at 0.01033
+north. The west error fell in all four runs. In linear luma of
+irradiance / π, the west lamp tile dimmed by 0.00035 while the rest
+brightened by 0.00053. This still gives a small net increase of
+0.00018 against a dense decrease of 0.00475. The two sides of the
+opening both missed this darkening. The grid still takes 55 frames
+to revisit all probes.
+
+| Wall vs Cycles | Mean absolute error | Patch RMS | Mean absolute error in the change from 300 to 360 |
+| --- | ---: | ---: | ---: |
+| North | 2.091 → 2.091 | 1.113 → 1.113 | 1.072 → 1.071 |
+| West | 2.391 → 2.364 | 0.637 → 0.632 | 3.071 → 3.007 |
+
+These are display luma levels. The first two columns average frames
+180, 300, 360 and 540. The signed error at the west portal edge
+(765, 436) went from +6.86 to +6.71. Cycles masks the opening, so
+this comparison also measures different light paths. The dark patch
+at (95, 208) barely changed, from −4.85 to −4.84. Separating lamp
+history helps the shutter respond but does little for the persistent
+wall patches.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

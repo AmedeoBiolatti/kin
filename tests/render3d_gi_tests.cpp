@@ -458,6 +458,23 @@ void update_contracts(Window& window) {
         };
         split.reset();
         split.params.misc[0] = .9f;
+        if (!scheduled) {
+            // A shutter blocks a red beam. Keep half of the previous sky (including
+            // its red), half of the green lamp and just a quarter of the red lamp.
+            split.params.misc[3] = 1;
+            split.params.openings[0] = {{0, 0, 0, 8}, {.25f, 1, 1, 1}, {1, 0, 0, 0}};
+            update({10, 6, 2, 1}, {4, 4, 0, 0});
+            update({2, 2, 6, 1}, {0, 0, 0, 0});
+            for (int c = 0; c < 4; ++c) {
+                near(split.texel(3, 3, c), std::array<float, 4>{5, 4, 4, 2}[c], "shutter preserves sky history");
+                near(split.texel(8, 0, c), std::array<float, 4>{1, 2, 0, 2}[c], "per-channel lamp history");
+            }
+            split.params.misc[3] = 0;
+            update({2, 2, 6, 1}, {0, 0, 0, 0});
+            near(split.texel(0, 0), 4, "expired shutter restores normal history");
+            near(split.texel(11, 3), 2.f / 3, "lamp history retains its age");
+            split.reset();
+        }
         split.params.light_history[0] = .25f;
         update({10, 6, 2, 1}, {2, 4, 2, 0});
         update({6, 2, 6, 1}, {4, 2, 2, 0});
@@ -1078,7 +1095,7 @@ void surface_hit_contracts(Window& window) {
     const u32 zero = 0;
     auto list = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, &zero, sizeof(zero));
     auto empty = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, &zero, sizeof(zero));
-    auto rays = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 16);
+    auto rays = device.create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 32);
     SDL_GPUSamplerCreateInfo sampling{};
     sampling.min_filter = sampling.mag_filter = SDL_GPU_FILTER_NEAREST;
     sampling.address_mode_u = sampling.address_mode_v = sampling.address_mode_w =
@@ -1114,6 +1131,7 @@ void surface_hit_contracts(Window& window) {
                 normal[i * 4] = 0; // a real wall facing -x
                 normal[i * 4 + 3] = two_sided ? 1 : .5f;
                 radiance[i * 4 + 1] = 1;
+                radiance[i * 4 + 3] = 7 * 16 - 2048; // 7/15 of green comes from lamps
             }
         const int partial = index(2, 0, 0);
         distance[partial] = 0;
@@ -1121,8 +1139,11 @@ void surface_hit_contracts(Window& window) {
         normal[partial * 4 + 2] = 1; // the column's stored normal faces +z
         normal[partial * 4 + 3] = two_sided ? 1 : .5f;
         radiance[partial * 4] = 1;
-        for (int i = 0; i < 8 * 8 * 16; ++i)
+        radiance[partial * 4 + 3] = 3 - 2048;
+        for (int i = 0; i < 8 * 8 * 16; ++i) {
             back[i * 4 + 2] = 1;
+            back[i * 4 + 3] = 15 * 256 - 2048;
+        }
         const Vec3f at = first + point;
         probes[0] = at.x;
         probes[1] = at.y;
@@ -1173,9 +1194,9 @@ void surface_hit_contracts(Window& window) {
         SDL_EndGPUComputePass(pass);
         complete(d, cmd);
         std::vector<u8> bytes;
-        need(device.read_buffer(rays.handle(), 0, 16, bytes), "cannot read probe ray");
-        std::array<float, 4> value;
-        std::memcpy(value.data(), bytes.data(), sizeof(value));
+        need(device.read_buffer(rays.handle(), 0, params.batch[3] ? 32 : 16, bytes), "cannot read probe ray");
+        std::array<float, 8> value{};
+        std::memcpy(value.data(), bytes.data(), bytes.size());
         return value;
     };
     for (const auto first : {Vec3f{0, 0, 0}, Vec3f{-5, 0, -3}}) {
@@ -1201,6 +1222,13 @@ void surface_hit_contracts(Window& window) {
         need(blocked[3] < 0 && blocked[2] == 0, "real one-sided backface gained light");
         const auto both = run(first, {6.5f, .25f, .25f}, {-1, 0, 0}, 15, 1, true);
         need(both[2] > .99f && both[3] > 0, "double-sided surface lost its back's light");
+        if (params.batch[3]) {
+            need(std::abs(clear[5] - 7.f / 15) < .001f && std::abs(thin[4] - .2f) < .001f,
+                 "front lamp fractions must follow the actual hit");
+            need(both[6] == 1 && both[7] == 0, "double-sided surface lost its back's lamp light");
+            need(blocked[4] == 0 && blocked[5] == 0 && blocked[6] == 0, "blocked ray retained lamp light");
+        }
+        params.batch[3] = 1; // repeat across the wrapped grid with a second answer
     }
     const auto outer = run({}, {.5f, .25f, .65f}, {1, 0, .2f}, 15, 2);
     need(outer[1] > .99f && outer[3] > 9, "refined ray did not continue into the outer window");

@@ -34,7 +34,7 @@ struct Opening {
 };
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
-    uvec4 batch; // y: probes, z: lighting rays per probe, w: optional non-solar answer offset in vec4s
+    uvec4 batch; // y: probes, z: lighting rays per probe, w: optional second answer offset in vec4s
     mat4 rotation;
     vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference, w: changing openings
     vec4 light_history;    // per-level sunlight cap, leaving visibility and probe age intact
@@ -155,12 +155,11 @@ void main() {
             const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
             for (int i = 0; i < int(p.misc.w); ++i) {
                 const vec4 area = p.openings[i].area;
-                // A moving lamp can refresh this region every frame. Keep the full
-                // response within one spacing. For long beams, fade over the geometric
-                // mean of two spacings and the reach to protect distant bounce.
+                // A separate lamp history can respond across the full beam. For
+                // combined estimates narrow the fade to protect distant bounce.
                 const float d = distance(at, area.xyz) - spacing;
                 if (d < area.w) {
-                    const float range = min(area.w, sqrt(2.0 * spacing * area.w));
+                    const float range = split ? area.w : min(area.w, sqrt(2.0 * spacing * area.w));
                     const float fade = smoothstep(0.0, range, d);
                     const float limit = mix(p.openings[i].history[k], 1.0, fade);
                     const vec3 cap = mix(vec3(1.0), vec3(limit), p.openings[i].channels.rgb);
@@ -338,16 +337,19 @@ void main() {
                 const bool muted = p.misc.z < 0.0;
                 const bool was_muted = steady.a < 0.0;
                 const bool stale = was_muted && -steady.a != abs(p.misc.z);
-                const float other_keep = stale ? 0.0 : min(lighting_keep, p.emission_history[k]);
+                // Native rays store non-solar light here. Voxel rays store lamp
+                // light, so an opening can cut its history without cutting the sky.
+                const float keep_other = stale ? 0.0 : min(lighting_keep, p.emission_history[k]);
+                const vec3 other_keep = min(irradiance_history, keep_other);
                 const vec3 filtered = mix(other, steady.rgb, other_keep);
                 // The displayed tile excludes any muted estimate. Never subtract it a second
                 // time or let an old, incompatible group contribute when a different lamp returns.
-                if (muted || was_muted || light_keep != other_keep) {
-                    const vec3 sun = max(target - other, vec3(0));
-                    const vec3 old_sun = was_muted ? value.rgb : max(value.rgb - steady.rgb, vec3(0));
-                    const vec3 sunlight = mix(sun, old_sun, light_keep);
-                    combined = muted ? sunlight : min(sunlight + filtered, vec3(65504));
-                    if (muted) visible = sun;
+                if (muted || was_muted || vec3(light_keep) != other_keep) {
+                    const vec3 base_light = max(target - other, vec3(0));
+                    const vec3 old_base = was_muted ? value.rgb : max(value.rgb - steady.rgb, vec3(0));
+                    const vec3 base_filtered = mix(base_light, old_base, light_keep);
+                    combined = muted ? base_filtered : min(base_filtered + filtered, vec3(65504));
+                    if (muted) visible = base_light;
                 }
                 steady = vec4(filtered, muted ? p.misc.z : counted);
                 imageStore(uIrradiance, at + non_solar_delta, steady);

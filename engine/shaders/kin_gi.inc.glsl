@@ -271,6 +271,14 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
                 radiance = min(radiance, vec3(65504));
             }
             sum[j] += weight * radiance;
+#ifdef KIN_GI_LAMP_FEEDBACK
+            // Voxel feedback asks for two histories in the same direction.
+            // Reuse the coordinates and visibility for the lamp tile.
+            if (count == 2) {
+                sum[1] += weight * textureLod(uGiIrradiance, uv + vec3(0.5, 0, 0), 0.0).rgb;
+                break;
+            }
+#endif
         }
 #endif
         total += weight;

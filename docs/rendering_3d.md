@@ -3744,21 +3744,25 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
   their own four-crossing limit. Voxel rays still test a sharp opening. When changed geometry
   intersects either segment of a projected lamp's beam, probes near the receiving opening
-  temporarily retain less irradiance history in the affected lamps' colour channels.
-  Blocking a red beam leaves a nearby blue beam's history weight alone. Beams that share
-  a channel still share its history. Slower GI levels give more weight to each new sample.
-  The history cap applies in full within one probe spacing of the receiving opening's centre.
-  Beyond that spacing, the cap eases back to 1 over the lamp's reach for short beams.
-  For a reach longer than two spacings, the fade spans the geometric mean of two spacings and the
-  reach. For example, a reach of eight spacings gives a fade of four spacings beyond the first.
-  The usual probe age and hysteresis limits still apply. This keeps a moving lamp from repeatedly
-  discarding unrelated bounce on [distant walls](rendering_quality.md#atrium-lighting-through-a-portal-crossing).
-  Probe distance history and the ray budget stay unchanged. Detection uses
-  bounding spheres and the opening edges, so large objects near a beam can still trigger it.
+  temporarily give less weight to past point and spot lighting in the affected colour channels.
+  Blocking a red beam leaves both blue lamp light and red sunlight on their ordinary history.
+  Local and projected lamps that share a channel still share its history. Slower GI levels give
+  more weight to each new sample. The history cap applies in full within one probe spacing of
+  the receiving opening's centre, then eases back to 1 over the lamp's reach. The usual probe
+  age and hysteresis limits still apply. Probe distance history and the ray budget stay unchanged.
+  Detection uses bounding spheres and the opening edges, so large objects near a beam can still
+  trigger it.
   Changes to a linked lamp or either opening shorten history in all channels around the old and
   new entry positions. Each region uses the longest lamp range on that link. The view tracks
-  up to 16 recent regions, replacing the oldest first. Nearby unrelated bounce can respond
-  faster too.
+  up to 16 recent regions, replacing the oldest first.
+
+  A voxel view with both a portal link and a point or spot light stores a second irradiance
+  tile per probe for lamp light. The first such frame starts a fresh grid. The view keeps
+  the tile when a link or lamp disappears so the old light can fade without another reset.
+  Each voxel face keeps its full RGB radiance. Its alpha packs the lamp fraction of each
+  channel in four bits. Later bounces read both tiles with the same visibility weights.
+  The extra storage is 512 bytes per probe and 16 bytes per lighting ray in the batch.
+  See the [Atrium measurements](rendering_quality.md#atrium-lamp-history).
   See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors),
   [moving lights](rendering_quality.md#q55-moving-portals-and-subpixel-lighting),
   [diagonal beams and colour changes](rendering_quality.md#q56-diagonal-beams-and-colour-changes)
