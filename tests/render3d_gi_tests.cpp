@@ -1191,7 +1191,8 @@ void surface_reconstruction_contracts(Window& window) {
          {"plane_hole", "wide_hole", "perspective", "dark_neighbours", "window_fade", "outside_window", "untraced",
           "normal_boundary", "depth_boundary", "disconnected", "world_bound", "legitimate_dark", "no_donor",
           "partial_confidence", "weak_visibility", "odd_edge", "filter_off", "filter_plane", "filter_perspective",
-          "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial"}) {
+          "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial",
+          "filter_edge_ramp", "filter_narrow_strip"}) {
         const bool filter = name.starts_with("filter_");
         Fixture f(device, 65, 49);
         const int cx = name == "odd_edge" ? f.hw - 1 : f.hw / 2;
@@ -1245,6 +1246,17 @@ void surface_reconstruction_contracts(Window& window) {
                     if (missing)
                         for (int c = 0; c < 3; ++c)
                             raw[i * 4 + c] = (name == "filter_dark" ? .004f : .025f) * (c + 1);
+                    // Opposing colour gradients make a brightness-only adjustment insufficient. The left edge
+                    // cuts off part of the footprint even though the receiver itself is well supported.
+                    if (name == "filter_edge_ramp") {
+                        const float delta = .001f * (x - cx);
+                        raw[i * 4] = .025f + delta;
+                        raw[i * 4 + 1] = 2 * (.025f - delta);
+                        raw[i * 4 + 2] = 3 * .025f;
+                    }
+                    if (name == "filter_narrow_strip")
+                        for (int c = 0; c < 3; ++c)
+                            raw[i * 4 + c] = (x <= cx + 4 ? .025f : .04f) * (c + 1);
                 }
                 for (int dy = 0; dy < 2; ++dy) {
                     for (int dx = 0; dx < 2; ++dx) {
@@ -1257,6 +1269,9 @@ void surface_reconstruction_contracts(Window& window) {
                                              (-2 * f.params.unproject_zw[2] - f.params.unproject_zw[0]);
                         const int distance = std::max(std::abs(x - cx), std::abs(y - cy));
                         if ((name == "disconnected" || name == "filter_gap") && distance >= 3 && distance <= 5)
+                            f.depth[pixel] = 0;
+                        if ((name == "filter_edge_ramp" && x < cx - 4) ||
+                            (name == "filter_narrow_strip" && (x < cx || y != cy)))
                             f.depth[pixel] = 0;
                     }
                 }
@@ -1320,6 +1335,10 @@ void surface_reconstruction_contracts(Window& window) {
                 const float channel = result[c] / (c + 1);
                 if (name == "filter_plane" || name == "filter_perspective" || name == "filter_partial")
                     need(channel > .030f && channel <= .0401f, name + ": failed to reduce a local lighting dip");
+                else if (name == "filter_edge_ramp")
+                    need(std::abs(channel - .025f) < .001f, "edge shifted the ramp by a texel or more");
+                else if (name == "filter_narrow_strip")
+                    need(channel >= .0249f && channel <= .0401f, "one-sided filter overshot its input range");
                 else
                     need(std::abs(channel - (name == "filter_dark" ? .004f : .025f)) < .0001f,
                          name + ": mixed incompatible lighting");

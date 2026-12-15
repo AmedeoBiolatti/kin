@@ -5424,6 +5424,46 @@ at frame 18. Across transitions ending at frames 111–540, mean absolute
 frame-to-frame changes over the wall masks held at 0.023 north and 0.134 west.
 These measurements include the orb's motion.
 
+### Preserving contrast where the surface filter meets an edge
+
+Kin `385f577c` and gallery `ecb0053` are the baseline. The wall masks, cameras,
+Cycles references, 1.8-spacing radius and probe budget are unchanged. Where a
+column hides part of the wall, the depth test correctly rejects samples on the
+column. The remaining samples can be concentrated on the brighter side of the
+receiver. The updated filter measures this imbalance and adjusts the weights
+of both irradiance and directional lighting in one pass.
+
+An unconstrained plane fit brought the north lower-left error down to +1.51
+at frame 180 but increased west patch RMS from 0.685 to 0.744. Requiring
+opposite samples in pairs raised it to 0.787. The chosen correction retains
+at least a third of each accepted weight and gives the outer ring more weight
+to preserve smoothing. In the GPU test, clipping a colour ramp at one edge
+shifted the original average by 1.5 half-resolution texels. The updated
+average shifted by 0.67 texels.
+
+| North patch (209, 524), frame 180 | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| Original column | 48.10 | 47.15 | 44.79 |
+| Black column | 43.27 | 42.33 | 38.99 |
+| Removed column | 52.55 | 52.29 | 53.07 |
+
+The original column now darkens the patch by 5.15 levels versus 8.28 in
+Cycles. The black column darkens it by 9.96 versus 14.08. Across the whole
+left rectangle, mean absolute error in the black column's effect fell from
+1.51 to 1.41. The same metric for the original column went from 2.13 to 2.12.
+Differences use unrounded values.
+
+| Wall, frames 180, 300, 360 and 540 | Mean absolute error | Patch RMS | Mean absolute change per frame, 111–540 |
+| --- | ---: | ---: | ---: |
+| North | 2.275 → 2.243 | 1.127 → 1.111 | 0.023 → 0.023 |
+| West | 2.814 → 2.785 | 0.725 → 0.729 | 0.134 → 0.133 |
+
+Mean signed error on the north wall went from +3.73 to +2.85 at (209, 524)
+and +5.97 to +5.39 at (968, 565), but rose from +4.66 to +5.29 at (234, 172).
+On the west wall it went from −5.46 to −5.15 at (95, 208) and +6.33 to +6.51
+at the portal edge (765, 436). At frame 18 during the initial fill, north
+mean absolute error rose from 5.810 to 5.872 and west fell from 2.700 to 2.675.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

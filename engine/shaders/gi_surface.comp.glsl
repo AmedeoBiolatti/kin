@@ -60,6 +60,10 @@ void filter_light(ivec2 xy, vec3 p, vec3 n, float pixels, inout vec3 light, inou
     vec3 sum = light;
     vec4 gradient = slope * centre;
     float total = 1.0;
+    vec2 moment = vec2(0.0);
+    float spread = 0.0, farthest2 = 0.0;
+    vec3 light_x = vec3(0.0), light_y = vec3(0.0);
+    vec4 gradient_x = vec4(0.0), gradient_y = vec4(0.0);
     for (int i = 0; i < 8; ++i) {
         const vec2 direction = normalize(vec2(directions[i]));
         for (int j = 1; j <= 2; ++j) {
@@ -73,14 +77,37 @@ void filter_light(ivec2 xy, vec3 p, vec3 n, float pixels, inout vec3 light, inou
             const vec4 sample_light = texelFetch(uLight, q, 0);
             if (sample_light.a <= 0.0) break;
             const float value = dot(sample_light.rgb, luma);
-            // Raw irradiance is unpremultiplied. Give partially traced donors their available share only.
-            const float weight = shares.g * smoothstep(0.2, 0.6, min(centre, value) / max(centre, value));
+            // The outer taps cover more of the disk. Keep their smoothing reach when the footprint is
+            // asymmetric, still giving partially traced donors only their available share.
+            const float ring = j == 1 ? 1.0 : 1.5;
+            const float weight = ring * shares.g * smoothstep(0.2, 0.6, min(centre, value) / max(centre, value));
             if (weight <= 0.0) break;
-            sum += weight * sample_light.rgb;
             // Each directional fit is relative to its own brightness. Combine the absolute gradients.
-            gradient += weight * value * texelFetch(uSlope, q, 0);
+            const vec3 rgb = weight * sample_light.rgb;
+            const vec4 grad = weight * value * texelFetch(uSlope, q, 0);
+            sum += rgb;
+            gradient += grad;
             total += weight;
+            const vec2 offset = vec2(step_xy);
+            const float r2 = dot(offset, offset);
+            moment += weight * offset;
+            spread += weight * r2;
+            farthest2 = max(farthest2, r2);
+            light_x += offset.x * rgb;
+            light_y += offset.y * rgb;
+            gradient_x += offset.x * grad;
+            gradient_y += offset.y * grad;
         }
+    }
+    // At a silhouette the surviving taps pull the average away from the receiver. Multiply each weight by
+    // (1 - dot(shift, offset)) using the accumulated moments, without fetching the taps again. For a round
+    // footprint each axis has half the squared spread. Limit the change to 2/3 of any weight, even on a
+    // narrow strip. This keeps the result in range and leaves a balanced footprint unchanged.
+    if (spread > 0.0) {
+        const vec2 shift = moment / max(0.5 * spread, 1.5 * sqrt(farthest2 * dot(moment, moment)));
+        sum -= shift.x * light_x + shift.y * light_y;
+        gradient -= shift.x * gradient_x + shift.y * gradient_y;
+        total -= dot(shift, moment);
     }
     light = sum / total;
     slope = gradient / dot(sum, luma);

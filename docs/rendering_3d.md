@@ -1473,9 +1473,13 @@ the plan's G5b results.
   finest probe spacings from 0 (off, the default) to 2. At reliable receivers the same pass samples two rings
   in eight directions, bounded by the world radius and 64 half-size texels. It checks the receiver plane and
   normal along each direction and reduces the weight of partially traced neighbours and strong brightness
-  differences. It averages irradiance and its directional gradient before material shading. Coverage, probe
-  feedback, history and direct shadows stay unchanged. Wider radii can soften real indirect shadow detail,
-  and thin gaps between depth samples can go undetected. The filter uses the existing textures and dispatch.
+  differences. The outer ring gets 1.5 times the inner ring's base weight to retain smoothing across the disk.
+  When a silhouette cuts off part of the disk, the remaining samples can pull a shadow toward the edge.
+  The filter measures their weighted offset from the receiver and gives the overrepresented side less
+  influence. Each weight changes by at most two thirds so the light stays within the sampled range.
+  Irradiance and its directional gradient use the same weights before material shading. Coverage, probe
+  feedback, history and direct shadows stay unchanged. Wider radii can still soften real indirect shadow
+  detail, and thin gaps between depth samples can go undetected. The filter uses the existing taps and dispatch.
   Extra half-size storage for the reconstruction pass is 20 bytes
   a texel (raw coverage plus repaired light/slope): about 4.4 MiB at 1280 x 720, 17.6 MiB at 2560 x 1440. A
   room the size of the atrium does best in one window (`side` x `height` x `side` cells over the whole area: it stays,
