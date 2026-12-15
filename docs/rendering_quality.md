@@ -4962,6 +4962,110 @@ This variation makes the small change in the Atrium inconclusive.
 The viewer, raw images, timing data, scripts and test logs are in
 `out/runs/renderer-q643/measurements.zip`.
 
+## Q7 Hybrid reflections and linked sunlight
+
+In the RTX 4080 Laptop Vulkan tests, the mirror sees an emissive
+skinned plane behind the camera. Two instances share one source mesh.
+Swapping their joint palettes switches the reflected colour without
+building either mesh again. Changing one pose moves its silhouette
+out of the mirror and builds one new BLAS. The CPU poses retained
+level-zero triangles, so this check establishes correctness and reuse.
+It does not measure crowd throughput.
+
+The mixed-scene test uses a skinned receiver at roughness 0.19, fog,
+a local light, reflection intensity 0.45 and TAA on a view configured
+for four samples. The glossy filter retains history for four frames.
+A camera cut after moving the lamp clears both histories. Switching on
+the sky starts a new glossy history. Separate graph tests compare the
+dielectric highlight, coat and normal against a direct view.
+
+A temporary build of gallery Atrium enabled TAA and
+`scene.ssr.native_glossy` on camera 3 in hybrid mode. The first run
+never reused glossy history. A changing planar picture and scrolling
+pool normals caused view-wide resets. After excluding those updates,
+the live probe still reset history every third frame as it published
+a new panorama. Filtering the new panorama while keeping history
+between partial updates brought reuse to all 22 frames following
+the two initial camera resets. The renderer reported 56 ray instances
+and 52 material stand-ins on those frames. One pipeline was created
+on the first frame and none on the next 23. Individual pixels can
+still reject available history. A separate GPU test
+confirms that a full recapture or a change to the probe's intensity
+still clears history.
+
+The planar test sends sunlight through two links. The receiver reads
+RGB (196, 184, 172) for both the one-link and two-link cases. Placing
+a blocker on any of the three segments gives black. The second opening's
+existing map covers the middle and far segments. The first segment
+needs one more map. Each pair uses two spare entries after the physical
+openings in the eight-entry frame block.
+
+At a hardware hit, two-link sunlight agrees with the direct raster view.
+Point and spot lights use the complete unfolded distance and cone. The
+tests compare against the equivalent physical lamp and put blockers on
+both sides of the second opening. Main-view point and spot lighting
+still crosses one link.
+
+### Atrium startup
+
+The Vulkan warm-up batches missing mesh pipelines across at most four
+threads. The render thread deduplicates requests and publishes the
+results. Across 13 warm-up configurations the first render created
+2–29 graphics pipelines without warm-up and zero with warm-up. The SSR
+case also checked the second picture, when screen history first became
+available.
+
+For the startup comparison, each build ran gallery Atrium twice under
+Xvfb with `--camera 3 --frames 10 --reflections hybrid --shot` and an
+output path. The first launch used an empty NVIDIA driver cache. The
+second reused that cache. Wall time includes loading, ten frames,
+saving a screenshot and exit. Update and render are first-frame CPU
+times from `KIN_EVAL_FRAME_LOG`. The shipped camera uses MSAA here.
+The separate glossy check enables TAA.
+
+| Build | Cold wall | Cold update | Cold render | Warm wall |
+| --- | ---: | ---: | ---: | ---: |
+| Q6.43 (`8bb15e78`) | 70.30 s | 52.26 s | 9.97 s | 2.67 s |
+| Q7 (`8a5976e5`) | 36.42 s | 17.83 s | 10.36 s | 2.92 s |
+
+Cold startup fell by 33.88 seconds (48%). The saving came from the
+update that performs warm-up. The cold first render still took about
+ten seconds. Both builds reported active hybrid reflections. The Q7
+cold and warm screenshots matched exactly. Mean absolute RGB change
+between builds was 0.049 levels out of 255. This is one launch per
+condition on a laptop under variable load. The warm launch was
+0.25 seconds slower in this sample.
+
+### Bistro moving camera
+
+The afternoon `start_walk` sequence uses frames 661–672 of a
+120 Hz camera track after a 600-frame hold. Kin ran 674 frames with
+the Bistro GI preset, quality 1, fixed exposure 0.00013330047750542234,
+fog and bloom off. The comparison uses the archived Godot and Unreal
+default captures on that same track. It measures the end-to-end
+presets. The hardware reflection checks above use separate scenes.
+
+Blender Cycles 5.2.2 rendered each camera twice at 1136×710, 128 samples
+per seed. The reference averages both seeds in linear light before
+applying the Bistro camera at ISO 450, ACES and sRGB. Each real-time
+capture was box filtered from 3408×2130. All images use saturation
+1.17. Metrics use the original captures. The viewer uses JPEG previews.
+
+| Renderer | Mean FLIP ↓ | RGB MAE ↓ | PSNR (dB) ↑ | Motion error ↓ |
+| --- | ---: | ---: | ---: | ---: |
+| Kin | 0.138 | 8.33 | 24.81 | 7.88 |
+| Godot | 0.283 | 17.07 | 20.49 | 10.86 |
+| Unreal default | 0.177 | 10.18 | 24.15 | 6.85 |
+| Cycles seed 0 against seed 1 | 0.045 | 4.78 | 31.13 | 6.23 |
+
+Motion error is the mean absolute difference between the renderer's
+and the reference's frame-to-frame luminance changes, over eleven
+transitions. Both errors use levels out of 255. Kin has the lowest
+image error among the real-time captures on this short turn. Unreal
+tracks luminance changes more closely. The reference seeds themselves
+differ appreciably, so the motion gap needs a longer, cleaner reference
+before drawing conclusions about other scenes.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -4976,12 +5080,13 @@ The viewer, raw images, timing data, scripts and test logs are in
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
 5. **Linked portals.** The [one-link tests](#q516-rolling-slits-and-turning-lamps)
    cover rolling slits and slow reversals. Keep the thin moving strip as a check
-   on future sampling changes. Direct sunlight and local lamps cross one link.
-   GI probe rays can cross up to four.
+   on future sampling changes. Test the two-link sun with narrow, moving
+   openings. Main-view local lamps still cross one link. GI probe rays can
+   cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
 check the cost with paired runs without readbacks. Keep sample settings and shader changes in separate
-comparisons. The archived moving reference timed out before both seeds completed.
+comparisons. The Q7 walk has both reference seeds for all twelve cameras.
 
 ## Independent GPU checks
 

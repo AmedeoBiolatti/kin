@@ -16,7 +16,11 @@ releases may change APIs.
   screen-space hits with hardware rays through linked portals. Reflected surfaces
   receive local lighting and sunlight. Enable `scene.ssr.native_second_bounce`
   for a second reflection on polished surfaces. Rebuild cooked materials and
-  surface shaders to include clear coat in hardware reflections.
+  surface shaders to include clear coat and dielectric specular in hardware reflections.
+  Hardware rays can now hit skinned meshes outside the camera view. Glossy history
+  supports mixed scenes with TAA, local lighting and fog.
+- Direct sunlight can cross two portal links in raster views, voxel lighting and
+  hardware reflections. Reflected point lights and spotlights can also cross two links.
 - Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
   with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
   The default of zero keeps the fixed filter.
@@ -33,6 +37,8 @@ releases may change APIs.
 
 ### Changed
 
+- Vulkan warm-up builds up to four mesh pipelines concurrently and prepares the
+  light variants needed when screen-space reflection history becomes available.
 - Native 3D views batch compatible meshes submitted individually each frame and do less work
   for cascaded shadows and temporal anti-aliasing. See the [performance measurements](rendering_measurements.md#cascades-temporal-resolve-and-dynamic-submissions-2026-12-12)
   for the tested scenes and the cost of the new index uploads.

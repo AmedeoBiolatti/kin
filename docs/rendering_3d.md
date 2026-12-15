@@ -3587,9 +3587,12 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   entry. This works with GI disabled. An analytic aperture test bounds the beam; with shadows enabled, each active
   link adds one depth layer to the sun's array. Two clipped caster passes combine source-side and receiving-side
   blockers in the transported light's space. Keep both segments covered by `lights.shadow_area`; geometry behind
-  either opening cannot cast into the beam. Portal openings stop the ordinary straight sunlight path, and another
-  portal stops a transported beam: direct sun currently crosses one link. Turning shadows off also disables the
-  transported beam's geometry occlusion. The frame's material block stays below 4 KiB and uses the existing sun
+  either opening cannot cast into the beam. Portal openings stop ordinary straight sunlight.
+  Direct sun can cross two distinct links. The first eight physical openings take priority.
+  Each two-link beam needs two spare records in that same eight-entry block, in scene order.
+  With shadows enabled, one extra layer covers the receiver side. The second opening's layer
+  covers both remaining segments. Include all three segments in the shadow area.
+  Turning shadows off disables geometry occlusion. The frame's material block stays below 4 KiB and uses the existing sun
   sampler. The combined map is reused only when both caster passes and all openings are unchanged.
   Rebuild cooked material graphs and custom surface shaders to include the new direct-light term.
   Transported sunlight also enters the GI voxel lighting, so it can bounce from the receiving surfaces.
@@ -3875,26 +3878,21 @@ the ray colours as screen-space hit distances.
 By default the renderer traces one mirror bounce from the prepass normal. It shades hits
 using the current material and emission, the sun, the fill and up to 32
 point and spot lights. The first eligible lights in scene order participate,
-points first, even behind the camera. Spare entries carry point and
-spot lights through one portal, ranked by the same importance as in
-the main view. The nearest opening blocks the straight path to a lamp.
-The linked path must pass through the front of the matching opening.
-Falloff, cone angle and shadow range use the lamp as seen through
-that opening.
+points first, even behind the camera. Spare entries carry one-link
+images ranked by importance, then two-link images. The total path
+length controls falloff and shadow range. Each crossing rotates the
+spot cone.
 
-Enable a lamp's shadow to test visibility within its shadow range.
-A linked light tests both segments, from the hit to the opening and
-from the exit to the lamp. A second opening on that path stops the
-shadowed light. Ray tests use rigid geometry with hard edges, so a
-thin beam can differ from the main view's filtered shadow.
-
-Direct sunlight also crosses one link at a reflected surface. The
-openings block straight sunlight and bound the redirected beam even
-when GI is off. A second opening stops that beam. The two segments
-share the shadow distance set by `ssr.max_distance`. A portal beyond
-that distance still redirects light, but distant geometry cannot
-shadow it. Set `lights.sun_shadow_strength` to zero to skip geometry
-tests. A sun marked `LightBake3D::Baked` contributes no direct light
+Direct sunlight, point and spot lights can cross two distinct links
+at a reflected surface. The nearest opening intercepts a straight
+path. Each linked segment must reach the front of the intended opening
+first, even with shadows disabled. A third opening stops the beam.
+A shadowed lamp tests all segments within its shadow range. Ray tests
+have hard edges, so a thin beam can differ from a filtered shadow map.
+Sunlight shares the distance set by `ssr.max_distance` across the
+segments. A portal beyond that distance still redirects light, but
+distant geometry cannot shadow it. Set `lights.sun_shadow_strength`
+to zero to skip geometry tests. A sun marked `LightBake3D::Baked` contributes no direct light
 while a bake is active. The fill light stays in the room of the hit.
 
 When a view resolves `GiEmitters3D::Exact` area lights, reflected
@@ -3963,18 +3961,26 @@ current reflections. The approximation works best on smooth surfaces.
 With MSAA, fog, local lights or a mix of stock and surface materials,
 the renderer first looks for a reliable screen-space hit. This keeps
 the visible character, material detail and lighting in the reflection.
-Hardware rays fill gaps using rigid meshes. Opaque graphs and surface
+Hardware rays fill gaps using rigid meshes and skinned meshes, even
+behind the camera. Kin poses the retained triangles and smooth normals
+on the CPU using the raster joint weights. Copies with the same pose
+share geometry. A changed pose rebuilds that mesh's acceleration
+structure. The native memory budget still applies. Morph targets and
+vertex offsets cannot supply deformed geometry to this path.
+
+Opaque graphs and surface
 shaders with a GI stand-in and no vertex offsets supply baked base
 colour, emission, roughness, metallic, tangent-space normal, occlusion,
-clear coat and coat roughness. Recompile previously cooked surface
-shaders and graphs to see clear coat in hardware reflections.
-The 64×64 bake captures one UV square at the time the stand-in was
+clear coat, coat roughness and dielectric specular. Recompile cooked
+surface shaders and graphs to include these channels.
+GI alone uses a 64×64 bake. Reflections use a 128×128 bake,
+capturing one UV square at the time the stand-in was
 first needed, even if GI ran before reflections. Fine features can
 soften. World-space and view-dependent effects see the bake's flat
-square from above. When the texture table fills, occlusion and clear
-coat drop out first. If the normal and roughness map also cannot be
+square from above. When the texture table fills, occlusion, clear
+coat and dielectric specular drop out first. If the normal and roughness map also cannot be
 baked or bound, the hit uses the material's scalar factors and mesh normal.
-Skinned meshes and planar pictures remain screen-space contributions.
+Planar pictures and blended geometry remain screen-space contributions.
 The first frame after a cut has only the hardware contribution.
 
 Hardware reflections follow the links in `Scene3D::portals`, including
@@ -3989,7 +3995,7 @@ the room than the portal camera. Keep both openings clear of solid
 geometry. A fifth crossing counts as a miss.
 
 Check `debug_stats().ray_reflections_hybrid` for this path.
-`ray_reflection_instances` counts the rigid instances available to rays.
+`ray_reflection_instances` counts all instances available to rays, including posed copies.
 `ray_reflection_proxies` counts those using a material stand-in.
 
 Portal, mirror and water cameras can borrow the main view's diffuse GI
@@ -3999,9 +4005,9 @@ Compatible cameras can share reflection geometry. Borrowing GI alone
 does not grant access to the main view's native GI arena. Screen history
 belongs to each camera and follows changes in `view.render_size()`.
 
-Hybrid views always use filtered mirror rays. For a single-sample stock
-scene, request stochastic glossy reflections with their own temporal
-filter. Keep the two reflection switches above enabled.
+Stock and hybrid views can request stochastic glossy reflections with
+a separate temporal filter. Enable screen-space reflections and native
+ray queries as above, then enable both settings below.
 
 ```cpp
 scene.taa.enabled = true;
@@ -4009,7 +4015,13 @@ scene.ssr.native_glossy = true;
 ```
 
 In this mode, the material's roughness and its metallic-roughness map
-control the distribution of ray directions. Surfaces at or below 0.06
+control the distribution of ray directions. A baked graph can supply
+roughness too. Fog, local lights and skinned receivers work with this
+mode. TAA runs the prepass at one sample even on an MSAA view.
+The screen contribution fades between 0.06 and 0.18 roughness as
+the stochastic ray takes over. An overlay, a partial view,
+morph targets or custom vertex and cutout programs
+keep the deterministic path where available. Surfaces at or below 0.06
 roughness keep a single sharp mirror hit. The glossy filter uses the
 velocity prepass, so without TAA the renderer keeps the deterministic
 mirror path. With history, the renderer traces fewer rays on rough
@@ -4025,6 +4037,10 @@ Individual pixels may reject it. Changing portal links, switching a
 material's emission on or off, or editing the reflected finish resets
 the glossy history for that view. This includes changes to normal and
 metallic-roughness maps on objects behind the camera.
+Updating a planar picture or scrolling normals on a pool leaves hybrid
+history available elsewhere in the view. A live probe that publishes
+a few faces at a time retains glossy history. Replacing the probe or
+recapturing all six faces at once resets it.
 At 1080p the guide and both history buffers add about 71 MiB per active view.
 
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
@@ -4515,6 +4531,12 @@ that the first frame with a feature is a steady one (`stats().pipelines_made` is
 the features on, or when a game turns one on. Nothing is warmed at start-up by itself. It does not make cluster cut buffers or occlusion culling's
 history: the first frame with levels or clusters on still takes about 2 ms, and with occlusion culling about 6 ms, for those buffers.
 Sponza Walk warms everything up once when it starts and again when a switch that needs it is turned.
+
+On threaded Vulkan builds, warm-up creates up to four missing mesh pipelines concurrently.
+The render thread publishes the results before returning. A cooperative job system keeps
+creation serial. Warm-up includes variants that first become necessary when the previous
+picture becomes available for SSR or a projected light or reflection probe comes into view.
+Native ray scene construction can still cost time on first use.
 
 ## Cost
 
