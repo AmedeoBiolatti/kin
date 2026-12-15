@@ -5510,6 +5510,63 @@ North mean signed error fell from +2.85 to +2.29 at (209, 524), +5.39 to
 error stayed at +6.51. At frame 18 during the initial fill, mean absolute
 error rose from 5.872 to 6.050 north and from 2.675 to 2.688 west.
 
+### Separating probe interpolation, ray sampling and history
+
+Kin `472111ed` and gallery `ecb0053` are the baseline. At frame 180 all
+eight probes saw the north receiver near (209, 524). The layer 20 cm from the
+wall had 64% of the normalized weight. Removing the column increased that
+layer's estimate by 0.0343 in linear luma, versus 0.0485 for the layer 50 cm
+from the wall. The blend gave 0.0394.
+
+The following comparisons change only the display lookup. The first two
+controls select a layer by shifting the interpolation point along the normal
+by zero or one spacing, keeping the visibility query unchanged. Shadow depth
+is the increase in display luma when the column is removed from the scene.
+The Cycles references give 8.28 for the original column and 14.08 for black.
+
+| Frame 180 | Original shadow | Black shadow | North MAE | West MAE |
+| --- | ---: | ---: | ---: | ---: |
+| Usual blend | 5.44 | 10.30 | 2.21 | 2.58 |
+| Near layer | 4.61 | 8.73 | 2.79 | 2.47 |
+| Far layer | 7.08 | 13.42 | 2.54 | 3.09 |
+| Nearest along the wall, usual depth blend | 5.48 | 10.28 | 2.27 | 2.66 |
+| Usual blend without the surface filter | 6.98 | 11.52 | 2.58 | 3.77 |
+
+Using nominal positions for the facing term improved north MAE to 2.09
+at frame 180. Across frames 180, 300, 360 and 540 it went from 2.179 to
+2.180 north and 2.783 to 2.834 west. Interpolating square roots of RGB
+gave 2.171 north and 2.762 west, but raised frame 18 MAE from 6.050 to
+6.245 north and 2.688 to 2.790 west. The production blend stays unchanged.
+
+To isolate the probe estimate, a diagnostic sampled a 12 × 16 grid of tile
+centres in each of the four wall rectangles. At each point it traced 4,096
+Fibonacci directions starting 7 cm off the wall and integrated the incoming
+light against the wall normal. This reference uses Kin's frame 180 voxel
+lighting. It measures the error before the surface filter and material
+shading. It cannot measure errors shared by the probes and the voxel field.
+
+All three estimates use the same eight-probe weights. The replay retraces
+each visit's 80 directions against frame 180, retaining the original visit
+order, age weights and history limits near portals. Running this calculation
+with the recorded ray answers instead reproduced the stored estimate within
+0.0004 MAE in every rectangle. The dense estimate uses 4,096 fresh directions
+per probe and the same directional irradiance tiles and offset correction.
+The diagnostic captures matched the normal renders byte for byte.
+
+| Frame 180, mean absolute linear luma error in irradiance / π | North left | North right | West left | West right |
+| --- | ---: | ---: | ---: | ---: |
+| Stored probe lighting | 0.01307 | 0.02843 | 0.01733 | 0.02086 |
+| Original directions retraced at frame 180 | 0.01228 | 0.02234 | 0.01747 | 0.02139 |
+| Dense probe lighting | 0.00783 | 0.01577 | 0.00456 | 0.00568 |
+
+Refreshing the same directions scarcely helped west. Dense sampling reduced
+error relative to the stored estimate by 73% west and 43% north. Rotating
+the dense direction set changed the two wall averages from 0.00512 to
+0.00516 west and 0.01180 to 0.01209 north. Individual wall traces differed
+by about 0.0049 on average. The north right rectangle retained the largest
+discrepancy with dense sampling. The remaining error includes directional
+discretization and receiver offsets as well as spatial interpolation.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
