@@ -3872,7 +3872,7 @@ Rebuild any cooked material graphs with the current shader includes
 before enabling ray queries. Older light variants can still interpret
 the ray colours as screen-space hit distances.
 
-The renderer traces one mirror bounce from the prepass normal. It shades hits
+By default the renderer traces one mirror bounce from the prepass normal. It shades hits
 using the current material and emission, the sun, the fill and up to 32
 point and spot lights. The first eligible lights in scene order participate,
 points first, even behind the camera. Enable a lamp's shadow to cast a
@@ -3903,7 +3903,24 @@ probes](#reflection-probes) replace the specular light according to their
 box weights. They supply diffuse light where enabled and GI leaves room.
 The same box projection, falloff, priorities and filtered captures apply
 as in the main view. This gives a polished object in a mirror the light
-of its own room while tracing one reflection bounce.
+of its own room even with a single bounce.
+
+To see changing geometry reflected in a second polished surface, enable
+the extra bounce alongside native ray queries.
+
+```cpp
+scene.ssr.enabled = true;
+scene.ssr.native_ray_query = true;
+scene.ssr.native_second_bounce = true;
+```
+
+Only hardware hits with a strong, sharp reflection continue. A smooth
+metal can show another object behind the camera. The effect fades out
+between 0.06 and 0.18 roughness, including blur from surface curvature.
+The extra hit replaces the corresponding share of indirect specular
+light. The first surface keeps its emission, direct and diffuse light.
+When the ray misses or runs out of range, the first surface keeps its
+original lighting. Screen-space hits still use the previous picture.
 
 Misses keep the ordinary probe or environment contribution. The main pass
 applies the receiver's Fresnel response and roughness fade. Planar pictures
@@ -3928,7 +3945,8 @@ Hardware reflections follow the links in `Scene3D::portals`, including
 openings outside the camera view. `PlanarViews3D` supplies these links.
 The first eight valid links participate. A ray can enter up to four
 openings from the front, each limited by the smaller of the two ends.
-All segments share `scene.ssr.max_distance`. A screen hit in front of
+Both bounces share the four crossings and `scene.ssr.max_distance`.
+A screen hit in front of
 the opening can still win. At or beyond the opening the renderer traces
 from the linked exit, so the reflection can see a different part of
 the room than the portal camera. Keep both openings clear of solid

@@ -1730,8 +1730,25 @@ the final ray and uses the change in interpolated vertex normal across
 the ray's pixel footprint to set a minimum specular mip. This estimate
 omits normal-map derivatives. Material maps retain their own filtering
 and 128 slots. A mapped reflection pipeline needs 136 sampled images
-and samplers. The approximation omits a second specular ray, projected
-lamp images, occlusion maps and direct area lighting.
+and samplers. The approximation omits projected lamp images, occlusion
+maps and direct area lighting.
+
+With `scene.ssr.native_second_bounce`, a polished hardware hit can
+continue the path once. The same loop evaluates both hits against the
+current TLAS and material table. The mapped shading normal sets the
+direction. The geometric normal offsets the origin and rejects rays
+that would enter the surface. The weight fades out between 0.06 and
+0.18 effective roughness and fades in as the strongest channel of the
+integrated specular response rises from 0.05 to 0.15. This skips weak
+dielectric reflections while allowing strong grazing reflections.
+
+Only that share of the first surface's indirect specular light changes.
+A miss keeps the filtered fallback. A hit supplies current lighting
+tinted by the first surface's specular response. The extra leg gets
+only the remaining fog opacity. The receiver filter and SSR blend keep
+the first distance. Switching the option resets native glossy history.
+The reflection dispatch uses `batch.x` for the switch. GI dispatches
+keep their cutout distance in that word.
 
 MSAA, fog, sky or environment lighting, point, spot or fill lights,
 skinning, morphs, surface shaders and alpha blending select hybrid
@@ -1768,9 +1785,10 @@ Reflection rays use the same eight one-way apertures as voxel probes.
 Each query ends at the nearest front-facing opening or the remaining
 distance limit. A nearer rigid hit wins. On reaching an opening the
 shader transforms the point and direction and queries the same TLAS
-from the exit. It permits four crossings before treating another as
-a miss. Texture footprints, cutout tests, fog and the mirror filter
-use the accumulated distance. Shading, probe lookups and shadow
+from the exit. Both bounces share the distance budget and a limit of
+four crossings. A fifth counts as a miss on the current bounce.
+Texture footprints, cutout tests and fog use the accumulated distance.
+Shading, probe lookups and shadow
 queries use the final hit in world space. Shadow rays stay in
 that space. Screen hits at or beyond an opening cannot override the
 linked result. Apertures come from the original scene even when the

@@ -30,8 +30,15 @@ float environment_footprint(vec3 ab, vec3 ac, vec3 db, vec3 dc, vec3 normal, vec
     return sqrt(min(2.0 * turn, 1.0)); // the reflected direction turns twice as far as the normal
 }
 
-// Single-bounce stock metallic-roughness shading. Use the incident ray in the final room as the view.
-vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint) {
+// The continuing ray carries only the part of the specular response it can replace.
+struct SpecularBounce {
+    vec3 origin, way;
+    vec3 weight, fallback;
+};
+
+// Use the incident ray in the final room as the view.
+vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint,
+                        bool can_continue, out SpecularBounce next) {
     vec3 base = m.albedo_side.rgb;
     float metallic = clamp(m.mask.w, 0.0, 1.0);
     float roughness = clamp(m.emission.w, 0.045, 1.0);
@@ -79,7 +86,20 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
     }
     vec3 dielectric = multi ? sky_reflectance(vec3(0.04), ab) : vec3(0.04 * ab.x + ab.y);
     vec3 metal = multi ? sky_reflectance(base, ab) : base * ab.x + ab.y * fresnel_edge(base);
-    vec3 light = s.diffuse * (vec3(1) - dielectric) * around + mix(dielectric, metal, metallic) * above;
+    vec3 specular = mix(dielectric, metal, metallic);
+    next.weight = vec3(0);
+    if (can_continue && blur < .18 && nv > 0.0 && dot(mirror, n) > 0.0) {
+        // Fade between the sharp-mirror and full-rate glossy thresholds. A weak dielectric
+        // highlight does not warrant another query, but its grazing reflection can.
+        float strength = max(max(specular.r, specular.g), specular.b);
+        float share = (1.0 - smoothstep(.06, .18, blur)) * smoothstep(.05, .15, strength);
+        next.weight = specular * share;
+        next.fallback = above;
+        next.origin = hit + n * p.tuning.y;
+        next.way = mirror;
+        specular -= next.weight;
+    }
+    vec3 light = s.diffuse * (vec3(1) - dielectric) * around + specular * above;
 
     vec3 sun = p.sun_direction.xyz;
     if (dot(shading, sun) > 0.0 && any(greaterThan(p.sun_colour.rgb, vec3(0)))) {

@@ -756,6 +756,98 @@ void check_reflection_probes(Fixture& f) {
     check(stats.ray_glossy_active && !stats.ray_glossy_history, "changed local light resets glossy history");
     std::cout << "PASS reflected local probes, diffuse, parallax, blend, portal, budget and glossy history\n";
 }
+void check_second_bounce(Fixture& f) {
+    // The mirror at z=0 sees a polished panel behind the eye. The panel turns +Z into +X toward a green lamp.
+    auto& scene = f.scene;
+    scene.clear();
+    scene.global_illumination = {};
+    scene.taa.enabled = false;
+    scene.camera = Camera3D::look_at({0, 0, 6}, {}, 40);
+    scene.lights = {};
+    scene.lights.sun.color = scene.lights.fill.color = {0, 0, 0};
+    scene.lights.ambient = {0, 0, .6f};
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    mirror.double_sided = true;
+    auto panel = mirror;
+    panel.set_emission({.08f, 0, 0});
+    Material3D lamp{.color = colors::black, .metallic = 1, .roughness = 1};
+    lamp.double_sided = true;
+    const auto submit = [&](bool target = true) {
+        scene.clear();
+        check(bool(scene.draw(f.receiver, f.face, mirror)) &&
+                  bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * Mat4f::rotation_y(-45) * f.face, panel)),
+              "two mirrors");
+        lamp.set_emission({0, .8f, 0});
+        if (target)
+            check(bool(scene.draw(f.blocker, Mat4f::translation({3, 0, 8}) * Mat4f::rotation_y(90) * f.face, lamp)),
+                  "second bounce lamp");
+    };
+    const auto read = [&] {
+        const auto pixels = f.picture(view);
+        check(stats.ray_reflections_active && !stats.ssr_traces,
+              "offscreen ray path " + stats.ray_reflections_fallback);
+        const auto i = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
+        return std::array<int, 3>{pixels[i], pixels[i + 1], pixels[i + 2]};
+    };
+    submit();
+    const auto single = read();
+    check(single[0] > 45 && single[1] < 8 && single[2] > 160, "one bounce keeps ambient and panel emission");
+    scene.ssr.native_second_bounce = true;
+    const auto twice = read();
+    check(twice[0] == single[0] && twice[1] > 190 && twice[2] < 8 && stats.ray_reflections_tlas_builds == 1,
+          "second bounce replaces only specular light without rebuilding");
+    scene.ssr.max_distance = 10;
+    check(read() == single, "both bounces consume the distance budget");
+    scene.ssr.max_distance = 12;
+    check(read() == twice, "both bounces fit within the distance budget");
+    submit(false);
+    check(read() == single, "missing second hit retains the first");
+    panel.roughness = .12f;
+    submit();
+    const auto faded = read();
+    check(faded[1] > 90 && faded[1] < twice[1] - 20 && faded[2] > 90, "roughness fades to the capture");
+    panel.roughness = .4f;
+    submit();
+    check(read()[1] < 8, "rough hit stops the path");
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps",
+                               false)) {
+        const u8 smooth[] = {0, 0, 255, 255};
+        panel.metallic_roughness = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, smooth);
+        submit();
+        check(read() == twice, "mapped finish determines eligibility");
+        panel.metallic_roughness = {};
+    }
+    panel.roughness = 0;
+    submit();
+    scene.fog = {.enabled = true, .density = 1, .start = 9, .colour = {0, 0, 0}};
+    view.reset_history();
+    const auto fogged = read();
+    check(stats.ray_reflections_hybrid && fogged[0] == twice[0] && fogged[1] < twice[1] - 60 && fogged[1] > 40,
+          "fog beyond the panel affects only the second segment");
+    scene.fog = {};
+    lamp.set_emission({.8f, 0, 0});
+    check(bool(scene.draw(f.blocker, Mat4f::translation({10, 0, 2}) * f.face, lamp)), "exit lamp");
+    scene.portals = {{{{1, 0, 8}, Quatf::axis_angle({0, 1, 0}, -90), {2, 2}}, {{10, 0, 0}, {}, {2, 2}}}};
+    const auto exit = read();
+    check(exit[0] > 190 && exit[1] < 8 && exit[2] < 8, "portal after the polished hit");
+    for (float z : {1.f, 2.f, 3.f, 4.f})
+        scene.portals.push_back(
+            {{{0, 0, z}, Quatf::axis_angle({0, 1, 0}, 180), {2, 2}}, {{0, 0, z + .25f}, {}, {2, 2}}});
+    check(read() == single, "fifth crossing across two bounces falls back at the panel");
+    scene.portals.pop_back();
+    check(read() == exit, "four crossings across two bounces");
+    scene.taa.enabled = scene.ssr.native_glossy = true;
+    read();
+    read();
+    check(stats.ray_glossy_history, "stable two-bounce history");
+    scene.ssr.native_second_bounce = false;
+    read();
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "bounce count resets glossy history");
+    std::cout << "PASS second reflection, fallback, finish maps, fog, shared distance and portal limits, history\n";
+}
 void check_portal_reflections(Fixture& f) {
     // The mirror looks back past the eye at a red lamp. The opening turns its ray toward a green lamp on +X.
     auto& scene = f.scene;
@@ -1155,6 +1247,7 @@ void check_native_stock(App& app, bool bench) {
             check_reflection_materials(f);
             check_reflection_environment(f);
             check_reflection_probes(f);
+            check_second_bounce(f);
         }
     }
     if (!bench) {

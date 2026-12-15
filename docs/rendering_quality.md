@@ -62,6 +62,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.36](#q636-material-graphs-in-reflections) checks graph outputs against stock materials and replays the portals.
 [Q6.37](#q637-environment-lighting-at-reflection-hits) compares reflected metals with a direct raster view under HDR light.
 [Q6.38](#q638-local-probes-at-reflection-hits) checks local captures on polished surfaces and through portals.
+[Q6.39](#q639-a-second-reflection-through-a-portal) compares a second specular bounce with a direct view into the exit room.
 
 ## What was measured
 
@@ -4585,6 +4586,71 @@ several milliseconds between moves, making the apparent improvement
 inconclusive. Tracked GPU resources stayed at 412.01 MiB in both
 modes. The adjacent `measurements.zip` contains the viewer, captures,
 replay scripts, timing tables and test logs.
+
+## Q6.39 A second reflection through a portal
+
+Enable `scene.ssr.native_second_bounce` with
+[native ray reflections](rendering_3d.md#experimental-vulkan-ray-reflections)
+when a mirror needs to show current geometry in another polished
+surface. The renderer reuses the same scene, textures and output
+buffer. Both bounces share the ray distance and four portal crossings.
+A smooth hit can continue, a rough hit keeps its filtered lighting,
+and a failed second query preserves the first hit. The
+[Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+checks these cases, mapped roughness, emission, fog, portal traversal
+and glossy history after switching the option.
+
+### Two mirrors and a rotated link
+
+Open `out/runs/renderer-q639/atrium.html` in the native worktree.
+The camera faces a mirror at z = 0. Behind the camera, a second mirror
+tilted 45° sends the ray along +X to a portal. Its exit faces +Z in
+another room. **Direct reference** places the eye at (18, 0, −18),
+the virtual camera obtained by following both reflections and the
+portal transform. Only the opening's interior should match.
+
+The comparison covers 102,600 pixels including the rails and sphere
+silhouettes. The reference measures agreement with Kin's rasterizer.
+
+| Error in 8-bit RGB | One bounce | Two bounces |
+|---|---:|---:|
+| Mean absolute channel error | 35.67 | 1.81 |
+| 95th percentile of each pixel's largest error | 121 | 9 |
+| Largest channel error | 186 | 202 |
+
+Two bounces restore the exit room and reduce mean error by 94.9%.
+The largest errors are still visible along thin bright edges. Use
+**Zoom to detail** and **Show RGB differences** to inspect them.
+
+### Atrium with one and two bounces
+
+Keep the option off for this camera move. In 12 hybrid main pictures,
+only 92 of 6,220,800 pixels changed by more than ten values in any
+channel. In six linked portal pictures, 20 of 935,424 active pixels
+crossed that threshold. Ten of twelve screen-space control pictures
+matched exactly. The other two differed at 30 bottom-row pixels in
+total by at most 12 values. Comparing the one-bounce run with Q6.38
+also showed small variations at viewport edges.
+
+The RTX 4080 Laptop GPU replay alternated one and two bounces in
+the same build at 960×540. Each group of four moves ran with the
+option off, on, on and off. The 1,808-frame run used no readbacks
+and yielded 576 moving samples per mode after warmup. All 4,702
+linked views requesting hybrid reflections used them, including
+2,867 partial viewports.
+
+| Time in ms | One median | Two median | One p95 | Two p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 2.26 | 2.44 | 4.06 | 4.09 |
+| Scene step through present | 10.96 | 10.63 | 15.12 | 14.85 |
+| Through present with four linked views | 11.06 | 11.35 | 15.70 | 15.31 |
+
+Five of six paired moves took longer on the GPU with the extra bounce.
+The median paired increase was 0.14 ms. Heavy concurrent CPU load
+made whole-frame times variable, so the lower overall frame median
+is inconclusive. Tracked GPU resources stayed at 412.01 MiB in both
+modes. The viewer, captures, scripts, timing tables and test logs are
+in `out/runs/renderer-q639/measurements.zip`.
 
 ## What to improve and how to check it
 

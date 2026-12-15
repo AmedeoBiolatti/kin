@@ -34,7 +34,7 @@ struct Lamp {
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     mat4 to_world;
     vec4 unproject_xy, unproject_zw, sizes; // pixel half-angle, sample number (0 for mirror), width, height
-    uvec4 batch; // y: valid glossy history, z: lamp count, w: material count
+    uvec4 batch; // x: second bounce enabled, y: valid glossy history, z: lamp count, w: material count
     vec4 sun_direction, sun_colour, ambient, ground, tuning; // sun_colour.w: angular radius
     mat4 previous;
     vec4 fog;
@@ -67,6 +67,48 @@ int next_portal(vec3 origin, vec3 way, inout float limit) {
 }
 
 #include "ray_hit.inc.glsl"
+
+float fog_opacity(float distance) {
+    float tau = p.fog.w * max(distance - p.ambient.w, 0.0);
+    return min(1.0 - exp(-tau), p.ground.w);
+}
+
+// Reuse the same closest-hit evaluator, portal budget and pixel cone across both bounces.
+// Keep the first distance for the receiver's mirror filter and hybrid screen blend.
+vec4 trace_reflections(vec3 origin, vec3 way) {
+    vec4 first = vec4(0);
+    int crossings = 0;
+    vec3 weight, fallback;
+    for (int bounce = 0; bounce < 2; ++bounce) {
+        SpecularBounce next;
+        vec4 hit = trace_reflection_hit(origin, way, first.w, crossings, bounce == 0 && p.batch.x != 0u, next);
+        bool valid = hit.w > first.w && hit.w <= p.tuning.x;
+        if (bounce == 0) {
+            if (!valid)
+                return vec4(0);
+            first = hit;
+            if (!any(greaterThan(next.weight, vec3(0))))
+                break;
+            origin = next.origin;
+            way = next.way;
+            weight = next.weight;
+            fallback = next.fallback;
+        } else {
+            // The first leg fogs the entire result below. Apply only the additional opacity
+            // on this leg, including when fog starts or reaches its cap partway along the path.
+            if (valid && p.fog.w > 0.0) {
+                float a = fog_opacity(first.w);
+                float extra = (fog_opacity(hit.w) - a) / max(1.0 - a, 1e-6);
+                hit.rgb = mix(hit.rgb, p.fog.rgb, extra);
+            }
+            first.rgb += weight * (valid ? hit.rgb : fallback);
+        }
+    }
+    first.rgb = clamp(first.rgb, vec3(0), vec3(65504));
+    if (p.fog.w > 0.0)
+        first.rgb = mix(first.rgb, p.fog.rgb, fog_opacity(first.w));
+    return first;
+}
 
 // Heitz visible GGX normals. Stretch the view, sample the projected visible
 // hemisphere, then undo the stretch. The material pass already applies the
@@ -186,16 +228,8 @@ void main() {
                     if (next_portal(origin, way, limit) >= 0)
                         screen = vec4(0);
                 }
-                if (screen.a < .999) {
-                    Indirect unused;
-                    hit = trace_ray(origin, way, false, unused);
-                    if (!(hit.w > 0.0 && hit.w <= p.tuning.x))
-                        hit = vec4(0);
-                    else if (p.fog.w > 0.0) {
-                        float tau = p.fog.w * max(hit.w - p.ambient.w, 0.0);
-                        hit.rgb = mix(hit.rgb, p.fog.rgb, min(1.0 - exp(-tau), p.ground.w));
-                    }
-                }
+                if (screen.a < .999)
+                    hit = trace_reflections(origin, way);
                 if (screen.a > 0.0) {
                     if (hit.w > 0.0)
                         hit = mix(hit, vec4(screen.rgb, distance), screen.a);
