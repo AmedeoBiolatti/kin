@@ -378,6 +378,114 @@ void check_reflection_lighting(Fixture& f) {
     check(borrowed() < 8, "borrower controls probe intensity");
     std::cout << "PASS reflected point, spot, shadow range, fill and borrowed indirect light\n";
 }
+void check_reflection_area_lights(Fixture& f) {
+    auto& scene = f.scene;
+    scene.clear();
+    scene.lights = {};
+    scene.lights.sun.color = scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    auto& gi = scene.global_illumination;
+    gi = {};
+    gi.enabled = true;
+    gi.area = {{-4, -4, -1}, {4, 4, 11}};
+    gi.cell = .25f;
+    gi.levels = 1;
+    gi.side = 64;
+    gi.height = 32;
+    gi.area_lights.interleave = 1;
+    gi.probes.rays = 32;
+    gi.probes.hysteresis = 0;
+    gi.probes.per_render = 0;
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    const auto quad = f.raster.create_mesh(meshes::plane({1, 1})).value_or({});
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    Material3D wall{.color = colors::white, .roughness = .85f};
+    Material3D lamp{.color = colors::white, .emissive = 6};
+    Material3D shade{.color = colors::black};
+    mirror.double_sided = wall.double_sided = shade.double_sided = true;
+    // Keep indirect bounces out of the comparison. Direct lighting must survive full occlusion.
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps",
+                               false)) {
+        const u8 black[] = {0, 0, 0, 255};
+        wall.occlusion = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, black);
+    }
+    const auto shoot = [&](bool reflected, float blocked, float turn = 90.f) {
+        scene.clear();
+        view.reset_history();
+        scene.camera = Camera3D::look_at({0, 0, reflected ? 6.f : -6.f}, {}, 40);
+        scene.ssr.enabled = reflected;
+        if (reflected)
+            check(bool(scene.draw(f.receiver, f.face, mirror)), "area mirror");
+        check(bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * Mat4f::rotation_x(-90), wall)) &&
+                  bool(scene.draw(quad, Mat4f::translation({1.5f, 0, 6.5f}) * Mat4f::rotation_x(turn), lamp)),
+              "offscreen receiver and area emitter");
+        // Halfway to the light. Move the lower edge across the centre to cover exactly half the panel.
+        if (blocked > 0) {
+            const auto pose = Mat4f::translation({.75f, 1.f - blocked, 7.25f}) * f.face * Mat4f::scaling({.8f, 1, 1});
+            check(bool(scene.draw(quad, pose, shade)), "area blocker");
+        }
+        const auto pixels = f.picture(view);
+        check(stats.gi_resolved == gi.enabled && (!reflected || stats.ray_reflections_active),
+              "area hit " + stats.ray_reflections_fallback);
+        return int(pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4]);
+    };
+    const auto compare = [&](float blocked, float turn = 90.f) {
+        const auto direct = shoot(false, blocked, turn);
+        const auto ray = shoot(true, blocked, turn);
+        std::cout << "area direct=" << direct << " reflected=" << ray << " blocked=" << blocked << '\n';
+        check(std::abs(direct - ray) <= 10, "area lighting matches direct view");
+        return ray;
+    };
+    const auto full = compare(0);
+    const auto half = compare(.5f);
+    const auto dark = compare(1);
+    check(full > 85 && half > 45 && half < full - 15 && dark < 12, "area emitter visibility");
+    lamp.emissive = 1.5f;
+    check(compare(0) < full - 25, "current area strength");
+    check(compare(0, -90) < 12, "back of one-sided panel");
+    lamp.double_sided = true;
+    check(compare(0, -90) > 40, "two-sided panel");
+    wall.metallic = 1;
+    wall.roughness = .55f;
+    lamp.emissive = 12;
+    check(compare(0) > 40, "area highlight on metal");
+    const auto centre = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
+    if (wall.occlusion) {
+        auto lender = f.raster.create_view(view.size(), {.samples = 1}).value_or({});
+        f.picture(lender);
+        check(bool(f.raster.render(view, scene, lender)) && stats.gi_resolved && stats.ray_reflections_active,
+              "borrowed area scene");
+        check(f.pixels(view)[centre] < 12, "borrowed probes leave out the lender's direct area light");
+    }
+    // A linked mirror sees the same target in the exit room. Nothing lies on the straight path.
+    scene.clear();
+    scene.portals = {{{{0, 0, 7}, Quatf::axis_angle({0, 1, 0}, 180), {1, 1}}, {{-3, 0, 6}, {}, {1, 1}}}};
+    check(bool(scene.draw(f.receiver, f.face, mirror)) &&
+              bool(scene.draw(f.blocker, Mat4f::translation({-3, 0, 8}) * Mat4f::rotation_x(-90), wall)) &&
+              bool(scene.draw(quad, Mat4f::translation({-1.5f, 0, 6.5f}) * f.face, lamp)),
+          "area after portal");
+    const auto linked = f.picture(view);
+    check(stats.ray_reflections_active && linked[centre] > 40, "area lighting at portal exit");
+    gi.probes.intensity = 0;
+    check(shoot(true, 0) < 12, "area intensity follows the probe setting");
+    gi.enabled = false;
+    gi.probes.intensity = 1;
+    check(shoot(true, 0) < 12, "no stale area emitters");
+    gi.enabled = true;
+    scene.taa.enabled = scene.ssr.native_glossy = true;
+    f.picture(view);
+    f.picture(view);
+    check(stats.ray_glossy_history, "steady area lighting keeps history");
+    gi.emitters = GiEmitters3D::Probes;
+    f.picture(view);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history, "changing emitter mode resets glossy history");
+    scene.taa.enabled = scene.ssr.native_glossy = false;
+    if (wall.occlusion)
+        check(shoot(true, 0) < 12, "probe-only emission is not counted twice");
+    std::cout << "PASS reflected area lighting, visibility, facing, strength and metallic highlights\n";
+}
+
 void check_reflection_materials(Fixture& f) {
     auto& scene = f.scene;
     scene.clear();
@@ -1329,6 +1437,7 @@ void check_native_stock(App& app, bool bench) {
             check_portal_reflections(f);
             check_hybrid_reflections(f, true);
             check_reflection_lighting(f);
+            check_reflection_area_lights(f);
             check_reflection_materials(f);
             check_reflection_environment(f);
             check_reflection_probes(f);

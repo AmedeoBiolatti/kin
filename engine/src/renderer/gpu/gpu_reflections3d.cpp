@@ -486,6 +486,13 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     taa_hash(ctx.glossy_key, scene.ssr.max_roughness);
     taa_hash(ctx.glossy_key, scene.ssr.native_second_bounce);
     taa_hash(ctx.glossy_key, scene.specular_multiscatter);
+    const auto& gi = scene.global_illumination;
+    const bool area = gi.enabled && !_gi_borrowed && gi.emitters == GiEmitters3D::Exact;
+    taa_hash(ctx.glossy_key, area);
+    if (area) {
+        taa_hash(ctx.glossy_key, gi.area_lights.max_emitters);
+        taa_hash(ctx.glossy_key, gi.area_lights.min_size);
+    }
     for (const auto& link : scene.portals)
         taa_hash(ctx.glossy_key, link);
     for (const auto& draw : scene.draws()) {
@@ -518,6 +525,8 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
         // is stationary. Continuous fades keep accumulating samples.
         taa_hash(ctx.glossy_key, draw.material.emits_light());
         if (draw.material.emits_light()) {
+            if (area)
+                taa_hash(ctx.glossy_key, m.double_sided);
             taa_hash(ctx.glossy_key, draw.count);
             taa_hash(ctx.glossy_key, draw.mesh.backend().get());
             taa_hash(ctx.glossy_key, draw.material.emissive_texture.backend().get());
@@ -802,10 +811,14 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         else
             select_reflection_scene(view, scene, geometry);
         auto& rays = shared ? *view._gi.ray_scene : *view._reflection_scene;
+        // Match the main light pass. Borrowed probe volumes do not supply a view's direct area lighting.
+        NativeRayArea area;
+        if (ctx.gi_lit && view._gi.area_resolved)
+            area = {_area_ltc.get(), view._gi.area_shading.get(), view._gi.area_emitter_count};
         const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.ray_reflections"};
         if (!rays.record_reflections(*_owner->_frame, *view._ssr_buffer, view._ao_depth, view._ao_normals,
                                      ctx.glossy ? &view._glossy_material : nullptr, geometry, *this, params, lighting,
-                                     shared, reason))
+                                     area, shared, reason))
             return false;
         if (ctx.glossy && !resolve_glossy(ctx)) {
             reason = "glossy reflection resolve unavailable";

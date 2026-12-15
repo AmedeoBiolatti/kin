@@ -11,6 +11,9 @@ layout(set = 0, binding = 0) uniform accelerationStructureEXT scene;
 layout(std430, set = 0, binding = 1) buffer Reflection {
     uint result[];
 };
+// These slots hold the probe list and optional counters in GI dispatches.
+layout(std430, set = 0, binding = 2) readonly buffer KinAreaLtc { vec4 kin_area_ltc[]; };
+layout(std430, set = 0, binding = 9) readonly buffer KinAreaShading { vec4 kin_area_shading[]; };
 layout(set = 0, binding = 3) uniform sampler2D uDepth;
 layout(set = 0, binding = 7) uniform sampler2D uNormals;
 layout(set = 0, binding = 8) uniform sampler2D uGuide;
@@ -25,7 +28,7 @@ layout(set = 0, binding = 13) uniform sampler2D uEnvIrradiance;
 const float PI = 3.14159265359;
 #include "kin_brdf.inc.glsl"
 struct LocalProbes {
-    vec4 probes;
+    vec4 probes; // xy: probe count and last specular level, z: exact area emitter count
     vec4 probe[16 * 6];
 };
 struct Lamp {

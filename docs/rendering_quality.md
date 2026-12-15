@@ -64,6 +64,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.38](#q638-local-probes-at-reflection-hits) checks local captures on polished surfaces and through portals.
 [Q6.39](#q639-a-second-reflection-through-a-portal) compares a second specular bounce with a direct view into the exit room.
 [Q6.40](#q640-occlusion-and-clear-coat-in-reflections) compares coated paint and occluded copper with a direct view.
+[Q6.41](#q641-area-lights-at-reflection-hits) compares the lighting from three emitting polygons in a mirror and a direct view.
 
 ## What was measured
 
@@ -4726,6 +4727,93 @@ the comparison, which excludes initial baking.
 
 The viewer, raw data, test logs and scripts are in
 `out/runs/renderer-q640/measurements.zip`.
+
+## Q6.41 Area lights at reflection hits
+
+With `GiEmitters3D::Exact`, the probes leave out the direct light
+of the selected emitters. This left reflected surfaces dark in a
+room lit by panels. [Hardware reflection hits](rendering_3d.md#experimental-vulkan-ray-reflections)
+now read the same emitter records and linearly transformed cosine
+tables that light the main view. The ray shader uses the polygon's
+clipped form factor and estimates visibility with four weighted
+shadow rays. The main view integrates shadowed intervals along lines
+across the emitter. Thin blockers and moving shadow edges can differ.
+
+### Three lights behind the camera
+
+Open `out/runs/renderer-q641/atrium.html` in the native worktree.
+Two rectangular panels and a triangle light six spheres behind
+the camera. A black occlusion map removes indirect light on the
+spheres, so the previous reflection is nearly black. The highlights
+on polished copper show all three shapes. Roughness increases from
+0.14 to 0.36 to 0.68 across each row. **Raster reference** compares
+the new reflection with the view from the mirror's virtual eye,
+reversed horizontally to match its orientation.
+
+| Mean absolute RGB error, 0–255 | Q6.40 | Q6.41 |
+|---|---:|---:|
+| Dielectric | 101.555 | 0.351 |
+| Copper | 36.677 | 0.154 |
+| All 170,070 interior pixels | 69.116 | 0.252 |
+
+Within 95 pixels of each sphere's projected centre, 95% of the
+pixels matched within one level per channel. The largest difference
+was 14. This measures a controlled scene with all indirect light
+suppressed on the samples.
+
+The [Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+also moved a blocker across a white panel. The centre of the diffuse
+wall measured 133, 88 and 0 in the red channel with the panel open,
+half covered and fully covered. Its reflection measured 129, 93 and 0.
+The test checks the back of a one-sided emitter, two-sided emission,
+changing strength, a metallic highlight, a linked exit, borrowed
+probes and a switch to probe-only emission.
+
+### Atrium portal replay
+
+The original Atrium is a control for views without exact emitters.
+In each 464-frame replay, all 588 requested linked views used hybrid
+reflections, including 364 views that used only part of their texture.
+We compared the active pixels of 24 main images and 20 linked images.
+Of those 44 pairs, 39 matched exactly. The other five differed at
+94 pixels in total, all on the bottom row or rightmost column. The
+largest channel difference was 8 out of 255. The screen-space-only
+control also differed at the edge, as did two captures using the
+Q6.40 hit shader.
+
+### GPU cost
+
+We alternated the Q6.40 and Q6.41 hit shaders in one process on an
+RTX 4080 Laptop GPU at 960×540. Both used the same updated buffer
+bindings. Timings cover whole views without image readbacks. We ran
+each comparison twice because the laptop was under load, first with
+normal scheduling and then on the performance cores of the i9-13900HX.
+
+With the three lights and six spheres, the median GPU time rose
+from **0.70 to 1.46 ms** on the performance cores. The median
+difference across six paired blocks was +0.77 ms, compared with
++0.78 ms with normal scheduling. Each run measured 336 views per
+shader. The 95th percentiles were high in both runs, around 17–18 ms
+before and 21 ms after. The cost depends on how many polygons face
+each hit and how much of the screen is reflective.
+
+The Atrium timing run covered 1,808 frames with 576 moving samples
+per shader after warmup. All 4,702 requested linked views used hybrid
+reflections. With normal scheduling, the median frame through present
+rose from 8.79 to 12.63 ms, but scene collection alone went from 5.43
+to 8.91 ms before rendering. Restricting the replay to performance
+cores yielded these results.
+
+| Atrium time in ms | Q6.40 median | Q6.41 median | Q6.40 p95 | Q6.41 p95 |
+|---|---:|---:|---:|---:|
+| Scene collection | 4.77 | 4.80 | 5.96 | 5.94 |
+| Main view on GPU | 1.72 | 1.75 | 3.14 | 3.07 |
+| Scene step through present | 7.58 | 7.60 | 9.92 | 9.73 |
+
+Both shaders used 412.22 MiB of tracked resources in the Atrium.
+The [viewer](#three-lights-behind-the-camera), scripts, captures,
+test logs and both timing runs are in
+`out/runs/renderer-q641/measurements.zip`.
 
 ## What to improve and how to check it
 

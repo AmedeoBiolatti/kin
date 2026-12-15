@@ -84,7 +84,7 @@ struct NativeRayReflections {
     std::array<Vec4f, 2> emission_scale{};
     std::array<GridLight, 32> lamps{}; // batch.z entries, including lights outside the camera frustum
     RayPortals portals;
-    Vec4f local_probes{}; // count and last specular level, as in the raster light pass
+    Vec4f local_probes{}; // xy: probe count and last specular level, z: exact area emitter count
     std::array<f32, max_reflection_probes3d * 24> probe_records{};
 };
 static_assert(offsetof(NativeRayReflections, probe_records) == 512 + 32 * sizeof(GridLight) + sizeof(RayPortals));
@@ -105,8 +105,8 @@ public:
                         bool adaptive = false, GpuRenderer3D* renderer = nullptr);
     bool record_reflections(GpuFrame&, const GpuBuffer&, const GpuTexture& depth, const GpuTexture& normals,
                             const GpuTexture* material, const Scene3D&, GpuRenderer3D&, NativeRayReflections,
-                            std::span<const SDL_GPUTextureSamplerBinding, 5> lighting, bool reuse_gi,
-                            std::string& error);
+                            std::span<const SDL_GPUTextureSamplerBinding, 5> lighting, NativeRayArea area,
+                            bool reuse_gi, std::string& error);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});

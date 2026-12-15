@@ -300,10 +300,10 @@ public:
             for (uint32_t i = 0; i < 9; ++i)
                 bindings[i] = {i, types[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         }
-        if (counted)
+        if (counted || reflection)
             bindings[9] = {9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         VkDescriptorSetLayoutCreateInfo si{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        si.bindingCount = probes ? (counted ? 10 : 9) : 4;
+        si.bindingCount = probes ? (counted || reflection ? 10 : 9) : 4;
         if (maps) {
             const auto& limits = device_properties.limits;
             const auto samplers = KIN_VK_PROBE_MAPS + 3u + (reflection ? KIN_VK_REFLECTION_TEXTURES : 0u);
@@ -366,7 +366,7 @@ public:
                                         {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, sets},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 2 * sets}};
         if (probe_layout) {
-            sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (probe_counts ? 6u : 5u) * sets};
+            sizes[1] = {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (probe_counts || reflection ? 6u : 5u) * sets};
             sizes[2] = {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                         (3u + (reflection ? KIN_VK_REFLECTION_TEXTURES : 0u) + (probe_maps ? KIN_VK_PROBE_MAPS : 0)) *
                             sets};

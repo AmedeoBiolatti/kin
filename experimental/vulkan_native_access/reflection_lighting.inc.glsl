@@ -49,6 +49,61 @@ vec3 continuation(vec3 response, float blur) {
     return response * (1.0 - smoothstep(.06, .18, blur)) * smoothstep(.05, .15, strength);
 }
 
+#include "kin_area_specular.inc.glsl"
+#define kin_area_emitters kin_area_shading
+float kin_area_strength(uint emitter) { return 1.0; } // gi_area applied this frame's strength before upload
+#include "kin_area_emitter.inc.glsl"
+#undef kin_area_emitters
+
+// Four visibility rays per polygon. As in kin_area_light, normalize the quadrature by its
+// unshadowed result, so an unobstructed polygon always gives its exact clipped form factor.
+float area_visibility(KinAreaEmitter m, vec3 hit, vec3 n, vec3 shading) {
+    vec3 origin = hit + n * p.tuning.y;
+    float total = 0.0, visible = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        // Two Gauss nodes per axis. The first coordinate of a triangle uses weight t.
+        bool near_edge = i < 2;
+        float u = near_edge ? 0.211324871 : 0.788675129;
+        float v = (i & 1) == 0 ? 0.211324871 : 0.788675129;
+        float weight = 1.0;
+        if (m.triangle) {
+            u = near_edge ? 0.355051011 : 0.844948947;
+            v *= u;
+            weight = near_edge ? 0.181958616 : 0.318041384;
+        }
+        vec3 sample_point = m.P0 + u * m.P1 + v * m.P2;
+        vec3 d = sample_point - hit;
+        float d2 = max(dot(d, d), 1e-12);
+        weight *= max(dot(shading, d), 0.0) * abs(dot(m.ne, d)) / (d2 * d2);
+        if (weight <= 0.0)
+            continue;
+        vec3 segment = sample_point - origin;
+        float len = length(segment);
+        total += weight;
+        float seen = len > 2.0 * p.tuning.z ? visibility(hit, n, segment / len, len - p.tuning.z) : 1.0;
+        visible += weight * seen;
+    }
+    return total > 0.0 ? visible / total : 1.0;
+}
+
+vec3 area_lighting(Surface s, vec3 hit, vec3 n, float roughness, vec3 dielectric, float coverage) {
+    uint count = uint(p.local.probes.z);
+    float intensity = p.probes.bias.z;
+    vec3 direct = vec3(0);
+    for (uint e = 0u; e < count; ++e) {
+        KinAreaEmitter emitter = kin_area_load(e);
+        if (kin_area_wants(emitter, hit, s.n)) {
+            float form = kin_area_form_factor(emitter, hit, s.n);
+            if (form > 0.0)
+                direct += emitter.radiance * (form * area_visibility(emitter, hit, n, s.n));
+        }
+    }
+    direct *= intensity * coverage;
+    // Match the main view's aggregate visibility for the LTC highlights.
+    return s.diffuse * (vec3(1) - dielectric) * direct +
+           kin_area_specular(s, s.n, roughness, direct, hit, count, intensity);
+}
+
 // Use the incident ray in the final room as the view.
 vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint,
                         vec3 layers, bool can_continue, out SpecularBounce next) {
@@ -85,9 +140,9 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         vec4 diffuse = kin_probe_irradiance(hit, shading);
         around = diffuse.rgb + around * (1.0 - diffuse.a);
     }
+    float coverage = 0.0;
     if (p.probes.counts.w > .5) {
         vec3 irradiance[4];
-        float coverage;
         if (kin_gi_light(p.probes, hit, shading, to_eye, vec3[4](shading, r, shading, shading),
                          2, irradiance, coverage)) {
             around = mix(around, irradiance[0] * p.probes.bias.z, coverage);
@@ -134,6 +189,9 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
     }
     vec3 diffuse = under * s.diffuse * (vec3(1) - dielectric) * around;
     vec3 light = occlusion * (diffuse + specular * above + coat_specular * coat_above);
+
+    if (p.local.probes.z > 0.0 && coverage > 0.0 && p.probes.bias.z > 0.0)
+        light += area_lighting(s, hit, n, roughness, dielectric, coverage);
 
     vec3 sun = p.sun_direction.xyz;
     if (dot(shading, sun) > 0.0 && any(greaterThan(p.sun_colour.rgb, vec3(0)))) {

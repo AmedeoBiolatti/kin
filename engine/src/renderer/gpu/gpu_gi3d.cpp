@@ -541,8 +541,9 @@ void GpuRenderer3D::make_gi() {
         const std::array<u8, 64> zeros{};
         _gi_empty = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, zeros.data(), zeros.size()));
-        _area_ltc = std::make_shared<GpuBuffer>(_device->create_buffer(
-            SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, area_light_ltc, sizeof(f32) * area_light_ltc_floats));
+        _area_ltc = std::make_shared<GpuBuffer>(
+            _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                                   area_light_ltc, sizeof(f32) * area_light_ltc_floats));
         _area_dummy = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
         _area_cache_none = _device->create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
@@ -2417,7 +2418,8 @@ bool GpuRenderer3D::gi_area(SDL_GPUCommandBuffer* commands, GpuView3D& view, con
         }
     }
     const u32 bytes = static_cast<u32>(std::max<std::size_t>(shading.size() * sizeof(f32), 16));
-    ensure_buffer(g.area_shading, bytes, 1024, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
+    ensure_buffer(g.area_shading, bytes, 1024,
+                  SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
     if (!shading.empty()) {
         _device->upload_storage_buffer(g.area_shading->handle(), 0, bytes, shading.data(), /*cycle=*/true);
     }

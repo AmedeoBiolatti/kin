@@ -57,7 +57,8 @@ and callback are internal experiment interfaces. ABI 8 accepts the two
 prepass textures and an optional RGBA8 material guide as an alternative
 to the three GI atlases for the storage buffer output. ABI 10 extends
 the reflection lighting inputs to five sampled textures. ABI 11 changes
-the fourth to a 2D array. The bridge validates and tracks the three
+the fourth to a 2D array. ABI 12 adds the optional pair of read-only
+area light buffers. SDL tracks their current backings, the three
 volumes, specular array and irradiance map with their samplers through
 submission.
 For sun visibility, an RGBA8, single-sample,
@@ -1733,8 +1734,27 @@ the final ray and uses the change in interpolated vertex normal across
 the ray's pixel footprint to set a minimum specular mip. This estimate
 omits normal-map derivatives. Material maps retain their own filtering
 and 128 slots. A mapped reflection pipeline needs 136 sampled images
-and samplers. The approximation omits projected lamp images and direct
-area lighting.
+and samplers. The approximation omits projected lamp images.
+
+For views with a resolved exact area pass, bindings 2 and 9 read the
+main pass's LTC tables and emitter records. Probe dispatches use the
+same slots for their list and optional counters. The reflection shader
+reads the emitter count from `local.probes.z`. A zero count leaves the
+bindings pointing at the parameter buffer and skips area lighting.
+The area pass uploads radiance with current emitter strengths, so the
+hit uses the values as supplied. Borrowed GI and probe-only lighting
+leave the count at zero.
+
+The hit uses the clipped polygon form factor from
+`kin_area_emitter.inc.glsl`. Four weighted visibility samples per
+eligible polygon estimate its unblocked share against the native ray
+scene. The segments start above the geometric surface and stop short
+of the emitter. A triangle uses Gauss–Jacobi weights along its widening
+axis. The result fades with GI coverage and follows probe intensity.
+As in the main view, `kin_area_specular.inc.glsl` evaluates the GGX
+highlights using linearly transformed cosines and a common visibility
+derived from the diffuse light. Narrow blockers can fall between the
+four samples. Only geometry present in the ray scene can block them.
 
 Stock occlusion uses the linear red channel and the material's strength.
 Packed ORM with a common sampler takes one slot and one lookup. A hit
@@ -1905,6 +1925,8 @@ Switching a draw's emission on or off, changing its metallic or
 roughness factors, changing occlusion strength or editing the normal,
 metallic-roughness or occlusion maps
 resets the view's reflection history, including offscreen changes.
+Changing the area lighting mode, emitter budget, minimum size or an
+emitter's sidedness also invalidates history.
 Continuous lamp fades retain history and can lag behind rapid changes.
 Moving geometry, depth edges, changed normals and changed roughness
 reject history locally. A sharp mirror at roughness 0.06 or below skips both filters.

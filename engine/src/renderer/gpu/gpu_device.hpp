@@ -321,6 +321,15 @@ private:
     u64 _idle_waits = 0;
 };
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+// The same two read-only buffers used for raster area highlights. Empty for views without an exact area pass.
+struct NativeRayArea {
+    const GpuBuffer* ltc = nullptr;
+    const GpuBuffer* emitters = nullptr;
+    u32 count = 0;
+};
+#endif
+
 class GpuFrame {
 public:
     GpuFrame() = default;
@@ -349,7 +358,7 @@ public:
                             const GpuTexture& second, const GpuTexture* moments,
                             const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder, bool cycle = true,
                             std::span<const SDL_GPUTextureSamplerBinding> maps = {},
-                            std::span<const SDL_GPUTextureSamplerBinding> lighting = {});
+                            std::span<const SDL_GPUTextureSamplerBinding> lighting = {}, NativeRayArea area = {});
 #endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }

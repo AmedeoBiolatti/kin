@@ -1419,11 +1419,13 @@ bool GpuFrame::record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, 
                                   const GpuTexture& second, const GpuTexture* moments,
                                   const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder recorder,
                                   bool cycle, std::span<const SDL_GPUTextureSamplerBinding> maps,
-                                  std::span<const SDL_GPUTextureSamplerBinding> lighting) {
+                                  std::span<const SDL_GPUTextureSamplerBinding> lighting, NativeRayArea area) {
     if (!_device || !_command_buffer || _submitted || _native_failed || _swapchain_texture || !owner || !owner->get() ||
         owner->_device != _device->handle() || !recorder || !rays.belongs_to(_device->handle()) ||
         !first.belongs_to(_device->handle()) || !second.belongs_to(_device->handle()) || (list && !moments) ||
         lighting.size() != (list ? 0u : KIN_VK_REFLECTION_TEXTURES) || (list && !list->belongs_to(_device->handle())) ||
+        (area.count && (list || !area.ltc || !area.emitters || !area.ltc->belongs_to(_device->handle()) ||
+                        !area.emitters->belongs_to(_device->handle()))) ||
         (moments && !moments->belongs_to(_device->handle())))
         return SDL_SetError("native ray pass has invalid, foreign or failed-frame bindings");
     const bool added = !retains_native(owner);
@@ -1446,10 +1448,15 @@ bool GpuFrame::record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, 
             return SDL_SetError("native ray callback threw an exception");
         }
     };
-    const bool result =
-        kin_vk_record_rays(_device->handle(), _command_buffer, rays.handle(), list ? list->handle() : nullptr,
-                           first.handle(), second.handle(), moments ? moments->handle() : nullptr, cycle, maps.data(),
-                           u32(maps.size()), list ? nullptr : lighting.data(), invoke, &call);
+    SDL_GPUBuffer* buffers[2]{};
+    if (area.count) {
+        buffers[0] = area.ltc->handle();
+        buffers[1] = area.emitters->handle();
+    }
+    const bool result = kin_vk_record_rays(
+        _device->handle(), _command_buffer, rays.handle(), list ? list->handle() : nullptr, first.handle(),
+        second.handle(), moments ? moments->handle() : nullptr, cycle, maps.data(), u32(maps.size()),
+        list ? nullptr : lighting.data(), area.count ? buffers : nullptr, invoke, &call);
     if (!call.invoked && added)
         _native_owners.pop_back();
     if (call.invoked && !result)

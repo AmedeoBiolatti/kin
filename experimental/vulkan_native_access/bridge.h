@@ -8,7 +8,7 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-#define KIN_VK_BRIDGE_ABI 11
+#define KIN_VK_BRIDGE_ABI 12
 #define KIN_VK_REFLECTION_TEXTURES 5
 #define KIN_VK_PROBE_MAPS 128
 typedef struct KinVkContext {
@@ -44,6 +44,7 @@ typedef struct KinVkRayOutput {
     Uint32 map_count;
     /* Reflections only, in binding order: three GI volumes, specular array and irradiance. */
     const VkDescriptorImageInfo* lighting;
+    const VkDescriptorBufferInfo* area; /* Optional reflection LTC tables and current emitters, callback only. */
 } KinVkRayOutput;
 typedef bool (*KinVkRayRecorder)(const KinVkContext*, const KinVkRayOutput*, void*);
 /* Storage output with either three sampled GI atlases and list, or D32F/RG16F prepass
@@ -54,7 +55,7 @@ typedef bool (*KinVkRayRecorder)(const KinVkContext*, const KinVkRayOutput*, voi
 bool kin_vk_record_rays(SDL_GPUDevice*, SDL_GPUCommandBuffer*, SDL_GPUBuffer* rays, SDL_GPUBuffer* list,
                           SDL_GPUTexture* first, SDL_GPUTexture* second, SDL_GPUTexture* moments, bool cycle,
                           const SDL_GPUTextureSamplerBinding* maps, Uint32 map_count,
-                          const SDL_GPUTextureSamplerBinding* lighting, KinVkRayRecorder, void*);
+                          const SDL_GPUTextureSamplerBinding* lighting, SDL_GPUBuffer* const* area, KinVkRayRecorder, void*);
 /* Try RT, then baseline; no RT capability is published on fallback. */
 SDL_GPUDevice* kin_vk_create_device(bool debug, bool request_rt, const char* additional_extension);
 bool kin_vk_context(SDL_GPUDevice* device, Uint32 abi, KinVkContext* out);

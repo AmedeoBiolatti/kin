@@ -3879,6 +3879,15 @@ points first, even behind the camera. Enable a lamp's shadow to cast a
 visibility ray toward it within its shadow range. Shadow rays stay in
 the room of the final hit.
 
+When a view resolves `GiEmitters3D::Exact` area lights, reflected
+surfaces also receive their direct light. The same triangles and
+parallelograms light the hit, even behind the camera or through a
+portal. Each emitter can cast up to four short shadow rays at a hit.
+Partial shadows can therefore change in steps as a blocker moves.
+The highlights use the same roughness-dependent polygon response
+as the main view. A camera borrowing GI through `lit_by` receives
+the probe field alone. Its reflections follow that same rule.
+
 At the hit, stock materials use the same GGX response as the visible
 surface. The hit's roughness controls the width of its highlight and
 metallic controls its tint. Linear metallic-roughness maps supply
