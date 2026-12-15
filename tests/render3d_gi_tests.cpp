@@ -1128,7 +1128,9 @@ void surface_reconstruction_contracts(Window& window) {
     for (const std::string name :
          {"plane_hole", "wide_hole", "perspective", "dark_neighbours", "window_fade", "outside_window", "untraced",
           "normal_boundary", "depth_boundary", "disconnected", "world_bound", "legitimate_dark", "no_donor",
-          "partial_confidence", "weak_visibility", "odd_edge"}) {
+          "partial_confidence", "weak_visibility", "odd_edge", "filter_off", "filter_plane", "filter_perspective",
+          "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial"}) {
+        const bool filter = name.starts_with("filter_");
         Fixture f(device, 65, 49);
         const int cx = name == "odd_edge" ? f.hw - 1 : f.hw / 2;
         const int cy = name == "odd_edge" ? f.hh - 1 : f.hh / 2;
@@ -1136,7 +1138,7 @@ void surface_reconstruction_contracts(Window& window) {
         const auto hole = [&](int x, int y) {
             return std::abs(x - cx) <= hole_radius && std::abs(y - cy) <= hole_radius;
         };
-        if (name == "perspective") {
+        if (name == "perspective" || name == "filter_perspective") {
             auto camera = Camera3D::look_at({}, {0, 0, -1}, 90);
             camera.z_near = .1f;
             camera.z_far = 10;
@@ -1173,17 +1175,26 @@ void surface_reconstruction_contracts(Window& window) {
                     shares[i * 2] = .92f;
                 if (missing && name == "weak_visibility")
                     shares[i * 2] = .99f;
+                if (filter) {
+                    // A moderately dim but reliable patch, or an actual dark shadow surrounded by light.
+                    shares[i * 2] = shares[i * 2 + 1] = !missing && name == "filter_window" ? 0.0f : 1.0f;
+                    if (name == "filter_partial")
+                        shares[i * 2] = shares[i * 2 + 1] = missing ? .4f : .7f;
+                    if (missing)
+                        for (int c = 0; c < 3; ++c)
+                            raw[i * 4 + c] = (name == "filter_dark" ? .004f : .025f) * (c + 1);
+                }
                 for (int dy = 0; dy < 2; ++dy) {
                     for (int dx = 0; dx < 2; ++dx) {
                         const int px = std::min(x * 2 + dx, f.width - 1), py = std::min(y * 2 + dy, f.height - 1);
                         const int pixel = py * f.width + px;
-                        if (!missing && name == "normal_boundary")
+                        if (!missing && (name == "normal_boundary" || name == "filter_normal"))
                             f.normals[pixel * 2] = 1;
-                        if (!missing && name == "depth_boundary")
+                        if (!missing && (name == "depth_boundary" || name == "filter_depth"))
                             f.depth[pixel] = (f.params.unproject_zw[1] + 2 * f.params.unproject_zw[3]) /
                                              (-2 * f.params.unproject_zw[2] - f.params.unproject_zw[0]);
                         const int distance = std::max(std::abs(x - cx), std::abs(y - cy));
-                        if (name == "disconnected" && distance >= 3 && distance <= 5)
+                        if ((name == "disconnected" || name == "filter_gap") && distance >= 3 && distance <= 5)
                             f.depth[pixel] = 0;
                     }
                 }
@@ -1220,6 +1231,8 @@ void surface_reconstruction_contracts(Window& window) {
         std::memcpy(&params, &f.params, 112);
         params.repair[0] = name == "world_bound" ? .01f : 2;
         params.repair[1] = .005f;
+        if (filter && name != "filter_off")
+            params.repair[2] = name == "filter_radius" ? .08f : name == "filter_perspective" ? .8f : .4f;
         auto* cmd = SDL_AcquireGPUCommandBuffer(f.d);
         const std::array<SDL_GPUStorageTextureReadWriteBinding, 3> targets{
             {{.texture = f.light.handle()}, {.texture = f.slope.handle()}, {.texture = f.coverage.handle()}}};
@@ -1241,7 +1254,14 @@ void surface_reconstruction_contracts(Window& window) {
                               name == "dark_neighbours" || name == "window_fade" || name == "odd_edge";
         for (int c = 0; c < 3; ++c) {
             const float expected = repaired && name != "dark_neighbours" ? .04f * (c + 1) : 0;
-            if (name == "partial_confidence")
+            if (filter) {
+                const float channel = result[c] / (c + 1);
+                if (name == "filter_plane" || name == "filter_perspective" || name == "filter_partial")
+                    need(channel > .030f && channel <= .0401f, name + ": failed to reduce a local lighting dip");
+                else
+                    need(std::abs(channel - (name == "filter_dark" ? .004f : .025f)) < .0001f,
+                         name + ": mixed incompatible lighting");
+            } else if (name == "partial_confidence")
                 need(result[c] > .005f && result[c] < .04f * (c + 1), name + ": missing partial donor contribution");
             else
                 need(std::abs(result[c] - expected) < .001f, name + ": borrowed incorrect surface lighting");

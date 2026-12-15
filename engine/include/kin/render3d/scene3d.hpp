@@ -918,6 +918,9 @@ struct GiProbes3D {
     // Fixed per-view arena for geometry, hit attributes and acceleration structures.
     u64 max_native_bytes = 32ull * 1024 * 1024;
 #endif
+    // Smooth diffuse probe noise across a continuous receiver in the view. Radius in finest probe spacings
+    // (0 to 2, off at 0). Larger footprints trade indirect shadow detail for steadier lighting.
+    f32 filter_radius = 0.0f;
 };
 
 // Global illumination (docs/rendering_3d.md, "Global illumination"; docs/3d_plan.md, G5): light that reaches a surface

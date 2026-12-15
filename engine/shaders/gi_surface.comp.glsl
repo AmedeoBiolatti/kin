@@ -15,7 +15,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     vec4 unproject_xy;
     vec4 unproject_zw;
     vec4 sizes;
-    vec4 repair; // x: maximum world-space distance; y: receiver-plane tolerance
+    vec4 repair; // x: repair radius, y: plane tolerance, z: optional smoothing radius (world units)
 } params;
 #include "kin_depth.inc.glsl"
 
@@ -35,12 +35,55 @@ bool receiver(ivec2 q, out vec3 p, out vec3 n) {
     return true;
 }
 
-bool same_surface(ivec2 q, vec3 p, vec3 n) {
+bool same_surface(ivec2 q, vec3 p, vec3 n, float radius) {
     vec3 there, normal;
     if (!receiver(q, there, normal)) return false;
     const vec3 offset = there - p;
     return dot(n, normal) > 0.98 && abs(dot(offset, n)) <= params.repair.y &&
-           dot(offset, offset) <= params.repair.x * params.repair.x;
+           dot(offset, offset) <= radius * radius;
+}
+
+bool same_surface(ivec2 q, vec3 p, vec3 n) {
+    return same_surface(q, p, n, params.repair.x);
+}
+
+const ivec2 directions[8] = ivec2[8](ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1),
+                                     ivec2(-1, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1));
+
+// The half-resolution irradiance is still a sparse probe estimate. Sample on eight spokes, stopping at
+// discontinuities. The inner sample also checks the path to the outer one. A well-supported dark surface
+// must stay dark even when it is on the same plane as a bright one.
+void filter_light(ivec2 xy, vec3 p, vec3 n, float pixels, inout vec3 light, inout vec4 slope) {
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    const float centre = dot(light, luma);
+    if (pixels < 3.0 || centre <= 1e-6) return;
+    vec3 sum = light;
+    vec4 gradient = slope * centre;
+    float total = 1.0;
+    for (int i = 0; i < 8; ++i) {
+        const vec2 direction = normalize(vec2(directions[i]));
+        for (int j = 1; j <= 2; ++j) {
+            // Leave room for rounding before the world-space cutoff, and check intervening geometry.
+            const ivec2 step_xy = ivec2(round(direction * (pixels * (0.45 * float(j)))));
+            const ivec2 q = xy + step_xy;
+            if (!same_surface(q, p, n, params.repair.z)) break;
+            if (pixels > 8.0 && !same_surface(xy + step_xy * (2 * j - 1) / (2 * j), p, n, params.repair.z)) break;
+            const vec2 shares = texelFetch(uCoverage, q, 0).rg;
+            if (shares.r < 0.98 * shares.g || shares.g <= 0.001) break;
+            const vec4 sample_light = texelFetch(uLight, q, 0);
+            if (sample_light.a <= 0.0) break;
+            const float value = dot(sample_light.rgb, luma);
+            // Raw irradiance is unpremultiplied. Give partially traced donors their available share only.
+            const float weight = shares.g * smoothstep(0.2, 0.6, min(centre, value) / max(centre, value));
+            if (weight <= 0.0) break;
+            sum += weight * sample_light.rgb;
+            // Each directional fit is relative to its own brightness. Combine the absolute gradients.
+            gradient += weight * value * texelFetch(uSlope, q, 0);
+            total += weight;
+        }
+    }
+    light = sum / total;
+    slope = gradient / dot(sum, luma);
 }
 
 void main() {
@@ -53,9 +96,12 @@ void main() {
     const float coverage = shares.g;
     const float confidence = shares.g > 0.001 ? clamp(shares.r / shares.g, 0.0, 1.0) : 1.0;
     vec3 p, n;
-    if (light.a > 0.0 && confidence < 0.98 && receiver(xy, p, n)) {
-        const ivec2 directions[8] = ivec2[8](ivec2(1, 0), ivec2(1, 1), ivec2(0, 1), ivec2(-1, 1),
-                                             ivec2(-1, 0), ivec2(-1, -1), ivec2(0, -1), ivec2(1, -1));
+    if (params.repair.z > 0.0 && light.a > 0.0 && coverage > 0.001 && confidence >= 0.98 && receiver(xy, p, n)) {
+        // Project a world radius to half-size texels. Linear depth scales the footprint only in perspective.
+        const float scale = params.unproject_zw.z == 0.0 ? 1.0 : light.a;
+        const float pixels = params.repair.z * params.sizes.z / (4.0 * abs(params.unproject_xy.x) * scale);
+        filter_light(xy, p, n, min(pixels, 64.0), light.rgb, slope);
+    } else if (light.a > 0.0 && confidence < 0.98 && receiver(xy, p, n)) {
         // Stop at the nearest ring with reliable lighting. The world-space bound keeps this local at every FOV and
         // resolution; intermediate receivers reject a shortcut across a silhouette or a gap between objects.
         for (int radius = 1; radius <= 64; radius *= 2) {

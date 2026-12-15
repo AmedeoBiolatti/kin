@@ -2623,6 +2623,7 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
     std::memcpy(surface.sizes, u.sizes, sizeof(surface.sizes));
     surface.repair[0] = 2.0f * u.probes.level[0][3];
     surface.repair[1] = std::max(0.005f, 0.02f * u.probes.level[0][3]);
+    surface.repair[2] = std::clamp(scene.global_illumination.probes.filter_radius, 0.0f, 2.0f) * u.probes.level[0][3];
     SDL_BindGPUComputePipeline(pass, _gi_surface);
     SDL_BindGPUComputeSamplers(pass, 0, surface_samples.data(), static_cast<u32>(surface_samples.size()));
     SDL_PushGPUComputeUniformData(commands, 0, &surface, sizeof(surface));

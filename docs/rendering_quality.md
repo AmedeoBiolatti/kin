@@ -5136,6 +5136,43 @@ the GI ray pass median was 0.219 ms originally and 0.218 ms with the denser grid
 from 5.29 to 5.88 ms and its 95th percentile from 9.73 to 21.86 ms. One updated run had a slow first sweep
 that did not repeat in the other three. Treat the size of the timing change as uncertain.
 
+### Atrium wall uniformity
+
+The previous setup (Kin `b49bfdbb`, gallery `7f52e50`) left dark patches across the bricks.
+Gallery `f62a5af` enables the optional surface filter at 1.8 probe spacings (0.90 m) and extends both
+portal lamp radii from 7 to 12 m. Cycles has no corresponding lamp cutoff, so the comparisons reuse
+the same references, cameras, masks and frames above. The probe and ray budgets are unchanged.
+
+To separate patchiness from overall brightness, subtract Cycles luma from Kin luma. Within each wall
+rectangle, subtract a 117 × 117 box average of that error from a 29 × 29 average, reflecting at the edges.
+Report the RMS over both rectangles. This reduces the influence of fine mortar lines and broad gradients.
+All measurements below are in display luma levels (0–255). Lower is better for both measures.
+
+| Wall | Frame | Mean absolute error before → after | Patch RMS before → after |
+| --- | ---: | ---: | ---: |
+| West | 18 | 5.65 → 4.00 | 2.75 → 1.67 |
+| West | 180 | 6.06 → 3.44 | 1.60 → 0.75 |
+| West | 360 | 4.38 → 3.64 | 2.55 → 0.81 |
+| North | 18 | 7.02 → 6.52 | 2.40 → 1.44 |
+| North | 180 | 3.59 → 2.71 | 1.89 → 1.15 |
+| North | 360 | 3.81 → 3.61 | 1.65 → 1.15 |
+
+At frame 180 the filter alone brought patch RMS to 0.77 west and 1.15 north. Fine detail (RMS of luma
+minus its 5 × 5 average) held at 4.12 west and 5.11 north. Extending the lamps alone raised west patch
+RMS to 2.41 but reduced the error at (1028, 236) from −8.95 to −1.09. Both changes brought it to −0.73.
+Removing column 4 still brightened the patch by 8.18 levels against 5.00 in Cycles. The north patch
+at (968, 565) remains 9.96 levels too bright at frame 360.
+
+Over the same 250 transitions, the largest changes in the west and north (364, 565) patches fell from
+5.62 to 2.83 and 2.35 to 1.42. Wall-wide changes averaged 0.109 → 0.116 west and 0.035 → 0.024 north.
+These include scene motion. The west patch's 95th percentile change rose from 0.09 to 0.57.
+
+Separate runs varied too much to isolate cost. With 12 m lamps, two 420-frame north runs alternated
+the filter every ten frames in opposite orders. Vulkan timestamps covered the main view with fog,
+bloom and hybrid reflections at 1280 × 720 on the RTX 4080 Laptop GPU. Using the middle six samples
+per block after 60 frames, the median paired difference across 34 block pairs was +0.15 ms
+(interquartile range +0.11 to +0.28 ms).
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

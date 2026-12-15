@@ -1441,7 +1441,15 @@ the plan's G5b results.
   never admits unoccluded sky: when no valid neighbour exists, the receiver keeps its conservative probe estimate.
   This also applies to partial repairs; only the domain/readiness share permits ambient replacement. Raw light/slope
   histories stay raw; the repaired outputs are separate, so parallel invocations never read a neighbour they are
-  writing. Extra half-size storage is 20 bytes
+  writing.
+  Set `GiProbes3D::filter_radius` to smooth noisy indirect light on continuous surfaces. The radius is in
+  finest probe spacings from 0 (off, the default) to 2. At reliable receivers the same pass samples two rings
+  in eight directions, bounded by the world radius and 64 half-size texels. It checks the receiver plane and
+  normal along each direction and reduces the weight of partially traced neighbours and strong brightness
+  differences. It averages irradiance and its directional gradient before material shading. Coverage, probe
+  feedback, history and direct shadows stay unchanged. Wider radii can soften real indirect shadow detail,
+  and thin gaps between depth samples can go undetected. The filter uses the existing textures and dispatch.
+  Extra half-size storage for the reconstruction pass is 20 bytes
   a texel (raw coverage plus repaired light/slope): about 4.4 MiB at 1280 x 720, 17.6 MiB at 2560 x 1440. A
   room the size of the atrium does best in one window (`side` x `height` x `side` cells over the whole area: it stays,
   and walking or a portal that carries the camera across does not start the probes over). It turns that light to the
@@ -1477,7 +1485,7 @@ the plan's G5b results.
   renders without it, as the other features'.
 - **Authored:** `SceneEnvironment3D`'s `gi_enabled`, `gi_min`, `gi_max`, `gi_cell`, `gi_levels`, `gi_side`,
   `gi_height`, `gi_skinned`, `gi_probes`, `gi_probe_spacing`, `gi_probe_rays`, `gi_probes_per_render`,
-  `gi_hysteresis`, `gi_intensity`, `gi_emitters` (`"exact"` or `"probes"`), `gi_area_max_emitters`,
+  `gi_hysteresis`, `gi_intensity`, `gi_filter_radius`, `gi_emitters` (`"exact"` or `"probes"`), `gi_area_max_emitters`,
   `gi_area_max_triangles` and `gi_area_interleave`.
 - **Seeing it:** `scene.debug.gi_view` (`GiView3D::Albedo`, `Normal`, `Emission`, `Steps`, `Radiance`, `Irradiance`)
   shows the GI scene traced from the camera instead of the picture: each pixel walks the voxels its ray passes, in

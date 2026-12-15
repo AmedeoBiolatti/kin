@@ -94,6 +94,8 @@ constexpr SettingRange setting_ranges[] = {
     {"gi_hysteresis", 0, 0.99,
      [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.hysteresis); }},
     {"gi_intensity", 0, most, [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.intensity); }},
+    {"gi_filter_radius", 0, 2,
+     [](const SceneEnvironment3D& s) { return f64(s.global_illumination.probes.filter_radius); }},
     {"gi_area_max_emitters", 1, most,
      [](const SceneEnvironment3D& s) { return f64(s.global_illumination.area_lights.max_emitters); }},
     {"gi_area_max_triangles", 1, most,
@@ -549,6 +551,7 @@ void register_scene3d_settings(EcsWorld& world) {
         SETTING("gi_probes_per_render", global_illumination.probes.per_render);
         SETTING("gi_hysteresis", global_illumination.probes.hysteresis);
         SETTING("gi_intensity", global_illumination.probes.intensity);
+        SETTING("gi_filter_radius", global_illumination.probes.filter_radius);
         builder.property<std::string>(
             "gi_emitters",
             [](const auto& v) {
