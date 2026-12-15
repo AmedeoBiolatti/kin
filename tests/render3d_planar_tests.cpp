@@ -1776,7 +1776,7 @@ void test_portal_sun(Gpu& g) {
     assert(run("sun-middle-blocked", true, 8).r < 25);
     assert(run("sun-final-blocked", true, 9).r < 25);
     assert(run("sun-first-blocked", true, 10).r < 25);
-    const auto bounce = [&](bool gi, bool blocked) {
+    const auto bounce = [&](bool gi, bool blocked, float strip_z = 0) {
         Scene3D scene;
         scene.camera = Camera3D::look_at({0, 1.5f, 3}, {0, 1.5f, 4});
         scene.lights.ambient = {0, 0, 0};
@@ -1788,7 +1788,10 @@ void test_portal_sun(Gpu& g) {
         scene.global_illumination.probes.per_render = 2048;
         scene.global_illumination.probes.rays = 128;
         const Material3D black{.color = colors::black};
-        assert(scene.draw(g.floor, {}, {.color = colors::white}));
+        // The beam climbs one metre per metre toward the opening at z = 0.
+        // At y = .04 it reaches z = 2.96. Put the strip within a single row of .25 m voxels.
+        const auto floor = strip_z == 0 ? Mat4f{} : Mat4f::trs({0, .04f, strip_z}, {}, {.09f, 1, .008f});
+        assert(scene.draw(g.floor, floor, {.color = colors::white}));
         assert(scene.draw(g.box, Mat4f::trs({0, 3.5f, 2}, {}, {13, .25f, 10}), black));
         assert(scene.draw(g.box, Mat4f::trs({4, 3, 0}, {}, {.25f, 8, 20}), black));
         assert(scene.draw(g.box, Mat4f::trs({0, 1.5f, 4}, {}, {3, 3, .25f}), {.color = colors::white}));
@@ -1799,6 +1802,8 @@ void test_portal_sun(Gpu& g) {
             g.frame(scene);
         const Rgb value = g.at({80, 60});
         const char* name = !gi ? "sun-bounce-no-gi" : blocked ? "sun-bounce-blocked" : "sun-bounce-gi";
+        if (strip_z != 0)
+            name = strip_z < 3 ? "sun-bounce-inside" : "sun-bounce-outside";
         g.capture(name);
         std::cerr << name << ": " << value.r << ',' << value.g << ',' << value.b << '\n';
         return value;
@@ -1806,6 +1811,8 @@ void test_portal_sun(Gpu& g) {
     const Rgb no_bounce = bounce(false, false), indirect = bounce(true, false), blocked_bounce = bounce(true, true);
     assert(no_bounce.r < 25 && indirect.r > no_bounce.r + 20);
     assert(blocked_bounce.r + 15 < indirect.r);
+    const Rgb inside = bounce(true, false, 2.875f), outside = bounce(true, false, 3.125f);
+    assert(outside.r < 25 && inside.r > outside.r + 15);
     std::cout << "planar: direct sun through portal\n";
 }
 

@@ -5873,6 +5873,66 @@ its bounces and paths through portals, as the next place to investigate.
 The controls measure changes in the final image after tone mapping.
 They cannot separate the energy of individual light paths.
 
+### Atrium sunlight through the west portal
+
+The original Cycles snapshot masks the opening. To isolate the sunlight
+that it omits, use the same snapshot with a shadow-ray control. Atrium's
+portals face each other and the exit has a clear view of the sun. For
+the west wall and its three trim pieces, make the material transparent
+only to shadow rays in the solar disc whose line crosses x = −11.45 m
+at 0 < y < 3.2 and 1 < z < 3 m. The control uses a 0.415° angular
+tolerance for the 0.4° radius. Camera rays still see the holdout. This
+approximates one solar path for this scene. Cycles still lacks the linked
+lamps and secondary rays that Kin transports.
+
+At frame 180 the portal-edge error at (765, 436) falls from +6.57 to
++1.53 display levels by changing the reference alone. The table shows
+the increase in brightness when each path is enabled on Kin `48f76bf1`
+and gallery `ecb0053`. Each pair uses the same scene on both sides of
+the toggle. The floor and column runs include portal sunlight. In Cycles,
+light linking excludes the indicated objects from the sun. In Kin, omit
+their direct sunlight when computing outgoing voxel radiance.
+
+| Sunlight path | Upper left, Kin | Upper left, Cycles | Portal edge, Kin | Portal edge, Cycles |
+| --- | ---: | ---: | ---: | ---: |
+| Through the opening | 0.88 | 1.00 | 3.94 | 5.04 |
+| Onto the floor, all solar paths | 4.02 | 4.28 | 6.74 | 7.20 |
+| Onto the brass capital of `column5` | 3.65 | 5.89 | 0.04 | 0.01 |
+
+Omitting just the portal beam on the floor gave the same two patch
+changes in Kin as disabling it everywhere, within 0.01 levels. The
+capital alone accounted for the column's response at (95, 208). Changing
+only its Cycles shader to diffuse with the same base colour and normal
+reduced the response from 5.89 to 4.39. Kin treats metal reflections
+as diffuse in its voxel lighting. The effects include later bounces
+and tone mapping, so the rows overlap and do not add linearly.
+
+The portal test used to start a voxel away from its centre along the
+normal. On the floor this raised the ray origin by 18.75 cm. The new
+test starts on the triangle plane, keeping the shadow map's own bias.
+At z = 2.0625 m the projected beam ends at x = −6.632 m. It now reaches
+the floor samples at x = −6.8125 and −6.6875 m. Across 41 × 16 centres
+spaced 12.5 cm apart from (−11.3125, 0, 1.0625) m, the old test missed
+30 lit samples and added one outside the beam. The updated test agreed
+with the geometric crossing at all 656 centres. In the planar GPU test,
+bounced light from a narrow strip just inside the beam rose from 3 to
+35 red levels. The strip just outside went from 0 to 1.
+
+| Wall and reference | Frames | Mean absolute error | Patch RMS |
+| --- | --- | ---: | ---: |
+| West, solar beam | 180 | 3.227 → 3.158 | 0.655 → 0.654 |
+| West, solar beam | 360 | 1.998 → 2.019 | 0.627 → 0.626 |
+| West, original mask | 180, 300, 360, 540 | 2.364 → 2.381 | 0.632 → 0.632 |
+| North, original snapshot | 180, 300, 360, 540 | 1.965 → 1.965 | 0.901 → 0.901 |
+
+The correction restores the beam footprint. Its effect on the wall is
+small and varies with the moving lamp. Against the original mask the
+west error in the change between frames 300 and 360 rose from 3.007 to
+3.021 levels. Only frames 180 and 360 have the solar beam control.
+At frame 180 the upper-left error against that control went from −6.88
+to −6.86 and the portal-edge error from +1.53 to +1.54. The directional
+reflection from the brass remains unresolved.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

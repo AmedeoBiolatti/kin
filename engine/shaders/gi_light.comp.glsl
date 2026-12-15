@@ -192,15 +192,17 @@ vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface, out vec3 lamps) {
         if (seen < 0.0) {
             seen = reaches(world, cell, n, p.sun_direction.xyz);
         }
+        // Test both paths at the triangle plane. A full voxel of normal offset can move the ray
+        // past the opening's edge. The beam's shadow lookup applies its own depth and normal bias.
         bool crossing = false;
         for (int i = 0; i < int(p.portal_sun.x); ++i) {
-            crossing = crossing || kin_portal_crossing(p.portal[i], world, p.sun_direction.xyz, false);
+            crossing = crossing || kin_portal_crossing(p.portal[i], surface, p.sun_direction.xyz, false);
         }
         if (!crossing) {
             light += p.sun_colour.rgb * mix(max(dot(n, p.sun_direction.xyz), 0.0), seen, p.sun_direction.w);
         }
         for (int i = 0; i < int(p.portal_sun.x + p.portal_sun.w); ++i) {
-            const float visibility = kin_sun_beam(i, world + n * cell, n, uPortalSun, true);
+            const float visibility = kin_sun_beam(i, surface, n, uPortalSun, true);
             light += p.sun_colour.rgb * (max(dot(n, p.portal[i].direction.xyz), 0.0) * visibility);
         }
     }

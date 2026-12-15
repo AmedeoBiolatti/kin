@@ -3672,6 +3672,9 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   sampler. The combined map is reused only when both caster passes and all openings are unchanged.
   Rebuild cooked material graphs and custom surface shaders to include the new direct-light term.
   Transported sunlight also enters the GI voxel lighting, so it can bounce from the receiving surfaces.
+  For both straight and transported sunlight, the voxel pass tests the opening at the voxel centre
+  projected onto its triangle's plane. Only the shadow lookup applies the beam's normal and depth bias.
+  This keeps the edge of a slanted beam in place on the receiving surface.
   Point and spot lights can also light a mesh through one link, even when the sun and GI are off.
   A lamp in front of the exit appears behind the entry. The direction of a spot rotates with the link.
   Range, falloff and the apparent size of the light use the entire path. The first opening between a
