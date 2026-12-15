@@ -1380,6 +1380,11 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     f.time[0] = ctx.scenes[s]->time;
     f.time[1] = ctx.scene.specular_multiscatter ? 0.0f : 1.0f; // (0, the block's zero, is kin's own: on)
     f.time[2] = static_cast<f32>(static_cast<u32>(ctx.scene.debug.surface_channel)); // (a bake's: kin_mesh_main)
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Only the private stand-in draws have spare alpha. Snapshot and debug channels retain coverage.
+    if (ctx.surface_only && _gi_proxy_depth && ctx.surface_depth == &gpu_texture(_gi_proxy_depth)->texture())
+        f.time[3] = 1.f;
+#endif
     if (ctx.environment) {
         // The picture turned by the light's rotation; in the overlay's space the
         // directions come back to the scene's first.

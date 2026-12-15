@@ -63,6 +63,7 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.37](#q637-environment-lighting-at-reflection-hits) compares reflected metals with a direct raster view under HDR light.
 [Q6.38](#q638-local-probes-at-reflection-hits) checks local captures on polished surfaces and through portals.
 [Q6.39](#q639-a-second-reflection-through-a-portal) compares a second specular bounce with a direct view into the exit room.
+[Q6.40](#q640-occlusion-and-clear-coat-in-reflections) compares coated paint and occluded copper with a direct view.
 
 ## What was measured
 
@@ -4651,6 +4652,80 @@ made whole-frame times variable, so the lower overall frame median
 is inconclusive. Tracked GPU resources stayed at 412.01 MiB in both
 modes. The viewer, captures, scripts, timing tables and test logs are
 in `out/runs/renderer-q639/measurements.zip`.
+
+## Q6.40 Occlusion and clear coat in reflections
+
+[Hardware reflection hits](rendering_3d.md#experimental-vulkan-ray-reflections)
+now read stock occlusion maps and the occlusion, clear coat and coat
+roughness outputs of opaque surface stand-ins. Occlusion darkens the
+indirect light while preserving direct light and emission. Each layer
+filters its own highlights. When both layers qualify for a second
+bounce they share a single ray. The [Vulkan tests](../experimental/vulkan_native_access/stock_proof.cpp)
+compare reflected lighting with raster lighting and check packed ORM,
+GI geometry reuse, glossy history and the fallback on a second miss.
+
+### Direct view through the mirror plane
+
+Open `out/runs/renderer-q640/atrium.html` in the native worktree.
+The mirror sees six spheres behind the camera illuminated by a local
+probe. **Raster reference** places the eye behind the mirror and
+reverses the picture horizontally. The red paint has coat roughness
+0.06, 0.22 and 0.44 from left to right. The copper has a linear
+occlusion map value of 32/255 at strengths 1.0, 0.7 and 0.4.
+Each measurement uses a 95-pixel radius inside the silhouette.
+
+| Mean absolute RGB error, 0–255 | Q6.39 | Q6.40 |
+|---|---:|---:|
+| Coated paint | 11.036 | 0.076 |
+| Occluded copper | 29.009 | 0.062 |
+| All 170,070 interior pixels | 20.022 | 0.069 |
+
+The old shader missed the highlights on the paint and lit the copper
+at full strength. With both inputs present, 95% of the sampled pixels
+differed from the direct view by at most one level in every channel.
+The maximum difference was seven. These samples isolate the two
+material properties under a fixed light.
+
+With the same six spheres at 960×540, median GPU time for the whole
+view rose from 0.396 to 0.410 ms. The 95th percentile rose from 0.402
+to 0.415 ms. All six pairs of timing blocks showed an increase, with
+a median difference of 0.014 ms across the pairs. The run measured
+336 frames per shader after warmup, without readbacks.
+
+### Atrium control and cost
+
+The eight Atrium graphs author neither effect. Two 464-frame replays
+kept the original materials, portal cameras, borrowed GI and one
+reflection bounce. All 588 requested linked views per replay used
+hybrid reflections, including 364 partial views. Of 44 image pairs,
+37 matched exactly. The other seven differed at 74 pixels in all,
+each on the bottom or right edge of the active view. The largest
+channel change was 12. Similar differences appeared in the SSR-only
+control and in repeats of the previous shader.
+
+On the RTX 4080 Laptop GPU the 960×540 replay alternated the two hit
+shaders in one process. Both used the new material bindings. The
+Q6.39 shader masked off the new occlusion index. The 1,808 frames
+included six pairs of matched moves after warmup, with 576 moving
+frames per shader and no image readbacks. All 4,702 requested linked
+views used hybrid reflections.
+
+| Time in ms | Q6.39 median | Q6.40 median | Q6.39 p95 | Q6.40 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.71 | 1.72 | 3.04 | 3.08 |
+| Scene step through present | 6.86 | 6.91 | 11.17 | 11.79 |
+| Through present with four linked views | 7.10 | 7.20 | 10.33 | 12.47 |
+
+The paired GPU differences varied in both directions, with a median
+of −0.01 ms. The frame through present took 0.08 ms longer by paired
+median. Both shaders used 412.22 MiB of tracked resources. Relative
+to the Q6.39 replay, ten extra mipmapped textures added 0.21 MiB.
+Each distinct reflection stand-in costs another 21,844 bytes of texels
+and one optional texture slot. The two shaders share this cost in
+the comparison, which excludes initial baking.
+
+The viewer, raw data, test logs and scripts are in
+`out/runs/renderer-q640/measurements.zip`.
 
 ## What to improve and how to check it
 

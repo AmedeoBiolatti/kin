@@ -795,7 +795,8 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
                render_surface({.depth = _gi_proxy_depth, .linear_colour = into}, *prepared, SurfaceOptions3D{}, stats);
     };
     // Resolve the two scratch images into a single mipmapped texture, either base colour or reflection data.
-    const auto resolve = [&](GpuTexture& output, const Texture& second, bool pack) {
+    enum class Channels { Base, Finish, Layers };
+    const auto resolve = [&](GpuTexture& output, const Texture& second, Channels channels) {
         _owner->ensure_frame();
         _owner->flush_to_frame();
         SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
@@ -814,8 +815,8 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
             SDL_GPUTextureSamplerBinding{unlit->texture().handle(), _gi_sampler},
             SDL_GPUTextureSamplerBinding{dark->texture().handle(), _gi_sampler}};
         SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
-        const std::array<f32, 4> flags{colour == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f, pack ? 1.0f : 0.0f,
-                                       0.0f, 0.0f};
+        const std::array<f32, 4> flags{colour == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f,
+                                       static_cast<f32>(channels), 0.0f, 0.0f};
         SDL_PushGPUFragmentUniformData(commands, 0, flags.data(), sizeof(flags));
         SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
         SDL_EndGPURenderPass(pass);
@@ -838,7 +839,7 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
             lit = Texture{std::make_shared<GpuTextureBackend>(std::move(emission), false, ScaleMode::Mipmapped,
                                                               TextureFormat::Rgba16Float, true)};
         }
-        if (!base || !draw(true, _gi_proxy_unlit) || !draw(false, lit) || !resolve(base, lit, false)) {
+        if (!base || !draw(true, _gi_proxy_unlit) || !draw(false, lit) || !resolve(base, lit, Channels::Base)) {
             return false;
         }
         if (emits) {
@@ -854,13 +855,20 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
                                                    gi_proxy_levels);
         if (!packed || !draw(false, _gi_proxy_unlit, SurfaceChannel3D::Normal) ||
             !draw(false, _gi_proxy_dark, SurfaceChannel3D::OcclusionRoughnessMetallic) ||
-            !resolve(packed, _gi_proxy_dark, true)) {
+            !resolve(packed, _gi_proxy_dark, Channels::Finish)) {
             return false; // the colour and emission are still usable
         }
         auto texture = std::make_shared<GpuTextureBackend>(std::move(packed), false, ScaleMode::Mipmapped,
                                                            TextureFormat::Rgba16Float, true);
         texture->native_reflection_finish = true;
         out.finish = Texture{std::move(texture)};
+        // The same scratch images still hold occlusion and clear coat. Resolve these separately so each
+        // channel can be mip-filtered and the normal/roughness map can survive a tight descriptor budget.
+        auto layers = _device->create_target(gi_proxy_side, gi_proxy_side, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, target,
+                                             SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
+        if (layers && resolve(layers, _gi_proxy_dark, Channels::Layers))
+            out.layers = Texture{std::make_shared<GpuTextureBackend>(std::move(layers), false, ScaleMode::Mipmapped,
+                                                                     TextureFormat::Rgba8, true)};
     }
 #else
     (void)finish;

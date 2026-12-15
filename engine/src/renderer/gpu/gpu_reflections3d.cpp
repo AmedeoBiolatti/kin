@@ -498,7 +498,7 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
         const auto& m = draw.material;
         taa_hash(ctx.glossy_key, m.metallic);
         taa_hash(ctx.glossy_key, m.roughness);
-        if (m.metallic_roughness || m.normal) {
+        if (m.metallic_roughness || m.normal || m.occlusion) {
             taa_hash(ctx.glossy_key, m.normal_scale);
             taa_hash(ctx.glossy_key, m.uv_scale);
             taa_hash(ctx.glossy_key, m.uv_offset);
@@ -508,6 +508,11 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
             taa_hash(ctx.glossy_key, sampler_identity(m.texture_samplers[2]));
             taa_texture_hash(ctx.glossy_key, m.metallic_roughness.backend().get());
             taa_texture_hash(ctx.glossy_key, m.normal.backend().get());
+            if (m.occlusion) {
+                taa_hash(ctx.glossy_key, m.occlusion_strength);
+                taa_hash(ctx.glossy_key, sampler_identity(m.texture_samplers[3]));
+                taa_texture_hash(ctx.glossy_key, m.occlusion.backend().get());
+            }
         }
         // Switching an emitter changes distant hits even when the receiver
         // is stationary. Continuous fades keep accumulating samples.
@@ -625,6 +630,7 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
             look.roughness = m.roughness;
             look.metallic = m.metallic;
             look.metallic_roughness = proxy->finish;
+            look.occlusion = proxy->layers;
             if (proxy->emission) {
                 look.emissive_texture = proxy->emission;
                 look.set_emission({1, 1, 1});

@@ -33,12 +33,28 @@ float environment_footprint(vec3 ab, vec3 ac, vec3 db, vec3 dc, vec3 normal, vec
 // The continuing ray carries only the part of the specular response it can replace.
 struct SpecularBounce {
     vec3 origin, way;
-    vec3 weight, fallback;
+    vec3 weight, fallback; // fallback already includes the separate base and coat weights
 };
+
+vec3 reflected_sky(vec3 mirror, vec3 bent, float blur) {
+    if (p.environment.y > 0.0)
+        return textureLod(uEnvSpecular, vec3(environment_uv(mirror), 0.0), blur * p.environment.y).rgb *
+               p.environment.x;
+    return ambient_light(bent);
+}
+
+// A weak dielectric highlight does not warrant another query, but its grazing reflection can.
+vec3 continuation(vec3 response, float blur) {
+    float strength = max(max(response.r, response.g), response.b);
+    return response * (1.0 - smoothstep(.06, .18, blur)) * smoothstep(.05, .15, strength);
+}
 
 // Use the incident ray in the final room as the view.
 vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint,
-                        bool can_continue, out SpecularBounce next) {
+                        vec3 layers, bool can_continue, out SpecularBounce next) {
+    float occlusion = clamp(layers.x, 0.0, 1.0);
+    float coat = layers.y;
+    float coat_roughness = clamp(layers.z, 0.045, 1.0);
     vec3 base = m.albedo_side.rgb;
     float metallic = clamp(m.mask.w, 0.0, 1.0);
     float roughness = clamp(m.emission.w, 0.045, 1.0);
@@ -48,7 +64,7 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
     bool multi = p.fill_colour.w > 0.5;
     vec3 boost = multi ? vec3(1) + f0 * (1.0 / max(ab.x + ab.y, 1e-3) - 1.0) : vec3(1);
     Surface s = Surface(shading, to_eye, nv, roughness * roughness, base * (1.0 - metallic), f0, boost,
-                        vec3(0), 0.0, 0.0, 0.04, 0.0, vec2(1));
+                        vec3(0), coat, coat_roughness * coat_roughness, 0.04, 0.0, vec2(1));
 
     // The GGX mip already accounts for roughness. Only the broader probe lookup bends toward the normal.
     vec3 mirror = reflect(-to_eye, shading);
@@ -56,10 +72,14 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
     r = dot(r, r) > 1e-12 ? normalize(r) : shading;
     vec3 around = ambient_light(shading);
     float blur = max(roughness, footprint);
-    vec3 above = p.environment.y > 0.0
-                     ? textureLod(uEnvSpecular, vec3(environment_uv(mirror), 0.0), blur * p.environment.y).rgb *
-                           p.environment.x
-                     : ambient_light(r);
+    vec3 above = reflected_sky(mirror, r, blur);
+    float coat_blur = max(coat_roughness, footprint);
+    vec3 coat_above = vec3(0);
+    if (coat > 0.0) {
+        vec3 bent = mix(mirror, shading, s.coat_alpha);
+        bent = dot(bent, bent) > 1e-12 ? normalize(bent) : shading;
+        coat_above = reflected_sky(mirror, bent, coat_blur);
+    }
     // Match raster precedence: GI replaces local diffuse, local reflections replace GI specular.
     if (p.local.probes.x > 0.5) {
         vec4 diffuse = kin_probe_irradiance(hit, shading);
@@ -77,34 +97,49 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
             float seen = clamp(dot(traced, luma) / max(dot(ambient_light(r), luma), 1e-6), 0.0, 1.0);
             float smooth_share = (1.0 - roughness) * (1.0 - roughness);
             above = mix(above, mix(traced, above * seen, smooth_share), coverage);
+            if (coat > 0.0) {
+                float coat_smooth = (1.0 - coat_roughness) * (1.0 - coat_roughness);
+                coat_above = mix(coat_above, mix(traced, coat_above * seen, coat_smooth), coverage);
+            }
         }
     }
     if (p.local.probes.x > 0.5) {
         float own;
         vec4 local = kin_probe_reflection(hit, mirror, blur * p.local.probes.y, own);
         above = local.rgb + above * (1.0 - local.a);
+        if (coat > 0.0) {
+            vec4 coated = kin_probe_reflection(hit, mirror, coat_blur * p.local.probes.y, own);
+            coat_above = coated.rgb + coat_above * (1.0 - coated.a);
+        }
     }
     vec3 dielectric = multi ? sky_reflectance(vec3(0.04), ab) : vec3(0.04 * ab.x + ab.y);
     vec3 metal = multi ? sky_reflectance(base, ab) : base * ab.x + ab.y * fresnel_edge(base);
-    vec3 specular = mix(dielectric, metal, metallic);
+    // Match kin_coated. Occlusion applies only to indirect light, including a continuing ray.
+    float under = 1.0 - coat * fresnel(vec3(0.04), nv).x;
+    vec3 specular = under * mix(dielectric, metal, metallic);
+    vec3 coat_specular = vec3(0);
+    if (coat > 0.0)
+        coat_specular = coat * sky_reflectance(vec3(0.04), environment_brdf(coat_roughness, nv));
     next.weight = vec3(0);
-    if (can_continue && blur < .18 && nv > 0.0 && dot(mirror, n) > 0.0) {
-        // Fade between the sharp-mirror and full-rate glossy thresholds. A weak dielectric
-        // highlight does not warrant another query, but its grazing reflection can.
-        float strength = max(max(specular.r, specular.g), specular.b);
-        float share = (1.0 - smoothstep(.06, .18, blur)) * smoothstep(.05, .15, strength);
-        next.weight = specular * share;
-        next.fallback = above;
+    if (can_continue && nv > 0.0 && dot(mirror, n) > 0.0 && (blur < .18 || (coat > 0.0 && coat_blur < .18))) {
+        // Both lobes point along the same mirror ray but see different mip levels on a miss.
+        vec3 base_ray = continuation(specular, blur);
+        vec3 coat_ray = continuation(coat_specular, coat_blur);
+        next.weight = occlusion * (base_ray + coat_ray);
+        next.fallback = occlusion * (base_ray * above + coat_ray * coat_above);
         next.origin = hit + n * p.tuning.y;
         next.way = mirror;
-        specular -= next.weight;
+        specular -= base_ray;
+        coat_specular -= coat_ray;
     }
-    vec3 light = s.diffuse * (vec3(1) - dielectric) * around + specular * above;
+    vec3 diffuse = under * s.diffuse * (vec3(1) - dielectric) * around;
+    vec3 light = occlusion * (diffuse + specular * above + coat_specular * coat_above);
 
     vec3 sun = p.sun_direction.xyz;
     if (dot(shading, sun) > 0.0 && any(greaterThan(p.sun_colour.rgb, vec3(0)))) {
         Surface disc = s;
         disc.alpha = max(s.alpha, p.sun_colour.w);
+        disc.coat_alpha = max(s.coat_alpha, p.sun_colour.w);
         float seen = mix(1.0, visibility(hit, n, sun, p.tuning.x), p.sun_direction.w);
         light += shade(disc, sun, p.sun_colour.rgb * seen);
     }
@@ -136,7 +171,9 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
                 continue;
         }
         Surface local = s;
-        local.alpha = max(s.alpha, sqrt(clamp(lamp.colour.w / max(d2, 1e-8), 0.0, 1.0)));
+        float span = sqrt(clamp(lamp.colour.w / max(d2, 1e-8), 0.0, 1.0));
+        local.alpha = max(s.alpha, span);
+        local.coat_alpha = max(s.coat_alpha, span);
         light += shade(local, toward, lamp.colour.rgb * (window * window / max(d2, lamp.colour.w)));
     }
     return m.emission.rgb + light;

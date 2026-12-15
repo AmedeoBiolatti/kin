@@ -1265,7 +1265,7 @@ private:
         f32 time = 0; // a later reflection view may need more channels at the original bake time
         bool tried_finish = false;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-        Texture finish;
+        Texture finish, layers; // signed tangent XY + roughness/metallic, then occlusion + clear coat
 #endif
     };
     static bool gi_proxied(const Material3D& material);

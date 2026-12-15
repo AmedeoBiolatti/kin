@@ -73,6 +73,16 @@ void main() {
     }
 #endif
     FragColor = kin_output(c, alpha);
+#ifdef KIN_SURFACE
+    // Only the private reflection bake consumes these alpha channels. An old shader writes
+    // coverage (one) to both, which decodes to an uncoated surface.
+    if (frame.time.w > 0.5) {
+        if (frame.time.z == 2.0)
+            FragColor.a = 1.0 - s.clearcoat;
+        if (frame.time.z == 3.0)
+            FragColor.a = s.clearcoat_roughness;
+    }
+#endif
 #ifdef KIN_VELOCITY
     FragVelocity = vec4(0.0, kin_independent_motion(vCurrent, vOldInCurrent) > motion_footprint ? 4.0 : 0.0, kin_velocity(vCurrent, vPrevious, vFresh));
 #endif

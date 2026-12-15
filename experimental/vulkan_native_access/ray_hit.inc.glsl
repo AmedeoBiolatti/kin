@@ -149,6 +149,7 @@ vec4 trace_reflection_hit(vec3 origin, vec3 way, float travelled, inout int cros
     vec3 shading = n;
 #ifdef KIN_REFLECTIONS
     float footprint = 0.0;
+    vec3 layers = vec3(1.0, 0.0, 0.045); // occlusion, coat and coat roughness
 #endif
     if (m.triangles.z != 0xffffffffu) {
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(ray, true);
@@ -171,14 +172,14 @@ vec4 trace_reflection_hit(vec3 origin, vec3 way, float travelled, inout int cros
             HitAttributes surface = surface_at(m, primitive, bary, mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)));
             apply_maps(m, surface, distance);
 #ifdef KIN_REFLECTIONS
-            shading = reflection_maps(m, surface, distance, shading, back ? -1.0 : 1.0);
+            shading = reflection_maps(m, surface, distance, shading, back ? -1.0 : 1.0, layers);
 #endif
         }
 #endif
     }
     vec3 hit = origin + way * segment;
 #ifdef KIN_REFLECTIONS
-    vec3 light = reflected_lighting(m, hit, n, shading, -way, footprint, can_continue, next);
+    vec3 light = reflected_lighting(m, hit, n, shading, -way, footprint, layers, can_continue, next);
     return vec4(light, distance);
 #else
     vec3 toward = normalize(p.sun_direction.xyz);

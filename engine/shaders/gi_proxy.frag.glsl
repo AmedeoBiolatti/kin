@@ -11,12 +11,17 @@ layout(set = 2, binding = 0) uniform sampler2D uUnlit;
 layout(set = 2, binding = 1) uniform sampler2D uEmission;
 
 layout(std140, set = 3, binding = 0) uniform Proxy {
-    vec4 flags; // x: write encoded base colour, y: pack reflection channels instead
+    vec4 flags; // x: write encoded base colour, y: 1 for normal/roughness/metallic, 2 for occlusion/coat
 };
 
 void main() {
     const ivec2 at = ivec2(gl_FragCoord.xy);
     const vec4 unlit = texelFetch(uUnlit, at, 0);
+    if (flags.y > 1.5) {
+        const vec4 orm = texelFetch(uEmission, at, 0);
+        FragColor = vec4(orm.r, 1.0 - unlit.a, orm.a, 1.0);
+        return;
+    }
     if (flags.y > 0.5) {
         // Normal and ORM draws reuse the same scratch targets. The bake square has U along +X, V along +Z
         // and faces +Y. Kin's normal maps subtract the bitangent, so tangent XY is world (X, -Z).

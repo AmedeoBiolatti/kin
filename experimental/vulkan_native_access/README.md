@@ -1686,8 +1686,11 @@ Visibility rays still start on the geometric normal's side of the triangle.
 
 The 96-byte material record keeps its stride. The attribute offset is
 in floats, with `UINT32_MAX` for geometry alone. In reflection dispatches,
-`triangles.w` holds the one-based metallic-roughness and normal indices
-in its low two bytes. `emission.w` stores roughness, `mask.w` stores
+`triangles.w` holds four one-based texture indices, from low to high
+byte, for metallic-roughness, normal, baked finish and occlusion.
+`maps.z` retains the colour decoding flags in the low bits and stores
+occlusion strength as UNORM16 in the high half.
+`emission.w` stores roughness, `mask.w` stores
 metallic and `maps.w` stores the normal scale bits. A GI dispatch keeps
 its emission group in that last word and uses its own material upload.
 
@@ -1730,8 +1733,16 @@ the final ray and uses the change in interpolated vertex normal across
 the ray's pixel footprint to set a minimum specular mip. This estimate
 omits normal-map derivatives. Material maps retain their own filtering
 and 128 slots. A mapped reflection pipeline needs 136 sampled images
-and samplers. The approximation omits projected lamp images, occlusion
-maps and direct area lighting.
+and samplers. The approximation omits projected lamp images and direct
+area lighting.
+
+Stock occlusion uses the linear red channel and the material's strength.
+Packed ORM with a common sampler takes one slot and one lookup. A hit
+without retained UVs or a free slot keeps full ambient visibility.
+Occlusion scales diffuse and specular indirect light, including clear
+coat. Emission and direct lighting are independent of that visibility.
+The coat shares the base normal and filters the environment and local
+probes at its own roughness.
 
 With `scene.ssr.native_second_bounce`, a polished hardware hit can
 continue the path once. The same loop evaluates both hits against the
@@ -1741,6 +1752,9 @@ that would enter the surface. The weight fades out between 0.06 and
 0.18 effective roughness and fades in as the strongest channel of the
 integrated specular response rises from 0.05 to 0.15. This skips weak
 dielectric reflections while allowing strong grazing reflections.
+The base and coat compute these weights separately. Both use the same
+ray direction, so a single additional query covers both. On a miss
+the fallback restores each layer at its own filtered brightness.
 
 Only that share of the first surface's indirect specular light changes.
 A miss keeps the filtered fallback. A hit supplies current lighting
@@ -1777,9 +1791,16 @@ linear RGBA16F texture with mips stores signed tangent XY, roughness
 and metallic. This costs 43,688 bytes of texels per distinct material.
 The hit reconstructs positive tangent Z and uses the triangle's UV
 frame. The graph already applied its UV transform and normal strength.
-The third byte of `triangles.w` indexes the map. Required maps take
-priority in the 128-entry table. A zero index leaves the original
-scalar factors and mesh normal in use. GI alone skips this bake.
+
+The same draws leave one minus coat strength in the normal target's
+alpha and coat roughness in the ORM target's alpha. Older cooked
+shaders wrote coverage there, so they decode as uncoated. Public
+surface captures still write coverage. A second resolve packs
+occlusion, coat strength and coat roughness into a 64×64 linear RGBA8
+texture with mips, adding 21,844 bytes per distinct stand-in. GI alone
+skips both reflection textures. The 128-entry table binds required
+maps first, then baked finishes, then occlusion and coat. A missing
+finish leaves the material's scalar factors and mesh normal in use.
 
 Reflection rays use the same eight one-way apertures as voxel probes.
 Each query ends at the nearest front-facing opening or the remaining
@@ -1881,7 +1902,8 @@ Motion vectors and the change in jitter locate the previous sample.
 Each camera owns its own history. A cut, skipped frame, resize, large
 camera step, changed trace distance or roughness limit discards it.
 Switching a draw's emission on or off, changing its metallic or
-roughness factors, or editing the normal or metallic-roughness maps
+roughness factors, changing occlusion strength or editing the normal,
+metallic-roughness or occlusion maps
 resets the view's reflection history, including offscreen changes.
 Continuous lamp fades retain history and can lag behind rapid changes.
 Moving geometry, depth edges, changed normals and changed roughness

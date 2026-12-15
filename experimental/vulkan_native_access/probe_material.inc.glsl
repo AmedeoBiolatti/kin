@@ -73,10 +73,19 @@ void apply_maps(inout Material m, HitAttributes hit, float distance) {
 }
 
 #ifdef KIN_REFLECTIONS
-vec3 reflection_maps(inout Material m, HitAttributes hit, float distance, vec3 n, float front) {
+vec3 reflection_maps(inout Material m, HitAttributes hit, float distance, vec3 n, float front,
+                     inout vec3 layers) {
     uint mr = m.triangles.w & 255u;
     uint normal = (m.triangles.w >> 8u) & 255u;
-    uint finish = m.triangles.w >> 16u;
+    uint finish = (m.triangles.w >> 16u) & 255u;
+    uint occlusion = m.triangles.w >> 24u;
+    vec3 orm;
+    if (occlusion != 0u) {
+        orm = sample_map(occlusion, hit, distance, false).rgb;
+        layers.x = mix(1.0, orm.r, float(m.maps.z >> 16u) / 65535.0);
+        if (finish != 0u)
+            layers.yz = orm.gb; // only the stand-in packs coat and coat roughness here
+    }
     vec3 v;
     if (finish != 0u) {
         // gi_proxy.frag has already applied the graph, including UV transforms, factors and normal strength.
@@ -86,7 +95,7 @@ vec3 reflection_maps(inout Material m, HitAttributes hit, float distance, vec3 n
         v = vec3(baked.xy, -1.0);
     } else {
         if (mr != 0u) {
-            vec2 factors = sample_map(mr, hit, distance, false).bg;
+            vec2 factors = mr == occlusion ? orm.bg : sample_map(mr, hit, distance, false).bg;
             m.mask.w *= factors.x;
             m.emission.w *= factors.y;
         }

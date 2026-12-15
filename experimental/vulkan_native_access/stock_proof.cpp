@@ -400,7 +400,8 @@ void check_reflection_materials(Fixture& f) {
     };
     const auto read = [&] {
         const auto pixels = f.picture(view);
-        check(stats.ray_reflections_active, stats.ray_reflections_fallback);
+        if (scene.ssr.enabled)
+            check(stats.ray_reflections_active, stats.ray_reflections_fallback);
         const auto i = (view.size().y / 2 * view.size().x + view.size().x / 2) * 4;
         return std::array<int, 3>{pixels[i], pixels[i + 1], pixels[i + 2]};
     };
@@ -475,16 +476,31 @@ void check_reflection_materials(Fixture& f) {
         wall.normal_scale = 0;
         check(reflected() == flat && stats.ray_reflections_shared, "shared geometry uses current material factors");
 
+        const auto compare = [&] {
+            const auto camera = scene.camera;
+            scene.clear();
+            scene.ssr.enabled = false;
+            scene.camera = Camera3D::look_at({0, 0, -6}, {}, 40);
+            check(bool(scene.draw(sample, Mat4f::translation({0, 0, 8}) * f.face, wall)), "direct material");
+            const auto direct = read();
+            scene.camera = camera;
+            scene.ssr.enabled = true;
+            const auto ray = reflected();
+            for (int c = 0; c < 3; ++c)
+                check(std::abs(direct[c] - ray[c]) <= 4, "reflected material matches direct raster lighting");
+            return ray;
+        };
+        const auto stock = wall;
+
         if (shader_compiler_available()) {
             const auto path = std::filesystem::path{KIN_TEST_MATERIAL_SHADERS} / "reflection_finish.kingraph";
             const auto graph = f.raster.compile_material_graph(path);
             check(bool(graph), diagnostics3d_text(graph.diagnostics));
-            const auto stock = wall;
             wall.surface = graph->surface;
             wall.normal = {};
             wall.roughness = .35f;
             wall.shader_params[0] = .1f;
-            wall.shader_params[1] = wall.shader_params[6] = 1;
+            wall.shader_params[1] = wall.shader_params[6] = wall.shader_params[8] = 1;
             scene.lights.sun = {.direction = {0, 0, -1}, .color = {.15f, .15f, .15f}};
 
             // Bake GI at time .25 (roughness .35), then ask for reflections when the graph would be rough.
@@ -527,10 +543,64 @@ void check_reflection_materials(Fixture& f) {
             wall.shader_params[5] = .8f;
             scene.lights.sun.direction = {0, -1, -.2f};
             check(matches(reflected(), bent), "graph normal preserves the bitangent sign on a rotated face");
+
+            wall.shader_params[5] = 0;
+            wall.shader_params[6] = 1;
+            scene.lights.sun = {.direction = {0, 0, -1}, .color = {.15f, .15f, .15f}};
+            const auto bare = compare();
+            wall.shader_params[9] = 1;
+            wall.shader_params[10] = .25f;
+            const auto coated = compare();
+            wall.shader_params[10] = .65f;
+            const auto matte = compare();
+            check(coated[1] > bare[1] + 40 && matte[1] < coated[1] - 30, "coat highlight and roughness");
+            scene.lights.sun.color = {0, 0, 0};
+            scene.lights.ambient = {.6f, .6f, .6f};
+            check(compare()[0] > 120, "lit graph under coat");
+            wall.shader_params[8] = 0;
+            const auto hidden = compare();
+            check(hidden[0] < 8 && hidden[1] < 8, "graph occlusion attenuates both layers");
             wall = stock;
-            scene.lights.sun.direction = {-1, 0, -.2f};
+            scene.lights.ambient = {0, 0, 0};
+            scene.lights.sun = {.direction = {-1, 0, -.2f}, .color = {1, 1, 1}};
             std::cout << "PASS reflected graph channels, cached GI upgrade and full map table\n";
         }
+
+        gi.enabled = true;
+        const u8 occluded[] = {0, 255, 255, 255};
+        wall.normal = {};
+        wall.occlusion = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, occluded);
+        wall.set_emission({0, .2f, 0});
+        const auto lit = reflected();
+        check(lit[0] == flat[0] && lit[1] > 45 && stats.ray_reflections_shared,
+              "occlusion leaves direct light and emission intact on shared geometry");
+        gi.enabled = false;
+        wall.emissive = 0;
+        scene.lights.sun.color = {0, 0, 0};
+        scene.lights.ambient = {.6f, .6f, .6f};
+        const auto dark = compare();
+        wall.occlusion_strength = .5f;
+        const auto half = compare();
+        wall.occlusion_strength = 0;
+        const auto clear = compare();
+        check(dark[0] < 8 && half[0] > 90 && clear[0] > half[0] + 30, "linear occlusion and strength");
+        wall.occlusion_strength = 1;
+        const u8 orm[] = {128, 128, 192, 255};
+        wall.occlusion = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, orm);
+        wall.metallic_roughness = wall.occlusion;
+        wall.metallic = 1;
+        check(compare()[0] > 90, "one linear occlusion, roughness and metallic texture");
+        wall.metallic_roughness = {};
+        scene.taa.enabled = scene.ssr.native_glossy = true;
+        reflected();
+        reflected();
+        check(stats.ray_glossy_history, "static occlusion keeps history");
+        wall.occlusion_strength = .25f;
+        reflected();
+        check(stats.ray_glossy_active && !stats.ray_glossy_history, "occlusion strength resets glossy history");
+        wall = stock;
+        scene.lights.sun.color = {1, 1, 1};
+        scene.lights.ambient = {0, 0, 0};
     }
     scene.global_illumination.enabled = false;
     scene.taa.enabled = scene.ssr.native_glossy = true;
@@ -805,6 +875,21 @@ void check_second_bounce(Fixture& f) {
     check(read() == twice, "both bounces fit within the distance budget");
     submit(false);
     check(read() == single, "missing second hit retains the first");
+    if (SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps",
+                               false)) {
+        const u8 black[] = {0, 0, 0, 255};
+        panel.occlusion = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, black);
+        panel.occlusion_strength = .75f;
+        submit();
+        const auto dim = read();
+        check(dim[0] == single[0] && dim[1] > 50 && dim[1] < twice[1] - 50, "occluded second bounce");
+        submit(false);
+        const auto miss = read();
+        scene.ssr.native_second_bounce = false;
+        check(read() == miss && miss[2] < single[2] - 40, "occluded miss restores the weighted fallback");
+        scene.ssr.native_second_bounce = true;
+        panel.occlusion = {};
+    }
     panel.roughness = .12f;
     submit();
     const auto faded = read();

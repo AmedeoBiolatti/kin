@@ -101,7 +101,7 @@ vec4 trace_reflections(vec3 origin, vec3 way) {
                 float extra = (fog_opacity(hit.w) - a) / max(1.0 - a, 1e-6);
                 hit.rgb = mix(hit.rgb, p.fog.rgb, extra);
             }
-            first.rgb += weight * (valid ? hit.rgb : fallback);
+            first.rgb += valid ? weight * hit.rgb : fallback;
         }
     }
     first.rgb = clamp(first.rgb, vec3(0), vec3(65504));

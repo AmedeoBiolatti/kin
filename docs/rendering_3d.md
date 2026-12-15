@@ -3883,7 +3883,11 @@ At the hit, stock materials use the same GGX response as the visible
 surface. The hit's roughness controls the width of its highlight and
 metallic controls its tint. Linear metallic-roughness maps supply
 roughness in green and metallic in blue. Tangent-space normal maps
-use `normal_scale` and the material's UV transform.
+use `normal_scale` and the material's UV transform. The red channel of
+`occlusion` attenuates indirect light according to `occlusion_strength`.
+Direct highlights and emission stay intact. A packed occlusion,
+roughness and metallic texture can use one slot when both maps share
+the texture and sampler.
 
 Hits use the view's filtered HDR environment or procedural sky, with
 hemispheric ambient light as the fallback. The final ray segment sets
@@ -3919,6 +3923,8 @@ metal can show another object behind the camera. The effect fades out
 between 0.06 and 0.18 roughness, including blur from surface curvature.
 The extra hit replaces the corresponding share of indirect specular
 light. The first surface keeps its emission, direct and diffuse light.
+When a surface has clear coat, each layer uses its own roughness
+and both share one continuing ray. Occlusion applies to both layers.
 When the ray misses or runs out of range, the first surface keeps its
 original lighting. Screen-space hits still use the previous picture.
 
@@ -3932,12 +3938,15 @@ the renderer first looks for a reliable screen-space hit. This keeps
 the visible character, material detail and lighting in the reflection.
 Hardware rays fill gaps using rigid meshes. Opaque graphs and surface
 shaders with a GI stand-in and no vertex offsets supply baked base
-colour, emission, roughness, metallic and tangent-space normal detail.
+colour, emission, roughness, metallic, tangent-space normal, occlusion,
+clear coat and coat roughness. Recompile previously cooked surface
+shaders and graphs to see clear coat in hardware reflections.
 The 64×64 bake captures one UV square at the time the stand-in was
 first needed, even if GI ran before reflections. Fine features can
 soften. World-space and view-dependent effects see the bake's flat
-square from above. If the extra map cannot be baked or bound, the hit
-uses the material's scalar factors and the mesh normal.
+square from above. When the texture table fills, occlusion and clear
+coat drop out first. If the normal and roughness map also cannot be
+baked or bound, the hit uses the material's scalar factors and mesh normal.
 Skinned meshes and planar pictures remain screen-space contributions.
 The first frame after a cut has only the hardware contribution.
 

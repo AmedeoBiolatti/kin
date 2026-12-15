@@ -417,6 +417,11 @@ bool smooth_normals(const GpuMesh3D& mesh) {
     return false;
 }
 
+// A stock mesh can still reflect without occlusion when UVs or descriptor indexing are unavailable.
+bool uses_occlusion(const Material3D& m, const GpuMesh3D& mesh, bool maps_enabled) {
+    return maps_enabled && m.occlusion && m.occlusion_strength != 0 && !mesh.native_vertices.empty();
+}
+
 // Lower bound on UV area per unit mesh area, shared by every instance.
 // A single bad triangle rules out skipping this mesh. Pad both cross products
 // for float rounding, especially for nearly parallel edges.
@@ -714,6 +719,9 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
         state.device->retire_native();
         state.collect();
         native_require(scene.diagnostics().empty(), "native scene has rejected source submissions");
+        const bool reflection_maps =
+            reflections &&
+            SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(state.device->handle()), "kin.vulkan.rt.maps", false);
         for (const auto& particles : scene.particle_draws())
             native_require(!particles.count || !particles.look.casts_shadow, "native particle casters unsupported");
         if (const auto* overlay = scene.overlay_if_any())
@@ -737,8 +745,10 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             native_require(draw.first <= rows.size() && draw.count <= rows.size() - draw.first,
                            "native instance range");
             native_require(draw.count <= state.limits.instances - copies.size(), "native instance budget exhausted");
-            const bool mapped = probes && (draw.material.texture || draw.material.emissive_texture ||
-                                           (reflections && (draw.material.metallic_roughness || draw.material.normal)));
+            const auto& material = draw.material;
+            const bool mapped = probes && (material.texture || material.emissive_texture ||
+                                           (reflections && (material.metallic_roughness || material.normal)) ||
+                                           uses_occlusion(material, *mesh, reflection_maps));
             // Map nodes keep stable addresses across rehashes. The index is valid
             // only if this prepare has already put this node in the ordered list.
             auto& cached = state.cache[mesh];
@@ -754,7 +764,6 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             } else {
                 wanted[cached.index].mapped |= mapped;
             }
-            const auto& material = draw.material;
             const bool masked = material.blend == Blend3D::Mask;
             const auto* texture = masked ? GpuRenderer3D::gpu_texture(material.texture) : nullptr;
             float density = 0;
@@ -960,7 +969,7 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                                gpu->texture().handle() != renderer->_drawn_picture,
                            "native GI requires a sampled colour map on the same renderer");
             native_require(maps_enabled, "native GI descriptor indexing unavailable");
-            const bool data = channel == 1 || channel == 2;
+            const bool data = channel >= 1 && channel <= 3;
             switch (gpu->texture().format()) {
             // Gamma renderers keep sRGB bytes in UNORM views, including compressed DDS maps.
             case SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM:
@@ -971,9 +980,14 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                 if (!data)
                     decode |= channel == 0 ? 1u : 2u;
                 break;
+            case SDL_GPU_TEXTUREFORMAT_BC4_R_UNORM:
+            case SDL_GPU_TEXTUREFORMAT_R32_FLOAT:
+                native_require(channel == 3, "native ray single-channel map requires occlusion");
+                break;
             case SDL_GPU_TEXTUREFORMAT_BC5_RG_UNORM:
             case SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT:
-                native_require(channel == 2, "native ray two-channel map requires a normal");
+                native_require(channel == 2 || channel == 3,
+                               "native ray two-channel map requires a normal or occlusion");
                 break;
             case SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT:
                 native_require(reflections, "native GI unsupported colour map format");
@@ -993,7 +1007,7 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             auto pos = std::find(state.map_ids.begin(), state.map_ids.end(), key);
             if (pos != state.map_ids.end())
                 return u32(pos - state.map_ids.begin()) + 1;
-            if (gpu->native_reflection_finish && state.maps.size() == KIN_VK_PROBE_MAPS)
+            if ((gpu->native_reflection_finish || channel == 3) && state.maps.size() == KIN_VK_PROBE_MAPS)
                 return 0; // keep the authored scalar factors
             native_require(state.maps.size() < KIN_VK_PROBE_MAPS, "native GI map limit exceeded");
             state.map_ids.push_back(key);
@@ -1032,7 +1046,7 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
         };
         const bool history = !reflections && scene.global_illumination.probes.native_adaptive_history;
         // Bind optional surface data last. Even a full descriptor table can still reflect the baked colour.
-        std::vector<std::pair<const Scene3D::Draw*, std::size_t>> finishes;
+        std::vector<std::pair<const Scene3D::Draw*, std::size_t>> finishes, occlusions;
         bool grouped = false;
         float min_density = std::numeric_limits<float>::max();
         for (const auto& draw : scene.draws()) {
@@ -1057,6 +1071,10 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                     const auto factors = bind(m.metallic_roughness, m, 1, decode);
                     const auto normal = bind(m.normal, m, 2, decode);
                     surface_maps = factors | (normal << 8);
+                }
+                if (uses_occlusion(m, *entry->key, maps_enabled)) {
+                    native_require(std::isfinite(m.occlusion_strength), "invalid reflection occlusion strength");
+                    occlusions.emplace_back(&draw, state.materials.size());
                 }
                 if (reuse_gi && (surface_maps || entry->smooth))
                     state.pool->hit_attributes(*entry->blas, *entry->key);
@@ -1113,6 +1131,25 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             const auto finish = bind(m.metallic_roughness, m, 1, decode);
             for (u32 i = 0; i < draw->count; ++i)
                 state.materials[first + i].triangles[3] = finish << 16;
+        }
+        // Preserve the existing map priority. A packed ORM shared with metallic-roughness reuses its slot.
+        for (const auto& [draw, first] : occlusions) {
+            const auto& m = draw->material;
+            u32 decode = 0;
+            const auto index = bind(m.occlusion, m, 3, decode);
+            if (!index)
+                continue;
+            const auto* entry = state.copies[first].entry;
+            // A shared GI build may not have needed attributes for an occlusion-only mesh.
+            if (reuse_gi)
+                state.pool->hit_attributes(*entry->blas, *entry->key);
+            const u32 strength = u32(std::clamp(m.occlusion_strength, 0.f, 1.f) * 65535.f + .5f);
+            for (u32 i = 0; i < draw->count; ++i) {
+                auto& material = state.materials[first + i];
+                material.triangles[2] = u32(entry->blas->attributes.offset / sizeof(f32));
+                material.triangles[3] |= index << 24;
+                material.maps[2] |= strength << 16;
+            }
         }
         state.cutout_density = min_density < std::numeric_limits<float>::max() ? min_density : 0;
         if (!reflections)
