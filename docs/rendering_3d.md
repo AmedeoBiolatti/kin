@@ -1349,9 +1349,13 @@ the plan's G5b results.
   while that still has room, and one its rays found inside something stays
   so till they say otherwise: moved or woken, a probe would light with what it saw from elsewhere till its next
   update), and a probe new to its window starts empty. Each render a batch of them (`per_render`, 2,048; 0, all;
-  at most a million rays) each casts `rays` rays (128, a spherical Fibonacci set turned each render) through the
-  voxels, from the finest window that holds it on to the coarser ones: a hit reads the lit scene, a miss the sky (the
-  environment's specular chain, or the ambient and ground ambient). Probes new to their windows go first.
+  at most a million rays) each casts `rays` rays (128) through the voxels, from the finest window that holds it
+  on to the coarser ones. A hit reads the lit scene, a miss the sky (the environment's specular chain, or the
+  ambient and ground ambient). The lighting rays form a spherical Fibonacci set. Each successive stored probe
+  starts one golden angle farther around the sphere before the common rotation changes each render.
+  This gives neighbouring probes different samples even when they update together. Native ray queries use
+  the same directions for lighting. The 16 classification rays in adaptive mode stay fixed.
+  Probes new to their windows go first.
   If one level takes several batches to initialize, Kin first visits probes nearest the meshes, then the other
   corners of their lookup cells, then the remaining probes. It estimates the first two groups from mesh bounds
   expanded by half and one probe spacing respectively, plus the normal bias. Within each group it visits one
@@ -3744,7 +3748,9 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   Blocking a red beam leaves a nearby blue beam's history weight alone. Beams that share
   a channel still share its history. Slower GI levels give more weight to each new sample.
   The history cap applies in full within one probe spacing of the receiving opening's centre.
-  Beyond that spacing, the cap eases back to 1 over a distance equal to the lamp's reach.
+  Beyond that spacing, the cap eases back to 1 over the lamp's reach for short beams.
+  For a reach longer than two spacings, the fade spans the geometric mean of two spacings and the
+  reach. For example, a reach of eight spacings gives a fade of four spacings beyond the first.
   The usual probe age and hysteresis limits still apply. This keeps a moving lamp from repeatedly
   discarding unrelated bounce on [distant walls](rendering_quality.md#atrium-lighting-through-a-portal-crossing).
   Probe distance history and the ray budget stay unchanged. Detection uses

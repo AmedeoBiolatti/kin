@@ -25,6 +25,7 @@ layout(set = 1, binding = 1, rg16f) uniform image3D uMoments;
 layout(set = 1, binding = 2, rgba16f) uniform image3D uProbeData;
 
 #include "kin_gi.inc.glsl"
+#include "kin_gi_rays.inc.glsl"
 
 struct Opening {
     vec4 area; // xyz: receiving opening, w: lamp reach
@@ -74,13 +75,6 @@ bool changed(vec3 target, vec3 previous) {
     return any(greaterThan(abs(target - previous), tolerance));
 }
 #endif
-
-vec3 fibonacci(uint i, uint n) {
-    const float phi = 2.399963229728653 * float(i);
-    const float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
-    const float r = sqrt(max(0.0, 1.0 - z * z));
-    return vec3(cos(phi) * r, sin(phi) * r, z);
-}
 
 // The texel of an n x n tile (a map inside a border of one) whose value texel `t` holds: itself inside, its octahedral
 // neighbour on the border.
@@ -161,12 +155,13 @@ void main() {
             const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
             for (int i = 0; i < int(p.misc.w); ++i) {
                 const vec4 area = p.openings[i].area;
-                // A moving lamp can refresh this region every frame. Keep the fast response
-                // within one probe spacing of the opening, then relax the cap over its reach
-                // so a distant beam doesn't repeatedly discard unrelated bounce.
+                // A moving lamp can refresh this region every frame. Keep the full
+                // response within one spacing. For long beams, fade over the geometric
+                // mean of two spacings and the reach to protect distant bounce.
                 const float d = distance(at, area.xyz) - spacing;
                 if (d < area.w) {
-                    const float fade = smoothstep(0.0, area.w, d);
+                    const float range = min(area.w, sqrt(2.0 * spacing * area.w));
+                    const float fade = smoothstep(0.0, range, d);
                     const float limit = mix(p.openings[i].history[k], 1.0, fade);
                     const vec3 cap = mix(vec3(1.0), vec3(limit), p.openings[i].channels.rgb);
                     irradiance_history = min(irradiance_history, cap);
@@ -203,7 +198,7 @@ void main() {
 #endif
         found[r] = v;
         if (split) non_solar[r] = answer(p.batch.w + b * n + r).rgb;
-        ways[r] = normalize(mat3(p.rotation) * fibonacci(r, n));
+        ways[r] = normalize(mat3(p.rotation) * kin_gi_fibonacci(r, n, uint(index)));
 #ifndef KIN_GI_ADAPTIVE
         if (v.w < 0.0) {
             atomicAdd(backs, 1u);

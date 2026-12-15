@@ -365,8 +365,18 @@ void update_contracts(Window& window) {
     f.run();
     constant({1.68f, 3.5f, 7, 4});
     near(f.moments[0], .625f, "a fading opening preserves distance history");
+    // For a reach of eight spacings, the fade spans four beyond the first one.
+    // Keep a fast response close to the opening, then restore distant bounce.
+    f.params.openings[1].area.w = 8;
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.run();
+    constant({1.46f, 3.5f, 7, 4});
+    f.params.openings[1].area.x = 3;
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.run();
+    constant({1.68f, 3.5f, 7, 4});
     // Just inside the radius the ordinary history limit already wins.
-    f.params.openings[1].area.x = 2.99f;
+    f.params.openings[1].area = {2.99f, 0, 0, 2};
     f.reset({0x4000, 0x4400, 0x4800, 0x4200});
     f.run();
     constant({1.75f, 3.5f, 7, 4});

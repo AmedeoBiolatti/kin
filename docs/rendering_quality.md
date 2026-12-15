@@ -5567,6 +5567,67 @@ by about 0.0049 on average. The north right rectangle retained the largest
 discrepancy with dense sampling. The remaining error includes directional
 discretization and receiver offsets as well as spatial interpolation.
 
+### Atrium probe directions and moving lamp history
+
+The baseline is Kin `cf2cf41b` with gallery `ecb0053`. Both versions update
+817 probes with 80 lighting rays each, or 65,360 rays per frame. The grid,
+revisit schedule, visibility history and surface filter are unchanged.
+Previously all probes in the batch traced parallel sets of directions.
+The updated gather staggers the starting azimuth by stored probe index.
+The voxel tracer, native ray queries and the irradiance and distance
+updates use the same direction calculation.
+
+A moving portal lamp can shorten lighting history every frame. For long
+beams the new fade distance is the geometric mean of two probe spacings
+and lamp reach, measured beyond the first spacing. An inverse-distance
+limit left too much old light in the shutter test. The closed panel still
+read 33 green levels after 24 frames, above the limit of 20. With the new
+fade it read 14, from 179 open, and returned to 179 after reopening.
+
+| Wall, frames 180, 300, 360 and 540 | Mean absolute error vs Cycles | Patch RMS | Mean absolute change per frame, 111–540 |
+| --- | ---: | ---: | ---: |
+| North | 2.179 → 2.091 | 1.106 → 1.113 | 0.022 → 0.020 |
+| West | 2.783 → 2.391 | 0.730 → 0.637 | 0.133 → 0.093 |
+
+These are display luma levels. The last column includes real lighting
+changes. At frame 18 during the initial fill, mean absolute error fell
+from 6.050 to 4.515 north and rose from 2.688 to 3.340 west.
+On the north wall the four-frame signed error fell from +4.91 to +3.59
+at (234, 172) but rose from +2.29 to +2.59 behind the column at (209, 524).
+On the west wall it went from −5.14 to −4.85 at (95, 208) and from
++6.51 to +6.86 at the portal edge (765, 436).
+
+Removing the left column at frame 180 brightened (209, 524) by 6.31
+levels, up from 5.44 towards 8.28 in Cycles. The column shadow gained
+contrast even as the patch itself became too bright. Across the north
+left rectangle, mean absolute error in the column's effect fell from
+2.06 to 1.93, and from 1.27 to 1.07 with a black column.
+
+Between frames 300 and 360 the mean absolute error in the change in
+display luma rose from 1.051 to 1.072 north and from 2.790 to 3.071 west.
+Cycles masks the portal, so the west comparison includes different
+light paths near the opening.
+
+At frame 180 the 4,096-ray diagnostic above gave mean absolute errors of
+0.02075 → 0.01782 north and 0.01909 → 0.01186 west in linear luma of
+irradiance / π. Each version was compared with traces through its own
+voxel lighting, including transport through the portals.
+To check dependence on the rotation, four runs added 0, 1, 2 or 3 to
+the batch rotation seed. Against a single fixed reference (the original
+voxel field at frame 180), mean absolute error across these runs fell
+from 0.02139 to 0.02020 north and from 0.02050 to 0.01269 west. West
+signed bias went from +0.00272 to −0.00519, so the smoother result was
+also a little darker.
+
+For the crossing, each of the four runs had its own dense traces at
+frames 300 and 360. Subtracting the frames at each receiver before
+measuring absolute error gave 0.01066 → 0.01033 north and 0.02257 →
+0.01074 west. The west wall's mean response still needs work. Before,
+its mean change was −0.00427 against a dense −0.00499. After, it was
++0.00043 against −0.00469. Local fluctuations shrank, but the probes
+missed most of the net darkening over those 60 frames. A full grid
+rotation takes 55 frames.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

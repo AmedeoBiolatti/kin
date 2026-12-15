@@ -31,7 +31,7 @@ layout(std430, set = 1, binding = 0) writeonly buffer Rays {
 #define KIN_GI_SCENE
 #define KIN_GI_SUBCELLS
 #include "kin_gi.inc.glsl"
-
+#include "kin_gi_rays.inc.glsl"
 #include "kin_portal_ray.inc.glsl"
 
 layout(std140, set = 2, binding = 0) uniform Params {
@@ -48,13 +48,6 @@ layout(std140, set = 2, binding = 0) uniform Params {
 } p;
 
 const float PI = 3.14159265358979;
-
-vec3 fibonacci(uint i, uint n) {
-    const float phi = 2.399963229728653 * float(i);
-    const float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
-    const float r = sqrt(max(0.0, 1.0 - z * z));
-    return vec3(cos(phi) * r, sin(phi) * r, z);
-}
 
 vec3 sky(vec3 d) {
     if (p.sky.z > 0.5) {
@@ -98,7 +91,7 @@ void main() {
     const ivec3 first = ivec3(p.probes.level[k].xyz);
     const ivec3 world = first + kin_gi_wrap(st - first, counts);
     vec3 at = vec3(world) * p.probes.level[k].w + data.xyz;
-    vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
+    vec3 way = normalize(mat3(p.rotation) * kin_gi_fibonacci(r, p.batch.z, uint(index)));
     ivec3 hit;
     int level;
     float t;
