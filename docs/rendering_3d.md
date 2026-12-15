@@ -1342,11 +1342,17 @@ the plan's G5b results.
   update), and a probe new to its window starts empty. Each render a batch of them (`per_render`, 2,048; 0, all;
   at most a million rays) each casts `rays` rays (128, a spherical Fibonacci set turned each render) through the
   voxels, from the finest window that holds it on to the coarser ones: a hit reads the lit scene, a miss the sky (the
-  environment's specular chain, or the ambient and ground ambient). The probes new to their windows go first, the
-  others in turn, each level its share of the rest: 4 of 7 to the first (round the camera, most of the picture), 2 to
-  the next and 1 to the third. Each keeps its irradiance (octahedral, 6 x 6 texels) and the mean and mean square of its
-  rays' distances (14 x 14), keeping `hysteresis` (0.97) of what it had, or less while the probe is young: the mean of
-  its updates so far (none at its first, half at its second...) until that weighs as much (the irradiance's alpha
+  environment's specular chain, or the ambient and ground ambient). Probes new to their windows go first.
+  If one level takes several batches to initialize, Kin first visits probes nearest the meshes, then the other
+  corners of their lookup cells, then the remaining probes. It estimates the first two groups from mesh bounds
+  expanded by half and one probe spacing respectively, plus the normal bias. Within each group it visits one
+  corner of every 2 × 2 × 2 cell at a time, in opposite pairs. If too many bounds overlap, it uses that spatial
+  order alone to bound CPU work. This changes only the initial queue. Scrolling still prioritizes new probes.
+  The others take turns. With three levels, 4 of 7 updates go to the first (round the camera, most of the picture),
+  2 to the next and 1 to the third. Each probe keeps its irradiance (octahedral, 6 x 6 texels) and the mean and
+  mean square of its rays' distances (14 x 14). It keeps up to `hysteresis` (0.97) of its previous light.
+  A young probe averages its updates, keeping none of its old light on the first update, half on the second
+  and so on until it reaches that limit (the irradiance's alpha
   counts them). With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the

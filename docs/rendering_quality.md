@@ -5036,6 +5036,62 @@ between builds was 0.049 levels out of 255. This is one launch per
 condition on a laptop under variable load. The warm launch was
 0.25 seconds slower in this sample.
 
+### Atrium indirect light at startup
+
+The old queue filled consecutive slices. The north wall still had almost
+uniform ambient light at frame 18. Visiting probes near geometry across the
+room first brings out the darker left side and the brighter right side.
+A full sweep still takes 55 frames (28,160 probes, 512 updates and 65,536
+scheduled rays per frame). Direct shadow maps and the refresh policy are unchanged.
+
+Each capture started gallery Atrium (`3c3e270`, terracotta walls) at
+1280 × 720 with `--camera 0 --reflections hybrid`, one `--shot` at
+`--frames N` and the following `--at` positions. The baseline uses Kin
+`61716176`. Both versions reported hybrid reflections throughout.
+
+| Wall | Camera, then yaw and pitch | Pixel columns | Pixel rows |
+| --- | --- | --- | --- |
+| East | `450 300 150 90 0` | 168–539 and 836–1234 | 145–597 |
+| West | `-450 300 150 -90 0` | 66–440 and 743–1104 | 145–597 |
+| North | `0 300 -260 180 0` | 187–394 and 885–1094 | 150–587 |
+
+The table averages the three walls equally. Each value is the mean absolute
+difference in display luma (0–255, Rec. 709 weights on encoded RGB) over
+the two rectangles, with inclusive pixel coordinates. The first pair uses
+the original frame 180 as a common late reference. The second uses Blender
+Cycles 5.2.2 at frame 18 with 128 samples and denoising. Cycles omits fog
+and portal views. The rectangles exclude the portal and mirror interiors.
+
+| Frame | Original vs late | Updated vs late | Original vs Cycles | Updated vs Cycles |
+| ---: | ---: | ---: | ---: | ---: |
+| 6 | 10.47 | 7.92 | 15.88 | 13.45 |
+| 12 | 10.49 | 4.48 | 15.60 | 10.13 |
+| 18 | 10.13 | 3.97 | 14.29 | 8.64 |
+| 30 | 10.14 | 4.20 | 14.28 | 8.59 |
+| 180 | 0.00 | 0.81 | 10.00 | 10.32 |
+
+At frame 18 the north wall's error against the late reference dropped
+from 18.31 to 4.21. Using each build's own frame 180 also gives a similar
+overall improvement (10.13 to 4.00). The first visit uses a different ray
+rotation and sees different bounce feedback. The two versions still differ
+slightly at frame 180, when the updated result is a little farther from Cycles.
+
+Separate Vulkan timestamp runs on an RTX 4080 Laptop GPU used the north
+camera for 122 frames with only a final readback. Each set ran twice per
+build in opposite orders. GPU times changed substantially between sets so
+they are reported separately. These are medians in milliseconds for the
+main view, including the GI ray pass. They exclude CPU queue construction.
+
+| Run set | Frames | Original view | Updated view | Original GI rays | Updated GI rays |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | 2–55 | 2.601 | 2.826 | 0.120 | 0.087 |
+| First | 56–119 | 2.644 | 2.615 | 0.118 | 0.114 |
+| Second | 2–55 | 22.131 | 22.285 | 1.001 | 0.793 |
+| Second | 56–119 | 22.488 | 22.558 | 0.979 | 0.985 |
+
+The view cost rose by 0.15–0.23 ms during the first sweep. The later
+measurements show no consistent change.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

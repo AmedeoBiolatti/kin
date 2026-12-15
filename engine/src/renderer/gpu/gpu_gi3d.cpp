@@ -356,6 +356,57 @@ u32 wrap(i32 v, i32 s) {
     return static_cast<u32>(r < 0 ? r + s : r);
 }
 
+// A cold level can take dozens of frames to fill. Cover likely receivers across the window before empty space.
+// Use the placement scratch and rewrite just this level's entries, leaving scroll and refresh order alone.
+void order_initial_probes(std::span<u32> pending, std::span<u8> rank, u32 level, const std::array<u32, 3>& counts,
+                          const std::array<i32, 3>& origin, f32 pitch, f32 normal_bias,
+                          std::span<const std::pair<u64, Bounds3D>> copies) {
+    // At a normal-biased lookup the nearest probe is within half a spacing on each axis, the other corners
+    // within one. Mark the wider footprint first so overlapping copies always keep the higher priority.
+    std::fill(rank.begin(), rank.end(), 16);
+    const auto mark = [&](f32 radius, u8 priority) {
+        // Bound repeated work on overlapping mesh bounds. Dense levels can just use the spatial order below.
+        std::size_t budget = 4 * rank.size();
+        for (const auto& [key, box] : copies) {
+            std::array<i32, 3> lo{}, hi{};
+            u32 volume = 1;
+            for (int a = 0; a < 3; ++a) {
+                const f32 start = f32(origin[a]), end = start + f32(counts[a]);
+                lo[a] = i32(std::clamp(std::ceil(axis_of(box.min, a) / pitch - radius), start, end));
+                hi[a] = i32(std::clamp(std::floor(axis_of(box.max, a) / pitch + radius) + 1.f, start, end));
+                volume *= u32(hi[a] - lo[a]);
+            }
+            if (volume >= budget)
+                return false;
+            budget -= volume + 1;
+            if (!volume)
+                continue;
+            for (i32 z = lo[2]; z < hi[2]; ++z) {
+                const u32 slice = counts[1] * wrap(z, i32(counts[2]));
+                for (i32 y = lo[1]; y < hi[1]; ++y) {
+                    const u32 row = counts[0] * (slice + wrap(y, i32(counts[1])));
+                    for (i32 x = lo[0]; x < hi[0]; ++x)
+                        rank[row + wrap(x, i32(counts[0]))] = priority;
+                }
+            }
+        }
+        return true;
+    };
+    if (!mark(1.f + normal_bias, 8) || !mark(.5f + normal_bias, 0))
+        std::fill(rank.begin(), rank.end(), 0);
+
+    // Within each band visit one corner of every 2x2x2 cell at a time, in opposite pairs.
+    std::array<u32, 24> offsets{};
+    for (u32 i = 0; i < rank.size(); ++i) {
+        const u32 x = i % counts[0], y = i / counts[0] % counts[1], z = i / (counts[0] * counts[1]);
+        rank[i] += u8(((x ^ y) & 1) * 4 + ((y ^ z) & 1) * 2 + (x & 1));
+        ++offsets[rank[i]];
+    }
+    std::exclusive_scan(offsets.begin(), offsets.end(), offsets.begin(), 0u);
+    for (u32 i = 0; i < rank.size(); ++i)
+        pending[offsets[rank[i]]++] = i | (level << 24);
+}
+
 // A box of a level's window, in its blocks of 8 x 8 x 8 (window coordinates), from `lo` up to, not with, `hi`.
 struct GiBlocks {
     std::array<i32, 3> lo{}, hi{};
@@ -3113,6 +3164,13 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     const u32 stride = rays + (adaptive ? 16u : 0u);
     const u32 most = std::max(1u, max_gi_rays / stride);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
+    if (fresh && batch_size < per_level) {
+        for (u32 k = 0; k < levels; ++k) {
+            const f32 pitch = g.cell * f32(spacing << k);
+            order_initial_probes(std::span{g.pending}.subspan(k * per_level, per_level), mark, k, counts,
+                                 probe_origin[k], pitch, gi_normal_bias, g.copies);
+        }
+    }
     const u32 weights = (1u << levels) - 1;
     const auto level_share = [&](u32 room, u32 k, u32 given) {
         return k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;

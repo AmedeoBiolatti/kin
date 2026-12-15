@@ -4427,6 +4427,38 @@ void test_gpu_gi_rooms() {
     });
 }
 
+// Only probe light can reach this floor. Both sides of the wrapped z origin should see the ceiling
+// well before the first full sweep, even with a lot of empty space above the room.
+void test_gpu_gi_probes_startup() {
+    with_gpu("test_gpu_gi_probes_startup", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination, "global illumination")) {
+            return;
+        }
+        const GiRooms rooms{r3d};
+        const auto camera = kin::Camera3D::look_at({0.0f, 9.0f, 0.01f}, {}, 55.0f);
+        auto scene = GiRooms::dark(camera);
+        rooms.quad(scene, {}, 'y', 6.4f, 6.4f, {.color = Color::rgb(180, 180, 180)});
+        rooms.quad(scene, {0.0f, 2.0f, 0.0f}, 'Y', 6.4f, 6.4f, {.color = kin::colors::white, .emissive = 1.0f});
+        auto& gi = scene.global_illumination;
+        gi = GiRooms::settings({{-4.0f, -0.8f, -4.0f}, {4.0f, 5.6f, 4.0f}}, 0.1f);
+        gi.emitters = kin::GiEmitters3D::Probes;
+        gi.probes.per_render = 512;
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const Pixels early = settle(renderer, r3d, view, scene, 5);
+        const auto& stats = r3d.debug_stats();
+        assert(stats.gi_probes > 2 * 5 * gi.probes.per_render);
+        assert(stats.gi_probes_updated == gi.probes.per_render);
+        assert(stats.gi_rays == gi.probes.per_render * gi.probes.rays);
+        for (float z : {-1.2f, 1.2f}) {
+            for (float x : {-1.2f, 1.2f}) {
+                const auto light = block_at(early, camera, {x, 0.0f, z});
+                assert(light[1] > 40.0f);
+            }
+        }
+    });
+}
+
 // The emitters as area lights (GlobalIllumination3D::emitters Exact): a floor under an emissive ceiling panel, a closed
 // box floating between them off the panel's axis. Exact: the box's shadow on the floor is dark against the same spot
 // without the box, darker than the probes alone make it; one texel in four a render (with the temporal anti-aliasing)
@@ -26412,5 +26444,6 @@ int main(int argc, char** argv) {
     // Compressed textures.
     RUN(test_gpu_compressed_texture());
     RUN(test_gpu_compressed_texture_files());
+    RUN(test_gpu_gi_probes_startup());
     return 0;
 }
