@@ -41,6 +41,7 @@ class JobSystem;
 
 namespace kin::gpu {
 
+struct GpuPipelineKey;
 class GpuDevice;
 class GpuDataBuffer;
 class GpuParticles3D final : public IGpuParticleBackend3D {
@@ -923,7 +924,8 @@ private:
                                       SDL_GPUShader* custom = nullptr, bool velocity = false, bool skinned = false,
                                       bool fog = false, bool lights = false, Unlit unlit = Unlit::Off,
                                       bool indexed = false, const GpuSurfaceShader3D* surface = nullptr,
-                                      bool compact_shadow = false, BakedVariant baked = BakedVariant::Off) const;
+                                      bool compact_shadow = false, BakedVariant baked = BakedVariant::Off,
+                                      GpuPipelineKey* warm_key = nullptr) const;
     // Pure requests shared by actual draws and conservative warm-up variants.
     struct MaterialPipeline {
         const GpuMaterialShader3D* custom;
@@ -963,7 +965,7 @@ private:
     static MaterialUniforms material_uniforms(const Material3D& material, Unlit unlit);
     MaterialPipeline material_pipeline(const Material3D& material, bool skinned, bool taa, bool velocity, bool fog,
                                        const GpuMesh3D* mesh) const;
-    SDL_GPUGraphicsPipeline* pipeline(const MeshPipelineRequest& request) const;
+    SDL_GPUGraphicsPipeline* pipeline(const MeshPipelineRequest& request, GpuPipelineKey* warm_key = nullptr) const;
     // The sky pass (sky.frag): a full-screen triangle at the far plane in the main pass's colour target (`velocity`:
     // the second target too, as the main pass with temporal anti-aliasing and no pre-pass has), only where the depth is
     // far.
@@ -975,7 +977,7 @@ private:
                                                bool soft, bool velocity, bool reactive = false, bool local = false,
                                                bool shadows = false, bool gpu = false) const;
     // The camera's turn into the pre-pass's velocity target, over the pre-pass's depth.
-    SDL_GPUGraphicsPipeline* sky_velocity_pipeline(SDL_GPUTextureFormat depth) const;
+    SDL_GPUGraphicsPipeline* sky_velocity_pipeline(SDL_GPUTextureFormat depth, bool glossy = false) const;
     SDL_GPUGraphicsPipeline* fullscreen(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const;
     // The same, adding to the target (premultiplied: the target's alpha kept).
     SDL_GPUGraphicsPipeline* fullscreen_additive(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const;
@@ -983,7 +985,7 @@ private:
     // and four floats, over a depth of `depth`.
     SDL_GPUGraphicsPipeline* velocity_pipeline(SDL_GPUTextureFormat depth, bool cull, bool mask, bool skinned = false,
                                                const GpuSurfaceShader3D* surface = nullptr, bool morph = false,
-                                               bool indexed = false) const;
+                                               bool indexed = false, SDL_GPUShader* guide = nullptr) const;
     u32 usable_samples(u32 wanted, SDL_GPUTextureFormat format) const;
     // The shadow map at `resolution` with up to `layers` layers (one a cascade),
     // made or remade: how many it has (fewer if the device could not make

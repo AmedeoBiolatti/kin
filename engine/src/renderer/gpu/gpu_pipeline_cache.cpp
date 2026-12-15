@@ -1,8 +1,13 @@
 #include "gpu_pipeline_cache.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <kin/core/jobs.hpp>
 #include <kin/platform/log.hpp>
+#include <optional>
 #include <string>
+#include <unordered_set>
 
 namespace kin::gpu {
 
@@ -141,6 +146,58 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
         }
         _failed.erase(it);
     }
+    const u64 start = SDL_GetTicksNS();
+    auto* pipeline = create(key);
+    return remember(key, pipeline, SDL_GetTicksNS() - start);
+}
+
+void GpuPipelineCache::warm(std::span<const GpuPipelineKey> keys, JobSystem* jobs) {
+    if (!_device)
+        return;
+    std::unordered_set<GpuPipelineKey, Hash> seen;
+    struct Pending {
+        GpuPipelineKey key;
+        SDL_GPUGraphicsPipeline* pipeline = nullptr;
+        u64 elapsed = 0;
+    };
+    std::vector<Pending> pending;
+    for (const auto& key : keys) {
+        if (key.vertex && key.fragment && !_index.contains(key) && seen.insert(key).second) {
+            if (_failed.contains(key))
+                get(key); // honour the ordinary retry interval
+            else
+                pending.push_back({key});
+        }
+    }
+    // Leave small batches, cooperative jobs and other backends on the calling thread.
+    if (!KIN_ENABLE_THREADS || pending.size() < 4 || (jobs && !jobs->worker_count()) ||
+        SDL_strcmp(SDL_GetGPUDeviceDriver(_device), "vulkan") != 0) {
+        for (const auto& entry : pending)
+            get(entry.key);
+        return;
+    }
+    // Bound driver memory even on machines with many cores. Games without a job system
+    // need the workers only while loading a cold batch.
+    std::optional<JobSystem> local;
+    if (!jobs)
+        jobs = &local.emplace(JobSystemConfig{.workers = 3});
+    std::atomic_size_t next = 0;
+    jobs->parallel_for(std::min(4, jobs->worker_count() + 1), [&](i32) {
+        for (;;) {
+            const auto i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= pending.size())
+                return;
+            auto& entry = pending[i];
+            const u64 start = SDL_GetTicksNS();
+            entry.pipeline = create(entry.key);
+            entry.elapsed = SDL_GetTicksNS() - start;
+        }
+    });
+    for (const auto& entry : pending)
+        remember(entry.key, entry.pipeline, entry.elapsed);
+}
+
+SDL_GPUGraphicsPipeline* GpuPipelineCache::create(const GpuPipelineKey& key) const {
     const GpuVertexLayout layout = key.layout;
     const GpuStencilOp stencil = key.stencil;
 
@@ -306,10 +363,16 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
         info.depth_stencil_state.write_mask = stencil_write ? 0xFF : 0x00;
     }
 
-    const u64 start_ns = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(_device, &info);
     if (!pipeline) {
         KIN_LOG_WARN_F("render", "pipeline not made", (LogFields{{.name = "reason", .value = SDL_GetError()}}));
+    }
+    return pipeline;
+}
+
+SDL_GPUGraphicsPipeline* GpuPipelineCache::remember(const GpuPipelineKey& key, SDL_GPUGraphicsPipeline* pipeline,
+                                                   u64 elapsed) {
+    if (!pipeline) {
         _failed.emplace(key, 1000u);
         return nullptr;
     }
@@ -317,7 +380,7 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
     // cold driver cache).
     KIN_LOG_DEBUG_F(
         "render", "pipeline created",
-        (LogFields{{.name = "ms", .value = std::to_string(static_cast<f64>(SDL_GetTicksNS() - start_ns) / 1e6)},
+        (LogFields{{.name = "ms", .value = std::to_string(static_cast<f64>(elapsed) / 1e6)},
                    {.name = "pipelines", .value = std::to_string(_entries.size() + 1)}}));
     _index.emplace(key, _entries.size());
     _entries.push_back(Entry{key, pipeline});

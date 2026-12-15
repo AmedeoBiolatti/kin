@@ -6,8 +6,13 @@
 #include "gpu_geometry_batch.hpp" // GpuBlendMode
 
 #include <SDL3/SDL.h>
+#include <span>
 #include <unordered_map>
 #include <vector>
+
+namespace kin {
+class JobSystem;
+}
 
 namespace kin::gpu {
 
@@ -63,6 +68,8 @@ public:
 
     // Returns a cached pipeline or creates one. Returns nullptr on failure.
     SDL_GPUGraphicsPipeline* get(const GpuPipelineKey& key);
+    // Create missing variants together at load time. Only the device calls can run on workers.
+    void warm(std::span<const GpuPipelineKey> keys, JobSystem* jobs);
     // The 2D path's: no depth test, no culling, one sample. `depth_stencil`:
     // the format of the stencil attached to the pass (INVALID: none), which
     // `stencil` tests or writes.
@@ -109,6 +116,9 @@ private:
     struct Hash {
         std::size_t operator()(const GpuPipelineKey& key) const;
     };
+
+    SDL_GPUGraphicsPipeline* create(const GpuPipelineKey& key) const;
+    SDL_GPUGraphicsPipeline* remember(const GpuPipelineKey& key, SDL_GPUGraphicsPipeline* pipeline, u64 elapsed);
 
     SDL_GPUDevice* _device = nullptr;
     std::vector<Entry> _entries;

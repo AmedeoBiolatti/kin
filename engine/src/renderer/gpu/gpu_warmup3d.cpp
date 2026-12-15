@@ -1,5 +1,6 @@
 #include "gpu_atmosphere3d.hpp"
 #include "gpu_device.hpp"
+#include "gpu_frame3d.hpp"
 #include "gpu_light_maps3d.hpp"
 #include "gpu_material3d.hpp"
 #include "gpu_pass3d.hpp"
@@ -128,10 +129,13 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                            [](const PointLightSource3D& l) { return l.shadow_enabled; });
     const bool moon_shadow =
         lights.fill_shadow.enabled && lights.fill_shadow.strength > 0.0f && area_size.x > 0 && area_size.z > 0;
-    const bool gi_lit = gi_wanted;
+    // SSR starts consuming the lit variant on the second picture. A probe or a projected
+    // lamp can also become visible well after warm-up.
     const bool lights_on = _lights_available &&
-                           (baked || !lights.spots.empty() || spot_shadows || point_shadows || moon_shadow ||
-                            lights.sun_shadow_strength < 1.0f || (shadows && lights.sun_shadow_angle > 0.0f) || gi_lit);
+                           (baked || !lights.spots.empty() || point_shadows || moon_shadow ||
+                            lights.sun_shadow_strength < 1.0f || (shadows && lights.sun_shadow_angle > 0.0f) ||
+                            gi_wanted || ssr_wanted || !lights.reflection_probes.empty() ||
+                            lights.points.size() > max_lights || (!scene.portals.empty() && !lights.points.empty()));
     if (lights_on && (spot_shadows || point_shadows) && _shadow_shader && _shadow_vertex_shader) {
         u32 side = 0;
         for (const SpotLightSource3D& l : lights.spots) {
@@ -284,6 +288,33 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             }
         }
     }
+    SDL_GPUShader* guide = nullptr;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (taa && ssr_wanted && scene.ssr.native_ray_query && scene.ssr.native_glossy &&
+        SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false)) {
+        try {
+            ensure_glossy_pipeline();
+            guide = _glossy_shader.handle();
+            if (guide && scene.sky.enabled && _sky_available)
+                sky_velocity_pipeline(_ao_depth_format, true);
+        } catch (const std::exception&) {
+            // Optional. The draw can still use the ordinary velocity pass.
+        }
+    }
+#endif
+    std::vector<GpuPipelineKey> keys;
+    const auto collect = [&](const MeshPipelineRequest& request) {
+        GpuPipelineKey key{};
+        pipeline(request, &key);
+        if (key.vertex && key.fragment) {
+            keys.push_back(key);
+            // Bound temporary memory even for large scenes with many repeated draws.
+            if (keys.size() == 1024) {
+                _owner->_pipelines.warm(keys, _owner->_jobs);
+                keys.clear();
+            }
+        }
+    };
     for (u32 index = 0; index < 2; ++index) {
         if (!scenes[index]) {
             continue;
@@ -298,13 +329,13 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             const auto* custom = selection.custom;
             const MeshPipelineRequest request{format, samples, selection, main_velocity, draw.skinned};
             const auto warm_mesh = [&](const MeshPipelineRequest& candidate) {
-                pipeline(candidate);
+                collect(candidate);
                 if (fog_on && !custom) {
                     auto fog = candidate;
                     fog.material.mask = false;
                     fog.material.unlit = Unlit::Off;
                     fog.fog = true;
-                    pipeline(fog);
+                    collect(fog);
                 }
                 if (lights_on && !custom) {
                     auto lit = candidate;
@@ -320,10 +351,10 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                         ref.retained = candidate.indexed ? 0u : ~0u;
                         lit.baked = baked_variant(ref, candidate.velocity);
                     }
-                    pipeline(lit);
+                    collect(lit);
                     if (fog_on) {
                         lit.fog = true;
-                        pipeline(lit);
+                        collect(lit);
                     }
                 }
             };
@@ -336,6 +367,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
 
             const bool opaque = pass_of(m) == Pass::Opaque;
             const bool cutout = m.blend == Blend3D::Mask;
+            if (guide && !index && opaque && !custom)
+                velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, draw.skinned, nullptr, false, false, guide);
             if (taa && (!opaque || custom)) {
                 pipeline(hdr_format, 1, !m.double_sided, m.wireframe ? Pass::ReactiveWire : Pass::Reactive, false,
                          nullptr, false, draw.skinned);
@@ -365,7 +398,9 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                 if (index == 0 && view->_pick)
                     pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, false, false, false,
                              Unlit::Off, true);
-                if (index == 0 && _ao_available && (view->_post.filter || ao || contact || soft))
+                if (guide && !index)
+                    velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, false, nullptr, false, true, guide);
+                if (index == 0 && _ao_available && !taa && (needs_prepass || dof_prepass))
                     pipeline(ao_normal_format, 1, !m.double_sided, Pass::Prepass, cutout, nullptr, false, false, false,
                              false, Unlit::Off, true);
             }
@@ -387,8 +422,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             if (index == 0 && view->_pick && (opaque || m.blend == Blend3D::Alpha)) {
                 pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, draw.skinned);
             }
-            if (draw.skinned && opaque && !custom && (view->_post.filter || ao || contact || taa || soft) &&
-                _ao_available) {
+            if (draw.skinned && opaque && !custom && (needs_prepass || dof_prepass || taa) && _ao_available) {
                 // The pre-pass's skinned variants: with the velocity when temporal anti-aliasing has a pre-pass, plain
                 // else.
                 if (taa) {
@@ -404,6 +438,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             }
         }
     }
+    _owner->_pipelines.warm(keys, _owner->_jobs);
     return true;
 }
 

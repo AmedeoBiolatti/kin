@@ -515,6 +515,7 @@ void test_ecs_entities() {
 // SDL_Renderer has no depth buffer: no 3D. Meshes come back empty; a view is
 // a render target that shows its background.
 void test_sdl_renderer_has_no_3d() {
+#if KIN_HAS_SDL_RENDERER
     kin::App app{{.mode = kin::AppMode::Headless}};
     kin::Window& window = app.create_window({.title = "render3d-sdl", .width = 160, .height = 120, .hidden = true});
     kin::Renderer2D renderer{window};
@@ -552,6 +553,7 @@ void test_sdl_renderer_has_no_3d() {
     }
     assert(r3d.resize(view, {20, 10}) && view.size() == (kin::Vec2i{20, 10}));
     renderer.present();
+#endif
 }
 
 // --- On SDL_GPU ---
@@ -11985,7 +11987,7 @@ void test_gpu_warm_up() {
         kin::u32 samples;
         bool hdr, pick, cascades, ao, contact, taa, custom, overlay, occlusion;
         bool particles = false, local_lights = false;
-        bool culled_particles = false;
+        bool culled_particles = false, ssr = false;
     };
     const std::vector<Config> configs{
         {"plain", 4, false, true, false, false, false, false, false, false, false},
@@ -12001,6 +12003,7 @@ void test_gpu_warm_up() {
         {"taa + soft lit particles", 1, true, false, false, true, false, true, false, true, false, true, true},
         {"lit particles, msaa", 4, false, false, false, false, false, false, false, false, false, true, true},
         {.name = "taa + culled particles", .samples = 1, .taa = true, .particles = true, .culled_particles = true},
+        {.name = "SSR history becomes available", .samples = 1, .hdr = true, .ssr = true},
     };
     for (std::size_t config_index = 0; config_index < configs.size(); ++config_index) {
         if (const char* selected = std::getenv("KIN_TEST_WARM_UP_CONFIG");
@@ -12076,6 +12079,7 @@ void test_gpu_warm_up() {
                 scene.ambient_occlusion = {.enabled = config.ao};
                 scene.contact_shadows = {.enabled = config.contact};
                 scene.taa = {.enabled = config.taa, .sharpness = 0.5f};
+                scene.ssr.enabled = config.ssr;
                 if (config.local_lights) {
                     scene.lights.points.push_back({.position = {0, 2, 2}, .color = {1, .4f, .2f}, .radius = 10});
                     scene.lights.spots.push_back(
@@ -12115,10 +12119,11 @@ void test_gpu_warm_up() {
                 render_ok(r3d, view, scene);
                 renderer.present();
                 made[warm] = r3d.debug_stats().pipelines_made;
-                // And the second render makes none either way.
+                // Without warm-up an SSR pipeline can be needed only once the first picture is available.
                 render_ok(r3d, view, scene);
                 renderer.present();
-                assert(r3d.debug_stats().pipelines_made == 0);
+                if (warm || !config.ssr)
+                    assert(r3d.debug_stats().pipelines_made == 0);
             });
             if (!ran) {
                 return;

@@ -156,7 +156,7 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(SDL_GPUTextureFormat format, u3
                                                  bool mask, SDL_GPUShader* custom, bool velocity, bool skinned,
                                                  bool fog, bool lights, Unlit unlit, bool indexed,
                                                  const GpuSurfaceShader3D* surface, bool compact_shadow,
-                                                 BakedVariant baked) const {
+                                                 BakedVariant baked, GpuPipelineKey* warm_key) const {
     if (skinned && !_skinning_available) {
         return nullptr;
     }
@@ -318,20 +318,24 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(SDL_GPUTextureFormat format, u3
                                              : (mask ? _unlit_mask_shader : _unlit_shader))
                        .handle();
     }
-    return _owner->_pipelines.get(
-        GpuPipelineKey{.vertex = vertex,
-                       .fragment = fragment,
-                       .blend = blend,
-                       .format = format,
-                       .layout = main_layout,
-                       .depth_stencil = _depth_format,
-                       .depth = pass == Pass::Opaque ? GpuDepthTest::TestWrite : GpuDepthTest::Test,
-                       .cull = cull && pass != Pass::Wire ? GpuCull::Back : GpuCull::None,
-                       .samples = sample_count(samples),
-                       .wireframe = pass == Pass::Wire,
-                       .depth_bias = pass == Pass::Wire,
-                       .extra_format = velocity ? hdr_format : SDL_GPU_TEXTUREFORMAT_INVALID,
-                       .extra_write = velocity && pass == Pass::Opaque && !custom});
+    const GpuPipelineKey key{.vertex = vertex,
+                             .fragment = fragment,
+                             .blend = blend,
+                             .format = format,
+                             .layout = main_layout,
+                             .depth_stencil = _depth_format,
+                             .depth = pass == Pass::Opaque ? GpuDepthTest::TestWrite : GpuDepthTest::Test,
+                             .cull = cull && pass != Pass::Wire ? GpuCull::Back : GpuCull::None,
+                             .samples = sample_count(samples),
+                             .wireframe = pass == Pass::Wire,
+                             .depth_bias = pass == Pass::Wire,
+                             .extra_format = velocity ? hdr_format : SDL_GPU_TEXTUREFORMAT_INVALID,
+                             .extra_write = velocity && pass == Pass::Opaque && !custom};
+    if (warm_key) {
+        *warm_key = key;
+        return nullptr;
+    }
+    return _owner->_pipelines.get(key);
 }
 
 GpuRenderer3D::MaterialPipeline GpuRenderer3D::material_pipeline(const Material3D& material, bool skinned, bool taa,
@@ -359,7 +363,7 @@ GpuRenderer3D::MaterialPipeline GpuRenderer3D::material_pipeline(const Material3
             surface};
 }
 
-SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& request) const {
+SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& request, GpuPipelineKey* warm_key) const {
     const auto& m = request.material;
     if (request.materials) {
         if (!_draw_materials_available || (m.surface && !m.surface->merges()))
@@ -427,7 +431,8 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
     }
     return pipeline(request.format, request.samples, m.cull, m.pass, m.mask,
                     m.custom ? m.custom->shader.handle() : nullptr, request.velocity, request.skinned, request.fog,
-                    request.lights, m.unlit, request.indexed, m.custom ? nullptr : m.surface, false, request.baked);
+                    request.lights, m.unlit, request.indexed, m.custom ? nullptr : m.surface, false, request.baked,
+                    warm_key);
 }
 
 GpuRenderer3D::MaterialUniforms GpuRenderer3D::material_uniforms(const Material3D& material, Unlit unlit) {
@@ -447,7 +452,7 @@ GpuRenderer3D::MaterialUniforms GpuRenderer3D::material_uniforms(const Material3
 
 SDL_GPUGraphicsPipeline* GpuRenderer3D::velocity_pipeline(SDL_GPUTextureFormat depth, bool cull, bool mask,
                                                           bool skinned, const GpuSurfaceShader3D* surface, bool morph,
-                                                          bool indexed) const {
+                                                          bool indexed, SDL_GPUShader* guide) const {
     if (skinned && !_skinning_available) {
         return nullptr;
     }
@@ -461,7 +466,8 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::velocity_pipeline(SDL_GPUTextureFormat d
                   : (morph ? _prepass_velocity_morph_vertex_shader : _prepass_velocity_vertex_shader);
     return _owner->_pipelines.get(
         GpuPipelineKey{.vertex = moves ? surface->vertex(SurfaceVariant3D::VertexPrepassVelocity) : plain.handle(),
-                       .fragment = mask && surface && surface->masks()
+                       .fragment = guide ? guide
+                                   : mask && surface && surface->masks()
                                        ? surface->mask(SurfaceVariant3D::PrepassVelocityMask)
                                        : (mask ? _prepass_velocity_mask_shader : _prepass_velocity_shader).handle(),
                        .blend = GpuBlendMode::Replace,
@@ -469,7 +475,9 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::velocity_pipeline(SDL_GPUTextureFormat d
                        .layout = skinned ? GpuVertexLayout::SkinnedMeshVertices : GpuVertexLayout::MeshVertices,
                        .depth_stencil = depth,
                        .depth = GpuDepthTest::TestWrite,
-                       .cull = cull ? GpuCull::Back : GpuCull::None});
+                       .cull = cull ? GpuCull::Back : GpuCull::None,
+                       .extra_format = guide ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : SDL_GPU_TEXTUREFORMAT_INVALID,
+                       .extra_write = guide != nullptr});
 }
 
 SDL_GPUGraphicsPipeline* GpuRenderer3D::fullscreen(SDL_GPUShader* fragment, SDL_GPUTextureFormat format) const {
