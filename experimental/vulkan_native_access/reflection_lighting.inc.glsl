@@ -104,6 +104,45 @@ vec3 area_lighting(Surface s, vec3 hit, vec3 n, float roughness, vec3 dielectric
            kin_area_specular(s, s.n, roughness, direct, hit, count, intensity);
 }
 
+#define KIN_LAMP_FRAME params
+#define KIN_LAMP_RAYS
+#include "kin_portal_lamp.inc.glsl"
+#undef KIN_LAMP_RAYS
+
+// The start is already biased. Stop short of the opening or the physical lamp.
+bool lamp_segment_clear(vec3 start, vec3 segment) {
+    float len = length(segment);
+    return len <= 2.0 * p.tuning.z || visibility(start, vec3(0), segment / len, len - p.tuning.z) > 0.0;
+}
+
+bool lamp_visible(vec3 hit, vec3 n, vec3 light, int link, float crossing) {
+    vec3 start = hit + n * p.tuning.y;
+    if (link != 0) {
+        // Test the aperture at the actual hit, but split the biased shadow ray on the entry plane.
+        KinRayPortal portal = p.portals[link - 1];
+        vec4 plane = transpose(portal.to_entry)[2];
+        float side = dot(plane, vec4(start, 1));
+        vec3 entry = mix(hit, light, crossing);
+        if (side > 0.0) {
+            vec3 ray = light - start;
+            vec3 segment = ray * (-side / dot(plane.xyz, ray));
+            if (!lamp_segment_clear(start, segment))
+                return false;
+            entry = start + segment;
+        }
+        start = (portal.through * vec4(entry, 1)).xyz;
+        light = (portal.through * vec4(light, 1)).xyz;
+        // Step past a reciprocal opening before looking for a second link on the source side.
+        vec3 to = light - start;
+        if (length(to) <= 2.0 * p.tuning.z)
+            return true;
+        vec3 beyond = start + normalize(to) * p.tuning.z;
+        if (kin_lamp_path(beyond, light - beyond, 0) < 0.0)
+            return false;
+    }
+    return lamp_segment_clear(start, light - start);
+}
+
 // Use the incident ray in the final room as the view.
 vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint,
                         vec3 layers, bool can_continue, out SpecularBounce next) {
@@ -221,13 +260,14 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
             window *= clamp((dot(-toward, lamp.axis.xyz) - lamp.axis.w) * lamp.cone.x, 0.0, 1.0);
         if (window <= 0.0)
             continue;
-        // cone.y is shadow reach. Aim from the displaced origin and stop before the emitter.
-        if (lamp.cone.y > 0.0 && d2 < lamp.cone.y * lamp.cone.y) {
-            vec3 segment = to - n * p.tuning.y;
-            float len = length(segment);
-            if (len > 2.0 * p.tuning.z && visibility(hit, n, segment / len, len - p.tuning.z) == 0.0)
-                continue;
-        }
+        // The virtual position already accounts for the complete distance and rotated cone.
+        int link = int(lamp.cone.z);
+        float crossing = kin_lamp_path(hit, to, link);
+        if (crossing < 0.0)
+            continue;
+        if (lamp.cone.y > 0.0 && d2 < lamp.cone.y * lamp.cone.y &&
+            !lamp_visible(hit, n, lamp.at.xyz, link, crossing))
+            continue;
         Surface local = s;
         float span = sqrt(clamp(lamp.colour.w / max(d2, 1e-8), 0.0, 1.0));
         local.alpha = max(s.alpha, span);

@@ -378,6 +378,113 @@ void check_reflection_lighting(Fixture& f) {
     check(borrowed() < 8, "borrower controls probe intensity");
     std::cout << "PASS reflected point, spot, shadow range, fill and borrowed indirect light\n";
 }
+void check_reflection_portal_lamps(Fixture& f) {
+    auto& scene = f.scene;
+    scene.lights = {};
+    scene.lights.sun.color = scene.lights.fill.color = scene.lights.ambient = {0, 0, 0};
+    scene.lights.local_shadow_resolution = 256;
+    scene.global_illumination = {};
+    scene.ssr = {.enabled = true, .native_ray_query = true};
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    const auto& stats = f.raster.debug_stats();
+    Material3D mirror{.color = colors::white, .metallic = 1, .roughness = 0};
+    Material3D wall{.color = colors::white, .roughness = 1};
+    mirror.double_sided = wall.double_sided = true;
+    // The wall at (0,0,10) sees the image at (2,0,8). The actual lamp is a quarter turn away.
+    const PortalPose3D entry{{1, 0, 9}, {}, {.8f, 1}};
+    const PortalPose3D exit{{10, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {.8f, 1}};
+    const Vec3f source{11, 0, 1};
+    const Vec3f image = portal_point(exit, entry, source);
+    enum class Path {
+        Open,
+        Reference,
+        Intercepted,
+        Beyond,
+        Narrow,
+        Near,
+        Far,
+        Second,
+        Short,
+        NoShadow,
+        Reach,
+        Turned,
+        Full
+    };
+    const auto sample = [&](bool spot, Path path, bool reflected = true) {
+        scene.clear();
+        view.reset_history();
+        scene.camera = Camera3D::look_at({0, 0, reflected ? 6.f : -6.f}, {}, 40);
+        scene.ssr.enabled = reflected;
+        if (reflected)
+            check(bool(scene.draw(f.receiver, f.face, mirror)), "portal lamp mirror");
+        check(bool(scene.draw(f.blocker, Mat4f::translation({0, 0, 10}) * Mat4f::rotation_x(-90), wall)),
+              "portal lamp receiver");
+        if (path != Path::Reference) {
+            scene.portals.push_back({entry, exit});
+            if (path == Path::Beyond)
+                scene.portals.back().entry.position = {3, 0, 7};
+            if (path == Path::Narrow) {
+                scene.portals.back().entry.position.x += .5f;
+                scene.portals.back().exit.size.x = .2f;
+            }
+            scene.portals.push_back({exit, entry});
+        }
+        if (path == Path::Second)
+            scene.portals.push_back({{{10.5f, 0, .5f}, {}, {1, 1}}, {{50, 0, 0}, {}, {1, 1}}});
+        if (path == Path::Near || path == Path::Far || path == Path::NoShadow || path == Path::Reach) {
+            const Vec3f pos = path == Path::Near ? Vec3f{.5f, 0, 9.5f} : Vec3f{10.5f, 0, .5f};
+            check(bool(scene.draw(f.blocker, Mat4f::translation(pos) * f.face * Mat4f::scaling({.35f, 1, .35f}), wall)),
+                  "portal lamp blocker");
+        }
+        const bool straight = path == Path::Reference || path == Path::Intercepted || path == Path::Beyond;
+        const Vec3f pos = straight ? image : source;
+        const Vec3f axis = straight ? Vec3f{-1, 0, 1} : Vec3f{-1, 0, -1};
+        const float radius = path == Path::Short ? 2.2f : 4.5f;
+        const LinearRgb colour{6, 0, 0};
+        const bool shadow = path != Path::NoShadow;
+        const float reach = path == Path::Reach ? 2.f : 0.f;
+        if (spot)
+            scene.add_spot_light({.position = pos,
+                                  .direction = path == Path::Turned ? Vec3f{-1, 0, 0} : axis,
+                                  .color = colour,
+                                  .radius = radius,
+                                  .shadow_enabled = shadow,
+                                  .shadow_distance = reach});
+        else
+            scene.add_point_light({.position = pos,
+                                   .color = colour,
+                                   .radius = radius,
+                                   .shadow_enabled = shadow,
+                                   .shadow_distance = reach});
+        if (path == Path::Full)
+            for (int i = 0; i < 31; ++i)
+                scene.add_point_light({.position = {0, 0, -10}, .radius = 1});
+        const auto pixels = f.picture(view);
+        check(!reflected || stats.ray_reflections_active, "portal lamp " + stats.ray_reflections_fallback);
+        return int(pixels[(view.size().y / 2 * view.size().x + view.size().x / 2) * 4]);
+    };
+    for (bool spot : {false, true}) {
+        const int direct = sample(spot, Path::Open, false);
+        const int linked = sample(spot, Path::Open);
+        const int reference = sample(spot, Path::Reference);
+        std::cout << "portal lamp spot=" << spot << " direct=" << direct << " reflected=" << linked
+                  << " unfolded=" << reference << '\n';
+        check(linked > 90 && linked < 245 && std::abs(direct - linked) <= 10 && std::abs(reference - linked) <= 3,
+              "reflected portal lamp matches the main view and the unfolded path");
+        check(sample(spot, Path::Intercepted) < 8, "opening intercepts the straight path");
+        check(sample(spot, Path::Beyond) > 90, "opening beyond the lamp leaves the straight path intact");
+        check(sample(spot, Path::Narrow) < 8, "smaller exit bounds the light");
+        check(sample(spot, Path::Near) < 8, "receiver-side blocker");
+        check(sample(spot, Path::Far) < 8, "source-side blocker");
+        check(sample(spot, Path::Second) < 8, "a second portal blocks the source segment");
+        check(sample(spot, Path::Short) < 8, "radius applies to the whole path");
+        check(sample(spot, Path::Full) < 8, "ordinary lamps take priority over portal images");
+        check(sample(spot, Path::NoShadow) > 90, "unshadowed portal lamp");
+        check(sample(spot, Path::Reach) > 90, "shadow reach applies to the whole path");
+    }
+    check(sample(true, Path::Turned) < 8, "spot cone turns through the opening");
+    std::cout << "PASS reflected portal lamps, finite paths, both shadow segments and light budget\n";
+}
 void check_reflection_area_lights(Fixture& f) {
     auto& scene = f.scene;
     scene.clear();
@@ -1437,6 +1544,7 @@ void check_native_stock(App& app, bool bench) {
             check_portal_reflections(f);
             check_hybrid_reflections(f, true);
             check_reflection_lighting(f);
+            check_reflection_portal_lamps(f);
             check_reflection_area_lights(f);
             check_reflection_materials(f);
             check_reflection_environment(f);

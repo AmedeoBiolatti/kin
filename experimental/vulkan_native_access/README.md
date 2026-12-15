@@ -1696,12 +1696,24 @@ metallic and `maps.w` stores the normal scale bits. A GI dispatch keeps
 its emission group in that last word and uses its own material upload.
 
 The sun and shadowed fill use visibility rays over the configured
-distance. Each dispatch packs up to 32 eligible scene lamps, points
-then spots in submission order.
-This list includes offscreen lamps. It uses the grid's size, radius,
-colour and cone parameters. A shadowed lamp within shadow reach gets
-a hard visibility test ending just before the lamp. The raster shadow
-map budget and resolution do not apply to these tests.
+distance. Each dispatch packs up to 32 lamps, first points and then
+spots in submission order, including offscreen lamps. As in voxel
+lighting, `portal_lamps` ranks one-link images for the remaining
+entries without camera culling. These records use the grid's size,
+radius, colour and cone parameters. The virtual position and rotated
+axis account for both segments of the path. In the reflection shader
+`cone.y` stores shadow reach and `cone.z` the one-based link index
+or zero for a physical lamp.
+
+`kin_lamp_path` checks the finite segment to the lamp against both
+sides of each opening. An image needs the nearest crossing to be its
+own entry, seen from the front. A physical lamp needs no crossing.
+Within shadow reach, the shader splits the biased visibility ray at
+the entry plane and transforms the remaining segment through the link.
+Either segment can be blocked. The source segment starts just beyond
+the reciprocal opening and stops at another link or the lamp. As in
+the main view, unshadowed images still use the entry aperture. The
+ray tests have hard edges and are independent of raster shadow slots.
 
 Reflection binding 11 holds three sampled volumes from `gi_atlases`.
 They use the active probe field's irradiance, moments and probe data,
@@ -1734,7 +1746,7 @@ the final ray and uses the change in interpolated vertex normal across
 the ray's pixel footprint to set a minimum specular mip. This estimate
 omits normal-map derivatives. Material maps retain their own filtering
 and 128 slots. A mapped reflection pipeline needs 136 sampled images
-and samplers. The approximation omits projected lamp images.
+and samplers.
 
 For views with a resolved exact area pass, bindings 2 and 9 read the
 main pass's LTC tables and emitter records. Probe dispatches use the
@@ -1829,9 +1841,9 @@ shader transforms the point and direction and queries the same TLAS
 from the exit. Both bounces share the distance budget and a limit of
 four crossings. A fifth counts as a miss on the current bounce.
 Texture footprints, cutout tests and fog use the accumulated distance.
-Shading, probe lookups and shadow
-queries use the final hit in world space. Shadow rays stay in
-that space. Screen hits at or beyond an opening cannot override the
+Shading, probe lookups and shadow queries start at the final hit in
+world space. A projected lamp's own crossing is independent of the
+reflection's budget. Screen hits at or beyond an opening cannot override the
 linked result. Apertures come from the original scene even when the
 hybrid path filters out the portal surface. Link changes invalidate
 glossy history and leave the acceleration structures intact.

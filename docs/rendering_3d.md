@@ -3875,9 +3875,19 @@ the ray colours as screen-space hit distances.
 By default the renderer traces one mirror bounce from the prepass normal. It shades hits
 using the current material and emission, the sun, the fill and up to 32
 point and spot lights. The first eligible lights in scene order participate,
-points first, even behind the camera. Enable a lamp's shadow to cast a
-visibility ray toward it within its shadow range. Shadow rays stay in
-the room of the final hit.
+points first, even behind the camera. Spare entries carry point and
+spot lights through one portal, ranked by the same importance as in
+the main view. The nearest opening blocks the straight path to a lamp.
+The linked path must pass through the front of the matching opening.
+Falloff, cone angle and shadow range use the lamp as seen through
+that opening.
+
+Enable a lamp's shadow to test visibility within its shadow range.
+A linked light tests both segments, from the hit to the opening and
+from the exit to the lamp. A second opening on that path stops the
+shadowed light. Ray tests use rigid geometry with hard edges, so a
+thin beam can differ from the main view's filtered shadow. The sun
+and fill still cast shadow rays only in the room of the final hit.
 
 When a view resolves `GiEmitters3D::Exact` area lights, reflected
 surfaces also receive their direct light. The same triangles and

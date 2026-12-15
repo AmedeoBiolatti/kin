@@ -4815,6 +4815,80 @@ The [viewer](#three-lights-behind-the-camera), scripts, captures,
 test logs and both timing runs are in
 `out/runs/renderer-q641/measurements.zip`.
 
+## Q6.42 Point and spot lights through portals in reflections
+
+A wall lit through a portal used to lose that light in a mirror.
+A lamp directly behind the opening could also shine straight through
+it in the reflection. The [hardware reflection shader](rendering_3d.md#experimental-vulkan-ray-reflections)
+now checks the same finite path as the main view. It uses spare
+entries in the 32-lamp list for the images of point and spot lights
+through one link. Shadowed images test both sides of the opening.
+
+### A quarter turn and two side openings
+
+The [Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+places a white wall behind the camera. A lamp shines around a corner
+through two linked openings. The centre of the wall measured **163**
+in the red channel in three views. We looked directly at the wall,
+looked at its reflection, then removed the link and put the physical
+lamp at the position of its image. Both lamp types gave the same
+result. Blockers on either side cut the reflected light to below 8.
+The test also covers a second opening, a narrower exit, a rotated
+spot cone, range, shadow reach and a full lamp list.
+
+Open `out/runs/renderer-q642/atrium.html` in the native worktree.
+A warm spot and a cool point light shine through opposite openings
+onto six spheres behind the camera. **Raster reference** compares the
+mirror with a direct view from the reflected eye, reversed horizontally.
+The measurements cover 170,070 pixels inside the silhouettes.
+
+| Mean absolute RGB error, 0–255 | Q6.41 | Q6.42 |
+|---|---:|---:|
+| Dielectric | 122.573 | 0.247 |
+| Copper | 49.066 | 0.196 |
+| All six spheres | 85.819 | 0.221 |
+
+With the new shader, 98.5% of the pixels matched within one level
+per channel. The largest error was 157. All 149 pixels with an error
+above 64 were at high-contrast edges, where the direct image changed
+by more than 64 levels within a 5×5 neighbourhood. The raster pass
+filters the aperture and shadow map. The ray test has a hard boundary.
+
+### Atrium and timing
+
+The original Atrium has a cyan point light beside each portal.
+Each 464-frame replay used hybrid reflections on all 588 requested
+linked views. The effect is small in this room. Across twelve hybrid
+main images, the mean absolute channel change was 0.0024 out of 255.
+One pixel on the bottom row changed by more than ten levels.
+The screen-space control and a repeat of Q6.41 also showed small
+changes along the bottom edge. The viewer magnifies Atrium differences
+48 times and clips unused parts of each linked texture.
+
+The timing runs alternate both paths in one process on the RTX 4080
+Laptop GPU at 960×540 with the CPU restricted to the performance
+cores. There are no image readbacks. With both lamps casting shadows
+on the spheres, median GPU time for the whole view rose from 0.719
+to 0.879 ms. The median of the six paired differences was +0.161 ms
+over 336 measured views per shader.
+
+The 1,808-frame Atrium run used hybrid reflections on all 4,702
+requested linked views. After warmup, each path contributed 576
+moving frames. Both used 412.22 MiB of tracked resources.
+
+| Atrium time in ms | Q6.41 median | Q6.42 median | Q6.41 p95 | Q6.42 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 2.95 | 2.95 | 7.83 | 7.59 |
+| Scene step through present | 10.23 | 10.00 | 12.81 | 12.03 |
+
+The laptop was under load. Differences between paired GPU medians
+ranged from −0.46 to +0.42 ms. This run shows no consistent timing
+change in the Atrium. Compare the two paths within this run, since
+machine load differed from the Q6.41 measurements.
+
+The viewer, raw images, timing data, scripts and test logs are in
+`out/runs/renderer-q642/measurements.zip`.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check

@@ -4,16 +4,29 @@
 float kin_lamp_path(vec3 world, vec3 to, int link) {
     float nearest = 1.0;
     int hit = 0;
-    for (int i = 0; i < int(KIN_LAMP_FRAME.portal_sun.x); ++i) {
+#ifdef KIN_LAMP_RAYS
+    const int count = int(KIN_LAMP_FRAME.portal_count);
+#else
+    const int count = int(KIN_LAMP_FRAME.portal_sun.x);
+#endif
+    for (int i = 0; i < count; ++i) {
+#ifdef KIN_LAMP_RAYS
+        // Ray portals store the same three plane equations as rows of the world-to-entry transform.
+        const mat4 rows = transpose(KIN_LAMP_FRAME.portals[i].to_entry);
+        const vec4 plane = rows[2], x = rows[0], y = rows[1];
+        const vec2 opening = KIN_LAMP_FRAME.portals[i].opening.xy;
+#else
         const vec4 plane = KIN_LAMP_FRAME.portal[i].plane;
+        const vec4 x = KIN_LAMP_FRAME.portal[i].x, y = KIN_LAMP_FRAME.portal[i].y;
+        const vec2 opening = vec2(KIN_LAMP_FRAME.portal[i].direction.w, KIN_LAMP_FRAME.portal[i].aperture.x);
+#endif
         const float side = dot(plane, vec4(world, 1.0));
         const float along = dot(plane.xyz, to);
         if (abs(along) < 1e-6 || side * along >= 0.0) continue;
         const float t = -side / along;
         if (t >= nearest) continue;
         const vec4 at = vec4(world + t * to, 1.0);
-        if (abs(dot(KIN_LAMP_FRAME.portal[i].x, at)) < KIN_LAMP_FRAME.portal[i].direction.w &&
-            abs(dot(KIN_LAMP_FRAME.portal[i].y, at)) < KIN_LAMP_FRAME.portal[i].aperture.x) {
+        if (abs(dot(x, at)) < opening.x && abs(dot(y, at)) < opening.y) {
             hit = side > 1e-4 ? i + 1 : -1;
             nearest = t;
         }

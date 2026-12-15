@@ -4,6 +4,7 @@
 #include <array>
 #include <cmath>
 #include <kin/render3d/scene3d.hpp>
+#include <span>
 
 namespace kin::gpu {
 
@@ -15,9 +16,9 @@ struct RayPortal {
 static_assert(sizeof(RayPortal) == 144);
 using RayPortals = std::array<RayPortal, 8>;
 
-inline u32 pack_ray_portals(const Scene3D& scene, RayPortals& portals) {
+inline u32 pack_ray_portals(std::span<const PortalLink3D> links, RayPortals& portals) {
     u32 count = 0;
-    for (const auto& [entry, exit] : scene.portals) {
+    for (const auto& [entry, exit] : links) {
         if (count == portals.size())
             break;
         const auto valid = [](const PortalPose3D& pose) {

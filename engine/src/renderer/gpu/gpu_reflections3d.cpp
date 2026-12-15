@@ -725,7 +725,11 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         const auto unproject = unproject_coefficients(ctx.main_projection);
         NativeRayReflections params{};
         params.batch[0] = settings.native_second_bounce;
-        params.portal_count = pack_ray_portals(scene, params.portals);
+        // A projected lamp's link indexes the validated lighting plan. Unlit scenes still need ray portals.
+        std::span<const PortalLink3D> links = scene.portals;
+        if (ctx.portal_sun.count)
+            links = std::span{ctx.portal_sun.links}.first(ctx.portal_sun.count);
+        params.portal_count = pack_ray_portals(links, params.portals);
         params.to_world = scene.camera.view().inverse();
         params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
         params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};
@@ -745,6 +749,9 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         }
         params.fill_colour.w = scene.specular_multiscatter ? 1.f : 0.f;
         // A hit can be behind the eye or across a link. The camera's light grid and shadow slots don't cover it.
+        const auto shadow_reach = [](const auto& lamp) {
+            return lamp.shadow_enabled ? local_shadow_far(lamp.shadow_distance, lamp.radius) : 0.f;
+        };
         auto add_lamps = [&](const auto& lamps) {
             for (const auto& lamp : lamps) {
                 if (params.batch[2] == params.lamps.size())
@@ -753,12 +760,21 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
                     (ctx.baked && lamp.bake == LightBake3D::Baked))
                     continue;
                 // The ray shader uses the shadow layer component for the shadow reach instead.
-                const f32 reach = lamp.shadow_enabled ? local_shadow_far(lamp.shadow_distance, lamp.radius) : 0.f;
-                params.lamps[params.batch[2]++] = grid_light(lamp, reach);
+                params.lamps[params.batch[2]++] = grid_light(lamp, shadow_reach(lamp));
             }
         };
         add_lamps(lights.points);
         add_lamps(lights.spots);
+        // As in voxel lighting, reserve the ordinary lights first and rank images without camera culling.
+        // If a non-finite transform was discarded, its link indices are no longer safe to use.
+        if (ctx.portal_sun.count && params.portal_count == ctx.portal_sun.count) {
+            const auto spare = params.lamps.size() - params.batch[2];
+            for (const auto& lamp : portal_lamps(scene, ctx.portal_sun, nullptr, ctx.baked != nullptr, spare)) {
+                auto image = lamp.packed();
+                image.cone[1] = shadow_reach(lamp.image);
+                params.lamps[params.batch[2]++] = image;
+            }
+        }
         const auto& source = _gi_borrowed ? *_gi_borrowed : view;
         const auto gi = gi_atlases(source, ctx.gi_lit);
         const auto env = environment_maps(ctx);

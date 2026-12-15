@@ -3259,7 +3259,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         const LinearRgb up = lights.ambient, down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
         put4(u.ambient, up.r, up.g, up.b, 0.0f);
         put4(u.ground, down.r, down.g, down.b, 0.0f);
-        u.portal_count[0] = pack_ray_portals(scene, u.portals);
+        u.portal_count[0] = pack_ray_portals(scene.portals, u.portals);
         const SDL_GPUStorageBufferReadWriteBinding out{.buffer = g.rays->handle(), .cycle = true};
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (timestamps)
