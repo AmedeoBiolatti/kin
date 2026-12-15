@@ -61,7 +61,7 @@ layout(std430, set = 1, binding = 1) buffer Sides {
 #endif
 
 layout(std140, set = 2, binding = 0) uniform Params {
-    vec4 origin;   // x: inverse world XZ stand-in extent (0 for mesh UVs), w: voxels per unit
+    vec4 origin;   // x: inverse world XZ stand-in extent (0 for mesh UVs), y: metal share (-1 in base alpha), w: voxels per unit
     uvec4 size;    // xyz: voxels a window; w: the draw's first item
     uvec4 mesh;    // x: its first index in Indices, y: its triangles, z: its base vertex, w: its copies
     uvec4 flags;   // x: skinned, y: a cut-out, z: the textures hold sRGB bytes (decode them), w: an emissive map (2: a
@@ -308,7 +308,9 @@ vec4 base_at(Tri t, Corners k, vec3 b, vec2 uv) {
     if (p.flags.z != 0u) {
         tex.rgb = decode(tex.rgb);
     }
-    return copies[k.copy].colour * vertex * tex;
+    vec4 base = copies[k.copy].colour * vertex * tex;
+    if (p.origin.y < 0.0) base.a = tex.a; // opaque stand-in's finish is independent of the copy's tint
+    return base;
 }
 
 bool dirty_at(ivec3 st) {
@@ -353,8 +355,6 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
         // With an emitter, the colour alone: the GI's light takes the strength from the emitter's (gi_light.comp).
         emission = p.material.w > 0.5 ? own : own * p.material.x;
     }
-    // The base colour, metals' too: a metal reflects its colour's share of the light, here as if diffuse (the GI's
-    // light is blurred), which keeps a furnace's metal as bright as its sky.
     // Keep the owner's plane for the sun map. Its signed distance along n from the voxel centre is
     // at most half a voxel diagonal. Encode it in alpha bytes 1..255, reserving zero for empty voxels.
     const float plane = dot(t.v0 - (vec3(voxel) + 0.5), n);
@@ -362,7 +362,10 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     imageStore(uAlbedo, stored, vec4(clamp(base.rgb, 0.0, 1.0), occupied));
     const uint ways = sides[at];
     const bool both_ways = ((ways & 0x15u) & ((ways >> 1u) & 0x15u)) != 0u;
-    imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, p.material.z > 0.5 || both_ways ? 1.0 : 128.0 / 255.0));
+    // 128..191 stay below the two-sided threshold (0.75). Two-sided voxels need both radiance slots.
+    const float metal = p.origin.y < 0.0 ? base.a : p.origin.y;
+    const float side = p.material.z > 0.5 || both_ways ? 1.0 : (128.0 + round(63.0 * metal)) / 255.0;
+    imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, side));
     imageStore(uEmission, stored, vec4(min(emission, vec3(65000.0)), p.material.w));
     imageStore(uSubcells, stored, vec4(float((ways >> 8u) & 255u) / 255.0));
 #else

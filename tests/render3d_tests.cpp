@@ -4361,6 +4361,43 @@ std::array<float, 3> block_at(const Pixels& p, const kin::Camera3D& camera, Vec3
     return sum;
 }
 
+// A patch of metal below a black wall. The two samples see equal areas of floor, but only
+// one lies along the reflected sun. Read probe irradiance to exclude direct light on the wall.
+void test_gpu_gi_metal_sun() {
+    with_gpu("test_gpu_gi_metal_sun", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination, "global illumination")) {
+            return;
+        }
+        const GiRooms room{r3d};
+        const auto camera = kin::Camera3D::look_at({0.0f, 1.2f, 2.5f}, {0.0f, 1.2f, -1.2f}, 60.0f);
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const auto bounce = [&](float sun_x, float roughness, bool two_sided = false) {
+            auto scene = GiRooms::dark(camera);
+            scene.global_illumination = GiRooms::settings({{-3, -1, -2}, {3, 3, 3}}, 0.1f);
+            scene.debug.gi_view = kin::GiView3D::Irradiance;
+            scene.lights.sun.direction = {sun_x, 1, 1};
+            scene.lights.sun.color = {1, 1, 1};
+            room.quad(scene, {0, 1.2f, -1.2f}, 'z', 5, 2.4f, {.color = kin::colors::black});
+            room.quad(scene, {0, 0.05f, 0}, 'y', 1.6f, 1.6f,
+                      {.color = kin::colors::white, .double_sided = two_sided, .metallic = 1, .roughness = roughness});
+            const auto image = settle(renderer, r3d, view, scene, 24);
+            GiVoxels g;
+            assert(r3d.read_gi_scene(view, g.s).value_or(false));
+            const auto [x, y, z] = g.of({0, 0.05f, 0});
+            assert(g.normal(g.index(x, y, z), 3) == (two_sided ? 255 : 128));
+            const auto left = block_at(image, camera, {-1.2f, 1.2f, -1.2f})[0];
+            const auto right = block_at(image, camera, {1.2f, 1.2f, -1.2f})[0];
+            std::cerr << "gi metal sun: left " << left << ", right " << right << '\n';
+            return left - right;
+        };
+        assert(bounce(1, 0) > 15);
+        assert(bounce(-1, 0) < -15);
+        assert(std::abs(bounce(-1, 1)) < 10);
+        assert(std::abs(bounce(-1, 0, true)) < 10);
+    });
+}
+
 // The furnace: a white ball in an even sky of light 0.5 shows that light everywhere, with the probes as without them
 // (they see the sky, and the ball lit by it, and bring back no more and no less).
 void test_gpu_gi_furnace() {
@@ -26336,6 +26373,7 @@ int main(int argc, char** argv) {
     RUN(test_gpu_gi_sun_map());
     RUN(test_gpu_gi_scene_scrolls());
     RUN(test_gpu_gi_view());
+    RUN(test_gpu_gi_metal_sun());
     RUN(test_gpu_gi_furnace());
     RUN(test_gpu_gi_rooms());
     RUN(test_gpu_gi_area_lights());

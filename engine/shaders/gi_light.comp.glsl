@@ -1,5 +1,5 @@
 #version 450 core
-// kin's lit scene (docs/3d_plan.md, G5b): the light leaving each voxel a surface is in (diffuse, the same every way):
+// kin's lit scene (docs/3d_plan.md, G5b): the mean light leaving each voxel a surface is in:
 // its colour times what reaches it, plus its emission. What reaches it: the sun and the fill light, and each point
 // and spot light in reach, each through a ray walked toward it through the GI scene (a surface in the way: none); and
 // the probes' light, which carries the sky and every bounce so far. Probe rays that hit a surface read the light
@@ -185,8 +185,9 @@ float sun_seen(vec3 world, float cell, vec3 n, vec3 l) {
 }
 
 // The light reaching the side facing `n` of the voxel at `world`, over pi.
-vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface, out vec3 lamps) {
+vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface, out vec3 lamps, out vec3 sun) {
     vec3 light = vec3(0.0);
+    sun = vec3(0.0);
     if (p.sun_colour.w > 0.5) {
         float seen = p.sun_map.x > 0.5 ? sun_seen(surface, cell, n, p.sun_direction.xyz) : -1.0;
         if (seen < 0.0) {
@@ -199,7 +200,8 @@ vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface, out vec3 lamps) {
             crossing = crossing || kin_portal_crossing(p.portal[i], surface, p.sun_direction.xyz, false);
         }
         if (!crossing) {
-            light += p.sun_colour.rgb * mix(max(dot(n, p.sun_direction.xyz), 0.0), seen, p.sun_direction.w);
+            sun = p.sun_colour.rgb * mix(max(dot(n, p.sun_direction.xyz), 0.0), seen, p.sun_direction.w);
+            light += sun;
         }
         for (int i = 0; i < int(p.portal_sun.x + p.portal_sun.w); ++i) {
             const float visibility = kin_sun_beam(i, surface, n, uPortalSun, true);
@@ -311,14 +313,20 @@ void main() {
         area *= p.probes.bias.z;
         area_back *= p.probes.bias.z;
     }
-    vec3 lamps;
-    const vec3 front = reaching(world, cell, n, surface, lamps) + area;
+    vec3 lamps, sun;
+    const vec3 front = reaching(world, cell, n, surface, lamps, sun) + area;
     imageStore(uRadiance, voxel, face_radiance(albedo.rgb, front, emission, lamps));
     // A voxel with faces both ways (a double-sided material, a wall thinner than a voxel): its back's own light.
     vec4 back = vec4(0.0);
     if (normal.a > 0.75) {
-        const vec3 light = reaching(world, cell, -n, surface, lamps) + area_back;
+        const vec3 light = reaching(world, cell, -n, surface, lamps, sun) + area_back;
         back = face_radiance(albedo.rgb, light, emission, lamps);
+    } else if (normal.a > 128.5 / 255.0 && any(greaterThan(sun, vec3(0.0)))) {
+        // Keep the direction with the light. Other blocks may still hold an earlier sun position.
+        // Two six-bit octahedral coordinates fit exactly in a signed half-float integer.
+        const float share = (normal.a * 255.0 - 128.0) / 63.0;
+        const vec2 code = round((kin_gi_octahedral(reflect(-p.sun_direction.xyz, n)) + 1.0) * 31.5);
+        back = vec4(min(albedo.rgb * sun * share, vec3(65000.0)), code.x + 64.0 * code.y - 2048.0);
     }
     imageStore(uRadianceBack, voxel, back);
 }

@@ -676,6 +676,14 @@ const Texture& gi_emissive_map(const Material3D& m) {
     static const Texture none{};
     return m.surface.backend() && !gi_stand_in(m) ? none : m.emissive_texture;
 }
+
+// Fraction of direct sunlight to redirect. A stand-in supplies its evaluated finish instead.
+f32 gi_metal_share(const Material3D& m) {
+    if (m.double_sided || m.surface || m.shader || m.metallic_roughness)
+        return 0.0f;
+    const f32 roughness = std::clamp(m.roughness, 0.0f, 1.0f);
+    return std::clamp(m.metallic, 0.0f, 1.0f) * (1.0f - roughness * roughness);
+}
 } // namespace
 
 bool GpuRenderer3D::gi_proxied(const Material3D& m) {
@@ -871,7 +879,7 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
                render_surface({.depth = targets.depth, .linear_colour = into}, *prepared, SurfaceOptions3D{}, stats);
     };
     // Resolve the two scratch images into a single mipmapped texture, either base colour or reflection data.
-    enum class Channels { Base, Finish, Layers };
+    enum class Channels { Base, Finish, Layers, BaseMetal };
     const auto resolve = [&](GpuTexture& output, const Texture& second, Channels channels) {
         _owner->ensure_frame();
         _owner->flush_to_frame();
@@ -900,9 +908,10 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
         return true;
     };
     if (!out.base || finish) {
-        // The emission is kept (with its mips) only for a material that emits, by its own fields or its surface's
-        // (SurfaceTraits3D::emission); else drawn in scratch.
+        // An opaque non-emitter needs neither coverage nor a dark draw to separate emission.
+        // Use the second draw for its finish and keep the directional share in the base map's alpha.
         const bool emits = material.emits_light() || material.surface.traits().emission;
+        const bool metal = !emits && material.blend == Blend3D::Opaque;
         GpuTexture base = _device->create_target(side, side, colour, target, SDL_GPU_SAMPLECOUNT_1, levels);
         Texture lit = targets.dark;
         if (emits) {
@@ -914,7 +923,10 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
             lit = Texture{std::make_shared<GpuTextureBackend>(std::move(emission), false, ScaleMode::Mipmapped,
                                                               TextureFormat::Rgba16Float, true)};
         }
-        if (!base || !draw(true, targets.unlit) || !draw(false, lit) || !resolve(base, lit, Channels::Base)) {
+        const auto first = metal ? SurfaceChannel3D::BaseColor : SurfaceChannel3D::Lit;
+        const auto second = metal ? SurfaceChannel3D::OcclusionRoughnessMetallic : SurfaceChannel3D::Lit;
+        if (!base || !draw(true, targets.unlit, first) || !draw(false, lit, second) ||
+            !resolve(base, lit, metal ? Channels::BaseMetal : Channels::Base)) {
             return false;
         }
         if (emits) {
@@ -1232,6 +1244,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         material.add(m.alpha_cutoff);
         material.add(m.emits_light()); // emitter membership, not strength
         material.add(m.double_sided);
+        material.add(gi_metal_share(m));
         material.add(m.emission_mode);
         bool live_tint = false;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -2124,6 +2137,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 u.emission[3] = proxy_emits || m.emission_mode == EmissionMode3D::Independent ? 1.0f : 0.0f;
                 const SurfaceTraits3D traits = proxy ? m.surface.traits() : SurfaceTraits3D{};
                 u.origin[0] = traits.gi == SurfaceGi3D::WorldXZ ? 1.0f / gi_proxy_extent : 0.0f;
+                u.origin[1] = proxy && !proxy_emits && m.blend == Blend3D::Opaque ? -1.0f : gi_metal_share(m);
                 u.vertex[0] = u.vertex[1] = u.vertex[2] = traits.vertex_color ? 1.0f : 0.0f;
                 u.vertex[3] = traits.vertex_alpha ? 1.0f : 0.0f;
                 if (gi_terrain(m)) {
@@ -3627,6 +3641,9 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
                 if (out.albedo[i] >> 24)
                     out.albedo[i] |= 0xff000000u;
                 std::memcpy(&out.normal[i], normal.data() + from * 4, sizeof(u32));
+                // Expose sidedness alone. Single-sided voxels also carry a six-bit finish on the GPU.
+                if (const u32 side = out.normal[i] >> 24; side != 0 && side != 255)
+                    out.normal[i] = (out.normal[i] & 0x00ffffffu) | 0x80000000u;
                 out.subcells[i] = subcells[from];
                 // An emitter's voxel: its colour times its emitter's strength (the alpha its number).
                 std::memcpy(&h, emission.data() + from * 8 + 6, sizeof(h));

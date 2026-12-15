@@ -31,6 +31,7 @@ layout(std430, set = 1, binding = 0) writeonly buffer Rays {
 #define KIN_GI_SCENE
 #define KIN_GI_SUBCELLS
 #include "kin_gi.inc.glsl"
+#include "kin_gi_radiance.inc.glsl"
 #include "kin_gi_rays.inc.glsl"
 #include "kin_portal_ray.inc.glsl"
 
@@ -140,7 +141,7 @@ void main() {
         const bool front = dot(way, n) <= 0.0;
         if (front || normal.a > 0.75) {
             const vec4 face = front ? texelFetch(uRadiance, hit, 0) : texelFetch(uRadianceBack, hit, 0);
-            found = vec4(face.rgb, d);
+            found = vec4(kin_gi_outgoing(face.rgb, normal, hit, way), d);
             if (p.batch.w != 0u) {
                 const uint shares = uint(face.a + 2048.0);
                 lamps = face.rgb * (vec3((uvec3(shares) >> uvec3(0, 4, 8)) & 15u) / 15.0);

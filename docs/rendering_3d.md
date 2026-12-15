@@ -1212,9 +1212,11 @@ the plan's G5b results.
   draws. Beyond the last window there is nothing (rays that leave it see the sky).
 - **Surface materials** (a surface shader's or a material graph's: `Material3D::surface`) are seen through a stand-in:
   what the surface makes of the material over its UV square (64 texels a side, a square 4 units across seen from
-  above), its base colour and alpha in the base map's place and, for a material that emits, its emission in the
-  emissive map's, made before the first render that needs it (the material drawn unlit, and again lit by nothing,
-  which leaves its emission alone) and again when the material changes (its surface, parameters, maps or colour).
+  above). For opaque surfaces without emission the two draws capture base colour and the occlusion,
+  roughness and metallic channels. The stand-in stores the base colour and a directional metal fraction in
+  alpha. For cutouts or emitters the draws capture the unlit material and its emission in darkness, keeping
+  coverage in alpha and emission in a separate map when present. Kin makes these maps before the first
+  render that needs them and again when the material changes (its surface, parameters, maps or colour).
   Its maps themselves are not read: a graph's base map may hold a mask or a normal map. What the stand-in can't see
   in the surface's SPIR-V is in its `SurfaceTraits3D` (`SurfaceShader3D::traits`), which a material graph's compiler
   fills in: `emission`, the surface makes its own (a graph with an emission output), so the stand-in's emission is
@@ -1237,7 +1239,7 @@ the plan's G5b results.
   transforming the mesh to world space. This preserves the scale and alignment of a one-unit checkerboard across
   stretched or adjacent meshes. The baked square still repeats every four units and represents flat ground at
   Y = 0. Use it when the dominant pattern repeats over that square. Nonperiodic noise will repeat too. This
-  affects voxel colour, cutouts and emission only. Visible shading and hardware reflection hits are unchanged.
+  affects voxel colour, metal fraction, cutouts and emission. Visible shading and hardware reflection hits are unchanged.
 - **How it is built:** in compute, before the passes that draw. Every voxel a triangle touches (Schwarz and Seidel's
   conservative surface voxelization), so a wall of no thickness has no gap a ray can pass. A voxel's owner, which
   writes its colour, normal and emission, is the touching triangle drawn first, an emissive one before any other (a
@@ -1325,6 +1327,17 @@ the plan's G5b results.
   lights the blocks it made and an eighth of all the others in turn (a light that changes is in all of it within eight
   renders). This pass accepts up to 256 local lights, including point and spot images through
   [linked portals](#mirrors-and-portals-on-entities). Ordinary lamps take the first slots.
+- **Sunlight reflected by metal.** At a single-sided metal voxel, probe rays and the radiance debug view
+  redirect a fraction `metallic × (1 − roughness²)` of the ordinary sun's contribution around its reflected
+  direction. The lobe is deliberately broad for sparse probe rays. Its cosine-weighted mean is one, so this
+  redistributes the voxel's reflected power. It is an approximation to glossy bounce lighting.
+  The fraction comes from scalar material fields or from an opaque, non-emitting surface stand-in.
+  Plain materials with metallic-roughness textures, cutout or emitting stand-ins and voxels with faces
+  in both directions retain diffuse transport. Portal beams, lamps, sky, emission, probe feedback and
+  short-range surface lookups keep their existing treatment.
+  The normal alpha byte stores the fraction in codes 128–191. `read_gi_scene` still reports 128 for
+  single-sided voxels. The unused back radiance slot stores the redirected RGB and the direction at
+  the last lighting update, so partial relighting keeps the two in sync. Two-sided voxels keep both slots.
 - **The GI's sun map:** the sun's light reaches a voxel through the sun's own view of the meshes, as the main pass's
   shadows, not through the voxels: an orthographic map (`gi_sun_map_side`, 4096, a side) along the sun over the whole
   of `area` (whatever the camera sees), drawn as the local lights' maps are, before the GI, and kept while nothing in

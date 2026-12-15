@@ -5903,8 +5903,8 @@ Omitting just the portal beam on the floor gave the same two patch
 changes in Kin as disabling it everywhere, within 0.01 levels. The
 capital alone accounted for the column's response at (95, 208). Changing
 only its Cycles shader to diffuse with the same base colour and normal
-reduced the response from 5.89 to 4.39. Kin treats metal reflections
-as diffuse in its voxel lighting. The effects include later bounces
+reduced the response from 5.89 to 4.39. Kin at that revision treated
+metal reflections as diffuse in voxel lighting. The effects include later bounces
 and tone mapping, so the rows overlap and do not add linearly.
 
 The portal test used to start a voxel away from its centre along the
@@ -5931,7 +5931,61 @@ west error in the change between frames 300 and 360 rose from 3.007 to
 3.021 levels. Only frames 180 and 360 have the solar beam control.
 At frame 180 the upper-left error against that control went from −6.88
 to −6.86 and the portal-edge error from +1.53 to +1.54. The directional
-reflection from the brass remains unresolved.
+reflection from the brass was still missing at that revision.
+
+### Atrium brass and directional sunlight
+
+Compare Kin `900e5f05` with the directional voxel bounce on gallery
+`ecb0053`. Repeat the west portal control above, toggling only direct
+sunlight on the brass capital of `column5` in each renderer. At frame
+180 its contribution to the 44 × 44 patch at (95, 208) went from 3.64
+to 5.61 display levels. Cycles gave 5.89. Across the left panel the
+mean absolute error in this contribution fell from 0.559 to 0.316
+and its patch RMS from 0.278 to 0.136.
+
+For a probe ray leaving the hit toward the probe, let `d` be the dot
+product of that outgoing direction with the reflected sun direction.
+Kin uses `(1 + d)^8` divided by its mean over the projected unit disk.
+The denominator in `kin_gi_radiance.inc.glsl` integrates that polynomial
+with the decoded reflection axis. With only this capital redirected at
+full strength, powers 4, 6, 8 and 12 gave 4.90, 5.37, 5.71 and 6.18
+levels at the patch. Powers 8 and 12 both gave 0.31 mean absolute
+error on the left panel. The broader of the two limits peak radiance.
+The renderer uses the material fraction on all eligible
+metals. The following errors include all lighting.
+
+| Wall and reference | Frames | Mean absolute error | Patch RMS |
+| --- | --- | ---: | ---: |
+| West, solar beam | 180 | 3.158 → 3.320 | 0.654 → 0.593 |
+| West, solar beam | 360 | 2.019 → 1.947 | 0.626 → 0.587 |
+| West, original mask | 180, 300, 360, 540 | 2.381 → 2.160 | 0.632 → 0.586 |
+| North, original snapshot | 180, 300, 360, 540 | 1.965 → 2.019 | 0.901 → 0.869 |
+
+Both panels of the west wall still average darker than the solar
+control at frame 180. The upper-left patch improved from −6.86 to
+−5.34 at 180 and from −5.44 to −3.87 at 360. On the north wall the
+right panel grew brighter, increasing the overall error despite the
+reduction in patch contrast. Using powers 4 and 6 across the scene
+gave north errors of 1.995 and 2.007 with patch RMS 0.880 and 0.873.
+
+Against the original snapshots the error in the change from frame
+300 to 360 fell from 3.021 to 2.961 on the west wall and from 1.066
+to 1.056 on the north wall. Across frames 111–540, mean absolute
+frame steps stayed at 0.093 west and went from 0.020 to 0.021 north.
+The largest step in the tracked 44 × 44 patches rose from 1.14 to
+1.87 at (1028, 236) west and 0.62 to 0.86 at (364, 565) north.
+These include motion of the lamp. The comparison does not isolate
+temporal noise.
+
+On the RTX 4080 Laptop GPU at 1280 × 720, alternate two 300-frame
+west runs per build in A/B/B/A order. Use the same timestamp range
+121–290 for all runs, with 817 probes × 80 rays per update. Median
+probe trace time was 0.1505 → 0.1513 ms over 340 samples per build.
+The inclusive view took 2.89 → 2.78 ms, within the variation between
+runs. Both builds briefly fell back from hybrid reflections to SSR
+before frame 18 in the timed runs. The quality runs used per-frame
+readback and stayed in hybrid mode. The directional calculation
+reuses the existing draws and textures.
 
 ### Bistro moving camera
 
