@@ -1357,9 +1357,12 @@ the plan's G5b results.
   The others take turns. With three levels, 4 of 7 updates go to the first (round the camera, most of the picture),
   2 to the next and 1 to the third. Each probe keeps its irradiance (octahedral, 6 x 6 texels) and the mean and
   mean square of its rays' distances (14 x 14). It keeps up to `hysteresis` (0.97) of its previous light.
-  A young probe averages its updates, keeping none of its old light on the first update, half on the second
-  and so on until it reaches that limit (the irradiance's alpha
-  counts them). With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
+  The irradiance's alpha counts updates. The usual history limit after `n` previous updates is
+  `n / (n + 1)`. When a batch covers only part of the grid, the first visits see incomplete bounce
+  feedback. The second and third lighting updates then retain at most one third and one half of
+  the old light respectively. From the fourth visit they use the usual limit. Distance moments
+  always use the usual limit. The configured hysteresis and shorter light-specific limits still apply.
+  With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
   Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). Local hits on one-sided
@@ -1419,8 +1422,14 @@ the plan's G5b results.
   level that already contains the whole requested area retains its lighting; voxel bounce feedback also retains its
   outer light rather than treating the display fallback as lost energy. A scrolling window's
   blend follows the camera continuously, inset by half a voxel block so storage snapping cannot jump the ramp.
-  Small windows shorten the ramp to retain an interior. Untraced probes contribute missing support rather than
-  making the first ready neighbour supply full GI. Sleeping/inside probes are still deliberately excluded.
+  Small windows shorten the ramp to retain an interior. On screen, untraced probes contribute missing
+  support. Sleeping and inside probes are excluded.
+  For bounce feedback the last level has no coarser estimate to fill that gap. It uses the greater of
+  the usual ready fraction and eight times the sum of the ready probes' weights, capped at one.
+  Those weights include interpolation, facing and visibility. A combined weight of one eighth, the
+  share of one equally weighted corner, carries the full estimate into the next bounce. A corner
+  with very little weight contributes proportionally less. This speeds up
+  [indirect light at startup](rendering_quality.md#atrium-bounce-convergence).
   Keep important surfaces inside the fully covered part of the outer window; include the floors and roofs in
   the requested GI area.
   Outside that coverage, the ambient/environment replacement is unoccluded. An enclosed surface can therefore

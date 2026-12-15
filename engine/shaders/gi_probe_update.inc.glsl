@@ -2,11 +2,9 @@
 // and a thread a texel inside a tile (the borders copied after). Irradiance (8 x 8): each texel's direction, the
 // cosine-weighted mean of the rays' light (the light a surface facing that way receives, over pi). Moments (16 x 16):
 // the mean of the rays' distances and their squares, weighted by the cosine to the 50th (each texel sees a narrow
-// cone). Each is blended with what the texel held, keeping `hysteresis` of it, or less while the probe is young: the
-// mean of its updates so far (none in its first, half in its second...) until that weighs as much, so that a probe new
-// to its window, or the bounced light building up from render to render, is caught in a few updates rather than at a
-// few hundredths an update (each probe is updated only every so many renders). The irradiance's alpha counts the
-// updates (1 once traced). The border texels hold their octahedral
+// cone). Each update retains at most `hysteresis` of the previous result. Young probes limit that share by age,
+// with a shorter lighting history while bounce feedback builds up across batches. The irradiance's alpha counts
+// the updates (1 once traced). The border texels hold their octahedral
 // neighbours, so that filtering across a tile's edge reads the other side of the sphere. A probe whose rays meet
 // more than a quarter backs is inside something: it gives nothing until that changes.
 layout(local_size_x = 16, local_size_y = 16) in;
@@ -216,6 +214,11 @@ void main() {
     barrier();
     const float keep = min(p.misc.x, updates / (updates + 1.0));
     const float counted = min(updates + 1.0, 1024.0);
+    // When the grid takes several batches to fill, the first visits see incomplete
+    // bounce feedback. Weight the first three lighting samples 1:2:3, then use the
+    // ordinary history limit. Distances are available immediately.
+    const bool partial_grid = int(p.batch.y) < counts.x * counts.y * counts.z * int(p.probes.bias.w);
+    const float lighting_keep = partial_grid && updates < 3.0 ? min(keep, updates / (updates + 2.0)) : keep;
 
     // Each thread one texel inside a tile: the moments' 14 x 14 first, then the irradiance's 6 x 6, each one walk over
     // the rays; then the borders copy them.
@@ -309,7 +312,7 @@ void main() {
 #ifdef KIN_GI_ADAPTIVE
                     if (changed(sample_light, bank.rgb)) atomicOr(unstable, 1u);
 #endif
-                    bank.rgb = mix(sample_light, bank.rgb, stale ? 0.0 : min(keep, p.emission_history[k]));
+                    bank.rgb = mix(sample_light, bank.rgb, stale ? 0.0 : min(lighting_keep, p.emission_history[k]));
                     bank.a = p.misc.z;
                 }
                 imageStore(uIrradiance, pos, bank);
@@ -318,7 +321,7 @@ void main() {
         }
         if (total > 1e-6) {
             const vec3 target = sum / total;
-            const float light_keep = min(keep, p.light_history[k]);
+            const float light_keep = min(lighting_keep, p.light_history[k]);
             vec3 combined = mix(target, value.rgb, min(irradiance_history, light_keep));
             vec3 visible = target;
             if (split) {
@@ -329,7 +332,7 @@ void main() {
                 const bool muted = p.misc.z < 0.0;
                 const bool was_muted = steady.a < 0.0;
                 const bool stale = was_muted && -steady.a != abs(p.misc.z);
-                const float other_keep = stale ? 0.0 : min(keep, p.emission_history[k]);
+                const float other_keep = stale ? 0.0 : min(lighting_keep, p.emission_history[k]);
                 const vec3 filtered = mix(other, steady.rgb, other_keep);
                 // The displayed tile excludes any muted estimate. Never subtract it a second
                 // time or let an old, incompatible group contribute when a different lamp returns.

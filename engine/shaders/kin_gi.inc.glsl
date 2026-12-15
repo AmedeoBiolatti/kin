@@ -171,7 +171,7 @@ vec3 kin_gi_atlas(ivec3 stored, vec3 n, float tile, vec3 counts, float levels) {
 // (`count` of them, up to 4) into `light`, the look-up moved to `biased` (world); false where none of the eight has
 // light to give (asleep, in a wall, not yet traced).
 bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 grid, vec3 ways[4], int count,
-                        out vec3 light[4], out float coverage, out float support) {
+                        bool feedback, out vec3 light[4], out float coverage, out float support) {
     const ivec3 counts = ivec3(g.counts.xyz);
     const ivec2 extent = textureSize(uGiIrradiance, 0).xy;
     const bool split = extent.x == counts.x * 16;
@@ -279,14 +279,17 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
         light[j] = total > 0.0 ? sum[j] / total : vec3(0.0);
     }
     support = possible > 0.0 ? clamp(ready / possible, 0.0, 1.0) : 0.0;
-    coverage = support;
+    // Missing corners would darken each successive bounce. For feedback, use the full
+    // estimate once the visible weight reaches one eighth (one of eight equal corners).
+    // A barely visible corner adds little weight. Preserve the usual display coverage.
+    coverage = feedback ? max(support, min(8.0 * total, 1.0)) : support;
 #ifdef KIN_GI_RESOLVE_VISIBILITY
     // Forced visibility-floor weights retain at most .0045 after crushing: every probe round the point is hidden from
     // it (a tight spot the probes are too far apart for: under a ball on a plinth, a crease). Normalizing those tiny
     // weights must not restore the probes' full light there (filtered with a neighbour's, it would leak in): it goes
     // with the confidence. Keep that loss separate from domain/readiness support: gi_surface uses it to reconstruct
     // the receiver from nearby reliable lighting. The display's ambient replacement uses support alone; a failed or
-    // partial repair must not admit unoccluded sky. Bounce feedback retains its original estimator.
+    // partial repair must not admit unoccluded sky.
     const float retained = total / max(unoccluded_total, 1e-30);
     const float confidence = smoothstep(0.0045, 0.05, retained);
     for (int j = 0; j < 4; ++j) {
@@ -325,7 +328,10 @@ bool kin_gi_blended_light(KinGiProbes g, vec3 p, vec3 n, vec3 to_eye, vec3 ways[
         const vec3 grid = (p + n * (g.bias.x * spacing)) / spacing - g.level[k].xyz;
         vec3 here[4];
         float ready, available;
-        if (!kin_gi_level_light(g, k, p, biased, n, grid, ways, count, here, ready, available)) {
+        // Preserve the usual blend with coarser levels. Only the last level has no
+        // other source to supply the missing part of the next bounce.
+        const bool feedback = !fade_outer && k == levels - 1;
+        if (!kin_gi_level_light(g, k, p, biased, n, grid, ways, count, feedback, here, ready, available)) {
             continue;
         }
         // Storage scrolls a whole voxel block at a time. The fade follows the camera continuously, inset by half

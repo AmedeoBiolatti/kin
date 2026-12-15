@@ -903,8 +903,9 @@ struct GiProbes3D {
     // Probes updated each render: those new to their window first, then the others in turn, the levels sharing them
     // 4 : 2 : 1 from the nearest (0: as many as a million rays allow).
     u32 per_render = 2048;
-    // How much of a probe's last answer an update keeps (0 to 0.99): more is steadier, slower. A young probe keeps
-    // less: the mean of its updates so far, until that weighs as much.
+    // Maximum share of the previous result to keep (0 to 0.99). Young probes limit this by age.
+    // When the grid takes multiple batches to fill, the first three lighting samples get weights 1, 2, 3
+    // before applying history limits. Distance moments use equal weights during startup.
     f32 hysteresis = 0.97f;
     f32 intensity = 1.0f; // their light's strength
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS

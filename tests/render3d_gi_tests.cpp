@@ -375,6 +375,22 @@ void update_contracts(Window& window) {
     f.params.misc[0] = .9f;
     f.run();
     constant({2, 4, 8, 2}); // second update averages rather than taking 90% history
+
+    // The batch now covers only the first of two levels. Feed increasing radiance
+    // to the same probe as the room lights up. Distance averaging is independent.
+    f.params.probes.bias[3] = 2;
+    f.reset({0x3c00, 0x4000, 0x4400, 0x3c00}); // first visit saw (1, 2, 4)
+    f.rays.assign(16, {4, 8, 16, 1});
+    f.run();
+    constant({3, 6, 12, 2});
+    near(f.moments[0], .75f, "second visit keeps half the previous distance");
+    f.rays.assign(16, {5, 10, 20, 1});
+    f.run();
+    constant({4, 8, 16, 3});
+    f.rays.assign(16, {2, 4, 8, 1});
+    f.run();
+    constant({3.5f, 7, 14, 4}); // fourth visit resumes the usual age limit
+    f.params.probes.bias[3] = 1;
     f.params.misc[0] = 0;
     f.reset({0x4000, 0x4400, 0x4800, 0x4200}, 0); // asleep
     f.run();

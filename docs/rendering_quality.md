@@ -5253,6 +5253,48 @@ These are Kin readings with the other animation still running. Most of the first
 remains. Over frames 541–1096 the mean absolute frame change on that wall rose slightly from
 0.021 to 0.023, and the peak at the north patch was 1.90 in both runs.
 
+### Atrium bounce convergence
+
+Kin `45ea4cfd` and the update both use gallery `ecb0053`. The two wall cameras, scene settings,
+Cycles references and masks are unchanged. Each frame still schedules 817 probes at 80 rays each.
+The last probe level can now use a partially sampled cell for bounce feedback once enough visible
+weight is available. The first three lighting samples in a grid that takes multiple batches to fill
+also give more weight to the later visits. Distance history and the display's coverage are unchanged.
+The rebuilt game matched both diagnostic wall captures byte for byte at frame 180.
+
+The north wall measurements below are mean display luma at the same orb position on consecutive
+laps. The last column averages the increase across 99 matching frame pairs, 180–278 and 638–736.
+Other animation continued throughout.
+
+| Version | Frame 180 | Frame 638 | Frame 1096 | First lap increase | Mean increase over 99 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 69.58 | 75.01 | 74.82 | 5.43 | 4.09 |
+| Updated feedback alone | 71.00 | 75.09 | 74.82 | 4.08 | 3.14 |
+| Updated feedback and history | 71.76 | 75.13 | 74.83 | 3.37 | 2.62 |
+
+The wall brightens sooner. At frame 180 the mean signed error fell from −2.27 to −0.09 levels
+north and from −0.47 to −0.08 west. The north wall runs slightly brighter than Cycles later.
+
+| Frame | West mean absolute error before → after | North mean absolute error before → after |
+| ---: | ---: | ---: |
+| 18 | 3.83 → 2.66 | 7.49 → 5.33 |
+| 180 | 2.88 → 2.74 | 3.18 → 2.31 |
+| 300 | 2.29 → 2.27 | 2.67 → 2.79 |
+| 360 | 3.29 → 3.33 | 2.48 → 2.71 |
+| 540 | 3.02 → 3.02 | 2.75 → 2.88 |
+
+At frame 18 patch RMS fell from 1.62 to 1.43 west and 1.43 to 1.41 north. Across the four
+later samples it averaged 0.73 west in both runs and 1.14 → 1.15 north. Over frames 110–540
+the largest mean absolute frame change fell from 2.54 to 2.51 at the west patch and 1.73 to
+1.64 at the north patch. From frame 541 through 1096 the north wall's mean absolute frame
+change was 0.023 in both runs.
+
+In the GPU startup test, one half of a floor emits light. At frame 16 of a 50-frame sweep,
+changing the ceiling from black to white brightened the other half by 30.2 green channel levels
+before and 38.5 after. A separate check used the thin partition in `test_gpu_gi_rooms` with
+128 updates per frame. Across eight samples from frame 4 to 64 the dark room's mean over 16
+floor patches peaked at 2.40 before and 2.57 after. The nearest patches were 0.4 m from the wall.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

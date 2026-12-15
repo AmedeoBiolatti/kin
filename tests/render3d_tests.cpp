@@ -4467,6 +4467,29 @@ void test_gpu_gi_probes_startup() {
                 assert(light[1] > 40.0f);
             }
         }
+
+        // Light the left half of the floor. The coplanar right half receives the bounce
+        // from the ceiling while the first sweep is still incomplete. A black ceiling
+        // measures the residual light from the emitter at grazing angles.
+        const auto bounce = [&](Color ceiling) {
+            auto room = GiRooms::dark(camera);
+            room.global_illumination = gi;
+            room.global_illumination.probes.per_render = 128;
+            rooms.quad(room, {-1.6f, 0, 0}, 'y', 3.2f, 6.4f, {.color = kin::colors::white, .emissive = 1.0f});
+            rooms.quad(room, {1.6f, 0, 0}, 'y', 3.2f, 6.4f, {.color = Color::rgb(180, 180, 180)});
+            rooms.quad(room, {0, 2, 0}, 'Y', 6.4f, 6.4f, {.color = ceiling});
+            auto fresh = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            const auto floor = settle(renderer, r3d, fresh, room, 16);
+            assert(r3d.debug_stats().gi_probes > 16 * room.global_illumination.probes.per_render);
+            float mean = 0;
+            for (float z : {-1.2f, -.4f, .4f, 1.2f})
+                for (float x : {.8f, 1.6f, 2.4f})
+                    mean += block_at(floor, camera, {x, 0, z})[1];
+            return mean / 12;
+        };
+        const float black = bounce(kin::colors::black);
+        const float white = bounce(kin::colors::white);
+        assert(black < 5 && white - black > 34);
     });
 }
 
