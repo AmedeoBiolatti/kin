@@ -5330,6 +5330,55 @@ left the floor black at frame 32 after a 3.2 m move. Restoring slots within look
 of the moved meshes recovered the previous 101.2 levels. All 33 sampled means matched
 the previous schedule across raises of 2.8, 3.2 and 3.4 m.
 
+### Atrium spatial errors on the north and west walls
+
+Kin `c421eefb` and gallery `ecb0053` use the same two views, masks and Cycles settings
+as above. The table gives Kin minus Cycles in display luma, averaged in 44 × 44 pixel
+patches centred at the indicated coordinates. A positive value means Kin is brighter.
+These differences include material shading and indirect lighting as well as direct shadows.
+The positions sample extremes of the four-frame mean within the wall masks.
+
+| Patch | 180 | 300 | 360 | 540 |
+| --- | ---: | ---: | ---: | ---: |
+| North, lower left (209, 524) | +7.31 | +8.69 | +7.89 | +7.37 |
+| North, lower right (968, 565) | +4.95 | +6.11 | +6.88 | +5.57 |
+| West, upper left (95, 208) | −5.36 | −8.33 | −3.06 | −4.16 |
+| West, right of portal (765, 436) | +8.60 | +1.72 | +5.19 | +10.12 |
+
+**North.** The broad asymmetry is present in Cycles. At frame 180 the left and right
+rectangles averaged 55.23 and 88.32 in Cycles, 56.49 and 88.69 in Kin. The lower-left
+patch is behind `column1` at x = −4.5, z = −8.4 m. Changing just its shaft, base and
+capital in both renderers gave the following results at frame 180.
+
+| Column | Kin | Cycles | Signed error |
+| --- | ---: | ---: | ---: |
+| Removed | 53.05 | 53.07 | −0.02 |
+| Black, metallic 1, roughness 1 | 43.74 | 38.99 | +4.76 |
+| Original materials | 52.10 | 44.79 | +7.31 |
+
+Inserting the black column darkens the patch less in Kin. Restoring the original
+materials also brightens it more. This separates two observable effects in the final
+image. It does not isolate a particular probe or give a linear radiance decomposition.
+Removing the original column brightens Kin by 0.95 levels versus 8.28 in Cycles.
+Disabling the surface filter raises Kin's response to 2.32 but increases north patch
+RMS from 1.14 to 1.68 and west patch RMS from 0.68 to 2.12. With the filter enabled,
+raising rays per probe from 80 to 256 keeps the north error at +7.41. Replacing the
+terracotta walls in both renderers with solid sRGB (178, 98, 63), roughness 0.8,
+still leaves +6.42. The next comparison should examine incident light and visibility
+at the probes behind the black column before filtering.
+
+**West.** Kin transports light through portals. The Cycles snapshot uses a holdout
+at the visible opening. At frame 180, removing both links in Kin and the holdout in
+Cycles, keeping trim and lamps, changes the portal-edge error from +8.60 to +2.33.
+The upper-left error goes from −5.36 to −7.25. Neither patch is inside the opening.
+
+In separate Kin runs with the links present, disabling portal sunlight in voxel
+lighting changed the portal-edge patch by −4.16, omitting linked lamp images from
+GI by −1.95 and stopping probe rays from crossing by +0.01. The other paths stayed
+enabled in each run. These controls use the voxel backend. Linked portals do not
+support native GI. Keep the closed pair as a control when judging the wall near the
+opening. The open comparison alone cannot establish that the transported light is wrong.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
