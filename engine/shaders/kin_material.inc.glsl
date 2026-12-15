@@ -255,78 +255,9 @@ float kin_reflection_footprint(vec3 n) {
 }
 
 #ifdef KIN_LIGHT_GRID
-// The reflection probes' light at `p` along `r` (unit), at the level `lod`: every probe whose influence box holds `p`, in
-// the renderer's order (by priority, then the smaller), each taking its weight of what the ones before left; .a the
-// share they took (the rest is the environment's). A probe with a parallax box is read toward where the ray leaves it,
-// from where it was captured (reflection_probe_direction in reflection_probes3d.cpp does the same on the CPU). `own`: the
-// share taken by probes without parallax (a shiny thing's own, captured from its centre), which the screen-space
-// reflections leave alone.
-vec4 kin_probe_reflection(vec3 p, vec3 r, float lod, out float own) {
-    vec3 sum = vec3(0.0);
-    float share = 0.0;
-    own = 0.0;
-    const int count = int(frame.probes.x);
-    for (int i = 0; i < count && share < 0.999; ++i) {
-        const vec4 a0 = frame.probe[i * 6], a1 = frame.probe[i * 6 + 1], a2 = frame.probe[i * 6 + 2];
-        const vec4 a3 = frame.probe[i * 6 + 3], a4 = frame.probe[i * 6 + 4], a5 = frame.probe[i * 6 + 5];
-        const vec3 centre = vec3(a0.w, a1.w, a2.w);
-        const vec3 q = p - centre;
-        const vec3 local = vec3(dot(a0.xyz, q), dot(a1.xyz, q), dot(a2.xyz, q));
-        const vec3 room = a3.xyz - abs(local);
-        const float inside = min(min(room.x, room.y), room.z);
-        if (inside <= 0.0)
-            continue;
-        const float weight = a3.w > 0.0 ? min(inside / a3.w, 1.0) : 1.0;
-        vec3 way = r;
-        const vec3 half_box = a4.xyz;
-        if (half_box.x > 0.0 && all(lessThanEqual(abs(local), half_box))) {
-            const vec3 d = vec3(dot(a0.xyz, r), dot(a1.xyz, r), dot(a2.xyz, r));
-            // Where the ray leaves the box: the nearest of the faces it heads for.
-            const vec3 face = mix(-half_box, half_box, step(0.0, d));
-            vec3 leave = vec3(1e30);
-            for (int k = 0; k < 3; ++k)
-                if (abs(d[k]) > 1e-8)
-                    leave[k] = (face[k] - local[k]) / d[k];
-            const float t = min(min(leave.x, leave.y), leave.z);
-            const vec3 hit = centre + mat3(a0.xyz, a1.xyz, a2.xyz) * (local + d * t);
-            const vec3 toward = hit - a5.xyz;
-            way = dot(toward, toward) > 1e-12 ? normalize(toward) : r;
-        }
-        const vec2 uv = vec2(0.5 + atan(way.z, way.x) / (2.0 * PI), 0.5 - asin(clamp(way.y, -1.0, 1.0)) / PI);
-        const float take = weight * (1.0 - share);
-        sum += textureLod(uEnvSpecular, vec3(uv, abs(a5.w)), lod).rgb * a4.w * take;
-        share += take;
-        own += half_box.x > 0.0 ? 0.0 : take;
-    }
-    return vec4(sum, share);
-}
-
-// The reflection probes' diffuse light for a surface at `p` facing `n` (what one facing that way receives, over pi: the
-// level after their specular ones), blended by their boxes as kin_probe_reflection blends; .a their share. Only the
-// probes that give it (a positive layer: ReflectionProbeSource3D::diffuse), read as if infinitely far (diffuse light
-// barely moves with the parallax).
-vec4 kin_probe_irradiance(vec3 p, vec3 n) {
-    vec3 sum = vec3(0.0);
-    float share = 0.0;
-    const int count = int(frame.probes.x);
-    const vec2 uv = vec2(0.5 + atan(n.z, n.x) / (2.0 * PI), 0.5 - asin(clamp(n.y, -1.0, 1.0)) / PI);
-    for (int i = 0; i < count && share < 0.999; ++i) {
-        const vec4 a5 = frame.probe[i * 6 + 5];
-        if (a5.w < 0.0)
-            continue;
-        const vec4 a0 = frame.probe[i * 6], a1 = frame.probe[i * 6 + 1], a2 = frame.probe[i * 6 + 2];
-        const vec4 a3 = frame.probe[i * 6 + 3];
-        const vec3 q = p - vec3(a0.w, a1.w, a2.w);
-        const vec3 room = a3.xyz - abs(vec3(dot(a0.xyz, q), dot(a1.xyz, q), dot(a2.xyz, q)));
-        const float inside = min(min(room.x, room.y), room.z);
-        if (inside <= 0.0)
-            continue;
-        const float take = (a3.w > 0.0 ? min(inside / a3.w, 1.0) : 1.0) * (1.0 - share);
-        sum += textureLod(uEnvSpecular, vec3(uv, a5.w), frame.probes.y + 1.0).rgb * frame.probe[i * 6 + 4].w * take;
-        share += take;
-    }
-    return vec4(sum, share);
-}
+#define KIN_PROBE_FRAME frame
+#include "kin_reflection_probes.inc.glsl"
+#undef KIN_PROBE_FRAME
 #endif
 
 #if defined(KIN_LIGHT_GRID) && defined(KIN_GI)
@@ -1489,88 +1420,7 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
 #endif
 
 #if defined(KIN_GI) && defined(KIN_LIGHT_GRID)
-// An area light's reflection (Heitz et al.'s linearly transformed cosines, three.js's horizon-clipped form): the
-// tables' bilinear fetch, an edge's integral, and a polygon's form from its corners' unit directions (in the
-// surface's frame through LTC's inverse for the GGX lobe; in world space for the diffuse form factor). Wound
-// counter-clockwise as seen from the fragment.
-vec4 kin_ltc_fetch(int table, float roughness, float n_v) {
-    const vec2 at = vec2(clamp(roughness, 0.0, 1.0), sqrt(1.0 - clamp(n_v, 0.0, 1.0))) * 63.0;
-    const ivec2 i = ivec2(floor(at)), j = min(i + 1, ivec2(63));
-    const vec2 f = at - vec2(i);
-    const int base = table * 4096;
-    const vec4 a = kin_area_ltc[base + i.y * 64 + i.x], b = kin_area_ltc[base + i.y * 64 + j.x];
-    const vec4 c = kin_area_ltc[base + j.y * 64 + i.x], d = kin_area_ltc[base + j.y * 64 + j.x];
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-vec3 kin_ltc_edge(vec3 v1, vec3 v2) {
-    const float x = dot(v1, v2), y = abs(x);
-    const float a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y, b = 3.4175940 + (4.1616724 + y) * y;
-    const float v = a / b;
-    const float theta_sintheta = x > 0.0 ? v : 0.5 * inversesqrt(max(1.0 - x * x, 1e-7)) - v;
-    return cross(v1, v2) * theta_sintheta;
-}
-// The horizon-clipped form of the polygon whose corners are seen from the fragment along the unit directions c0..c3
-// (c3 unused for a triangle), `up` the horizon's normal in their space.
-float kin_ltc_form(vec3 c0, vec3 c1, vec3 c2, vec3 c3, bool triangle, vec3 up) {
-    vec3 f = kin_ltc_edge(c0, c1) + kin_ltc_edge(c1, c2);
-    if (triangle) {
-        f += kin_ltc_edge(c2, c0);
-    } else {
-        f += kin_ltc_edge(c2, c3) + kin_ltc_edge(c3, c0);
-    }
-    const float l = length(f);
-    return max((l * l + dot(f, up)) / (l + 1.0), 0.0);
-}
-// The area lights' reflection at the fragment: each emitter's GGX by its LTC, unshadowed, times the share of the
-// diffuse light the exact pass found unshadowed (`shadowed`, gi_area.comp's, over the same lights' unshadowed form
-// factors): one visibility for every emitter, exact where one light dominates.
-vec3 kin_area_specular(Surface s, vec3 n, float roughness, vec3 shadowed) {
-    const vec3 p = vWorld;
-    vec3 t1 = s.v - n * dot(s.v, n);
-    t1 = dot(t1, t1) > 1e-12 ? normalize(t1) : normalize(abs(n.y) < 0.9 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
-    const vec3 t2 = -cross(n, t1);
-    const mat3 frame_to = transpose(mat3(t1, t2, n));
-    const vec4 m1 = kin_ltc_fetch(0, roughness, s.n_v), m2 = kin_ltc_fetch(1, roughness, s.n_v);
-    // LTC's inverse transform in the surface's frame, with that frame's turn: one matrix for the corners.
-    const mat3 to_ltc = mat3(vec3(m1.x, 0, m1.y), vec3(0, 1, 0), vec3(m1.z, 0, m1.w)) * frame_to;
-    const vec3 fresnel = s.f0 * m2.x + (vec3(1.0) - s.f0) * m2.y;
-    vec3 diffuse = vec3(0.0), specular = vec3(0.0);
-    const uint emitters = uint(frame.gi.z + 0.5);
-    for (uint e = 0u; e < emitters; ++e) {
-        const vec4 E0 = kin_area_shading[e * 5u], E1 = kin_area_shading[e * 5u + 1u], E2 = kin_area_shading[e * 5u + 2u];
-        const vec4 EN = kin_area_shading[e * 5u + 3u], ER = kin_area_shading[e * 5u + 4u];
-        const bool triangle = E0.w > 0.5;
-        if (EN.w < 0.5 && dot(p - E0.xyz, EN.xyz) <= 0.0) {
-            continue; // behind a one-sided emitter
-        }
-        vec3 q0 = E0.xyz, q1 = E0.xyz + E1.xyz, q2 = E0.xyz + E1.xyz + E2.xyz, q3 = E0.xyz + E2.xyz;
-        if (dot(cross(E1.xyz, E2.xyz), p - q0) < 0.0) {
-            // Counter-clockwise from p: turn it round.
-            const vec3 t = q1;
-            q1 = triangle ? q2 : q3;
-            if (triangle) {
-                q2 = t;
-            } else {
-                q3 = t;
-            }
-        }
-        if (triangle) {
-            q3 = q2; // (a triangle has three corners)
-        }
-        // Wholly below the horizon: neither form sees any of it.
-        if (max(max(dot(q0 - p, n), dot(q1 - p, n)), max(dot(q2 - p, n), dot(q3 - p, n))) <= 0.0) {
-            continue;
-        }
-        const vec3 d0 = normalize(q0 - p), d1 = normalize(q1 - p), d2 = normalize(q2 - p), d3 = normalize(q3 - p);
-        // The form factor, in world space: the surface's frame (t1, t2, n) is left-handed, so its z is -n here.
-        diffuse += ER.rgb * kin_ltc_form(d0, d1, d2, d3, triangle, -n);
-        specular += ER.rgb * kin_ltc_form(normalize(to_ltc * d0), normalize(to_ltc * d1), normalize(to_ltc * d2),
-                                          normalize(to_ltc * d3), triangle, vec3(0.0, 0.0, 1.0));
-    }
-    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-    const float seen = clamp(dot(shadowed, luma) / max(dot(diffuse * frame.gi.w, luma), 1e-6), 0.0, 1.0);
-    return specular * fresnel * s.boost * (frame.gi.w * seen);
-}
+#include "kin_area_specular.inc.glsl"
 #endif
 
 // The light of the scene on a surface (kin_lit's), with its backlight and clear coat.
@@ -1922,7 +1772,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     light += s.diffuse * (vec3(1.0) - dielectric) * area_light * keep.x;
 #ifdef KIN_LIGHT_GRID
     if (frame.gi.y > 0.5 && frame.gi.z > 0.5) {
-        light += kin_area_specular(s, n, roughness, area_light) * keep.y;
+        light += kin_area_specular(s, n, roughness, area_light, vWorld, uint(frame.gi.z + 0.5), frame.gi.w) * keep.y;
     }
 #endif
 #endif

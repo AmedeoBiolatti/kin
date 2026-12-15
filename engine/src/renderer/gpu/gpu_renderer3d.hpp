@@ -427,8 +427,7 @@ private:
     friend class GpuRenderer3D;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     std::unique_ptr<NativeRayScene> _ray_scene;
-    std::unique_ptr<NativeRayScene> _reflection_scene;
-    u64 _reflection_budget = 0;
+    std::shared_ptr<NativeRayScene> _reflection_scene;
     GpuTexture _glossy_material;
     std::shared_ptr<GpuBuffer> _glossy_current, _glossy_previous;
     u64 _glossy_serial = 0;
@@ -1147,11 +1146,21 @@ private:
     // The reflection array the light variants read at binding 6 (uEnvSpecular): layer 0 the environment's specular
     // copied, the layers after it the probes' chosen this render, each filtered when its capture changed; their records
     // in ctx (push_frame_uniforms). Nothing without an environment or probes.
+    std::array<SDL_GPUTextureSamplerBinding, 2> environment_maps(const FrameCtx& ctx) const;
+    SDL_GPUTextureSamplerBinding reflection_map(const FrameCtx& ctx);
     void prepare_reflections(FrameCtx& ctx);
     // Screen-space reflections: the trace (after the pre-pass, its compute with the others), and the copy of the
     // frame's lit picture the next frame's trace reads (after the temporal resolve).
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    bool trace_ray_reflections(FrameCtx&);
+    bool trace_ray_reflections(FrameCtx&, bool screen);
+    struct ReflectionScene {
+        std::weak_ptr<NativeRayScene> rays;
+        u64 source, budget, frame;
+    };
+    std::vector<ReflectionScene> _reflection_scenes;
+    void select_reflection_scene(GpuView3D&, const Scene3D& source, const Scene3D& geometry);
+    static const GpuMesh3D* reflection_mesh(const Scene3D::Draw& draw);
+    void reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies);
     void ensure_glossy_pipeline();
     bool prepare_glossy(FrameCtx&);
     bool resolve_glossy(FrameCtx&);
@@ -1159,6 +1168,7 @@ private:
     SDL_GPUComputePipeline* _glossy_pipeline = nullptr;
 #endif
     bool ssr_trace(FrameCtx& ctx);
+    bool trace_screen_reflections(FrameCtx& ctx);
     void ssr_pyramid(FrameCtx& ctx, bool reflection);
     // A capture can borrow another view's lighting instead of rebuilding its GI scene and probes.
     void record_gi_scene(FrameCtx& ctx);
@@ -1252,12 +1262,17 @@ private:
     struct GiProxy {
         Texture base, emission;
         u64 used = 0; // the 2D frame that last asked for it
+        f32 time = 0; // a later reflection view may need more channels at the original bake time
+        bool tried_finish = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        Texture finish, layers; // signed tangent XY + roughness/metallic, then occlusion + clear coat
+#endif
     };
     static bool gi_proxied(const Material3D& material);
     static u64 gi_proxy_key(const Material3D& material);
     const GiProxy* gi_proxy(const Material3D& material); // null: none (not a surface material, or none made)
     void bake_gi_proxies(const Scene3D& scene);
-    bool bake_gi_proxy(const Material3D& material, f32 time, GiProxy& out);
+    bool bake_gi_proxy(const Material3D& material, GiProxy& out, bool finish);
     void release_gi_proxies();
     std::unordered_map<u64, GiProxy> _gi_proxies;
     Mesh3D _gi_proxy_quad;                                    // the UV square, facing +y
@@ -1288,6 +1303,8 @@ private:
     // A build's copies (each draw's in a run: placing, normals, colour, first joint) and their joint matrices, a small
     // buffer bound where a draw has no skin, the lights, the blocks to make (a list, and a bit each); grow.
     std::shared_ptr<GpuBuffer> _gi_copies, _gi_joints, _gi_empty, _gi_lights, _gi_blocks, _gi_dirty;
+    // Fixed windows can reuse scratch across views. Let the last view's release free it.
+    std::weak_ptr<GpuBuffer> _gi_fixed_owners, _gi_fixed_seeds;
     // The emitters' strengths (GpuView3D::Gi::emitters.strength) of the last GI scene made: the GI's light and its view
     // read them.
     std::shared_ptr<GpuBuffer> _gi_emitters;

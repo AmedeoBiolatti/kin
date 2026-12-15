@@ -51,6 +51,20 @@ sharper than in Cycles. Doubling each map's side helped the chairs but hurt the 
 [Q6.25](#q625-hardware-ray-traced-reflections) tests offscreen reflections and measures the cost of sharing the native GI scene.
 [Q6.26](#q626-glossy-reflections-through-the-atrium-portal) compares rough and polished surfaces in the portal gallery and measures the cost on Bistro.
 [Q6.27](#q627-adaptive-sampling-for-glossy-reflections) measures how many rays rough surfaces can share without dimming the reflection.
+[Q6.28](#q628-hybrid-reflections-in-the-authored-atrium) tests the original portal scene with its material graphs, lighting, fog and character.
+[Q6.29](#q629-when-the-pool-returns-to-view) measures the cost of bringing the pool back into view through the portal.
+[Q6.30](#q630-first-appearance-of-the-pool) measures the first appearance with fresh GI volumes.
+[Q6.31](#q631-sharing-ray-traced-geometry-across-cameras) measures the cost of building the same ray-traced geometry for several cameras.
+[Q6.32](#q632-reflection-rays-through-portals) checks which room a reflected ray sees through an opening.
+[Q6.33](#q633-hardware-reflections-with-borrowed-gi) checks the linked cameras when the main view supplies their diffuse lighting.
+[Q6.34](#q634-lighting-at-reflection-hits) checks direct and indirect lighting on the surfaces seen by hardware rays.
+[Q6.35](#q635-materials-at-reflection-hits) compares reflected material finishes on spheres and in the Atrium.
+[Q6.36](#q636-material-graphs-in-reflections) checks graph outputs against stock materials and replays the portals.
+[Q6.37](#q637-environment-lighting-at-reflection-hits) compares reflected metals with a direct raster view under HDR light.
+[Q6.38](#q638-local-probes-at-reflection-hits) checks local captures on polished surfaces and through portals.
+[Q6.39](#q639-a-second-reflection-through-a-portal) compares a second specular bounce with a direct view into the exit room.
+[Q6.40](#q640-occlusion-and-clear-coat-in-reflections) compares coated paint and occluded copper with a direct view.
+[Q6.41](#q641-area-lights-at-reflection-hits) compares the lighting from three emitting polygons in a mirror and a direct view.
 
 ## What was measured
 
@@ -3889,6 +3903,1064 @@ worktree's `out/runs/renderer-q627/index.html` compares the gallery,
 pool and street, including a zoom on the largest difference. The
 adjacent `measurements.zip` contains the captures, raw data, tests,
 scripts and instructions for both timing methods.
+
+## Q6.28 Hybrid reflections in the authored Atrium
+
+The [Q6.26 replay](#q626-glossy-reflections-through-the-atrium-portal)
+needed a simplified scene for hardware reflections. The same opt-in
+now works on the original gallery with its 4× MSAA, fog, three point
+lights, GI and skinned character. The raster passes keep every draw.
+The main view's ray scene held 59 rigid instances. Of these, 56 used
+the existing GI material stand-ins. We rebuilt all eight cooked graphs
+with the current shader includes before comparing images.
+
+The screen trace supplies visible detail from the previous picture.
+Hardware queries cover missing or unreliable hits, including on the
+first frame. They see the rigid scene with sun, ambient light, emission
+and distance fog. They cannot see an offscreen skinned character or
+travel through a portal. Each linked view renders its own reflection.
+Hybrid views use roughness-filtered mirror rays. The adaptive GGX path
+remains available for compatible single-sample stock scenes.
+
+The native pixel checks cover an offscreen lamp, a surface overriding
+the lamp's emission with GI disabled, an unlit box visible only to SSR,
+a camera cut and a rejected native allocation. The fallback comparison
+warms two views with matching histories before comparing all pixels.
+The Vulkan suite passed on the RTX 4080 Laptop GPU and lavapipe.
+All seven GI suites, planar views and reflection probes passed on NVIDIA.
+
+### Looking through the west portal
+
+The gallery kept the view through the opening, the ring in the mirror
+and the checkerboard. Changes were easiest to see on the cyan trim,
+the right column and the mirror surround. At frame 15 the floor inside
+the opening differed from SSR by 1.48 RGB levels on average, the mirror
+region by 6.04 and the adjacent plain wall by zero. These differences
+measure the effect of switching modes. There is no reference render
+for scoring accuracy.
+
+| Frame | Mean absolute RGB difference (0–255) | Pixels with any channel changing by more than 10 |
+|---|---:|---:|
+| 0, no history | 3.13 | 10.62% |
+| 15, stationary | 0.87 | 3.34% |
+| 35, moving | 0.92 | 3.22% |
+| 60, moving | 0.79 | 3.62% |
+| 85, moving | 1.06 | 5.86% |
+| 97, moving | 1.11 | 6.46% |
+
+### Timing the whole scene
+
+At 960×540 we repeated a camera move in blocks of 112 frames, cycling
+through SSR, hybrid, hybrid and SSR. Each block began with 16 still
+frames. After a full warm-up cycle, six moves per mode contributed
+576 frames each. The replay rendered two or four linked views per
+frame. The GPU timer covers the main view. The wall clock covers
+simulation, collection, all views and present, including driver stalls.
+These intervals overlap. Image readback ran in separate processes.
+
+| Milliseconds, median / p95 | SSR | Hybrid |
+|---|---:|---:|
+| Main view on GPU | 1.72 / 3.68 | 1.99 / 5.10 |
+| Whole frame through present | 13.50 / 22.80 | 14.21 / 30.56 |
+| Main render call on CPU | 0.79 / 1.46 | 0.92 / 1.69 |
+
+The main view used a 32 MiB native arena. Five mesh acceleration
+structures stayed cached while the instance structure rebuilt each
+frame. The machine was under load. One hybrid move had a 4.01 ms
+median GPU time while the other five were between 1.95 and 2.00 ms.
+Treat the difference as a workload measurement.
+
+The largest recurring cost was a hitch when linked views increased
+from two to four. It happened on all 12 measured moves in both modes.
+Those frames took 141–353 ms through present, with a median of 259 ms.
+Their median main-view GPU time was 1.68 ms. Profile view preparation
+and resource creation at frame 69 of each block next. The timings
+alone cannot identify the cause.
+
+The earlier short run also stalled for 4.46 s on frame 71. The longer
+run stalled for 4.79 s on frame 344 during warm-up. Both were SSR
+frames. Neither stall repeated on each move. The table excludes the
+warm-up cycle and retains all 12 recurring hitches.
+
+The native worktree's `out/runs/renderer-q628/index.html` compares
+seven matched frames. The adjacent `measurements.zip` contains the
+replay, timings, checks and captures.
+
+## Q6.29 When the pool returns to view
+
+The two extra views at frame 69 of each Atrium move were the pool's
+reflection and refraction through the west portal. The portal retained
+its own view. Kin discarded the pool's pair as soon as it left the
+opening. On the first measured appearance, creating the two views took
+0.20 ms. Recording their GI scene passes took 125 and 48 ms.
+
+The [Q6.28 replay](#q628-hybrid-reflections-in-the-authored-atrium)
+calls `PlanarViews3D::render` without `lit_by`. Each view builds
+independent GI volumes. Normal `SceneSession3D` rendering passes its
+main view as `lit_by` and avoids those rebuilds. The large hitch was
+specific to the independent lighting path.
+
+The renderer now retains one recently hidden nested entry for up
+to 120 renders while both surfaces and the portal level still exist.
+This covers the 77 hidden frames on the replay. A return resets
+screen history, reuses the targets and updates the existing GI.
+The first appearance still needs new resources. A longer absence or
+another nested surface displacing the entry can incur that cost again.
+
+### Frame time on return
+
+A 3,152-frame replay compared both policies in one process on the
+RTX 4080 Laptop GPU at 960×540 with independent GI. The benchmark
+changed only whether to keep the pool when it disappeared. It took
+no screenshots. After four warm-up moves, each policy had 12 returns
+at frame 69, six with SSR and six with hybrid reflections.
+
+| Time in ms, median (range) | Discard on exit | Retain for a short gap |
+|---|---:|---:|
+| CPU time rendering linked views | 179.37 (98.79–300.53) | 9.54 (3.43–48.80) |
+| Whole frame through present | 188.61 (105.00–313.23) | 19.43 (9.56–72.90) |
+
+Away from that transition, median moving frame times were 12.43
+and 11.98 ms. The machine was under load and returns could still
+miss a 16.67 ms frame budget. In a separate run of the production
+renderer the first appearance took 122.10 ms through present and
+the 12 returns after warm-up took 10.28–127.63 ms.
+
+### Cost while the pool is hidden
+
+| Lighting | Extra active GPU resource payload | Allocations on return, before → after |
+|---|---:|---:|
+| Shared with the main view | 3.57 MiB | 28 → 0 |
+| Independent, SSR | 234.18 MiB | 73 → 13 |
+| Independent, hybrid reflections | 298.18 MiB | 77 → 13–17 |
+
+These are Kin's tracked resources across the linked render calls in
+four matched passes. The payload is a descriptor-based estimate.
+It excludes pooled textures and cannot measure driver residency.
+The independent path still resizes the enclosing portal as it grows.
+In the shared path, the three returns took 3.53–7.70 ms of CPU time
+for all linked views before the change and 1.75–2.49 ms after it.
+
+### Image checks
+
+In four separate capture passes, 21 of 24 frames matched pixel for
+pixel, including every disappearance and the frames immediately
+before, on and after the return. The three differences were confined
+to the pool 16 frames after it returned with independent GI. The
+largest mean absolute RGB difference was 0.010 on a 0–255 scale.
+The largest single-channel difference was 29. The planar regression
+checks target reuse, the reflected image and release on entity
+removal or expiry.
+
+The native worktree's `out/runs/renderer-q629/measurements.zip`
+contains the replay harness, timings, checks and matched captures.
+
+## Q6.30 First appearance of the pool
+
+The [Q6.29 cache](#q629-when-the-pool-returns-to-view) helps on
+short absences. A fresh reflection and refraction still built two GI
+volumes in the Atrium replay. Cutting the voxel count from 1,802,240
+to 495,616 per picture left about 47 ms of CPU work in each GI scene
+pass. Switching to probe-only emission removed most of that time.
+
+The exact area-light pass paired triangles on a 2,304-triangle
+emissive mesh. It took 80–177 ms per view in a separate trace and
+found 2,208 pieces. The budget was 64. Since one light can cover at
+most two triangles, Kin can stop at the 129th nondegenerate triangle.
+The mesh still lights the scene through the probes. Exact emitters
+that fit keep their shading, and raising the budget retries the count.
+
+### Fresh pool views
+
+Two 1,808-frame runs replayed the same 960×540 camera move on the
+RTX 4080 Laptop GPU. The benchmark dropped the hidden pair on every
+exit to force a fresh build at frame 69. The rest of the scene and
+the driver were warm. After four warm-up moves each run had six SSR
+and six hybrid appearances. No screenshots were taken during timing.
+
+| Median time in ms | Q6.29 | Q6.30 |
+|---|---:|---:|
+| Linked views on CPU | 115.87 | 14.37 |
+| Whole frame through present | 123.31 | 20.62 |
+| Whole frame with SSR | 123.10 | 15.26 |
+| Whole frame with hybrid reflections | 124.63 | 25.24 |
+| Other frames in motion | 7.29 | 7.62 |
+
+Fresh appearances took 114.57–134.91 ms before and 12.51–43.95 ms
+after. The hybrid path still exceeded 16.67 ms on every fresh build.
+These are separate runs under concurrent load. They measure the cost
+of adding the pool to an active scene. Application startup and shader
+compilation are outside the comparison.
+
+### Memory and image checks
+
+The main view, portal, mirror and both pool pictures use identical
+fixed GI grids. Sharing the two temporary buffers saved 13.75 MiB
+per additional view, 55 MiB across all five. The pool accounts for
+27.5 MiB of that saving. These are tracked GPU resource payloads.
+Each pool picture still had 1,802,240 voxels and 28,160 probes.
+The native reflection path stayed active in both pictures on all
+six hybrid appearances. Normal sessions using `lit_by` already avoid
+allocating independent GI volumes for these views.
+
+With the production cache enabled, all 24 matched RGB captures were
+pixel-identical. The 55 MiB saving persisted while the pool was
+hidden. The native worktree's `out/runs/renderer-q630/measurements.zip`
+contains the replay, traces, tests and captures.
+
+## Q6.31 Sharing ray-traced geometry across cameras
+
+The Atrium's pool reflection and refraction each built the same five
+bottom-level acceleration structures (BLAS) as the mirror. All three
+used the same 58 mesh instances. The portal had 57 and the main view
+had 59. Sharing the mirror's build removes ten mesh builds when the
+pool appears and two top-level acceleration structure (TLAS) builds
+per frame while it stays visible.
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+checks each camera's rigid meshes and validates the packed instances
+before reusing a TLAS. Each dispatch still gets its own camera and
+materials. A GPU test records a green lamp, a red lamp and a moved
+red lamp before submitting the frame. The three views build two
+meshes once and two distinct instance lists. The test also queues
+ten views to cover a full arena and checks a one-byte budget.
+
+### Memory and images across the five cameras
+
+The 960×540 Atrium replay on the RTX 4080 Laptop GPU still used
+independent GI for each camera. At this stage views borrowing GI through
+`lit_by` still fell back to SSR. With hybrid reflections active,
+the five cameras used three 32 MiB reflection arenas instead of five.
+Tracked GPU payload at pool entry fell from 877.76 to 813.76 MiB.
+The 64 MiB saving persisted while the production cache kept the
+hidden views alive. Each camera still traced its own reflections.
+
+All 24 main-view RGB captures matched Q6.30 with the production
+cache enabled. A separate run compared 20 linked pictures with
+sharing disabled and enabled in the same build. The mirror, pool
+reflection, refraction and portal were all pixel-identical.
+
+### Frame time when the pool appears
+
+Two separate 1,808-frame runs measured a median of 24.20 ms on
+Q6.30 and 22.72 ms on Q6.31 for a fresh hybrid appearance. The
+unchanged SSR control also shifted from 16.00 to 17.53 ms under
+concurrent load. To isolate sharing, a single process repeated the
+112-frame move 28 times with the pool cache disabled. Each group of
+four moves used private, shared, shared, then private arenas. The
+first frame of each move used SSR to release the previous arenas.
+The remaining frames used hybrid reflections without readbacks.
+
+After four warm-up moves, the 12 adjacent pairs gave these medians.
+Whole-frame time includes the scene step through present.
+
+| Median time in ms | Private arenas | Shared arenas |
+|---|---:|---:|
+| Linked views on CPU at entry | 14.42 | 6.48 |
+| Whole frame at entry | 20.69 | 12.97 |
+| Following frames with the pool visible | 8.29 | 8.09 |
+
+Sharing saved a median of 7.96 ms within pairs. All 12 shared
+entries finished below 16.67 ms in this run and none of the private
+entries did. The separate runs exceeded that budget even with
+sharing. The main gain is on first appearance.
+
+The native worktree's `out/runs/renderer-q631/measurements.zip`
+contains the replay scripts, timing logs, captures and test results.
+
+## Q6.32 Reflection rays through portals
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now follows the closest opening in front of a reflected ray. Each
+crossing transforms its position and direction. Up to four crossings
+share the distance budget. Screen-space detail can still appear in
+front of the opening. The linked hit uses the same rigid meshes,
+material maps, emission and direct lighting as other hardware hits.
+The planar camera still supplies the portal picture itself.
+
+### Checking which room the ray sees
+
+In the Vulkan test a mirror sees a red lamp behind the eye. A portal
+between them redirects the reflection to a green lamp at a right angle.
+A blue blocker at the exit hides the green lamp. A shorter range,
+reversed opening, smaller exit, two successive crossings and a cycle
+exercise the path limits. In a separate hybrid test a screen-only
+red box disappears when the opening moves in front of it and returns
+when the opening moves behind it.
+
+The Atrium change is subtle. Look along the bottom of the reflected
+portal at frame 181. Against Q6.31, all 12 SSR-only main views matched
+pixel for pixel. All 12 hybrid main views and 13 of 20 linked pictures
+changed. On average, 191 of 518,400 pixels per hybrid main view changed
+by more than ten levels in any RGB channel. The lamp test provides a
+clearer check of the ray path than the full Atrium image.
+
+### Cost of following the links
+
+The 960×540 replay on the RTX 4080 Laptop GPU alternated crossings
+off, on, on, off in the same build. Only the reflection shader's link
+count changed between modes. The first frame of each 112-frame move
+reset the native arenas via SSR. After four warm-up moves, the final
+96 frames of each complete move gave 576 moving samples per mode.
+There were no image readbacks during timing.
+
+| Time in ms | Off median | On median | Off p95 | On p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.46 | 1.48 | 2.93 | 2.85 |
+| Scene step through present | 7.13 | 7.32 | 14.18 | 13.53 |
+
+The direction of the timing difference varied across the six pairs.
+Median tracked GPU payload was 812.03 MiB in both modes. These results
+cover the Atrium's two links and this camera path. They do not measure
+a scene filled with repeated crossings.
+
+Open `out/runs/renderer-q632/atrium.html` in the native worktree for
+the side-by-side captures. The same directory's `measurements.zip`
+includes the viewer, raw images, replay scripts, timings and test logs.
+
+## Q6.33 Hardware reflections with borrowed GI
+
+The Atrium's usual `SceneSession3D` path lends the main camera's GI
+to its linked views. These views often draw a small picture into a
+larger texture to avoid resizing it every frame. At frame 181 the
+portal used 320×512 pixels of a 384×540 target. The two pool pictures
+each used 64×128 pixels of a 192×128 target.
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now dispatches over the active picture and reprojects screen hits
+using the previous picture's dimensions. Each camera still gets its
+own reflection inputs. A Vulkan test shrinks and grows a portal,
+checks the offscreen lamp and a screen-only box, then forces a native
+allocation failure to check SSR fallback. Another test switches a
+lamp on after the lender renders. The borrower sees the new emission.
+
+### Atrium with shared lighting
+
+The comparison used the 960×540 Atrium on the RTX 4080 Laptop GPU.
+Both modes borrowed GI. The main view used hybrid reflections during
+measurement. Only the linked cameras switched between the SSR fallback
+and hybrid reflections. Each group of four moves ran SSR, hybrid,
+hybrid, SSR. Each move began with one SSR frame to reset native arenas.
+After four warm-up moves the last 96 frames of each complete move
+gave 576 moving samples per mode. Timing excluded image readbacks.
+
+| Time in ms | SSR median | Hybrid median | SSR p95 | Hybrid p95 |
+|---|---:|---:|---:|---:|
+| Recording linked views on CPU | 0.66 | 0.79 | 1.12 | 1.41 |
+| Scene step through present | 6.31 | 6.44 | 10.74 | 10.95 |
+| Through present with all four linked views | 6.50 | 6.72 | 10.98 | 12.18 |
+
+Across the 1,808-frame run all 2,336 linked renders requesting hybrid
+reflections used them, including 1,448 partial pictures. No linked view
+built its own voxels or probes. The mirror and pool cameras shared one
+32 MiB reflection arena. The portal needed another for its different
+meshes. With all four linked views visible, median tracked GPU payload
+rose from 343.90 to 407.90 MiB. The view cache can retain an arena
+after the pool leaves the picture.
+
+Against Q6.32 all 12 SSR-only main captures matched pixel for pixel.
+All 12 hybrid main captures and 20 linked pictures changed. The
+comparison uses only the rendered region of each texture. Open
+`out/runs/renderer-q633/atrium.html` in the native worktree to inspect
+the floor through the portal, the mirror and both pool pictures.
+`measurements.zip` beside it contains the captures, scripts, timings
+and GPU test logs.
+
+## Q6.34 Lighting at reflection hits
+
+A mirror can see a wall behind the camera. The light on that wall
+can also be outside the camera's light grid. The [reflection shader](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now checks up to 32 scene lamps at the final hit, including after a
+portal crossing. It also evaluates the fill light and samples diffuse
+GI there. Probe coverage replaces the corresponding share of ambient
+light. A linked camera can use the main camera's field.
+
+The Vulkan mirror test puts a point light and a spot behind the eye.
+It checks the radius and cone, a shadow caster between the point and
+the wall, another beyond the point, and the fill light alone. A second
+setup gives only the lender a green sky. The reflected wall picks up
+green light even with a black borrower sky and goes dark at zero probe
+intensity.
+
+### Atrium hit lighting comparison
+
+On the RTX 4080 Laptop GPU the change was subtle at 960×540. In
+frame 197 the dark tiles near the right wall lose some blue light.
+In frame 181 the floor in the linked portal view gets warmer. Across
+12 hybrid main captures, 1.13% of pixels changed by more than ten
+8-bit values in any RGB channel. All 20 linked pictures changed in
+their active regions. All 12 SSR-only main captures matched Q6.33
+exactly. These differences measure the extent of the change. The
+mirror test checks the lighting against known inputs.
+
+For timing, the same process switched all cameras between the Q6.33
+and Q6.34 shaders in old, new, new, old order. Both shaders used the
+new parameter layout and CPU preparation. The 1,808-frame replay
+used the Q6.33 warm-up and sampling rules, with 576 moving samples
+per shader and no image readbacks.
+
+| Time in ms | Q6.33 median | Q6.34 median | Q6.33 p95 | Q6.34 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.35 | 1.52 | 2.65 | 2.88 |
+| Scene step through present | 6.45 | 6.40 | 10.86 | 10.03 |
+| Through present with four linked views | 6.67 | 6.65 | 10.52 | 9.64 |
+
+Main view GPU time increased in each of six paired moves, with a
+median increase of 0.17 ms. The frame time differences varied in
+sign. All 4,702 linked renders requesting hybrid reflections used
+them, including 2,867 partial pictures. Median tracked GPU payload
+stayed at 407.90 MiB.
+
+Open `out/runs/renderer-q634/atrium.html` in the native worktree to
+compare the main view, mirror, portal and pool. Hold the space bar
+to compare a detail in place. The adjacent `measurements.zip` includes
+captures, timing data, scripts and GPU test logs.
+
+## Q6.35 Materials at reflection hits
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now uses the stock GGX shader for direct lighting at the hit. Reflected
+highlights pick up the material's roughness, metallic tint and tangent-space
+normal detail. Smooth triangles interpolate normals even with no texture on
+devices retaining hit attributes. Probe lookups approximate indirect diffuse
+and specular light. The path still traces one reflection bounce.
+
+### What changes in the picture
+
+Open `out/runs/renderer-q635/atrium.html` in the native worktree. Six
+spheres sit behind the eye, visible only in the mirror. They have the same
+base colour. In Q6.34 the rows look alike. In Q6.35 the dielectric above
+keeps pale highlights, while the metal below tints them orange. Roughness
+rises from 0.29 at left to 0.72 in the middle. At right a normal map breaks
+up the highlight without changing the outline.
+
+The Vulkan test checks the tint and peak response, linear map channels,
+mirrored and degenerate UVs, normal strength and smooth shading with and
+without a map. It also checks a normal map on shared GI geometry and
+glossy history after an offscreen material edit.
+
+The difference in the 960×540 Atrium is small. At frame 181, 56 of 59
+main-view instances used graph stand-ins. They carry base colour, emission
+and scalar metallic and roughness factors. They lack the normal detail
+and finish computed inside each graph. Across 12 hybrid main pictures,
+43 of 6,220,800 pixels changed by more than ten 8-bit values in any RGB
+channel. All six initial SSR controls matched Q6.34 exactly. After two
+hybrid moves, five of six SSR pictures matched exactly. The last row
+of frame 405 had ten differing pixels, by at most eight values. Earlier
+replays also showed small differences near the bottom edge at varying
+frames. The cause remains unresolved.
+
+### Atrium material timing
+
+The RTX 4080 Laptop GPU replay switched between the Q6.34 and Q6.35
+shaders within one process. Both used the same updated CPU preparation
+and descriptor bindings. The 1,808-frame comparison followed the Q6.34
+sampling rules, with 576 moving samples per shader and no readbacks.
+
+| Time in ms | Q6.34 median | Q6.35 median | Q6.34 p95 | Q6.35 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.54 | 1.65 | 2.96 | 2.96 |
+| Scene step through present | 6.69 | 6.69 | 11.75 | 12.46 |
+| Through present with four linked views | 6.96 | 7.02 | 12.65 | 12.86 |
+
+The difference between the overall GPU medians was 0.10 ms before
+rounding. Five of six paired moves took longer on the GPU, with a
+median paired increase of 0.08 ms. Concurrent CPU workloads and the
+variation between moves make the wall-time tail inconclusive.
+All 4,702 linked renders requesting hybrid reflections used them.
+Median tracked payload stayed at 407.90 MiB. Additional smooth
+vertex data uses space inside the fixed ray arena.
+
+The adjacent `measurements.zip` contains both sets of images, the
+viewer, replay scripts, timing tables and focused test logs.
+
+## Q6.36 Material graphs in reflections
+
+Hardware reflection hits now read the roughness, metallic and normal
+outputs of eligible opaque graphs and surface shaders. The renderer
+adds one mipmapped 64×64 texture to the existing GI stand-in on demand.
+The [native path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+keeps scalar shading if this extra map cannot fit. The Vulkan test
+covers a full map table, a GI bake reused at a later time, parameter
+changes, mirrored UVs and both tangent axes on a rotated back face.
+
+### Comparing a graph with stock materials
+
+Open `out/runs/renderer-q636/atrium.html` in the native worktree.
+Six spheres behind the camera share an orange base colour. Only the
+graph specifies the finish. It makes the lower row metallic, increases
+roughness from 0.29 to 0.72 in the middle column and adds ripples at
+right. **Stock reference** shows the same mirror with these values
+and the original 256×256 normal map supplied directly to stock materials.
+
+Mean absolute error per 8-bit RGB channel across six 95-pixel-radius
+discs inside the spheres fell from 29.23 to 0.70. The four constant
+finishes matched the reference to within one code value. The two
+rippled spheres averaged 2.06, with local errors up to 120 around
+sharp highlights. The bake smooths fine normal detail.
+
+### Atrium portal replay
+
+In the 960×540 replay, 56 of 59 main-view ray instances used stand-ins.
+The clearest change is the bright curved highlight on the left side of
+the turquoise portal frame in **Portal trim** at frame 197. Across 12
+hybrid main images, 10,464 of 6,220,800 pixels changed by more than ten
+values in any channel versus Q6.35. The six linked portal images had
+125 such pixels across 935,424 active pixels. These counts measure the
+extent of the change. The sphere test measures accuracy.
+
+Nine of twelve SSR-only frames matched Q6.35 exactly. Frames 103,
+405 and 439 differed at 41 pixels in total, all on the bottom row,
+by at most 12 values. A control replay retained the new cache while
+using Q6.35 shading. It also showed small edge differences, including
+ten pixels on the last row of frame 405. The cause remains unresolved.
+Comparing Q6.36 against this control instead gave 10,460 hybrid main
+pixels over the same threshold.
+
+### Atrium performance
+
+The RTX 4080 Laptop GPU replay alternated Q6.35 and Q6.36 in one
+process over 1,808 frames without readbacks. Each mode contributed
+576 moving samples after warmup. Both retained the new cache. The
+comparison measures steady shading and map binding, excluding the
+first bake. All 4,702 linked renders requesting hybrid reflections
+used them, including 2,867 with partial viewports.
+
+| Time in ms | Q6.35 median | Q6.36 median | Q6.35 p95 | Q6.36 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.56 | 1.58 | 2.90 | 2.95 |
+| Scene step through present | 6.62 | 6.72 | 11.85 | 11.43 |
+| Through present with four linked views | 6.98 | 6.95 | 12.74 | 11.92 |
+
+Three of six paired moves were faster on the GPU and three slower.
+The separate capture runs showed 0.42 MiB more tracked texture data
+after enabling reflections, equivalent to ten additional maps. The
+adjacent `measurements.zip` contains captures, comparison scripts,
+timing tables and focused test logs.
+
+## Q6.37 Environment lighting at reflection hits
+
+The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+now uses the same filtered environment and procedural sky as the main
+light pass. This restores the shape and colour of light sources on
+polished metal. GI probes attenuate the sky in enclosed spaces. The
+Vulkan test covers rotation, intensity, roughness, diffuse irradiance,
+smooth normals, a rotated portal and a dark borrowed GI field.
+
+### Direct view and mirror
+
+Open `out/runs/renderer-q637/atrium.html` in the native worktree.
+The mirror sees six spheres behind the camera under a 512×256 HDR
+panorama. The warm and cool panels are in the panorama. Direct lights
+are off. **Raster reference** places the camera at the mirror's virtual
+eye, removes the mirror and reverses the image columns to align the
+two views. The comparison measures consistency with Kin's raster
+lighting over six discs of radius 95 pixels, excluding silhouettes.
+
+| Mean absolute RGB error, 0–255 | Q6.36 | Environment only | With curve filtering |
+|---|---:|---:|---:|
+| Polished, roughness 0.09 | 34.61 | 3.14 | 0.48 |
+| Satin, roughness 0.34 | 27.41 | 0.08 | 0.08 |
+| Rough, roughness 0.72 | 20.60 | 0.05 | 0.05 |
+| All 170,070 pixels | 27.54 | 1.09 | 0.20 |
+
+With roughness alone the polished spheres showed sharper panel edges
+than the direct view. The ray shader now estimates the change in smooth
+vertex normals across a pixel from the hit triangle. This sets a minimum
+blur for the environment lookup. The largest remaining channel difference
+inside the discs was 22. The estimate omits normal-map derivatives and
+the receiver's curvature.
+
+### Atrium under procedural sky light
+
+The visible change is small in this room. The 960×540 main view used
+56 stand-ins among 59 ray instances. Across 12 hybrid pictures, 157
+of 6,220,800 pixels changed by more than ten values in any RGB channel.
+On the six linked portal pictures, 18 of 935,424 active pixels crossed
+that threshold. A separate control kept the new bindings and used the
+Q6.36 shader. Comparing against that control identified exactly the same
+157 main-view pixels.
+
+All six initial SSR-only frames matched Q6.36. After the hybrid moves,
+frames 405 and 439 differed at 25 pixels in total on the bottom row,
+by at most 12 values. The control reproduced edge variation, including
+two pool pixels with a difference of 45. The cause remains unresolved.
+
+### Environment lighting cost
+
+The RTX 4080 Laptop GPU replay alternated Q6.36 and Q6.37 shaders in
+one process over 1,808 frames without readbacks. Both used the same
+updated descriptor bindings. Each shader contributed 576 moving
+samples after warmup. All 4,702 linked views requesting hybrid
+reflections used them, including 2,867 partial viewports.
+
+| Time in ms | Q6.36 median | Q6.37 median | Q6.36 p95 | Q6.37 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.63 | 1.68 | 3.00 | 3.00 |
+| Scene step through present | 6.36 | 6.39 | 9.29 | 11.31 |
+| Through present with four linked views | 6.68 | 6.67 | 9.05 | 12.14 |
+
+Five of six paired moves took longer on the GPU with a median paired
+increase of 0.05 ms. A second 1,808-frame run measured a median paired
+increase of 0.02 ms. The higher frame-time p95 did not repeat. It went
+from 11.71 to 11.65 ms on the second run. Both timing runs were separate
+from image capture. Tracked texture and buffer usage stayed at 408.31 MiB.
+The environment textures already existed for raster lighting.
+The adjacent `measurements.zip` contains the interactive viewer, reference
+images, control replay, scripts, timing tables and test logs.
+
+## Q6.38 Local probes at reflection hits
+
+A polished object seen in a mirror now reflects the room around the
+object. The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
+samples [local reflection probes](rendering_3d.md#reflection-probes)
+at the final hit, including through a rotated portal. It uses the raster
+pass's filtered captures and box projection. The 16 slots go to visible
+probes first. An offscreen room can still fall back to GI or sky lighting
+when the visible probes fill the array. This remains a single ray bounce,
+so moving objects appear in the local lighting only when a capture updates.
+
+### Mirror and direct reference
+
+Open `out/runs/renderer-q638/atrium.html` in the native worktree.
+The mirror sees six spheres inside a box behind the camera. Its probe
+captures a room with warm and cool panels at 128 pixels per face.
+The mirror sits outside that box. The test view has no global panorama
+or direct lights. **Raster reference** removes the mirror, places the
+camera at its virtual eye and reverses the image columns. The error
+measures agreement with Kin's direct view inside six 95-pixel-radius
+discs, excluding silhouettes.
+
+| Mean absolute RGB error, 0–255 | Q6.37 | Q6.38 |
+|---|---:|---:|
+| Polished, roughness 0.09 | 37.05 | 0.52 |
+| Satin, roughness 0.34 | 28.34 | 0.08 |
+| Rough, roughness 0.72 | 21.39 | 0.04 |
+| All 170,070 pixels | 28.93 | 0.21 |
+
+The largest remaining channel difference was 23 on polished metal.
+Across the six discs, at least 95% of pixels agreed within one value in every
+channel.
+
+### Atrium with live captures
+
+The replay now runs `ReflectionProbes3D::update` before the linked
+views, as `SceneSession3D::render` does. Earlier replays collected
+the world and drew the cameras separately, skipping that step. Both
+sides of this comparison include the room probe and the chrome sphere's
+live capture, which updates two faces per frame. The main view lends
+its GI to the captures and the linked views.
+
+All 588 linked views requesting hybrid reflections used both probes.
+Of the 6,220,800 pixels in 12 hybrid main pictures, 9,215 changed by
+more than ten values in any RGB channel. The six linked portal
+pictures had 190 such pixels out of 935,424. Use **Show RGB differences**
+to see where the changes fall. The largest changes in the main view
+are around the distant mirror frame and floor. Of 12 screen-space
+controls, ten were identical. The other two differed at 18 pixels on
+the bottom row in total, by at most eight values.
+
+The Vulkan test compares a direct view and a mirror, then checks the
+exit room of a rotated portal. It covers diffuse and specular light,
+parallax, priority and falloff, cache reuse, a full probe array and
+glossy history after an intensity edit.
+
+### Cost of local probe sampling
+
+The RTX 4080 Laptop GPU replay alternated hit shaders in one process
+over 1,808 frames at 960×540 without readbacks. Both used the same
+capture updates, CPU probe selection and texture bindings. The Q6.37
+shader read its environment from layer zero. This measures the cost
+of sampling local probes at hits. It excludes any difference in the
+cost of preparing offscreen captures. Each shader contributed 576
+moving frames after warmup. All 4,702 linked views requesting hardware
+reflections used them, including 2,867 partial viewports.
+
+| Time in ms | Q6.37 median | Q6.38 median | Q6.37 p95 | Q6.38 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.55 | 1.63 | 2.84 | 2.88 |
+| Scene step through present | 7.55 | 7.20 | 14.05 | 13.84 |
+| Through present with four linked views | 7.89 | 7.48 | 14.50 | 14.54 |
+
+The main view took longer on the GPU in all six paired moves, with
+a median paired increase of 0.09 ms. Whole-frame timings varied by
+several milliseconds between moves, making the apparent improvement
+inconclusive. Tracked GPU resources stayed at 412.01 MiB in both
+modes. The adjacent `measurements.zip` contains the viewer, captures,
+replay scripts, timing tables and test logs.
+
+## Q6.39 A second reflection through a portal
+
+Enable `scene.ssr.native_second_bounce` with
+[native ray reflections](rendering_3d.md#experimental-vulkan-ray-reflections)
+when a mirror needs to show current geometry in another polished
+surface. The renderer reuses the same scene, textures and output
+buffer. Both bounces share the ray distance and four portal crossings.
+A smooth hit can continue, a rough hit keeps its filtered lighting,
+and a failed second query preserves the first hit. The
+[Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+checks these cases, mapped roughness, emission, fog, portal traversal
+and glossy history after switching the option.
+
+### Two mirrors and a rotated link
+
+Open `out/runs/renderer-q639/atrium.html` in the native worktree.
+The camera faces a mirror at z = 0. Behind the camera, a second mirror
+tilted 45° sends the ray along +X to a portal. Its exit faces +Z in
+another room. **Direct reference** places the eye at (18, 0, −18),
+the virtual camera obtained by following both reflections and the
+portal transform. Only the opening's interior should match.
+
+The comparison covers 102,600 pixels including the rails and sphere
+silhouettes. The reference measures agreement with Kin's rasterizer.
+
+| Error in 8-bit RGB | One bounce | Two bounces |
+|---|---:|---:|
+| Mean absolute channel error | 35.67 | 1.81 |
+| 95th percentile of each pixel's largest error | 121 | 9 |
+| Largest channel error | 186 | 202 |
+
+Two bounces restore the exit room and reduce mean error by 94.9%.
+The largest errors are still visible along thin bright edges. Use
+**Zoom to detail** and **Show RGB differences** to inspect them.
+
+### Atrium with one and two bounces
+
+Keep the option off for this camera move. In 12 hybrid main pictures,
+only 92 of 6,220,800 pixels changed by more than ten values in any
+channel. In six linked portal pictures, 20 of 935,424 active pixels
+crossed that threshold. Ten of twelve screen-space control pictures
+matched exactly. The other two differed at 30 bottom-row pixels in
+total by at most 12 values. Comparing the one-bounce run with Q6.38
+also showed small variations at viewport edges.
+
+The RTX 4080 Laptop GPU replay alternated one and two bounces in
+the same build at 960×540. Each group of four moves ran with the
+option off, on, on and off. The 1,808-frame run used no readbacks
+and yielded 576 moving samples per mode after warmup. All 4,702
+linked views requesting hybrid reflections used them, including
+2,867 partial viewports.
+
+| Time in ms | One median | Two median | One p95 | Two p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 2.26 | 2.44 | 4.06 | 4.09 |
+| Scene step through present | 10.96 | 10.63 | 15.12 | 14.85 |
+| Through present with four linked views | 11.06 | 11.35 | 15.70 | 15.31 |
+
+Five of six paired moves took longer on the GPU with the extra bounce.
+The median paired increase was 0.14 ms. Heavy concurrent CPU load
+made whole-frame times variable, so the lower overall frame median
+is inconclusive. Tracked GPU resources stayed at 412.01 MiB in both
+modes. The viewer, captures, scripts, timing tables and test logs are
+in `out/runs/renderer-q639/measurements.zip`.
+
+## Q6.40 Occlusion and clear coat in reflections
+
+[Hardware reflection hits](rendering_3d.md#experimental-vulkan-ray-reflections)
+now read stock occlusion maps and the occlusion, clear coat and coat
+roughness outputs of opaque surface stand-ins. Occlusion darkens the
+indirect light while preserving direct light and emission. Each layer
+filters its own highlights. When both layers qualify for a second
+bounce they share a single ray. The [Vulkan tests](../experimental/vulkan_native_access/stock_proof.cpp)
+compare reflected lighting with raster lighting and check packed ORM,
+GI geometry reuse, glossy history and the fallback on a second miss.
+
+### Direct view through the mirror plane
+
+Open `out/runs/renderer-q640/atrium.html` in the native worktree.
+The mirror sees six spheres behind the camera illuminated by a local
+probe. **Raster reference** places the eye behind the mirror and
+reverses the picture horizontally. The red paint has coat roughness
+0.06, 0.22 and 0.44 from left to right. The copper has a linear
+occlusion map value of 32/255 at strengths 1.0, 0.7 and 0.4.
+Each measurement uses a 95-pixel radius inside the silhouette.
+
+| Mean absolute RGB error, 0–255 | Q6.39 | Q6.40 |
+|---|---:|---:|
+| Coated paint | 11.036 | 0.076 |
+| Occluded copper | 29.009 | 0.062 |
+| All 170,070 interior pixels | 20.022 | 0.069 |
+
+The old shader missed the highlights on the paint and lit the copper
+at full strength. With both inputs present, 95% of the sampled pixels
+differed from the direct view by at most one level in every channel.
+The maximum difference was seven. These samples isolate the two
+material properties under a fixed light.
+
+With the same six spheres at 960×540, median GPU time for the whole
+view rose from 0.396 to 0.410 ms. The 95th percentile rose from 0.402
+to 0.415 ms. All six pairs of timing blocks showed an increase, with
+a median difference of 0.014 ms across the pairs. The run measured
+336 frames per shader after warmup, without readbacks.
+
+### Atrium control and cost
+
+The eight Atrium graphs author neither effect. Two 464-frame replays
+kept the original materials, portal cameras, borrowed GI and one
+reflection bounce. All 588 requested linked views per replay used
+hybrid reflections, including 364 partial views. Of 44 image pairs,
+37 matched exactly. The other seven differed at 74 pixels in all,
+each on the bottom or right edge of the active view. The largest
+channel change was 12. Similar differences appeared in the SSR-only
+control and in repeats of the previous shader.
+
+On the RTX 4080 Laptop GPU the 960×540 replay alternated the two hit
+shaders in one process. Both used the new material bindings. The
+Q6.39 shader masked off the new occlusion index. The 1,808 frames
+included six pairs of matched moves after warmup, with 576 moving
+frames per shader and no image readbacks. All 4,702 requested linked
+views used hybrid reflections.
+
+| Time in ms | Q6.39 median | Q6.40 median | Q6.39 p95 | Q6.40 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 1.71 | 1.72 | 3.04 | 3.08 |
+| Scene step through present | 6.86 | 6.91 | 11.17 | 11.79 |
+| Through present with four linked views | 7.10 | 7.20 | 10.33 | 12.47 |
+
+The paired GPU differences varied in both directions, with a median
+of −0.01 ms. The frame through present took 0.08 ms longer by paired
+median. Both shaders used 412.22 MiB of tracked resources. Relative
+to the Q6.39 replay, ten extra mipmapped textures added 0.21 MiB.
+Each distinct reflection stand-in costs another 21,844 bytes of texels
+and one optional texture slot. The two shaders share this cost in
+the comparison, which excludes initial baking.
+
+The viewer, raw data, test logs and scripts are in
+`out/runs/renderer-q640/measurements.zip`.
+
+## Q6.41 Area lights at reflection hits
+
+With `GiEmitters3D::Exact`, the probes leave out the direct light
+of the selected emitters. This left reflected surfaces dark in a
+room lit by panels. [Hardware reflection hits](rendering_3d.md#experimental-vulkan-ray-reflections)
+now read the same emitter records and linearly transformed cosine
+tables that light the main view. The ray shader uses the polygon's
+clipped form factor and estimates visibility with four weighted
+shadow rays. The main view integrates shadowed intervals along lines
+across the emitter. Thin blockers and moving shadow edges can differ.
+
+### Three lights behind the camera
+
+Open `out/runs/renderer-q641/atrium.html` in the native worktree.
+Two rectangular panels and a triangle light six spheres behind
+the camera. A black occlusion map removes indirect light on the
+spheres, so the previous reflection is nearly black. The highlights
+on polished copper show all three shapes. Roughness increases from
+0.14 to 0.36 to 0.68 across each row. **Raster reference** compares
+the new reflection with the view from the mirror's virtual eye,
+reversed horizontally to match its orientation.
+
+| Mean absolute RGB error, 0–255 | Q6.40 | Q6.41 |
+|---|---:|---:|
+| Dielectric | 101.555 | 0.351 |
+| Copper | 36.677 | 0.154 |
+| All 170,070 interior pixels | 69.116 | 0.252 |
+
+Within 95 pixels of each sphere's projected centre, 95% of the
+pixels matched within one level per channel. The largest difference
+was 14. This measures a controlled scene with all indirect light
+suppressed on the samples.
+
+The [Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+also moved a blocker across a white panel. The centre of the diffuse
+wall measured 133, 88 and 0 in the red channel with the panel open,
+half covered and fully covered. Its reflection measured 129, 93 and 0.
+The test checks the back of a one-sided emitter, two-sided emission,
+changing strength, a metallic highlight, a linked exit, borrowed
+probes and a switch to probe-only emission.
+
+### Atrium portal replay
+
+The original Atrium is a control for views without exact emitters.
+In each 464-frame replay, all 588 requested linked views used hybrid
+reflections, including 364 views that used only part of their texture.
+We compared the active pixels of 24 main images and 20 linked images.
+Of those 44 pairs, 39 matched exactly. The other five differed at
+94 pixels in total, all on the bottom row or rightmost column. The
+largest channel difference was 8 out of 255. The screen-space-only
+control also differed at the edge, as did two captures using the
+Q6.40 hit shader.
+
+### GPU cost
+
+We alternated the Q6.40 and Q6.41 hit shaders in one process on an
+RTX 4080 Laptop GPU at 960×540. Both used the same updated buffer
+bindings. Timings cover whole views without image readbacks. We ran
+each comparison twice because the laptop was under load, first with
+normal scheduling and then on the performance cores of the i9-13900HX.
+
+With the three lights and six spheres, the median GPU time rose
+from **0.70 to 1.46 ms** on the performance cores. The median
+difference across six paired blocks was +0.77 ms, compared with
++0.78 ms with normal scheduling. Each run measured 336 views per
+shader. The 95th percentiles were high in both runs, around 17–18 ms
+before and 21 ms after. The cost depends on how many polygons face
+each hit and how much of the screen is reflective.
+
+The Atrium timing run covered 1,808 frames with 576 moving samples
+per shader after warmup. All 4,702 requested linked views used hybrid
+reflections. With normal scheduling, the median frame through present
+rose from 8.79 to 12.63 ms, but scene collection alone went from 5.43
+to 8.91 ms before rendering. Restricting the replay to performance
+cores yielded these results.
+
+| Atrium time in ms | Q6.40 median | Q6.41 median | Q6.40 p95 | Q6.41 p95 |
+|---|---:|---:|---:|---:|
+| Scene collection | 4.77 | 4.80 | 5.96 | 5.94 |
+| Main view on GPU | 1.72 | 1.75 | 3.14 | 3.07 |
+| Scene step through present | 7.58 | 7.60 | 9.92 | 9.73 |
+
+Both shaders used 412.22 MiB of tracked resources in the Atrium.
+The [viewer](#three-lights-behind-the-camera), scripts, captures,
+test logs and both timing runs are in
+`out/runs/renderer-q641/measurements.zip`.
+
+## Q6.42 Point and spot lights through portals in reflections
+
+A wall lit through a portal used to lose that light in a mirror.
+A lamp directly behind the opening could also shine straight through
+it in the reflection. The [hardware reflection shader](rendering_3d.md#experimental-vulkan-ray-reflections)
+now checks the same finite path as the main view. It uses spare
+entries in the 32-lamp list for the images of point and spot lights
+through one link. Shadowed images test both sides of the opening.
+
+### A quarter turn and two side openings
+
+The [Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+places a white wall behind the camera. A lamp shines around a corner
+through two linked openings. The centre of the wall measured **163**
+in the red channel in three views. We looked directly at the wall,
+looked at its reflection, then removed the link and put the physical
+lamp at the position of its image. Both lamp types gave the same
+result. Blockers on either side cut the reflected light to below 8.
+The test also covers a second opening, a narrower exit, a rotated
+spot cone, range, shadow reach and a full lamp list.
+
+Open `out/runs/renderer-q642/atrium.html` in the native worktree.
+A warm spot and a cool point light shine through opposite openings
+onto six spheres behind the camera. **Raster reference** compares the
+mirror with a direct view from the reflected eye, reversed horizontally.
+The measurements cover 170,070 pixels inside the silhouettes.
+
+| Mean absolute RGB error, 0–255 | Q6.41 | Q6.42 |
+|---|---:|---:|
+| Dielectric | 122.573 | 0.247 |
+| Copper | 49.066 | 0.196 |
+| All six spheres | 85.819 | 0.221 |
+
+With the new shader, 98.5% of the pixels matched within one level
+per channel. The largest error was 157. All 149 pixels with an error
+above 64 were at high-contrast edges, where the direct image changed
+by more than 64 levels within a 5×5 neighbourhood. The raster pass
+filters the aperture and shadow map. The ray test has a hard boundary.
+
+### Atrium and timing
+
+The original Atrium has a cyan point light beside each portal.
+Each 464-frame replay used hybrid reflections on all 588 requested
+linked views. The effect is small in this room. Across twelve hybrid
+main images, the mean absolute channel change was 0.0024 out of 255.
+One pixel on the bottom row changed by more than ten levels.
+The screen-space control and a repeat of Q6.41 also showed small
+changes along the bottom edge. The viewer magnifies Atrium differences
+48 times and clips unused parts of each linked texture.
+
+The timing runs alternate both paths in one process on the RTX 4080
+Laptop GPU at 960×540 with the CPU restricted to the performance
+cores. There are no image readbacks. With both lamps casting shadows
+on the spheres, median GPU time for the whole view rose from 0.719
+to 0.879 ms. The median of the six paired differences was +0.161 ms
+over 336 measured views per shader.
+
+The 1,808-frame Atrium run used hybrid reflections on all 4,702
+requested linked views. After warmup, each path contributed 576
+moving frames. Both used 412.22 MiB of tracked resources.
+
+| Atrium time in ms | Q6.41 median | Q6.42 median | Q6.41 p95 | Q6.42 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 2.95 | 2.95 | 7.83 | 7.59 |
+| Scene step through present | 10.23 | 10.00 | 12.81 | 12.03 |
+
+The laptop was under load. Differences between paired GPU medians
+ranged from −0.46 to +0.42 ms. This run shows no consistent timing
+change in the Atrium. Compare the two paths within this run, since
+machine load differed from the Q6.41 measurements.
+
+The viewer, raw images, timing data, scripts and test logs are in
+`out/runs/renderer-q642/measurements.zip`.
+
+## Q6.43 Sunlight through portals in reflections
+
+A reflected surface can now receive direct sunlight through one
+portal even if the ordinary sun faces its back. At each hit the
+[reflection shader](rendering_3d.md#experimental-vulkan-ray-reflections)
+rotates the sun direction through the link and uses the same solar
+disc for highlights on the base material and its clear coat. The
+nearest opening cuts the straight ray. Geometry on either side of
+the link can shadow the redirected beam.
+
+### A backlit wall and two side openings
+
+The [Vulkan test](../experimental/vulkan_native_access/stock_proof.cpp)
+lights a wall through a quarter turn. The centre of the wall measured
+196 in the red channel in the main view, in the mirror and with the
+sun turned directly toward the wall without portals. A blocker on
+either segment brought the reflection down to 1. Half shadow strength
+gave 143. The test also checks the smaller opening, geometry behind
+the openings, another intervening portal, the shared shadow distance
+and switching between real-time and baked sunlight.
+
+Open `out/runs/renderer-q643/atrium.html` in the native worktree.
+Two side openings redirect the same sun onto six spheres behind
+the camera. **Raster reference** compares the mirror with a direct
+view from the reflected eye. That camera clips the mirror out of
+its picture while keeping it in the shadow passes. Removing the
+mirror from the scene had erased two real shadows.
+
+| Mean absolute RGB error, 0–255 | Q6.42 | Q6.43 |
+|---|---:|---:|
+| Dielectric | 109.427 | 0.217 |
+| Copper | 51.233 | 0.118 |
+| All 170,070 interior pixels | 80.330 | 0.167 |
+
+With Q6.43, 97.5% of the pixels matched within one level per channel.
+The largest difference was 116. All 12 pixels with differences above
+64 were at edges where the direct image varied by more than 64 levels
+within a 5×5 neighbourhood. The raster pass filters the shadow map
+while the reflected surface has hard ray shadows.
+
+### Atrium and timing
+
+The original Atrium used hybrid reflections in all 588 requested
+linked views in each 464-frame replay, including 364 partial views.
+The mirror and pool images matched exactly. The six portal cameras
+changed by at most eight levels per channel. Across twelve hybrid
+main images, the mean absolute change was 0.021 out of 255. Only
+102 of 6,220,800 pixels changed by more than ten levels. The viewer's
+**Portal edge** crop shows the change on the trim. Repeating Q6.42
+also showed a few differences along viewport edges.
+
+On an RTX 4080 Laptop GPU at 960×540 the two openings raised median
+GPU time for the whole sphere view from 1.048 to 1.231 ms. All six
+pairs of timing blocks showed an increase, with a median difference
+of +0.164 ms. Each shader ran for 336 measured views. The timing runs
+alternated shaders in one process on the performance cores of the
+i9-13900HX and used no image readbacks.
+
+The 1,808-frame Atrium run used hybrid reflections on all 4,702
+requested linked views. Each shader contributed 576 moving frames
+after warmup. Both used 412.22 MiB of tracked resources.
+
+| Atrium time in ms | Q6.42 median | Q6.43 median | Q6.42 p95 | Q6.43 p95 |
+|---|---:|---:|---:|---:|
+| Main view on GPU | 2.09 | 2.13 | 3.87 | 3.75 |
+| Scene step through present | 12.34 | 12.52 | 17.91 | 15.88 |
+
+Other work on the laptop affected these timings. The six paired GPU
+differences ranged from −0.08 to +0.34 ms, with a median of +0.023 ms.
+This variation makes the small change in the Atrium inconclusive.
+The viewer, raw images, timing data, scripts and test logs are in
+`out/runs/renderer-q643/measurements.zip`.
 
 ## What to improve and how to check it
 

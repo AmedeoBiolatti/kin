@@ -23,10 +23,14 @@ vec3 vertex(uint first) {
 // Both segments share the same origin and distance convention. If the
 // near query misses, the second query can ignore the proven transparent
 // cutouts. Overlap the ranges so no ordinary surface falls in a seam.
-void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction) {
+void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction, float maximum, float travelled) {
+#ifdef KIN_REFLECTIONS
+    const float split = 0.0; // Only GI proves a cutout distance. Reflections use batch.x for the second bounce.
+#else
     float split = uintBitsToFloat(p.batch.x);
+#endif
     for (int pass = 0; pass < 2; ++pass) {
-        float limit = pass == 0 && split > 0.0 ? split : p.tuning.x;
+        float limit = pass == 0 && split > 0.0 ? split : maximum;
         rayQueryInitializeEXT(ray, scene, flags, pass == 0 ? 255 : 1, origin, p.tuning.z, direction, limit);
         while (rayQueryProceedEXT(ray)) {
 #ifdef KIN_PROBE_MAPS
@@ -35,7 +39,7 @@ void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction) {
                         rayQueryGetIntersectionPrimitiveIndexEXT(ray, false),
                         rayQueryGetIntersectionBarycentricsEXT(ray, false),
                         mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, false)),
-                        rayQueryGetIntersectionTEXT(ray, false)))
+                        travelled + rayQueryGetIntersectionTEXT(ray, false)))
                 rayQueryConfirmIntersectionEXT(ray);
 #endif
         }
@@ -44,13 +48,16 @@ void trace_scene(rayQueryEXT ray, uint flags, vec3 origin, vec3 direction) {
     }
 }
 
-float sun_visibility(vec3 at, vec3 n, vec3 toward) {
-    COUNT(secondary_sun_queries);
+float visibility(vec3 at, vec3 n, vec3 toward, float limit) {
     rayQueryEXT ray;
     trace_scene(ray, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsCullBackFacingTrianglesEXT,
-                at + n * p.tuning.y, toward);
+                at + n * p.tuning.y, toward, limit, 0.0);
     return rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT ? 1.0 : 0.0;
 }
+
+#ifdef KIN_REFLECTIONS
+#include "reflection_lighting.inc.glsl"
+#endif
 
 #ifdef KIN_PROBE_COUNTS
 #ifdef KIN_GI_ADAPTIVE
@@ -64,6 +71,7 @@ float sun_visibility(vec3 at, vec3 n, vec3 toward) {
 #define COUNT_PRIMARY()
 #define COUNT_LIGHT(field)
 #endif
+#ifndef KIN_REFLECTIONS
 // Every history shares the same primary hit, visibility and feedback lookup.
 struct Indirect {
     vec3 steady, a, b;
@@ -73,37 +81,54 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
     indirect = dark;
     rayQueryEXT ray;
     COUNT_PRIMARY();
-#ifdef KIN_REFLECTIONS
-    // Double-sided instances already disable face culling in the TLAS.
-    trace_scene(ray, gl_RayFlagsCullBackFacingTrianglesEXT, origin, way);
-    if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT)
-        return vec4(0);
-#else
+    const float travelled = 0.0;
     // Probe classification needs negative back-face distances.
-    trace_scene(ray, gl_RayFlagsNoneEXT, origin, way);
+    trace_scene(ray, gl_RayFlagsNoneEXT, origin, way, p.tuning.x, 0.0);
     if (rayQueryGetIntersectionTypeEXT(ray, true) == gl_RayQueryCommittedIntersectionNoneEXT) {
         COUNT_LIGHT(misses);
         indirect.steady = mix(p.ground.rgb, p.ambient.rgb, way.y * .5 + .5);
         return vec4(indirect.steady, 1e4);
     }
+#else
+vec4 trace_reflection_hit(vec3 origin, vec3 way, float travelled, inout int crossings,
+                          bool can_continue, out SpecularBounce next) {
+    rayQueryEXT ray;
+    // Clip the query at the nearest opening. The same TLAS contains both sides of every link.
+    for (;; ++crossings) {
+        float limit = p.tuning.x - travelled;
+        int portal = next_portal(origin, way, limit);
+        if (limit >= p.tuning.z) {
+            trace_scene(ray, gl_RayFlagsCullBackFacingTrianglesEXT, origin, way, limit, travelled);
+            if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT)
+                break;
+        }
+        if (portal < 0 || crossings == 4)
+            return vec4(0);
+        mat4 through = p.portals[portal].through;
+        origin = (through * vec4(origin + way * limit, 1.0)).xyz;
+        way = normalize(mat3(through) * way);
+        travelled += limit;
+    }
 #endif
-    float distance = rayQueryGetIntersectionTEXT(ray, true);
+    float segment = rayQueryGetIntersectionTEXT(ray, true);
+    float distance = travelled + segment;
     uint instance = rayQueryGetIntersectionInstanceCustomIndexEXT(ray, true);
     uint primitive = rayQueryGetIntersectionPrimitiveIndexEXT(ray, true);
-    if (instance >= p.batch.w) {
+    if (instance >= p.batch.w || primitive >= materials[instance].triangles.y) {
         COUNT(invalid_hits);
+#ifdef KIN_REFLECTIONS
+        return vec4(0);
+#else
         return vec4(0, 0, 0, 1e4);
+#endif
     }
     Material m = materials[instance];
-    if (primitive >= m.triangles.y) {
-        COUNT(invalid_hits);
-        return vec4(0, 0, 0, 1e4);
-    }
     uint at = m.triangles.x + primitive * 9;
     vec3 object_normal = cross(vertex(at + 3) - vertex(at), vertex(at + 6) - vertex(at));
     mat3 normal_matrix = transpose(mat3(rayQueryGetIntersectionWorldToObjectEXT(ray, true)));
     vec3 n = normalize(normal_matrix * object_normal);
-    if (dot(way, n) > 0) {
+    bool back = dot(way, n) > 0;
+    if (back) {
         COUNT_LIGHT(back_hits);
         if (m.albedo_side.w < .5) {
             return vec4(0, 0, 0, -distance);
@@ -120,29 +145,50 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
         return vec4(0, 0, 0, distance); // no sun or feedback queries for classification
     }
 #endif
-    // Geometry determines facing and the secondary ray offset. Interpolated
-    // normals affect diffuse shading only, and must stay in the same hemisphere.
+    // Only the geometric normal determines facing and offsets secondary rays.
     vec3 shading = n;
-#ifdef KIN_PROBE_MAPS
-    if (m.maps.x != 0u || m.maps.y != 0u) {
-        Surface surface = surface_at(m, primitive, rayQueryGetIntersectionBarycentricsEXT(ray, true),
-                                     mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)));
-        apply_maps(m, surface, distance);
-        vec3 smooth_n = normal_matrix * surface.normal;
+#ifdef KIN_REFLECTIONS
+    float footprint = 0.0;
+    vec3 layers = vec3(1.0, 0.0, 0.045); // occlusion, coat and coat roughness
+#endif
+    if (m.triangles.z != 0xffffffffu) {
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(ray, true);
+        uint attr = m.triangles.z + primitive * 15u;
+        vec3 na = vertex(attr + 2u), nb = vertex(attr + 7u), nc = vertex(attr + 12u);
+        vec3 smooth_n = normal_matrix * (na * (1.0 - bary.x - bary.y) + nb * bary.x + nc * bary.y);
         if (dot(smooth_n, smooth_n) > 1e-12)
             shading = normalize(dot(smooth_n, n) < 0.0 ? -smooth_n : smooth_n);
-    }
+#ifdef KIN_REFLECTIONS
+        if (can_continue || p.environment.y > 0.0 || p.local.probes.x > 0.5) {
+            mat3 world = mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true));
+            footprint = environment_footprint(world * (vertex(at + 3u) - vertex(at)),
+                                              world * (vertex(at + 6u) - vertex(at)),
+                                              normal_matrix * (nb - na), normal_matrix * (nc - na),
+                                              smooth_n, way, distance);
+        }
 #endif
-    vec3 hit = origin + way * distance;
+#ifdef KIN_PROBE_MAPS
+        if (m.maps.x != 0u || m.maps.y != 0u || m.triangles.w != 0u) {
+            HitAttributes surface = surface_at(m, primitive, bary, mat3(rayQueryGetIntersectionObjectToWorldEXT(ray, true)));
+            apply_maps(m, surface, distance);
+#ifdef KIN_REFLECTIONS
+            shading = reflection_maps(m, surface, distance, shading, back ? -1.0 : 1.0, layers);
+#endif
+        }
+#endif
+    }
+    vec3 hit = origin + way * segment;
+#ifdef KIN_REFLECTIONS
+    vec3 light = reflected_lighting(m, hit, n, shading, -way, footprint, layers, can_continue, next);
+    return vec4(light, distance);
+#else
     vec3 toward = normalize(p.sun_direction.xyz);
     float cosine = max(dot(shading, toward), 0);
     vec3 direct = vec3(0);
-    if (cosine > 0 && any(greaterThan(p.sun_colour.rgb, vec3(0))))
-        direct = p.sun_colour.rgb * cosine * mix(1.0, sun_visibility(hit, n, toward), p.sun_direction.w);
-#ifdef KIN_REFLECTIONS
-    vec3 ambient = mix(p.ground.rgb, p.ambient.rgb, shading.y * .5 + .5);
-    return vec4(clamp(m.emission.rgb + m.albedo_side.rgb * (direct + ambient), vec3(0), vec3(65504)), distance);
-#else
+    if (cosine > 0 && any(greaterThan(p.sun_colour.rgb, vec3(0)))) {
+        COUNT(secondary_sun_queries);
+        direct = p.sun_colour.rgb * cosine * mix(1.0, visibility(hit, n, toward, p.tuning.x), p.sun_direction.w);
+    }
     const bool split = p.sun_colour.w > 0;
     const bool groups = p.ambient.w > 0;
     vec3 light[4] = vec3[4](vec3(0), vec3(0), vec3(0), vec3(0));

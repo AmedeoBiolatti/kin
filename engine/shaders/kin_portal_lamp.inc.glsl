@@ -1,24 +1,42 @@
-// The first opening on the finite receiver-to-lamp segment owns that ray. A real lamp (link 0)
-// needs a clear segment. A virtual lamp needs its own entry, approached from the front.
-// Returns the fraction to that opening (1 for an ordinary path), or -1 if this path cannot contribute.
-float kin_lamp_path(vec3 world, vec3 to, int link) {
-    float nearest = 1.0;
+// The nearest opening owns the ray. A straight path (link 0) needs no crossing.
+// A linked path must reach its own entry first, approached from the front.
+// Return the crossing parameter, the limit for a clear straight path, or -1 for a blocked path.
+float kin_light_path(vec3 world, vec3 to, int link, float limit) {
+    float nearest = limit;
     int hit = 0;
-    for (int i = 0; i < int(KIN_LAMP_FRAME.portal_sun.x); ++i) {
+#ifdef KIN_LAMP_RAYS
+    const int count = int(KIN_LAMP_FRAME.portal_count);
+#else
+    const int count = int(KIN_LAMP_FRAME.portal_sun.x);
+#endif
+    for (int i = 0; i < count; ++i) {
+#ifdef KIN_LAMP_RAYS
+        // Ray portals store the same three plane equations as rows of the world-to-entry transform.
+        const mat4 rows = transpose(KIN_LAMP_FRAME.portals[i].to_entry);
+        const vec4 plane = rows[2], x = rows[0], y = rows[1];
+        const vec2 opening = KIN_LAMP_FRAME.portals[i].opening.xy;
+#else
         const vec4 plane = KIN_LAMP_FRAME.portal[i].plane;
+        const vec4 x = KIN_LAMP_FRAME.portal[i].x, y = KIN_LAMP_FRAME.portal[i].y;
+        const vec2 opening = vec2(KIN_LAMP_FRAME.portal[i].direction.w, KIN_LAMP_FRAME.portal[i].aperture.x);
+#endif
         const float side = dot(plane, vec4(world, 1.0));
         const float along = dot(plane.xyz, to);
         if (abs(along) < 1e-6 || side * along >= 0.0) continue;
         const float t = -side / along;
         if (t >= nearest) continue;
         const vec4 at = vec4(world + t * to, 1.0);
-        if (abs(dot(KIN_LAMP_FRAME.portal[i].x, at)) < KIN_LAMP_FRAME.portal[i].direction.w &&
-            abs(dot(KIN_LAMP_FRAME.portal[i].y, at)) < KIN_LAMP_FRAME.portal[i].aperture.x) {
+        if (abs(dot(x, at)) < opening.x && abs(dot(y, at)) < opening.y) {
             hit = side > 1e-4 ? i + 1 : -1;
             nearest = t;
         }
     }
     return hit == link ? nearest : -1.0;
+}
+
+// A local lamp ends the segment at t = 1. The sun uses a unit direction and an unbounded path.
+float kin_lamp_path(vec3 world, vec3 to, int link) {
+    return kin_light_path(world, to, link, 1.0);
 }
 
 #ifdef KIN_LIGHTS_BINDING

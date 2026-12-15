@@ -12,6 +12,11 @@ releases may change APIs.
 - The opt-in [Vulkan experiment](../experimental/vulkan_native_access/README.md)
   adds hardware ray queries for sun shadows, diffuse GI and glossy reflections.
   Standard builds keep the existing rendering paths.
+- [Hybrid reflections](rendering_3d.md#experimental-vulkan-ray-reflections) combine
+  screen-space hits with hardware rays through linked portals. Reflected surfaces
+  receive local lighting and sunlight. Enable `scene.ssr.native_second_bounce`
+  for a second reflection on polished surfaces. Rebuild cooked materials and
+  surface shaders to include clear coat in hardware reflections.
 - Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
   with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
   The default of zero keeps the fixed filter.

@@ -247,6 +247,20 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     // Screen-space reflections trace through what the pre-pass drew, for the light variants (as the probes').
     ctx.ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _ao_available && _lights_available &&
                      scene.camera.projection == Projection3D::Perspective;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Mixed views keep their normal raster lighting and the single-sample depth/normal prepass, even under MSAA.
+    if (ctx.ssr_wanted && scene.ssr.native_ray_query) {
+        const auto& l = scene.lights;
+        ctx.hybrid_reflections =
+            view->_samples != 1 || scene.fog.enabled || scene.sky.enabled || l.environment || !l.points.empty() ||
+            !l.spots.empty() || l.fill.color.r != 0 || l.fill.color.g != 0 || l.fill.color.b != 0 ||
+            std::ranges::any_of(scene.draws(), [](const auto& draw) {
+                return draw.count &&
+                       (draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
+                        draw.material.surface || draw.material.shader || draw.material.blend == Blend3D::Alpha);
+            });
+    }
+#endif
     if (!ctx.ssr_wanted && view->_ssr_buffer) {
         view->_ssr_buffer.reset();
         view->_ssr_seen = false;
@@ -398,6 +412,8 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     ++view->_gpu_render_serial;
     stats.native_gpu_timing_count = 0;
     stats.ray_reflections_active = stats.ray_reflections_shared = false;
+    stats.ray_reflections_hybrid = false;
+    stats.ray_reflection_instances = stats.ray_reflection_proxies = 0;
     stats.ray_glossy_active = stats.ray_glossy_history = false;
     if (!scene.ssr.enabled || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !scene.taa.enabled) {
         view->_glossy_material = {};

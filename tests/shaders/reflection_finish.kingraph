@@ -1,0 +1,7 @@
+{"schema": "kin.material-graph/1", "name": "reflection_finish",
+ "parameters": [{"name": "finish", "type": "vec2"}, {"name": "tilt", "type": "vec3"},
+                {"name": "layers", "type": "vec3"}],
+ "nodes": [{"id": "wear", "type": "add", "inputs": {"a": "finish.x", "b": "time"}},
+           {"id": "bent", "type": "tangent_to_world", "inputs": {"normal": "tilt"}}],
+ "outputs": {"roughness": "wear", "metallic": "finish.y", "normal": "bent",
+             "occlusion": "layers.x", "clearcoat": "layers.y", "clearcoat_roughness": "layers.z"}}

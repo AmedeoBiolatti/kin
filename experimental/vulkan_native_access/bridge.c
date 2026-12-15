@@ -149,7 +149,8 @@ void kin_vk_retain_fence(SDL_GPUFence* fence) {
 bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, SDL_GPUBuffer* rays,
                         SDL_GPUBuffer* list, SDL_GPUTexture* first, SDL_GPUTexture* second,
                         SDL_GPUTexture* moments, bool cycle, const SDL_GPUTextureSamplerBinding* maps,
-                        Uint32 map_count, KinVkRayRecorder recorder, void* user) {
+                        Uint32 map_count, const SDL_GPUTextureSamplerBinding* lighting, SDL_GPUBuffer* const* area,
+                        KinVkRayRecorder recorder, void* user) {
     KinVkContext context;
     if (!kin_vk_context(device, KIN_VK_BRIDGE_ABI, &context))
         return false;
@@ -185,6 +186,30 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
             (reflection && (info->layer_count_or_depth != 1 || info->width != p->width || info->height != p->height)))
             return SDL_SetError("Kin ray bridge invalid sampled input");
     }
+    VkDescriptorBufferInfo area_buffers[2];
+    if (area) {
+        if (!reflection || area[0] == area[1])
+            return SDL_SetError("Kin ray bridge unexpected or aliased area buffers");
+        for (Uint32 i = 0; i < 2; ++i) {
+            VulkanBufferContainer* buffer = (VulkanBufferContainer*)area[i];
+            if (!buffer || area[i] == rays || !(buffer->activeBuffer->usage & SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ))
+                return SDL_SetError("Kin ray bridge invalid area buffer");
+        }
+    }
+    VkDescriptorImageInfo light_images[KIN_VK_REFLECTION_TEXTURES];
+    if (reflection != (lighting != NULL))
+        return SDL_SetError("Kin ray bridge missing or unexpected reflection lighting");
+    for (Uint32 i = 0; reflection && i < KIN_VK_REFLECTION_TEXTURES; ++i) {
+        VulkanTextureContainer* t = (VulkanTextureContainer*)lighting[i].texture;
+        VulkanSampler* s = (VulkanSampler*)lighting[i].sampler;
+        const SDL_GPUTextureType type = i < 3 ? SDL_GPU_TEXTURETYPE_3D :
+                                        i == 3 ? SDL_GPU_TEXTURETYPE_2D_ARRAY : SDL_GPU_TEXTURETYPE_2D;
+        if (!t || !s || t->header.info.type != type || t->header.info.sample_count != SDL_GPU_SAMPLECOUNT_1 ||
+            !(t->header.info.usage & SDL_GPU_TEXTUREUSAGE_SAMPLER))
+            return SDL_SetError("Kin ray bridge invalid reflection lighting texture");
+        light_images[i] = (VkDescriptorImageInfo){s->sampler, t->activeTexture->fullView,
+                                                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+    }
     VkDescriptorImageInfo images[KIN_VK_PROBE_MAPS];
     if (map_count > KIN_VK_PROBE_MAPS || (map_count && !maps))
         return SDL_SetError("Kin probe material binding limit");
@@ -215,10 +240,20 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
         VULKAN_INTERNAL_TrackTexture(cmd, ((VulkanTextureContainer*)maps[i].texture)->activeTexture);
         VULKAN_INTERNAL_TrackSampler(cmd, (VulkanSampler*)maps[i].sampler);
     }
+    for (Uint32 i = 0; reflection && i < KIN_VK_REFLECTION_TEXTURES; ++i) {
+        VULKAN_INTERNAL_TrackTexture(cmd, ((VulkanTextureContainer*)lighting[i].texture)->activeTexture);
+        VULKAN_INTERNAL_TrackSampler(cmd, (VulkanSampler*)lighting[i].sampler);
+    }
     const SDL_GPUStorageBufferReadWriteBinding binding = {rays, cycle};
     VULKAN_BeginComputePass(commands, NULL, 0, &binding, 1);
     if (list)
         VULKAN_BindComputeStorageBuffers(commands, 0, &list, 1);
+    if (area) {
+        VULKAN_BindComputeStorageBuffers(commands, 0, area, 2);
+        for (Uint32 i = 0; i < 2; ++i)
+            area_buffers[i] = (VkDescriptorBufferInfo){cmd->readOnlyComputeStorageBufferBindings[i], 0,
+                                                       cmd->readOnlyComputeStorageBuffers[i]->size};
+    }
     const KinVkRayOutput resolved = {cmd->commandBuffer,
                                      cmd->readWriteComputeStorageBufferBindings[0],
                                      list ? cmd->readOnlyComputeStorageBufferBindings[0] : VK_NULL_HANDLE,
@@ -229,7 +264,8 @@ bool kin_vk_record_rays(SDL_GPUDevice* device, SDL_GPUCommandBuffer* commands, S
                                      moments ? textures[2]->activeTexture->fullView : VK_NULL_HANDLE,
                                      p->width,
                                      p->height,
-                                     p->layer_count_or_depth, images, map_count};
+                                     p->layer_count_or_depth, images, map_count, reflection ? light_images : NULL,
+                                     area ? area_buffers : NULL};
     const bool result = recorder(&context, &resolved, user);
     VULKAN_EndComputePass(commands);
     return result;

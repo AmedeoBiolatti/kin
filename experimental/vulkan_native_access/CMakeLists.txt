@@ -22,6 +22,8 @@ if(KIN_EXPERIMENTAL_3D)
     target_link_libraries(kin_vulkan_scene_bench PRIVATE kin::engine)
     target_sources(kin_engine PRIVATE "${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu/gpu_native_ray_scene.cpp")
     target_sources(kin_vulkan_access_probe PRIVATE scene_proof.cpp shadow_proof.cpp stock_proof.cpp probe_proof.cpp adaptive_proof.cpp probe_room.cpp)
+    set_property(SOURCE stock_proof.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        KIN_TEST_MATERIAL_SHADERS="${PROJECT_SOURCE_DIR}/tests/shaders")
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_link_options(kin_vulkan_access_probe PRIVATE "-Wl,--wrap=SDL_PushGPUDebugGroup"
             "-Wl,--wrap=SDL_CreateGPUTexture" "-Wl,--wrap=SDL_BeginGPURenderPass")

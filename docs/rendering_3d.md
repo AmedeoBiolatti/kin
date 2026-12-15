@@ -1230,7 +1230,8 @@ the plan's G5b results.
   way it faces (world-aligned maps, a slope's rock over a flat ground's sand) is seen as on flat ground facing up,
   and one that uses the vertex colour as a mask, not a tint, is seen through a white one times it; an animated one
   at the time of its stand-in; its emission is the voxels' (an emissive map's, not an area light); a World Position
-  Offset does not move its voxels.
+  Offset does not move its voxels. Hardware reflections can add roughness, metallic and tangent-space normal
+  detail to the same stand-in. GI alone skips those extra draws and uses the triangle normal for voxel lighting.
 - **How it is built:** in compute, before the passes that draw. Every voxel a triangle touches (Schwarz and Seidel's
   conservative surface voxelization), so a wall of no thickness has no gap a ray can pass. A voxel's owner, which
   writes its colour, normal and emission, is the touching triangle drawn first, an emissive one before any other (a
@@ -1267,6 +1268,11 @@ the plan's G5b results.
   In `debug_stats()`, `gi_built` and `gi_blocks` count visible updates. `gi_prepared_blocks` counts coverage work
   done early, and `gi_reused_blocks` counts how many of the visible blocks used that work. `gi_dispatches` includes
   early dispatches.
+  When one fixed window covers the whole area, consecutive views on the same renderer can share the two
+  same-sized scratch buffers used to assign triangle owners and compute distances. They cost eight bytes per
+  voxel together. Each view retains its own voxels, probes and history. Scrolling windows keep private scratch
+  for predicted slabs. A view's `feature_bytes` includes the scratch it uses. Use the renderer's GPU memory
+  counters to count the shared buffers once.
 - **Emitters:** how strongly a material emits is not part of its voxels. An emissive draw's voxels hold its emission at
   a strength of one and the number of its emitter (the draw's material, its strength left out: up to
   `max_gi_emitters`, 2048, numbered afresh with each whole build), and the GI's light multiplies by the emitter's
@@ -1279,7 +1285,9 @@ the plan's G5b results.
   numbered emitter whose material has neither an emissive nor a base-colour map is an area light (two triangles that
   make a parallelogram as one; at most `area_lights.max_emitters`, 64, whole GI emitters in their numbering, those
   past it left with the probes; so are those whose largest piece is under `area_lights.min_size` across, by default
-  half the first level's voxel: a candle's flame, an eye, a firefly). Where the camera sees, on gi_resolve's half-size
+  half the first level's voxel: a candle's flame, an eye, a firefly). Kin can skip pairing a mesh's triangles once
+  the number of nondegenerate triangles exceeds twice the budget. Even perfect pairing would exceed the budget.
+  Increasing the budget reconsiders those meshes. Where the camera sees, on gi_resolve's half-size
   texels, its light is the polygon's exact form factor (clipped to the surface's horizon) times the share of it 4
   lines across it find unshadowed: each line's shadowed stretches exact (an occluder triangle blocks one interval of a
   line: Moller-Trumbore's numerators are affine in the place along the emitter), its light along them by 2 Gauss
@@ -3551,9 +3559,13 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   overlay
   (`Scene3D::show_overlay`: a first-person scene's hands are not in its mirrors). A scene with global illumination
   lights them by the view's (`PlanarViews3D::render`'s `lit_by`; `SceneSession3D` passes its view): what is seen
-  through a portal or in a mirror is lit as it is seen directly, and no picture builds a GI of its own. Views are kept
-  from frame to frame and dropped with their entities. A picture skipped for a frame starts with fresh temporal
-  history when it returns. `PlanarViews3D::views_rendered()` and `views_skipped()` count them. Whatever is
+  through a portal or in a mirror is lit as it is seen directly, and no picture builds a GI of its own. When calling
+  `PlanarViews3D::render` directly, pass the main view as `lit_by` to share GI. Without it, each picture builds and
+  retains its own lighting volumes, which can be expensive even for a small picture.
+  Views are kept from frame to frame and dropped with their entities. To avoid a hitch when a surface reappears,
+  Kin keeps at most one hidden nested view, including both pictures of refracting water.
+  It expires after 120 consecutive renders out of sight. A returning picture resets temporal screen history and
+  can reuse its GI. `PlanarViews3D::views_rendered()` and `views_skipped()` count the pictures. Whatever is
   half-way through a portal is drawn at its exit too (`portal_straddle`, `Scene3D::draw_again`): every copy of the
   scene's draws whose bounds straddle an opening, plain, skinned (a character walking through: its pose as it is) or an
   instance batch's, with its id, whole, and an opaque one again where it is, whole, in the pictures only (`DrawClip3D`).
@@ -3759,9 +3771,11 @@ scene.lights.reflection_probes.push_back({.position = {0, 1.5f, 0}, // where it 
 - **Costs** (RTX 4080 Laptop): a capture of six 64-pixel faces, about 0.4 ms of the GPU; filtering it into its layer
   (the next render that reads it) about 0.3 ms more at the sky's 256 x 128. A probe captured once costs that once; a
   live one every frame.
-- **Limits.** At most `max_reflection_probes3d` (16) a render: those whose boxes reach the view, by priority, then the
-  nearest. Their layers are the environment's specular size (256 x 128 without one; a 1024-wide environment makes each
-  probe's layer about 5.6 MB with its levels). WebGL2 has none.
+- **Limits.** Each render selects up to `max_reflection_probes3d` (16). Boxes that reach the camera view get
+  first choice, by priority and then distance. With hardware ray reflections enabled, offscreen boxes can use
+  the remaining slots in the same order. Only the rays see those extra boxes. The `reflection_probes` statistic
+  counts both groups. Their layers match the environment's specular size, or 256 x 128 without one. A
+  1024-wide environment makes each probe's layer about 5.6 MB with its levels. WebGL2 has none.
 
 ### Reflection probes on entities
 
@@ -3844,7 +3858,8 @@ scene.ssr.steps = 48;           // marching steps a ray (8 to 128), then a refin
 
 With `KIN_EXPERIMENTAL_VULKAN_ACCESS` and a device created with native ray queries,
 a polished surface can show objects outside the camera view. Enable this in C++
-on a single-sample perspective view. It works with temporal anti-aliasing.
+on a perspective view. It works with temporal anti-aliasing, an MSAA
+colour target and views rendering part of a larger texture.
 
 ```cpp
 scene.ssr.enabled = true;
@@ -3853,15 +3868,140 @@ scene.ssr.max_distance = 40.0f;
 scene.ssr.max_roughness = 0.35f;
 ```
 
-The renderer traces one mirror bounce from the prepass normal. It shades hits
-using the current material, emission, ambient light and shadowed sunlight.
+Rebuild any cooked material graphs with the current shader includes
+before enabling ray queries. Older light variants can still interpret
+the ray colours as screen-space hit distances.
+
+By default the renderer traces one mirror bounce from the prepass normal. It shades hits
+using the current material and emission, the sun, the fill and up to 32
+point and spot lights. The first eligible lights in scene order participate,
+points first, even behind the camera. Spare entries carry point and
+spot lights through one portal, ranked by the same importance as in
+the main view. The nearest opening blocks the straight path to a lamp.
+The linked path must pass through the front of the matching opening.
+Falloff, cone angle and shadow range use the lamp as seen through
+that opening.
+
+Enable a lamp's shadow to test visibility within its shadow range.
+A linked light tests both segments, from the hit to the opening and
+from the exit to the lamp. A second opening on that path stops the
+shadowed light. Ray tests use rigid geometry with hard edges, so a
+thin beam can differ from the main view's filtered shadow.
+
+Direct sunlight also crosses one link at a reflected surface. The
+openings block straight sunlight and bound the redirected beam even
+when GI is off. A second opening stops that beam. The two segments
+share the shadow distance set by `ssr.max_distance`. A portal beyond
+that distance still redirects light, but distant geometry cannot
+shadow it. Set `lights.sun_shadow_strength` to zero to skip geometry
+tests. A sun marked `LightBake3D::Baked` contributes no direct light
+while a bake is active. The fill light stays in the room of the hit.
+
+When a view resolves `GiEmitters3D::Exact` area lights, reflected
+surfaces also receive their direct light. The same triangles and
+parallelograms light the hit, even behind the camera or through a
+portal. Each emitter can cast up to four short shadow rays at a hit.
+Partial shadows can therefore change in steps as a blocker moves.
+The highlights use the same roughness-dependent polygon response
+as the main view. A camera borrowing GI through `lit_by` receives
+the probe field alone. Its reflections follow that same rule.
+
+At the hit, stock materials use the same GGX response as the visible
+surface. The hit's roughness controls the width of its highlight and
+metallic controls its tint. Linear metallic-roughness maps supply
+roughness in green and metallic in blue. Tangent-space normal maps
+use `normal_scale` and the material's UV transform. The red channel of
+`occlusion` attenuates indirect light according to `occlusion_strength`.
+Direct highlights and emission stay intact. A packed occlusion,
+roughness and metallic texture can use one slot when both maps share
+the texture and sampler.
+
+Hits use the view's filtered HDR environment or procedural sky, with
+hemispheric ambient light as the fallback. The final ray segment sets
+the view direction after portal crossings. Diffuse light comes from
+irradiance along the hit normal. Polished metal reflects the environment
+along the mirror direction. Roughness and the variation of smooth
+vertex normals across a pixel determine how much to blur it.
+
+Where GI probes have coverage, they provide the diffuse light and
+the rough part of the reflection. The smooth part keeps the environment
+detail, dimmed according to how much light the probes see in that
+direction. A view borrowing GI through `lit_by` uses its own environment
+and local reflection probes.
+
+At the final hit, including after a portal crossing, [local reflection
+probes](#reflection-probes) replace the specular light according to their
+box weights. They supply diffuse light where enabled and GI leaves room.
+The same box projection, falloff, priorities and filtered captures apply
+as in the main view. This gives a polished object in a mirror the light
+of its own room even with a single bounce.
+
+To see changing geometry reflected in a second polished surface, enable
+the extra bounce alongside native ray queries.
+
+```cpp
+scene.ssr.enabled = true;
+scene.ssr.native_ray_query = true;
+scene.ssr.native_second_bounce = true;
+```
+
+Only hardware hits with a strong, sharp reflection continue. A smooth
+metal can show another object behind the camera. The effect fades out
+between 0.06 and 0.18 roughness, including blur from surface curvature.
+The extra hit replaces the corresponding share of indirect specular
+light. The first surface keeps its emission, direct and diffuse light.
+When a surface has clear coat, each layer uses its own roughness
+and both share one continuing ray. Occlusion applies to both layers.
+When the ray misses or runs out of range, the first surface keeps its
+original lighting. Screen-space hits still use the previous picture.
+
 Misses keep the ordinary probe or environment contribution. The main pass
 applies the receiver's Fresnel response and roughness fade. Planar pictures
 still take precedence. Glossy surfaces read a filtered version of the
 current reflections. The approximation works best on smooth surfaces.
 
-For rough surfaces, request stochastic glossy reflections with their own
-temporal filter. Keep the two reflection switches above enabled.
+With MSAA, fog, local lights or a mix of stock and surface materials,
+the renderer first looks for a reliable screen-space hit. This keeps
+the visible character, material detail and lighting in the reflection.
+Hardware rays fill gaps using rigid meshes. Opaque graphs and surface
+shaders with a GI stand-in and no vertex offsets supply baked base
+colour, emission, roughness, metallic, tangent-space normal, occlusion,
+clear coat and coat roughness. Recompile previously cooked surface
+shaders and graphs to see clear coat in hardware reflections.
+The 64×64 bake captures one UV square at the time the stand-in was
+first needed, even if GI ran before reflections. Fine features can
+soften. World-space and view-dependent effects see the bake's flat
+square from above. When the texture table fills, occlusion and clear
+coat drop out first. If the normal and roughness map also cannot be
+baked or bound, the hit uses the material's scalar factors and mesh normal.
+Skinned meshes and planar pictures remain screen-space contributions.
+The first frame after a cut has only the hardware contribution.
+
+Hardware reflections follow the links in `Scene3D::portals`, including
+openings outside the camera view. `PlanarViews3D` supplies these links.
+The first eight valid links participate. A ray can enter up to four
+openings from the front, each limited by the smaller of the two ends.
+Both bounces share the four crossings and `scene.ssr.max_distance`.
+A screen hit in front of
+the opening can still win. At or beyond the opening the renderer traces
+from the linked exit, so the reflection can see a different part of
+the room than the portal camera. Keep both openings clear of solid
+geometry. A fifth crossing counts as a miss.
+
+Check `debug_stats().ray_reflections_hybrid` for this path.
+`ray_reflection_instances` counts the rigid instances available to rays.
+`ray_reflection_proxies` counts those using a material stand-in.
+
+Portal, mirror and water cameras can borrow the main view's diffuse GI
+through `lit_by` and still trace their own reflections. They use the
+current scene's meshes, materials and `scene.ssr.max_native_bytes`.
+Compatible cameras can share reflection geometry. Borrowing GI alone
+does not grant access to the main view's native GI arena. Screen history
+belongs to each camera and follows changes in `view.render_size()`.
+
+Hybrid views always use filtered mirror rays. For a single-sample stock
+scene, request stochastic glossy reflections with their own temporal
+filter. Keep the two reflection switches above enabled.
 
 ```cpp
 scene.taa.enabled = true;
@@ -3881,14 +4021,20 @@ Call `view.reset_history()` when teleporting the camera,
 including on a portal crossing. Keep a separate view per portal camera.
 Check `debug_stats().ray_glossy_active` for the mode and
 `ray_glossy_history` for whether the previous frame was available.
-Individual pixels may reject it. Switching a material's emission on
-or off resets the reflection history for that view. At 1080p the guide
-and both history buffers add about 71 MiB per active view.
+Individual pixels may reject it. Changing portal links, switching a
+material's emission on or off, or editing the reflected finish resets
+the glossy history for that view. This includes changes to normal and
+metallic-roughness maps on objects behind the camera.
+At 1080p the guide and both history buffers add about 71 MiB per active view.
 
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
-shares geometry with native GI when active. With no native GI, the view has
-its own budget in `scene.ssr.max_native_bytes` (32 MiB by default). Unsupported
-scenes and devices retain screen-space reflections where available. Check
+shares geometry with native GI when active. Otherwise cameras rendering the
+same scene can share a native arena when their ordered reflection meshes
+and `scene.ssr.max_native_bytes` match (32 MiB per arena by default).
+Each camera keeps its own depth, material inputs and reflection history.
+Moving an instance updates the acceleration structure for its transform
+without rebuilding unchanged meshes. Unsupported scenes and devices retain
+screen-space reflections where available. Check
 `debug_stats().ray_reflections_active` and `ray_reflections_fallback` for the
 selected path and reason. Both fields are experimental.
 

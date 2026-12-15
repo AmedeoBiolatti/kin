@@ -86,8 +86,8 @@ struct ReflectionProbeSource3D {
     ReflectionCapture3D capture;
 };
 
-// At most this many probes light a render: those whose influence boxes reach the camera's view, by priority, then the
-// nearest. A surface blends at most every probe whose box holds it.
+// Boxes reaching the camera view take slots first, by priority then distance. Hardware reflection rays can use
+// remaining slots for offscreen boxes. A surface blends the selected boxes that contain it.
 constexpr u32 max_reflection_probes3d = 16;
 
 // How much `probe` reflects at `point` (0..1): 1 well inside its influence box, falling to 0 at its faces over `blend`.

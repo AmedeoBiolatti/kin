@@ -321,6 +321,15 @@ private:
     u64 _idle_waits = 0;
 };
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+// The same two read-only buffers used for raster area highlights. Empty for views without an exact area pass.
+struct NativeRayArea {
+    const GpuBuffer* ltc = nullptr;
+    const GpuBuffer* emitters = nullptr;
+    u32 count = 0;
+};
+#endif
+
 class GpuFrame {
 public:
     GpuFrame() = default;
@@ -343,11 +352,13 @@ public:
     bool record_native(const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                        const std::shared_ptr<NativeGpuResource>& owner, NativeGpuRecorder recorder, bool cycle = true);
     bool retains_native(const std::shared_ptr<NativeGpuResource>& owner) const;
-    // A probe list selects the three atlases. Without it, use depth, normals and optional glossy material.
+    // A probe list selects the three atlases. Without it, use depth, normals, optional glossy material, GI and
+    // environment.
     bool record_native_rays(const GpuBuffer& rays, const GpuBuffer* list, const GpuTexture& first,
                             const GpuTexture& second, const GpuTexture* moments,
                             const std::shared_ptr<NativeGpuResource>& owner, NativeRayRecorder, bool cycle = true,
-                            std::span<const SDL_GPUTextureSamplerBinding> maps = {});
+                            std::span<const SDL_GPUTextureSamplerBinding> maps = {},
+                            std::span<const SDL_GPUTextureSamplerBinding> lighting = {}, NativeRayArea area = {});
 #endif
 
     SDL_GPUCommandBuffer* command_buffer() const { return _command_buffer; }

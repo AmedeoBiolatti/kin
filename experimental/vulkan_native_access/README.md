@@ -55,7 +55,12 @@ source identity guards. Dependency upgrades require review.
 Only the appended bridge knows SDL's private structures. Its versioned context
 and callback are internal experiment interfaces. ABI 8 accepts the two
 prepass textures and an optional RGBA8 material guide as an alternative
-to the three GI atlases for the storage buffer output.
+to the three GI atlases for the storage buffer output. ABI 10 extends
+the reflection lighting inputs to five sampled textures. ABI 11 changes
+the fourth to a 2D array. ABI 12 adds the optional pair of read-only
+area light buffers. SDL tracks their current backings, the three
+volumes, specular array and irradiance map with their samplers through
+submission.
 For sun visibility, an RGBA8, single-sample,
 one-level 2D storage/sampler texture is the only supported output. Inputs are matching
 sampled D32F depth and signed RG16F octahedral world normals, following the
@@ -1655,11 +1660,12 @@ comparison.
 
 Create a [ray-capable renderer](#experimental-stock-renderer-selection)
 and enable [ray reflections](../../docs/rendering_3d.md#experimental-vulkan-ray-reflections).
-The option defaults off. It needs a full-size, single-sample perspective
-view, sampled D32F depth and octahedral RG16F normals. TAA uses the same
+The option defaults off. It needs a perspective view with a
+single-sample D32F prepass and octahedral RG16F normals. The colour
+pass may use MSAA. TAA uses the same
 normal channels in an RGBA16F texture with velocity. Reconstruction uses
-the current jittered projection. The default mirror mode traces one
-closest hit per covered prepass pixel, including for receivers that
+the current jittered projection. The default mirror mode traces a
+reflected path per covered prepass pixel, including for receivers that
 may later reject it.
 
 The ray scene accepts static stock opaque and base-masked meshes with
@@ -1667,12 +1673,195 @@ white vertex colours, shadow casting and reception, retained triangles
 and up to 2,048 meshes and instances. Rigid transforms can change.
 Base and emission maps use the same material descriptors and alpha
 tests as GI, with mip selection based on the reflected pixel footprint.
-Hits return diffuse sun and ambient light plus emission. Sun visibility
-uses a second ray over the configured distance. This pass has no
-recursive specular or indirect diffuse evaluation at the hit. It does
-not trace normal-map detail. Sky maps, local or fill lights, skinning,
-transparent or custom surfaces, particles, weather, fog, decals,
-overlays and borrowed GI fall back to ordinary SSR.
+Hits combine emission with the stock metallic-roughness BRDF from
+`kin_brdf.inc.glsl`. The view direction points back along the
+last ray segment, including after a portal crossing. Green and blue in the linear
+metallic-roughness map scale the roughness and metallic factors.
+Normal maps use the transformed edges and UV differences of the hit
+triangle. Mirrored tiling and back faces turn the tangent frame.
+A degenerate UV frame keeps the mesh normal. On devices retaining hit
+attributes, curved meshes also interpolate their vertex normals without
+a texture. These attributes share the fixed ray arena and can exhaust
+the budget on large meshes. Two-channel normals reconstruct positive Z.
+Visibility rays still start on the geometric normal's side of the triangle.
+
+The 96-byte material record keeps its stride. The attribute offset is
+in floats, with `UINT32_MAX` for geometry alone. In reflection dispatches,
+`triangles.w` holds four one-based texture indices, from low to high
+byte, for metallic-roughness, normal, baked finish and occlusion.
+`maps.z` retains the colour decoding flags in the low bits and stores
+occlusion strength as UNORM16 in the high half.
+`emission.w` stores roughness, `mask.w` stores
+metallic and `maps.w` stores the normal scale bits. A GI dispatch keeps
+its emission group in that last word and uses its own material upload.
+
+The sun and shadowed fill use visibility rays over the configured
+distance. At each hit the shader rotates the sun direction back
+through each link using the transposed rotation of `through`. The
+same solar disc sets the minimum width of base and coat highlights
+for both straight and linked paths. The fill stays local.
+
+`kin_light_path` checks the nearest aperture on a directional ray
+or a finite lamp segment. An opening on either side cuts the straight
+sun path. A linked path must reach the front of its entry first and
+leave the exit toward the sun without crossing another opening.
+These tests are independent of shadow range. The two geometry rays
+share `ssr.max_distance`. The first starts off the hit along its
+geometric normal, parallel to the beam, and stops before the entry.
+The second starts at the transformed crossing. Either blocker applies
+the sun shadow strength once. No additional buffer slots are needed.
+
+Each dispatch packs up to 32 lamps, first points and then
+spots in submission order, including offscreen lamps. As in voxel
+lighting, `portal_lamps` ranks one-link images for the remaining
+entries without camera culling. These records use the grid's size,
+radius, colour and cone parameters. The virtual position and rotated
+axis account for both segments of the path. In the reflection shader
+`cone.y` stores shadow reach and `cone.z` the one-based link index
+or zero for a physical lamp.
+
+`kin_lamp_path` checks the finite segment to the lamp against both
+sides of each opening. An image needs the nearest crossing to be its
+own entry, seen from the front. A physical lamp needs no crossing.
+Within shadow reach, the shader splits the biased visibility ray at
+the entry plane and transforms the remaining segment through the link.
+Either segment can be blocked. The source segment starts just beyond
+the reciprocal opening and stops at another link or the lamp. As in
+the main view, unshadowed images still use the entry aperture. The
+ray tests have hard edges and are independent of raster shadow slots.
+
+Reflection binding 11 holds three sampled volumes from `gi_atlases`.
+They use the active probe field's irradiance, moments and probe data,
+including a lender's field and emission group gains. The hit reads
+the normal direction for diffuse light and a roughness-dependent
+reflection direction for specular light. A view without GI binds
+dummy volumes and skips the lookup.
+
+Binding 12 holds the raster pass's GGX specular array. Layer zero is
+the environment. Binding 13 holds its 2D diffuse irradiance map.
+With no environment the shader uses hemispheric ambient light.
+The view supplies intensity,
+last specular level and the XZ rotation, with identity rotation for
+a procedural sky. Under GI coverage, the ratio of probe luminance to
+open irradiance estimates how much sharp environment light survives.
+The smooth share is `(1 - roughness)²`, as in the main light pass.
+The view keeps its environment even when it borrows another view's GI.
+
+The other array layers hold local captures, with diffuse irradiance
+one level past the last specular mip. Up to 16 box records follow the
+fixed portal array. Camera-visible boxes take slots first. Offscreen
+boxes can use spare slots for ray hits. Both light passes include
+`kin_reflection_probes.inc.glsl` for box projection and blending.
+At the final hit GI takes precedence over local diffuse light, while
+local specular takes precedence over GI. Changes to the selected boxes
+or their published captures invalidate native glossy history.
+
+For smooth triangles the shader projects the edges perpendicular to
+the final ray and uses the change in interpolated vertex normal across
+the ray's pixel footprint to set a minimum specular mip. This estimate
+omits normal-map derivatives. Material maps retain their own filtering
+and 128 slots. A mapped reflection pipeline needs 136 sampled images
+and samplers.
+
+For views with a resolved exact area pass, bindings 2 and 9 read the
+main pass's LTC tables and emitter records. Probe dispatches use the
+same slots for their list and optional counters. The reflection shader
+reads the emitter count from `local.probes.z`. A zero count leaves the
+bindings pointing at the parameter buffer and skips area lighting.
+The area pass uploads radiance with current emitter strengths, so the
+hit uses the values as supplied. Borrowed GI and probe-only lighting
+leave the count at zero.
+
+The hit uses the clipped polygon form factor from
+`kin_area_emitter.inc.glsl`. Four weighted visibility samples per
+eligible polygon estimate its unblocked share against the native ray
+scene. The segments start above the geometric surface and stop short
+of the emitter. A triangle uses Gauss–Jacobi weights along its widening
+axis. The result fades with GI coverage and follows probe intensity.
+As in the main view, `kin_area_specular.inc.glsl` evaluates the GGX
+highlights using linearly transformed cosines and a common visibility
+derived from the diffuse light. Narrow blockers can fall between the
+four samples. Only geometry present in the ray scene can block them.
+
+Stock occlusion uses the linear red channel and the material's strength.
+Packed ORM with a common sampler takes one slot and one lookup. A hit
+without retained UVs or a free slot keeps full ambient visibility.
+Occlusion scales diffuse and specular indirect light, including clear
+coat. Emission and direct lighting are independent of that visibility.
+The coat shares the base normal and filters the environment and local
+probes at its own roughness.
+
+With `scene.ssr.native_second_bounce`, a polished hardware hit can
+continue the path once. The same loop evaluates both hits against the
+current TLAS and material table. The mapped shading normal sets the
+direction. The geometric normal offsets the origin and rejects rays
+that would enter the surface. The weight fades out between 0.06 and
+0.18 effective roughness and fades in as the strongest channel of the
+integrated specular response rises from 0.05 to 0.15. This skips weak
+dielectric reflections while allowing strong grazing reflections.
+The base and coat compute these weights separately. Both use the same
+ray direction, so a single additional query covers both. On a miss
+the fallback restores each layer at its own filtered brightness.
+
+Only that share of the first surface's indirect specular light changes.
+A miss keeps the filtered fallback. A hit supplies current lighting
+tinted by the first surface's specular response. The extra leg gets
+only the remaining fog opacity. The receiver filter and SSR blend keep
+the first distance. Switching the option resets native glossy history.
+The reflection dispatch uses `batch.x` for the switch. GI dispatches
+keep their cutout distance in that word.
+
+MSAA, fog, sky or environment lighting, point, spot or fill lights,
+skinning, morphs, surface shaders and alpha blending select hybrid
+reflections. With a previous picture, the native dispatch reads the
+current SSR trace at the same pixel, reprojects its hit and checks
+the previous picture's depth at each of four taps. Reliable hits
+skip the hardware query. Partial hits blend with ray hits. Both use
+the mirror filter, even when `native_glossy` is requested.
+
+Only the ray scene is reduced. Opaque surfaces with a GI stand-in and
+no vertex offsets can supply baked base colour and linear emission
+when material descriptors are available. The raster passes keep the
+original scene. Deformation, transparency, portal pictures and
+the full material response can appear in the screen result. The
+ray hit applies distance fog along the reflected path.
+Decals, an empty rigid subset or a rejected native allocation keep
+ordinary SSR.
+`ray_reflections_hybrid` identifies the combined mode.
+`ray_reflection_instances` and `ray_reflection_proxies` count all
+native instances and the subset using baked stand-ins respectively.
+
+For these stand-ins the first hardware reflection request also draws
+the normal and occlusion/roughness/metallic channels at the original
+bake time. The two draws reuse the GI scratch textures. One 64×64
+linear RGBA16F texture with mips stores signed tangent XY, roughness
+and metallic. This costs 43,688 bytes of texels per distinct material.
+The hit reconstructs positive tangent Z and uses the triangle's UV
+frame. The graph already applied its UV transform and normal strength.
+
+The same draws leave one minus coat strength in the normal target's
+alpha and coat roughness in the ORM target's alpha. Older cooked
+shaders wrote coverage there, so they decode as uncoated. Public
+surface captures still write coverage. A second resolve packs
+occlusion, coat strength and coat roughness into a 64×64 linear RGBA8
+texture with mips, adding 21,844 bytes per distinct stand-in. GI alone
+skips both reflection textures. The 128-entry table binds required
+maps first, then baked finishes, then occlusion and coat. A missing
+finish leaves the material's scalar factors and mesh normal in use.
+
+Reflection rays use the same eight one-way apertures as voxel probes.
+Each query ends at the nearest front-facing opening or the remaining
+distance limit. A nearer rigid hit wins. On reaching an opening the
+shader transforms the point and direction and queries the same TLAS
+from the exit. Both bounces share the distance budget and a limit of
+four crossings. A fifth counts as a miss on the current bounce.
+Texture footprints, cutout tests and fog use the accumulated distance.
+Shading, probe lookups and shadow queries start at the final hit in
+world space. A linked light's crossing is independent of the
+reflection's budget. Screen hits at or beyond an opening cannot override the
+linked result. Apertures come from the original scene even when the
+hybrid path filters out the portal surface. Link changes invalidate
+glossy history and leave the acceleration structures intact.
 
 The main pass reads two packed half pairs (linear RGB and hit distance)
 and the receiver depth in the existing three-word trace buffer.
@@ -1686,15 +1875,38 @@ the renderer replaces this pyramid with the lit picture for possible
 SSR fallback on the next frame.
 `ssr_traces` counts only screen-space traces.
 
+When a view renders part of a larger texture, the dispatch, unprojection
+and texture footprint use the active extent. The stored picture begins
+after the full allocation for trace records. Hybrid reprojection uses
+the half-size grid of the previous picture, even when the current part
+has grown or shrunk. Resizing the backing texture resets history.
+
+Views rendered with `lit_by` resolve the lender's diffuse probes when
+available. They still use their own reflection inputs and standalone
+reflection budget, including before the lender has any light. A borrowed
+view can share a compatible reflection arena with other cameras.
+It does not build GI or reuse the lender's native GI material snapshot.
+
 The dispatch uses its own fence-retired parameters, material upload
 and descriptors. A view with active native GI uses that scene's arena
 and acceleration structures. A pending build may be reused only when
 its recording is retained by the same frame. GI may gather against a
 reference emission when the lamps change. Reflection hits always read
-the current emission. Without native GI the view owns a separate scene.
-The debug fields `ray_reflections_shared`, `ray_reflections_native_bytes`,
-`ray_reflections_blas_builds` and `ray_reflections_tlas_builds` describe
-the scene used. Count a shared arena only once.
+the current emission. `ray_reflections_shared` reports reuse of the GI scene.
+
+Without native GI, views on the same renderer can share a reflection
+arena for the same source scene, byte budget and ordered mesh instances.
+The renderer checks the rigid subset for each camera. Mesh revisions
+still invalidate their BLAS. The TLAS is reused only when the packed
+instances match, including transforms, masks, facing and BLAS addresses.
+The renderer can build another TLAS over pending meshes on the same
+command buffer. Each dispatch keeps its own inputs and descriptors.
+If all nine input slots are busy, another arena can serve the next
+camera. Views own the arenas and the renderer holds weak references.
+
+`ray_reflections_native_bytes`, `ray_reflections_blas_builds` and
+`ray_reflections_tlas_builds` describe the arena used by the view.
+Build counters advance on submission. Count shared memory only once.
 
 For a paired measurement add `--reflections ssr` or `--reflections rt`
 to the same [Bistro walk](#q619-fading-lamps-on-a-1080p-walk). Compare
@@ -1736,11 +1948,15 @@ BRDF and the incoming radiance. It can miss narrow highlights.
 Motion vectors and the change in jitter locate the previous sample.
 Each camera owns its own history. A cut, skipped frame, resize, large
 camera step, changed trace distance or roughness limit discards it.
-Switching a draw's emission on or off resets the view's reflection
-history, including offscreen changes. Continuous lamp fades retain
-history and can lag behind rapid changes. Moving geometry,
-depth edges, changed normals and changed roughness reject history
-locally. A sharp mirror at roughness 0.06 or below skips both filters.
+Switching a draw's emission on or off, changing its metallic or
+roughness factors, changing occlusion strength or editing the normal,
+metallic-roughness or occlusion maps
+resets the view's reflection history, including offscreen changes.
+Changing the area lighting mode, emitter budget, minimum size or an
+emitter's sidedness also invalidates history.
+Continuous lamp fades retain history and can lag behind rapid changes.
+Moving geometry, depth edges, changed normals and changed roughness
+reject history locally. A sharp mirror at roughness 0.06 or below skips both filters.
 The history still precedes the ordinary full-view TAA pass.
 
 Two four-word histories and the material guide cost 36 bytes per pixel

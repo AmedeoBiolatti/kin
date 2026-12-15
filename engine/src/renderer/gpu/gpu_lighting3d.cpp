@@ -449,6 +449,27 @@ void GpuRenderer3D::blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuVi
     dispatch(view._ao_raw, view._ao_across, view._contact_raw, view._contact_across);
 }
 
+GridLight grid_light(const PointLightSource3D& l, f32 shadow_layer) {
+    GridLight g{};
+    put(g.at, l.position, l.radius);
+    const f32 size = std::max(l.size, 0.01f);
+    put_color(g.colour, l.color, size * size);
+    put(g.axis, {}, -2.0f);
+    put(g.cone, {0.0f, shadow_layer, 0.0f}, 0.0f);
+    return g;
+}
+
+GridLight grid_light(const SpotLightSource3D& l, f32 shadow_layer) {
+    const SpotCone3D cone = spot_cone(l);
+    GridLight g{};
+    put(g.at, l.position, l.radius);
+    const f32 size = std::max(l.size, 0.01f);
+    put_color(g.colour, l.color, size * size);
+    put(g.axis, cone.axis, cone.cos_outer);
+    put(g.cone, {cone.scale, shadow_layer, 0.0f}, 0.0f);
+    return g;
+}
+
 GridLight PortalLamp::packed() const {
     GridLight g;
     put(g.at, image.position, image.radius);
@@ -1093,25 +1114,12 @@ void GpuRenderer3D::build_light_grid(FrameCtx& ctx) {
         spheres.reserve(list.capacity());
         for (std::size_t j = 0; j < ctx.chosen.size(); ++j) {
             const PointLightSource3D& l = *ctx.chosen[j].second;
-            GridLight g{};
-            put(g.at, l.position, l.radius);
-            const f32 size = std::max(l.size, 0.01f);
-            put_color(g.colour, l.color, size * size);
-            put(g.axis, {}, -2.0f);
-            put(g.cone, {0.0f, ctx.point_layers[j], 0.0f}, 0.0f);
-            list.push_back(g);
+            list.push_back(grid_light(l, ctx.point_layers[j]));
             spheres.push_back({l.position, l.radius});
         }
         for (std::size_t k = 0; k < ctx.spots.size(); ++k) {
             const SpotLightSource3D& l = lights.spots[ctx.spots[k]];
-            const SpotCone3D cone = spot_cone(l);
-            GridLight g{};
-            put(g.at, l.position, l.radius);
-            const f32 size = std::max(l.size, 0.01f);
-            put_color(g.colour, l.color, size * size);
-            put(g.axis, cone.axis, cone.cos_outer);
-            put(g.cone, {cone.scale, ctx.spot_layers[k], 0.0f}, 0.0f);
-            list.push_back(g);
+            list.push_back(grid_light(l, ctx.spot_layers[k]));
             Vec3f c;
             f32 r;
             spot_bounding_sphere(l, c, r);
@@ -1372,6 +1380,11 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     f.time[0] = ctx.scenes[s]->time;
     f.time[1] = ctx.scene.specular_multiscatter ? 0.0f : 1.0f; // (0, the block's zero, is kin's own: on)
     f.time[2] = static_cast<f32>(static_cast<u32>(ctx.scene.debug.surface_channel)); // (a bake's: kin_mesh_main)
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Only the private stand-in draws have spare alpha. Snapshot and debug channels retain coverage.
+    if (ctx.surface_only && _gi_proxy_depth && ctx.surface_depth == &gpu_texture(_gi_proxy_depth)->texture())
+        f.time[3] = 1.f;
+#endif
     if (ctx.environment) {
         // The picture turned by the light's rotation; in the overlay's space the
         // directions come back to the scene's first.
@@ -1454,9 +1467,16 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     }
     // The reflection probes too (prepare_reflections).
     if (s == 0 && ctx.probe_count > 0) {
-        f.probes[0] = static_cast<f32>(ctx.probe_count);
+        // Preserve the camera's probe list even if offscreen boxes rank higher at a ray hit.
+        u32 visible = 0;
+        for (u32 i = 0; i < ctx.probe_count; ++i) {
+            if (!(ctx.offscreen_probes & (1u << i))) {
+                std::memcpy(f.probe + visible * 24, ctx.probe_records.data() + i * 24, 24 * sizeof(f32));
+                ++visible;
+            }
+        }
+        f.probes[0] = static_cast<f32>(visible);
         f.probes[1] = static_cast<f32>(_reflection_levels - 1);
-        std::memcpy(f.probe, ctx.probe_records.data(), std::size_t(ctx.probe_count) * 24 * sizeof(f32));
     }
     // The probes are in the scene's world: the overlay keeps the sky's light.
     if (ctx.gi_resolved && s == 0) {
@@ -1531,12 +1551,8 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     ctx.fog_sun = ctx.fog_sun_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_sun(commands, *view, ctx, stats);
     ctx.fog_volume =
         ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
+    stats.ssr_traces = 0;
     ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
-    stats.ssr_traces = ctx.ssr ? 1 : 0;
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    if (stats.ray_reflections_active)
-        stats.ssr_traces = 0;
-#endif
     if (ctx.ssr)
         ctx.lights_variant = true;
 }

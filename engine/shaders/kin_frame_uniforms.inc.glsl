@@ -34,6 +34,7 @@ layout(set = 3, binding = KIN_FRAME_BINDING) uniform Frame {
     vec4 time;          // x: Scene3D::time (seconds), for materials that move;
                         // y: 1 without Scene3D::specular_multiscatter; z: the surface channel drawn in place of
                         // the light (RenderDebugOptions3D::surface_channel: 0 none, a bake's)
+                        // w: private stand-in bake, normal and ORM alpha carry the clear coat
     vec4 probes;        // x: the reflection probes this pass reads (Lights3D::reflection_probes), y: their last level
     // Six a probe (kin_probe_reflection): the boxes' world-to-local rows (xyz) with their centre (w); the influence
     // box's half extents and blend; the parallax box's half extents (0: none) and the intensity; where it was

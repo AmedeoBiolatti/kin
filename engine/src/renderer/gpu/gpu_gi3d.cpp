@@ -6,6 +6,7 @@
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
 #include "gpu_lighting3d.hpp"
+#include "gpu_portal_rays3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -140,13 +141,9 @@ struct GiTraceUniforms {
     f32 environment_matrix[16];
     f32 ambient[4];
     f32 ground[4];
-    struct Portal {
-        f32 to_entry[16], through[16];
-        f32 opening[4]; // half width, half height
-    } portals[8];
+    RayPortals portals;
     u32 portal_count[4];
 };
-static_assert(sizeof(GiTraceUniforms::Portal) == 144); // std140's array stride (two mat4s and a vec4)
 
 // gi_probe_update.comp's Params.
 struct GiUpdateUniforms {
@@ -544,8 +541,9 @@ void GpuRenderer3D::make_gi() {
         const std::array<u8, 64> zeros{};
         _gi_empty = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, zeros.data(), zeros.size()));
-        _area_ltc = std::make_shared<GpuBuffer>(_device->create_buffer(
-            SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, area_light_ltc, sizeof(f32) * area_light_ltc_floats));
+        _area_ltc = std::make_shared<GpuBuffer>(
+            _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
+                                   area_light_ltc, sizeof(f32) * area_light_ltc_floats));
         _area_dummy = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
         _area_cache_none = _device->create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
@@ -681,8 +679,13 @@ const GpuRenderer3D::GiProxy* GpuRenderer3D::gi_proxy(const Material3D& material
 void GpuRenderer3D::bake_gi_proxies(const Scene3D& scene) {
     const u64 frame = _owner->_frame_serial;
     std::erase_if(_gi_proxies, [&](const auto& entry) { return entry.second.used + gi_proxy_idle < frame; });
-    if (!scene.global_illumination.enabled || _gi_off || !_gi_available || !_capabilities.surface_pass ||
-        _gi_proxy_broken) {
+    bool reflections = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    reflections = scene.ssr.enabled && scene.ssr.native_ray_query &&
+                  SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+#endif
+    const bool gi = scene.global_illumination.enabled && !_gi_off;
+    if ((!reflections && !gi) || !_gi_available || !_capabilities.surface_pass || _gi_proxy_broken) {
         return;
     }
     u32 baked = 0;
@@ -690,24 +693,36 @@ void GpuRenderer3D::bake_gi_proxies(const Scene3D& scene) {
         if (draw.count == 0 || !gi_proxied(draw.material)) {
             continue;
         }
+        bool finish = false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        finish = reflections && reflection_mesh(draw);
+#endif
+        if (!gi && !finish)
+            continue;
         const auto [it, fresh] = _gi_proxies.try_emplace(gi_proxy_key(draw.material));
-        it->second.used = frame;
-        if (!fresh) {
+        auto& proxy = it->second;
+        proxy.used = frame;
+        finish = finish && !proxy.tried_finish && (fresh || proxy.base);
+        if (!fresh && !finish) {
             continue;
         }
         if (baked == gi_proxy_bakes) {
-            _gi_proxies.erase(it); // the next render's
+            if (fresh)
+                _gi_proxies.erase(it); // defer the bake, keeping any existing GI channels
             continue;
         }
         ++baked;
-        // One that cannot be made stays, empty (the material's maps then, as without): not tried again each render.
-        if (!bake_gi_proxy(draw.material, scene.time, it->second) && _gi_proxy_broken) {
+        if (fresh)
+            proxy.time = scene.time;
+        proxy.tried_finish = finish;
+        // Keep a failed bake until eviction instead of retrying it every render.
+        if (!bake_gi_proxy(draw.material, proxy, finish) && _gi_proxy_broken) {
             return;
         }
     }
 }
 
-bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy& out) {
+bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool finish) {
     constexpr SDL_GPUTextureUsageFlags target = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
     constexpr SDL_GPUTextureFormat linear = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
     const SDL_GPUTextureFormat colour = _owner->_color_texture_format;
@@ -755,8 +770,9 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy&
     // The material drawn into `into` over the square, seen from above, lit by nothing: unlit, its base colour plus its
     // emission; lit, its emission alone (nothing reaches it to reflect).
     RenderDebugStats3D stats;
-    const auto draw = [&](bool unlit, const Texture& into) {
+    const auto draw = [&](bool unlit, const Texture& into, SurfaceChannel3D channel = SurfaceChannel3D::Lit) {
         Scene3D scene;
+        scene.debug.surface_channel = channel;
         scene.camera = Camera3D::look_at({0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, 60.0f, {0.0f, 0.0f, -1.0f});
         scene.camera.projection = Projection3D::Orthographic;
         scene.camera.height = gi_proxy_extent;
@@ -766,7 +782,7 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy&
         scene.lights.fill.color = {0.0f, 0.0f, 0.0f};
         scene.lights.ambient = {0.0f, 0.0f, 0.0f};
         scene.lights.ground_ambient.enabled = false;
-        scene.time = time;
+        scene.time = out.time;
         Material3D look = material;
         look.unlit = unlit;
         look.double_sided = true;
@@ -779,54 +795,85 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, f32 time, GiProxy&
         return prepared &&
                render_surface({.depth = _gi_proxy_depth, .linear_colour = into}, *prepared, SurfaceOptions3D{}, stats);
     };
-    // The emission is kept (with its mips) only for a material that emits, by its own fields or its surface's
-    // (SurfaceTraits3D::emission); else drawn in scratch.
-    const bool emits = material.emits_light() || material.surface.traits().emission;
-    GpuTexture base =
-        _device->create_target(gi_proxy_side, gi_proxy_side, colour, target, SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
-    Texture lit = _gi_proxy_dark;
-    if (emits) {
-        GpuTexture emission = _device->create_target(gi_proxy_side, gi_proxy_side, linear, target,
-                                                     SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
-        if (!emission) {
+    // Resolve the two scratch images into a single mipmapped texture, either base colour or reflection data.
+    enum class Channels { Base, Finish, Layers };
+    const auto resolve = [&](GpuTexture& output, const Texture& second, Channels channels) {
+        _owner->ensure_frame();
+        _owner->flush_to_frame();
+        SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
+        SDL_GPUColorTargetInfo info{};
+        info.texture = output.handle();
+        info.load_op = SDL_GPU_LOADOP_DONT_CARE;
+        info.store_op = SDL_GPU_STOREOP_STORE;
+        SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, &info, 1, nullptr);
+        if (!pass) {
             return false;
         }
-        lit = Texture{std::make_shared<GpuTextureBackend>(std::move(emission), false, ScaleMode::Mipmapped,
-                                                          TextureFormat::Rgba16Float, true)};
+        const auto* unlit = static_cast<const GpuTextureBackend*>(_gi_proxy_unlit.backend().get());
+        const auto* dark = static_cast<const GpuTextureBackend*>(second.backend().get());
+        SDL_BindGPUGraphicsPipeline(pass, fullscreen(_gi_proxy_shader.handle(), output.format()));
+        const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
+            SDL_GPUTextureSamplerBinding{unlit->texture().handle(), _gi_sampler},
+            SDL_GPUTextureSamplerBinding{dark->texture().handle(), _gi_sampler}};
+        SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
+        const std::array<f32, 4> flags{colour == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f,
+                                       static_cast<f32>(channels), 0.0f, 0.0f};
+        SDL_PushGPUFragmentUniformData(commands, 0, flags.data(), sizeof(flags));
+        SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+        SDL_EndGPURenderPass(pass);
+        SDL_GenerateMipmapsForGPUTexture(commands, output.handle());
+        return true;
+    };
+    if (!out.base) {
+        // The emission is kept (with its mips) only for a material that emits, by its own fields or its surface's
+        // (SurfaceTraits3D::emission); else drawn in scratch.
+        const bool emits = material.emits_light() || material.surface.traits().emission;
+        GpuTexture base = _device->create_target(gi_proxy_side, gi_proxy_side, colour, target, SDL_GPU_SAMPLECOUNT_1,
+                                                 gi_proxy_levels);
+        Texture lit = _gi_proxy_dark;
+        if (emits) {
+            GpuTexture emission = _device->create_target(gi_proxy_side, gi_proxy_side, linear, target,
+                                                         SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
+            if (!emission) {
+                return false;
+            }
+            lit = Texture{std::make_shared<GpuTextureBackend>(std::move(emission), false, ScaleMode::Mipmapped,
+                                                              TextureFormat::Rgba16Float, true)};
+        }
+        if (!base || !draw(true, _gi_proxy_unlit) || !draw(false, lit) || !resolve(base, lit, Channels::Base)) {
+            return false;
+        }
+        if (emits) {
+            SDL_GenerateMipmapsForGPUTexture(_owner->_frame->command_buffer(), gpu_texture(lit)->texture().handle());
+            out.emission = std::move(lit);
+        }
+        out.base = Texture{std::make_shared<GpuTextureBackend>(std::move(base), false, ScaleMode::Mipmapped,
+                                                               TextureFormat::Rgba8, true)};
     }
-    if (!base || !draw(true, _gi_proxy_unlit) || !draw(false, lit)) {
-        return false;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (finish) {
+        GpuTexture packed = _device->create_target(gi_proxy_side, gi_proxy_side, linear, target, SDL_GPU_SAMPLECOUNT_1,
+                                                   gi_proxy_levels);
+        if (!packed || !draw(false, _gi_proxy_unlit, SurfaceChannel3D::Normal) ||
+            !draw(false, _gi_proxy_dark, SurfaceChannel3D::OcclusionRoughnessMetallic) ||
+            !resolve(packed, _gi_proxy_dark, Channels::Finish)) {
+            return false; // the colour and emission are still usable
+        }
+        auto texture = std::make_shared<GpuTextureBackend>(std::move(packed), false, ScaleMode::Mipmapped,
+                                                           TextureFormat::Rgba16Float, true);
+        texture->native_reflection_finish = true;
+        out.finish = Texture{std::move(texture)};
+        // The same scratch images still hold occlusion and clear coat. Resolve these separately so each
+        // channel can be mip-filtered and the normal/roughness map can survive a tight descriptor budget.
+        auto layers = _device->create_target(gi_proxy_side, gi_proxy_side, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, target,
+                                             SDL_GPU_SAMPLECOUNT_1, gi_proxy_levels);
+        if (layers && resolve(layers, _gi_proxy_dark, Channels::Layers))
+            out.layers = Texture{std::make_shared<GpuTextureBackend>(std::move(layers), false, ScaleMode::Mipmapped,
+                                                                     TextureFormat::Rgba8, true)};
     }
-    // The base colour: the one less the other, a texel each; then both pictures' mips.
-    _owner->ensure_frame();
-    _owner->flush_to_frame();
-    SDL_GPUCommandBuffer* commands = _owner->_frame->command_buffer();
-    SDL_GPUColorTargetInfo info{};
-    info.texture = base.handle();
-    info.load_op = SDL_GPU_LOADOP_DONT_CARE;
-    info.store_op = SDL_GPU_STOREOP_STORE;
-    SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(commands, &info, 1, nullptr);
-    if (!pass) {
-        return false;
-    }
-    const auto* unlit = static_cast<const GpuTextureBackend*>(_gi_proxy_unlit.backend().get());
-    const auto* dark = static_cast<const GpuTextureBackend*>(lit.backend().get());
-    SDL_BindGPUGraphicsPipeline(pass, fullscreen(_gi_proxy_shader.handle(), colour));
-    const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
-        SDL_GPUTextureSamplerBinding{unlit->texture().handle(), _gi_sampler},
-        SDL_GPUTextureSamplerBinding{dark->texture().handle(), _gi_sampler}};
-    SDL_BindGPUFragmentSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
-    const std::array<f32, 4> flags{colour == SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f};
-    SDL_PushGPUFragmentUniformData(commands, 0, flags.data(), sizeof(flags));
-    SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(pass);
-    SDL_GenerateMipmapsForGPUTexture(commands, base.handle());
-    if (emits) {
-        SDL_GenerateMipmapsForGPUTexture(commands, dark->texture().handle());
-        out.emission = std::move(lit);
-    }
-    out.base = Texture{
-        std::make_shared<GpuTextureBackend>(std::move(base), false, ScaleMode::Mipmapped, TextureFormat::Rgba8, true)};
+#else
+    (void)finish;
+#endif
     return true;
 }
 
@@ -970,7 +1017,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const u64 window_voxels = static_cast<u64>(size[0]) * size[1] * size[2];
     const bool whole = !g.valid || g.key != settings.value;
     try {
-        if (whole && (g.size != size || g.levels != levels || !g.distance)) {
+        if (whole && (g.size != size || g.levels != levels || g.fixed_outer != fixed_outer || !g.distance)) {
             const std::vector<std::pair<u64, Bounds3D>> none;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             // Admission already ran before the shadow passes. Preserve it while recreating the voxel volumes.
@@ -996,8 +1043,21 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             const SDL_GPUBufferUsageFlags words_usage =
                 SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE;
             const u32 bytes = static_cast<u32>(window_voxels * levels * sizeof(u32));
-            g.owners = std::make_shared<GpuBuffer>(_device->create_buffer(words_usage, nullptr, bytes));
-            g.seeds = std::make_shared<GpuBuffer>(_device->create_buffer(words_usage, nullptr, bytes));
+            // The clear pass initializes each dirty block and the first flood reads the view's own
+            // voxels. Only scrolling windows can leave a predicted slab in scratch for a later frame.
+            const bool fixed = fixed_outer && levels == 1;
+            const auto scratch = [&](std::weak_ptr<GpuBuffer>& slot) {
+                if (fixed) {
+                    if (auto held = slot.lock(); held && held->size() == bytes)
+                        return held;
+                }
+                auto buffer = std::make_shared<GpuBuffer>(_device->create_buffer(words_usage, nullptr, bytes));
+                if (fixed)
+                    slot = buffer;
+                return buffer;
+            };
+            g.owners = scratch(_gi_fixed_owners);
+            g.seeds = scratch(_gi_fixed_seeds);
             g.size = size;
             g.levels = levels;
         }
@@ -1448,19 +1508,27 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     // transform grows an area (area_growth); nor are those with more pieces than max_emitters. The kept are those the
     // builder keeps.
     const auto collect_emitting = [&] {
+        // Pairing a mesh's triangles can be quadratic. Reject stand-ins and mapped emission
+        // before that work, even on a view's first render. Independent emission ignores the base map.
+        const auto eligible = [](const Job& j) {
+            const Material3D& m = j.draw->material;
+            return j.emitter && !j.skinned && !j.mesh->gi_triangles.empty() && !j.proxy &&
+                   !gi_emissive_map(m).backend() &&
+                   (m.emission_mode == EmissionMode3D::Independent || !gi_base_map(m).backend());
+        };
         std::unordered_set<u32> possible;
-        std::unordered_map<u32, u32> pieces; // by GI emitter: all its copies' pieces (past max_emitters: never kept)
+        std::unordered_map<u32, u64> pieces; // by GI emitter: all its copies' pieces (past max_emitters: never kept)
         for (const Copy& c : copies) {
             const Job& j = jobs[c.job];
-            if (j.skinned || j.mesh->gi_triangles.empty() || j.emitter == 0) {
+            if (!eligible(j)) {
                 continue;
             }
             auto [made, unknown] = g.area_pieces.try_emplace(j.mesh->serial);
-            if (unknown) {
-                made->second = area_light_pieces(j.mesh->gi_triangles);
-            }
-            pieces[j.emitter] += made->second.count;
-            if (made->second.largest * area_growth(c.instance->transform) >= smallest * smallest) {
+            AreaLightPieces& mesh = made->second;
+            if (unknown || (mesh.lower_bound && mesh.count <= area_settings.max_emitters))
+                mesh = area_light_pieces(j.mesh->gi_triangles, area_settings.max_emitters);
+            pieces[j.emitter] += mesh.count;
+            if (mesh.largest * area_growth(c.instance->transform) >= smallest * smallest) {
                 possible.insert(j.emitter);
             }
         }
@@ -1469,16 +1537,13 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         for (u32 ci = 0; ci < copies.size() && !possible.empty(); ++ci) {
             const Copy& c = copies[ci];
             const Job& j = jobs[c.job];
-            if (j.skinned || j.mesh->gi_triangles.empty() || j.emitter == 0 || !possible.contains(j.emitter)) {
+            if (!possible.contains(j.emitter) || !eligible(j)) {
                 continue;
             }
             const std::vector<Vec3f>& corners = j.mesh->gi_triangles;
             const Mat4f& t = c.instance->transform;
             const Material3D& m = j.draw->material;
             const bool independent = m.emission_mode == EmissionMode3D::Independent;
-            if (j.proxy || gi_emissive_map(m).backend() || (!independent && gi_base_map(m).backend())) {
-                continue; // (an emissive map's light is the voxels', as a surface's stand-in's)
-            }
             const Color tint = c.instance->tint;
             const Vec3f radiance = independent ? Vec3f{m.emission_color.r, m.emission_color.g, m.emission_color.b}
                                                : Vec3f{srgb_to_linear(m.color.r) * srgb_to_linear(tint.r),
@@ -2353,7 +2418,8 @@ bool GpuRenderer3D::gi_area(SDL_GPUCommandBuffer* commands, GpuView3D& view, con
         }
     }
     const u32 bytes = static_cast<u32>(std::max<std::size_t>(shading.size() * sizeof(f32), 16));
-    ensure_buffer(g.area_shading, bytes, 1024, SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
+    ensure_buffer(g.area_shading, bytes, 1024,
+                  SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
     if (!shading.empty()) {
         _device->upload_storage_buffer(g.area_shading->handle(), 0, bytes, shading.data(), /*cycle=*/true);
     }
@@ -3193,27 +3259,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         const LinearRgb up = lights.ambient, down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
         put4(u.ambient, up.r, up.g, up.b, 0.0f);
         put4(u.ground, down.r, down.g, down.b, 0.0f);
-        for (const PortalLink3D& portal : scene.portals) {
-            if (u.portal_count[0] == std::size(u.portals))
-                break;
-            const f32 width = std::min(portal.entry.size.x, portal.exit.size.x);
-            const f32 height = std::min(portal.entry.size.y, portal.exit.size.y);
-            const auto finite = [](Vec3f p) { return std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z); };
-            const Mat4f to_entry =
-                Mat4f::rotation(portal.entry.rotation.conjugate()) * Mat4f::translation(-portal.entry.position);
-            const Mat4f through = Mat4f::translation(portal.exit.position) *
-                                  Mat4f::rotation(portal_rotation(portal.entry, portal.exit)) *
-                                  Mat4f::translation(-portal.entry.position);
-            if (!(width > 0 && height > 0 && std::isfinite(width + height)) || !finite(portal.entry.position) ||
-                !finite(portal.exit.position) ||
-                !std::all_of(std::begin(to_entry.m), std::end(to_entry.m), [](f32 n) { return std::isfinite(n); }) ||
-                !std::all_of(std::begin(through.m), std::end(through.m), [](f32 n) { return std::isfinite(n); }))
-                continue;
-            auto& link = u.portals[u.portal_count[0]++];
-            std::memcpy(link.to_entry, to_entry.m, sizeof(link.to_entry));
-            std::memcpy(link.through, through.m, sizeof(link.through));
-            put4(link.opening, width * 0.5f, height * 0.5f, 0, 0);
-        }
+        u.portal_count[0] = pack_ray_portals(scene.portals, u.portals);
         const SDL_GPUStorageBufferReadWriteBinding out{.buffer = g.rays->handle(), .cycle = true};
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (timestamps)

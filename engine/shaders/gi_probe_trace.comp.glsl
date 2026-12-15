@@ -32,11 +32,7 @@ layout(std430, set = 1, binding = 0) writeonly buffer Rays {
 #define KIN_GI_SUBCELLS
 #include "kin_gi.inc.glsl"
 
-struct Portal {
-    mat4 to_entry;
-    mat4 through;
-    vec4 opening;
-};
+#include "kin_portal_ray.inc.glsl"
 
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiScene scene;
@@ -47,7 +43,7 @@ layout(std140, set = 2, binding = 0) uniform Params {
     mat4 environment_matrix;
     vec4 ambient; // without an environment: the light from above,
     vec4 ground;  // and from below
-    Portal portals[8];
+    KinRayPortal portals[8];
     uvec4 portal_count;
 } p;
 
@@ -75,14 +71,8 @@ int next_portal(vec3 at, vec3 way, out float distance) {
     int nearest = -1;
     distance = 1e30;
     for (uint i = 0u; i < p.portal_count.x; ++i) {
-        const vec3 o = (p.portals[i].to_entry * vec4(at, 1.0)).xyz;
-        const vec3 d = mat3(p.portals[i].to_entry) * way;
-        if (o.z <= 1e-4 || d.z >= -1e-6) {
-            continue;
-        }
-        const float t = -o.z / d.z;
-        const vec2 q = o.xy + d.xy * t;
-        if (t < distance && all(lessThan(abs(q), p.portals[i].opening.xy)) && kin_gi_inside(p.scene, at + way * t)) {
+        float t;
+        if (kin_portal_crossing(p.portals[i], at, way, distance, t) && kin_gi_inside(p.scene, at + way * t)) {
             nearest = int(i);
             distance = t;
         }

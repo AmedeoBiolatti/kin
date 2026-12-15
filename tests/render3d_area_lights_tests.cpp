@@ -500,11 +500,22 @@ void coarse_occluders() {
 void largest_pieces() {
     // A unit square's two triangles pair into one piece of area 1; a lone triangle of the same two edges is half.
     const std::vector<Vec3f> square = {{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 0, 0}, {1, 1, 0}, {0, 1, 0}};
-    const AreaLightPieces both = area_light_pieces(square);
+    const AreaLightPieces both = area_light_pieces(square, 1);
     CHECK(both.count == 1 && std::abs(both.largest - 1.0f) < 1e-5f);
-    const AreaLightPieces lone = area_light_pieces(std::span(square).first(3));
+    const AreaLightPieces lone = area_light_pieces(std::span(square).first(3), 1);
     CHECK(lone.count == 1 && std::abs(lone.largest - 0.5f) < 1e-5f);
-    CHECK(area_light_pieces({}).count == 0);
+    CHECK(area_light_pieces({}, 0).count == 0);
+    // Degenerate triangles take no slots. A third real triangle cannot fit
+    // beside the square until the budget increases.
+    auto mesh = square;
+    mesh.insert(mesh.end(), 3, Vec3f{});
+    CHECK(area_light_pieces(mesh, 1).count == 1);
+    mesh.insert(mesh.end(), square.begin(), square.begin() + 3);
+    const auto rejected = area_light_pieces(mesh, 1);
+    CHECK(rejected.lower_bound && rejected.count > 1);
+    const auto accepted = area_light_pieces(mesh, 2);
+    CHECK(!accepted.lower_bound && accepted.count == 2 && std::abs(accepted.largest - 1.0f) < 1e-5f);
+    CHECK(area_light_pieces(square, 0).lower_bound);
 }
 
 // The GI's emitters' numbers: a material whose colour changes every render leaves a number behind each time, and the
