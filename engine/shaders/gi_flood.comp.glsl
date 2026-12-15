@@ -8,7 +8,7 @@
 // seed, so the answer does not depend on the order the GPU runs in.
 layout(local_size_x = 64) in;
 
-layout(set = 0, binding = 0) uniform sampler3D uGiAlbedo; // a: 1 where a surface is
+layout(set = 0, binding = 0) uniform sampler3D uGiAlbedo; // a: nonzero where a surface is
 layout(std430, set = 0, binding = 1) readonly buffer Source {
     uint source[]; // the last round's seeds; ~0: none (not read by the first)
 };

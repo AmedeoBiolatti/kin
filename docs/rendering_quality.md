@@ -5364,8 +5364,7 @@ Disabling the surface filter raises Kin's response to 2.32 but increases north p
 RMS from 1.14 to 1.68 and west patch RMS from 0.68 to 2.12. With the filter enabled,
 raising rays per probe from 80 to 256 keeps the north error at +7.41. Replacing the
 terracotta walls in both renderers with solid sRGB (178, 98, 63), roughness 0.8,
-still leaves +6.42. The next comparison should examine incident light and visibility
-at the probes behind the black column before filtering.
+still leaves +6.42. The probe and voxel measurements below follow up on this patch.
 
 **West.** Kin transports light through portals. The Cycles snapshot uses a holdout
 at the visible opening. At frame 180, removing both links in Kin and the holdout in
@@ -5378,6 +5377,52 @@ GI by −1.95 and stopping probe rays from crossing by +0.01. The other paths st
 enabled in each run. These controls use the voxel backend. Linked portals do not
 support native GI. Keep the closed pair as a control when judging the wall near the
 opening. The open comparison alone cannot establish that the transported light is wrong.
+
+### Sunlight leaking onto the north column
+
+The baseline is Kin `07506ace` with gallery `ecb0053`. At frame 180 the centre of
+the lower-left patch is near (−4.61, 1.24, −10) m. All eight probes saw the wall
+with full weight in the visibility test. Bypassing the test at resolve changed
+the patch by +0.02 levels. A diagnostic that returned one for hits on the column
+assembly and zero elsewhere gave a 29.1% share of the reconstructed irradiance
+before surface filtering. Tracing 131,072 cosine-weighted directions from the
+wall against the exported triangles gave 28.5%. This comparison measures angular
+coverage. It gives no information about how bright those directions should be.
+
+On the side of `column1` facing the wall, the GI sun map sampled a voxel out
+along the normal. This moved the samples beyond the shadow of `column0`.
+In world voxel coordinates x = −38 to −37, y = 12 to 18, z = −71, rays from
+all 14 projected centres toward the sun hit `column0` in the exported meshes.
+Sampling around the triangle plane with a small normal bias reduced the mean
+outgoing linear luminance of those voxels from 0.707 to 0.048. The probe budget,
+visibility test, surface filter and materials stayed the same.
+
+| North patch (209, 524), frame 180 | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| Original column | 52.10 | 48.10 | 44.79 |
+| Black column | 43.74 | 43.27 | 38.99 |
+| Removed column | 53.05 | 52.55 | 53.07 |
+
+Over frames 180, 300, 360 and 540 the mean signed error here fell from +7.81 to
++3.73. The lower-right patch at (968, 565) changed from +5.88 to +5.97.
+The black column still darkens the lower-left patch by only 9.28 levels at
+frame 180 versus 14.08 in Cycles. The sunlight fix explains part of the excess
+light reflected by the original column. It leaves the missing contrast with
+the black column unresolved. With the fix in place, turning off the surface
+filter increases the black column's effect to 11.09. Most of the change comes
+from brightening the patch with the column removed (52.55 → 54.33). The black
+patch changes only from 43.27 to 43.23. North patch RMS rises from 1.13 to
+1.63 at that frame, so the filter remains enabled.
+
+| Wall | Four-frame mean absolute error | Four-frame patch RMS | Frame 18 mean absolute error |
+| --- | ---: | ---: | ---: |
+| North | 2.758 → 2.275 | 1.144 → 1.127 | 5.331 → 5.810 |
+| West | 2.813 → 2.814 | 0.727 → 0.725 | 2.659 → 2.700 |
+
+Both walls were darker than Cycles during the initial fill and darkened further
+at frame 18. Across transitions ending at frames 111–540, mean absolute
+frame-to-frame changes over the wall masks held at 0.023 north and 0.134 west.
+These measurements include the orb's motion.
 
 ### Bistro moving camera
 

@@ -4000,9 +4000,10 @@ void test_gpu_gi_sun_map() {
         }
         const kin::Mesh3D floor = make_box(r3d, {50.0f, 0.2f, 50.0f});
         const kin::Mesh3D wall = make_box(r3d, {0.4f, 14.0f, 19.85f});
+        const kin::Mesh3D sill = make_box(r3d, {0.2f, 0.98f, 1.0f});
         const kin::Bounds3D area{{-25.0f, -1.0f, -25.0f}, {25.0f, 15.0f, 25.0f}};
         // A view each (a view keeps its GI scene's light from render to render, a share of it lit again in each).
-        const auto shoot = [&](bool map) {
+        const auto shoot = [&](bool map, float height = 0.0f) {
             kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
             kin::Scene3D scene;
             scene.camera = kin::Camera3D::look_at({0.0f, 0.6f, 0.0f}, {0.01f, 0.0f, 0.0f}, 60.0f);
@@ -4013,7 +4014,10 @@ void test_gpu_gi_sun_map() {
             scene.global_illumination = {.enabled = true, .area = area, .cell = 0.1f};
             scene.debug.gi_view = kin::GiView3D::Radiance;
             scene.debug.gi_sun_map = map;
-            (void)scene.draw(floor, Mat4f::translation({0.0f, -0.1f, 0.0f}), {.color = Color::rgb(188, 188, 188)});
+            const auto pose = Mat4f::translation({0.0f, height - 0.1f, 0.0f});
+            (void)scene.draw(floor, pose, {.color = Color::rgb(188, 188, 188)});
+            if (height > 0.0f)
+                (void)scene.draw(sill, Mat4f::translation({2.0f, 0.49f, 0.0f}), {});
             for (const float side : {-1.0f, 1.0f}) {
                 (void)scene.draw(wall, Mat4f::translation({20.0f, 7.0f, side * (0.15f + 19.85f / 2.0f)}),
                                  {.color = Color::rgb(188, 188, 188)});
@@ -4035,6 +4039,14 @@ void test_gpu_gi_sun_map() {
                   << '\n';
         assert(used && !unused);
         assert(strip > 100 && strip_marched < 40 && beside < 40);
+
+        // Both floor surfaces occupy the same voxel. From its centre at x = 0.05 the sun ray rises 0.925
+        // before reaching the sill at x = 1.9. Only the upper floor sees over it. Sampling a voxel above
+        // the centre lets sunlight through on both floors.
+        const int low = shoot(true, 0.01f).first.at(80, 60).g;
+        const int high = shoot(true, 0.09f).first.at(80, 60).g;
+        std::cerr << "gi sun map: below sill " << low << ", above " << high << '\n';
+        assert(low < 40 && high > 100);
     });
 }
 

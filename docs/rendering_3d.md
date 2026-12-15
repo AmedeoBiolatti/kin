@@ -1328,9 +1328,12 @@ the plan's G5b results.
 - **The GI's sun map:** the sun's light reaches a voxel through the sun's own view of the meshes, as the main pass's
   shadows, not through the voxels: an orthographic map (`gi_sun_map_side`, 4096, a side) along the sun over the whole
   of `area` (whatever the camera sees), drawn as the local lights' maps are, before the GI, and kept while nothing in
-  it changes (always, whatever `Lights3D::cache_shadows` says: what is kept is what would be drawn). A voxel's side
-  reads it at four points a third of a voxel from its middle, a voxel out along its normal, so a voxel half in the sun
-  is half lit. The voxels' own march, whose cover is conservative (every voxel a surface touches full) and coarser in
+  it changes (always, whatever `Lights3D::cache_shadows` says: what is kept is what would be drawn). Kin projects the
+  voxel centre onto the owning triangle's plane and samples four points around it, offset by a third of a voxel
+  along each tangent. Each side biases the samples outward by one shadow texel plus one step of plane quantization,
+  capped at one voxel. This keeps a surface in a narrow shadow from picking up sunlight just outside it.
+  The GPU stores the plane offset in the albedo alpha byte. Zero still means empty, and `read_gi_scene` returns
+  alpha 255 for every occupied voxel. The voxels' own march, whose cover is conservative and coarser in
   each window further out, closes the narrow gaps the sun comes through: in Bistro's afternoon the sunlit voxels gave
   a median 0.49 of the light the main pass shows there (a quarter of them near none), and the shade got 0.54 of the
   sun's bounce Cycles gives it; with the map 0.76 and 0.68. The march stays for the fill light, the point and spot

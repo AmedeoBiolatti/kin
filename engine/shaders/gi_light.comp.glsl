@@ -155,12 +155,9 @@ float reaches_point(vec3 at, float cell, vec3 n, vec3 light, int link) {
     return link != 0 && steps >= 512 ? 0.0 : c;
 }
 
-// How much of the sun's light reaches the side facing `n` of the voxel at `world` (its cosine times the share of it
-// the GI's sun map lets through), from the map: the voxel's face sampled at four points a third of a voxel from its
-// middle, each a voxel out along the normal (a surface in the voxel lies within its half diagonal of the middle), the
-// depth compared with a bias of two texels. The map is the sun's own view of the meshes, as the main pass's
-// shadows, where the voxels' march (conservative: every voxel a surface touches is full, and the coarser windows'
-// more so) closes the narrow gaps the sun comes through. -1 where the voxel is outside the map.
+// The cosine times the fraction of sunlight reaching this face. Sample the sun's view of the meshes at
+// four points around the voxel centre projected onto the owner's plane. Compare depth with a two-texel
+// bias. The map preserves narrow openings that conservative voxel marching closes. Return -1 outside it.
 float sun_seen(vec3 world, float cell, vec3 n, vec3 l) {
     const float c = dot(n, l);
     if (c <= 0.0) {
@@ -168,10 +165,13 @@ float sun_seen(vec3 world, float cell, vec3 n, vec3 l) {
     }
     const vec3 a = normalize(abs(n.y) < 0.9 ? cross(n, vec3(0.0, 1.0, 0.0)) : cross(n, vec3(1.0, 0.0, 0.0)));
     const vec3 b = cross(n, a);
+    // Allow one shadow texel at grazing angles and one step of the stored plane for quantization.
+    // Moving a whole voxel out from the centre can carry the samples past a nearby blocker's shadow.
+    const float bias = min(cell, p.sun_map.w + cell / 127.0);
     float lit = 0.0;
     for (int i = 0; i < 4; ++i) {
         const vec2 o = vec2(i & 1, i >> 1) * 2.0 - 1.0;
-        const vec3 q = world + n * cell + (a * o.x + b * o.y) * (cell / 3.0);
+        const vec3 q = world + n * bias + (a * o.x + b * o.y) * (cell / 3.0);
         const vec4 clip = p.sun_matrix * vec4(q, 1.0);
         const vec3 ndc = clip.xyz / clip.w;
         const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
@@ -184,10 +184,10 @@ float sun_seen(vec3 world, float cell, vec3 n, vec3 l) {
 }
 
 // The light reaching the side facing `n` of the voxel at `world`, over pi.
-vec3 reaching(vec3 world, float cell, vec3 n) {
+vec3 reaching(vec3 world, float cell, vec3 n, vec3 surface) {
     vec3 light = vec3(0.0);
     if (p.sun_colour.w > 0.5) {
-        float seen = p.sun_map.x > 0.5 ? sun_seen(world, cell, n, p.sun_direction.xyz) : -1.0;
+        float seen = p.sun_map.x > 0.5 ? sun_seen(surface, cell, n, p.sun_direction.xyz) : -1.0;
         if (seen < 0.0) {
             seen = reaches(world, cell, n, p.sun_direction.xyz);
         }
@@ -267,6 +267,8 @@ void main() {
     const vec3 world = (vec3(first + local) + 0.5) * cell;
     const vec4 normal = texelFetch(uNormal, voxel, 0);
     const vec3 n = normalize(normal.xyz * 2.0 - 1.0);
+    // Both sides use the same plane (kin_gi_voxelize). Keep the voxel centre for marches and feedback.
+    const vec3 surface = world + n * (cell * (255.0 * albedo.a - 128.0) / 127.0);
     const vec4 glow = texelFetch(uEmission, voxel, 0);
     const uint emitter = uint(glow.a + 0.5);
     const bool exact = emitter > 0u && p.area.y > 0.5 && emitter <= uint(p.area.z) &&
@@ -289,11 +291,13 @@ void main() {
         area *= p.probes.bias.z;
         area_back *= p.probes.bias.z;
     }
-    imageStore(uRadiance, voxel,
-               vec4(min(albedo.rgb * (reaching(world, cell, n) + area) + emission, vec3(65000.0)), 1.0));
+    const vec3 front = reaching(world, cell, n, surface) + area;
+    imageStore(uRadiance, voxel, vec4(min(albedo.rgb * front + emission, vec3(65000.0)), 1.0));
     // A voxel with faces both ways (a double-sided material, a wall thinner than a voxel): its back's own light.
-    imageStore(uRadianceBack, voxel,
-               normal.a > 0.75
-                   ? vec4(min(albedo.rgb * (reaching(world, cell, -n) + area_back) + emission, vec3(65000.0)), 1.0)
-                   : vec4(0.0));
+    vec4 back = vec4(0.0);
+    if (normal.a > 0.75) {
+        const vec3 light = reaching(world, cell, -n, surface) + area_back;
+        back = vec4(min(albedo.rgb * light + emission, vec3(65000.0)), 1.0);
+    }
+    imageStore(uRadianceBack, voxel, back);
 }

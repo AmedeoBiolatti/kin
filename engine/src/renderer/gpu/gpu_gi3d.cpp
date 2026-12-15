@@ -3603,6 +3603,9 @@ bool GpuRenderer3D::read_gi_scene(IViewBackend3D& base, GiScene3D& out) {
                 std::memcpy(&h, distance.data() + from * 2, sizeof(h));
                 out.distance[i] = half_to_float(h);
                 std::memcpy(&out.albedo[i], albedo.data() + from * 4, sizeof(u32));
+                // GiScene3D exposes binary occupancy. Only the GPU uses the plane offset in occupied voxels.
+                if (out.albedo[i] >> 24)
+                    out.albedo[i] |= 0xff000000u;
                 std::memcpy(&out.normal[i], normal.data() + from * 4, sizeof(u32));
                 out.subcells[i] = subcells[from];
                 // An emitter's voxel: its colour times its emitter's strength (the alpha its number).

@@ -355,7 +355,11 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     }
     // The base colour, metals' too: a metal reflects its colour's share of the light, here as if diffuse (the GI's
     // light is blurred), which keeps a furnace's metal as bright as its sky.
-    imageStore(uAlbedo, stored, vec4(clamp(base.rgb, 0.0, 1.0), 1.0));
+    // Keep the owner's plane for the sun map. Its signed distance along n from the voxel centre is
+    // at most half a voxel diagonal. Encode it in alpha bytes 1..255, reserving zero for empty voxels.
+    const float plane = dot(t.v0 - (vec3(voxel) + 0.5), n);
+    const float occupied = (128.0 + 127.0 * clamp(plane, -1.0, 1.0)) / 255.0;
+    imageStore(uAlbedo, stored, vec4(clamp(base.rgb, 0.0, 1.0), occupied));
     const uint ways = sides[at];
     const bool both_ways = ((ways & 0x15u) & ((ways >> 1u) & 0x15u)) != 0u;
     imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, p.material.z > 0.5 || both_ways ? 1.0 : 128.0 / 255.0));
