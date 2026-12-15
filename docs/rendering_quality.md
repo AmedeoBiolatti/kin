@@ -5987,6 +5987,82 @@ before frame 18 in the timed runs. The quality runs used per-frame
 readback and stayed in hybrid mode. The directional calculation
 reuses the existing draws and textures.
 
+### Tracing Atrium wall light back to probes
+
+Kin `1cd67c5b`, gallery `ecb0053`. Use the same two 1280 × 720
+views, wall rectangles and Cycles snapshots as above. Track the
+incoming light at each half-resolution receiver before the wall
+material, direct lighting, reflections and tone mapping. Keep the
+display error separate. A large share of incoming light alone tells
+us little about which path is inaccurate.
+
+The diagnostic capture used these steps in a local build.
+
+1. Label each voxel with its owning instance at voxelization. Match
+   the static instances by their transforms. A draw's local copy
+   index can change when a block is rebuilt. Save the direct sun,
+   portal sun, local and portal lamp terms for each face on its own
+   lighting update. Include the directional adjustment at the ray hit.
+2. Record the actual 80 rays of each contributing probe update, from
+   startup through frame 360. Save the first hit or sky direction,
+   portal crossing, radiance, lamp answer and the angular weights
+   after the near-hit correction. Retain the distinct RGB lamp
+   history and ordinary history coefficients. For these flat panels,
+   the north normal samples four interior irradiance texels and the
+   west normal samples two plus their border copies.
+3. At resolve, record the eight corner weights after visibility and
+   the irradiance sampled at each corner. A probe's share is its
+   normalized weight times its sampled luma divided by the combined
+   luma. Within that probe, apportion the share over the retained
+   rays using their angular and history weights. Group by first hit
+   or by light at that hit. These are two views of the same energy.
+   The feedback term includes previously mixed light and small
+   packing residuals. It cannot identify every earlier bounce.
+4. Compare the reconstructed luma with the pre-history resolve,
+   then inspect history, spatial filtering and contact correction
+   separately. Across frames 180 and 360, 83,990 west and 46,209
+   north receiver samples per frame intersect the masks. The largest
+   relative replay error was 0.111%. All four instrumented screenshots
+   matched the ordinary captures byte for byte.
+
+Each row averages a 44 × 44 pixel patch at frame 180. First-hit
+shares use the total probe light in the patch. Error is signed Kin
+minus Cycles in display levels, using the solar beam control on the
+west wall and the original snapshot on the north wall.
+
+| Wall and centre | Error | Largest first hits | Probe luma → after filters |
+| --- | ---: | --- | ---: |
+| West (95, 208) | −5.34 | Sky 56.7%, brass capital of column 5 (16.0%), floor 12.9% | 0.258 → 0.261 |
+| West (765, 436) | +1.37 | Sky 39.3%, floor 30.8%, east wall 6.6% | 0.297 → 0.277 |
+| North (209, 524) | +3.15 | Sky 36.1%, floor 26.7%, column 1 (7.0%) | 0.169 → 0.175 |
+| North (968, 565) | +2.79 | Column 2 (27.4%), floor 25.9%, sky 23.8%, column 2 base 11.6% | 0.475 → 0.459 |
+
+At the west portal edge, direct sunlight reaching a hit through the
+opening accounts for 11.8% of incoming light. Probe rays that cross
+an opening themselves contribute less than 0.01% there. Filtering
+already darkens this patch and slightly brightens the upper left.
+On the lower right of the north wall, contact correction reduces
+luma from 0.477 to 0.459. Column 2 and its base together account for
+39.0% of the incoming light at frame 180 and 41.0% at frame 360.
+
+Probe 13601 supplies 43.0% of the upper-left west patch at frame
+180. It last updated at frame 127. Substituting only its next
+estimate from frame 182, with the other probes and weights fixed,
+would lower incoming luma by 3.7%. The correlation between
+light-weighted age since the latest probe update and display error,
+applying the same 29 minus 117 pixel box filters to both fields,
+was −0.01 on that panel at frame 180 and +0.19 at frame 360.
+An earlier update alone does not explain the persistent deficit.
+
+For comparison with the earlier light controls, use the original
+masked west reference throughout this paragraph. At frame 180 the
+left panel mean error was −1.52. Disabling sky illumination in both
+renderers took it to −0.08. The upper-left patch relative to that
+panel changed from −2.82 to −1.64. Disabling the sun instead gave
+a panel mean of −3.59 and a relative patch error of −0.06. The
+remaining broad bias is sensitive to sky lighting, while the
+local contrast still depends on sunlight.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
