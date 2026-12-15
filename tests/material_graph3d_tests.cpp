@@ -563,6 +563,15 @@ void traits() {
     CHECK(back && back->traits == g.traits);
     const auto old = read_material_graph_layout3d(R"({"schema": "kin.material-graph-layout/1", "parameters": []})");
     CHECK(old && old->traits == SurfaceTraits3D{});
+    CHECK(g.traits.gi == SurfaceGi3D::StandIn);
+    const auto floor = compile_material_graph3d(
+        R"({"schema":"kin.material-graph/1","gi_projection":"world_xz","outputs":{"base_color":"position"}})");
+    CHECK(floor.ok() && floor.traits.gi == SurfaceGi3D::WorldXZ);
+    const auto tiled = read_material_graph_layout3d(write_material_graph_layout3d(floor));
+    CHECK(tiled && tiled->traits == floor.traits);
+    CHECK(!compile_material_graph3d(
+               R"({"schema":"kin.material-graph/1","gi_projection":"unknown","outputs":{"base_color":"position"}})")
+               .ok());
 }
 
 // Chains of nodes as deep as 1024 compile, on a stack of their own (a 1 MB main thread's, Windows', overflowed in a

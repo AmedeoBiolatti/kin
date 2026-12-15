@@ -655,20 +655,24 @@ namespace {
 bool gi_terrain(const Material3D& m) {
     return m.surface.backend() && m.surface.traits().gi == SurfaceGi3D::Terrain;
 }
+bool gi_stand_in(const Material3D& m) {
+    const auto gi = m.surface.traits().gi;
+    return gi == SurfaceGi3D::StandIn || gi == SurfaceGi3D::WorldXZ;
+}
 const Texture& gi_base_map(const Material3D& m) {
     static const Texture none{};
-    return m.surface.backend() && m.surface.traits().gi != SurfaceGi3D::StandIn && !gi_terrain(m) ? none : m.texture;
+    return m.surface.backend() && !gi_stand_in(m) && !gi_terrain(m) ? none : m.texture;
 }
 const Texture& gi_emissive_map(const Material3D& m) {
     static const Texture none{};
-    return m.surface.backend() && m.surface.traits().gi != SurfaceGi3D::StandIn ? none : m.emissive_texture;
+    return m.surface.backend() && !gi_stand_in(m) ? none : m.emissive_texture;
 }
 } // namespace
 
 bool GpuRenderer3D::gi_proxied(const Material3D& m) {
     // As the GI scene takes draws in (gi_scene): lit, opaque or cut out. A custom shader stands in for a surface.
     return !m.shader.backend() && dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get()) &&
-           m.surface.traits().gi == SurfaceGi3D::StandIn && !m.unlit && !m.wireframe &&
+           gi_stand_in(m) && !m.unlit && !m.wireframe &&
            (m.blend == Blend3D::Opaque || m.blend == Blend3D::Mask);
 }
 
@@ -1258,6 +1262,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         material.add(proxy ? proxy->base.backend().get() : nullptr);
         material.add(proxy ? proxy->emission.backend().get() : nullptr);
         if (proxy) {
+            material.add(m.surface.traits().gi);
             material.add(m.surface.traits().vertex_color);
             material.add(m.surface.traits().vertex_alpha);
         }
@@ -2101,6 +2106,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 u.emission[2] = unit_colour ? 1.0f : m.emission_color.b;
                 u.emission[3] = proxy_emits || m.emission_mode == EmissionMode3D::Independent ? 1.0f : 0.0f;
                 const SurfaceTraits3D traits = proxy ? m.surface.traits() : SurfaceTraits3D{};
+                u.origin[0] = traits.gi == SurfaceGi3D::WorldXZ ? 1.0f / gi_proxy_extent : 0.0f;
                 u.vertex[0] = u.vertex[1] = u.vertex[2] = traits.vertex_color ? 1.0f : 0.0f;
                 u.vertex[3] = traits.vertex_alpha ? 1.0f : 0.0f;
                 if (gi_terrain(m)) {

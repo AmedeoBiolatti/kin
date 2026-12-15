@@ -1232,6 +1232,12 @@ the plan's G5b results.
   at the time of its stand-in; its emission is the voxels' (an emissive map's, not an area light); a World Position
   Offset does not move its voxels. Hardware reflections can add roughness, metallic and tangent-space normal
   detail to the same stand-in. GI alone skips those extra draws and uses the triangle normal for voxel lighting.
+- **World-aligned floors.** A material graph can set `"gi_projection": "world_xz"` at the top level, or a surface
+  shader can use `SurfaceGi3D::WorldXZ`. The voxelizer then looks up the stand-in at `0.5 + position.xz / 4` after
+  transforming the mesh to world space. This preserves the scale and alignment of a one-unit checkerboard across
+  stretched or adjacent meshes. The baked square still repeats every four units and represents flat ground at
+  Y = 0. Use it when the dominant pattern repeats over that square. Nonperiodic noise will repeat too. This
+  affects voxel colour, cutouts and emission only. Visible shading and hardware reflection hits are unchanged.
 - **How it is built:** in compute, before the passes that draw. Every voxel a triangle touches (Schwarz and Seidel's
   conservative surface voxelization), so a wall of no thickness has no gap a ray can pass. A voxel's owner, which
   writes its colour, normal and emission, is the touching triangle drawn first, an emissive one before any other (a
@@ -2427,6 +2433,8 @@ shadowed, fogged and GI-lit as kin's own materials are.
  "outputs": {"base_color": "color", "roughness": "rough"}}
 ```
 
+- **GI projection** (`gi_projection`, optional) defaults to `"uv"` for mesh UVs. Choose `"world_xz"` for
+  periodic floors built from world position. See [Global illumination](#global-illumination) for the tile size and limits.
 - **Inputs** are references or values. A reference names a node (`"map"`), a component of one (`"map.rgb"`,
   `"map.a"`: swizzles of xyzw or rgba), a parameter, or a built-in input: `uv` (with the material's UV transform),
   `position` (world), `normal` (the mesh's, before maps), `view` (toward the camera), `vertex_color`, `time`

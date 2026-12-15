@@ -168,7 +168,8 @@ public:
 // What the GI scene takes in of a surface material (SurfaceTraits3D::gi): a stand-in drawn from the surface (its
 // colour and emission over a square); the material without the surface (its colour and emission fields, not its maps,
 // as kin's stock material makes them); nothing (it neither shades nor lights the GI: see-through water).
-enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain };
+// WorldXZ samples the same stand-in as StandIn, tiled every four world units on XZ instead of using mesh UVs.
+enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain, WorldXZ };
 
 struct SurfaceTraits3D {
     // It makes its own emission: the GI scene takes in the stand-in's, whatever the material's emission fields say.

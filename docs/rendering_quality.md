@@ -5092,6 +5092,50 @@ main view, including the GI ray pass. They exclude CPU queue construction.
 The view cost rose by 0.15–0.23 ms during the first sweep. The later
 measurements show no consistent change.
 
+### Atrium wall lighting against matched Cycles frames
+
+The marble floor uses one-metre checks in world XZ. Reading the four-metre GI stand-in with the box UVs
+stretched it across 24 × 22 m and swapped the axes. The floor graph now opts into `"gi_projection": "world_xz"`.
+The same bake repeats at world scale. Its nonperiodic marble noise still repeats every four metres.
+
+Atrium also uses 0.125 m voxels and 0.50 m probe spacing, up from 28,160 to 44,928 probes. That increases
+grid storage. Updating 817 probes at 80 rays each keeps a sweep at 55 frames with 65,360 scheduled rays per
+frame, previously 65,536. The scene keeps at most 60% of the previous probe result to follow moving light.
+These settings belong to Atrium. The engine's default spacing, interpolation and visibility tests are unchanged.
+
+The baseline uses Kin `6afb0da5` and gallery `3c3e270`. The update uses gallery `7f52e50`. Both use the west and north cameras,
+rectangles and display luma metric above. Each row uses its own animation frame in Cycles 5.2.2 at 128 samples
+with denoising. Both Kin captures omit fog and bloom, as the Cycles renderer does. Atrium's
+`--cycles-snapshot` now does this automatically. Regular captures and play retain both effects. The west
+snapshot at frame 180 matched the separate fog-free, bloom-free capture byte for byte.
+
+| Wall | Frame | Original mean absolute error | Updated mean absolute error |
+| --- | ---: | ---: | ---: |
+| West | 18 | 7.02 | 5.65 |
+| West | 180 | 6.32 | 6.06 |
+| West | 360 | 6.15 | 4.38 |
+| North | 18 | 7.68 | 7.02 |
+| North | 180 | 5.56 | 3.59 |
+| North | 360 | 4.87 | 3.81 |
+
+For 44 × 44 pixel patches at frame 180, the signed north errors at (364, 565) and (968, 565)
+went from −11.67 and +16.87 to −3.09 and +7.08. The west patch at (1028, 236) went from −19.20 to
+−8.95. Removing column 4 including its base and capital brightened that patch by 21.48 levels originally,
+14.16 after the changes and 5.00 in Cycles. The column still costs too much indirect light. At frame 360
+the same patch regressed from −9.28 to −11.19 even as the wall average improved.
+
+Across the 250 frame transitions from 110 to 360, the largest single-frame mean absolute change in that west
+patch fell from 9.62 to 5.62. The north patch at (364, 565) rose from 1.02 to 2.35. The corresponding
+wall-wide changes averaged 0.082 to 0.109 west and 0.020 to 0.035 north. These measurements include the
+moving lights and changes in indirect light as probes refresh.
+
+Four 180-frame runs per configuration used Vulkan timestamps on the RTX 4080 Laptop GPU with the north
+camera, hybrid reflections, normal fog and bloom, and only the final image read back. Both configurations ran
+on the updated binary with the corresponding scene and cooked floor. Across completed samples from frame 2,
+the GI ray pass median was 0.219 ms originally and 0.218 ms with the denser grid. The main view median went
+from 5.29 to 5.88 ms and its 95th percentile from 9.73 to 21.86 ms. One updated run had a slow first sweep
+that did not repeat in the other three. Treat the size of the timing change as uncertain.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

@@ -3668,6 +3668,17 @@ void test_gpu_gi_proxy() {
         floor.surface = kin::SurfaceShader3D{own.backend(), {.vertex_color = false}};
         rebuilt();
         assert(near(f, 0, 0.1f) && near(f, 1, 0.5f) && near(f, 2, 0.2f) && g.channel(f, 3) == 255);
+
+        // The seven-unit plane covers one UV square. In world XZ the same baked square repeats every four
+        // units, so (3.2, 1) samples (-0.8, 1). Changing only the projection must invalidate the voxels.
+        floor.shader_params[8] = 1.0f;
+        rebuilt();
+        assert(near(f, 0, 1.0f) && near(f, 1, 1.0f));
+        floor.surface = kin::SurfaceShader3D{own.backend(), {.vertex_color = false, .gi = kin::SurfaceGi3D::WorldXZ}};
+        rebuilt();
+        assert(near(f, 0, 0.0f) && near(f, 1, 1.0f));
+        const auto [x, y, z] = g.of({-3.2f, 0.27f, 3.2f});
+        assert(near(g.index(x, y, z), 0, 1.0f) && near(g.index(x, y, z), 1, 0.0f));
     });
 }
 

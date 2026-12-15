@@ -61,7 +61,7 @@ layout(std430, set = 1, binding = 1) buffer Sides {
 #endif
 
 layout(std140, set = 2, binding = 0) uniform Params {
-    vec4 origin;   // w: voxels a unit (1 / cell); xyz: 0 (the voxels are counted from the world's origin)
+    vec4 origin;   // x: inverse world XZ stand-in extent (0 for mesh UVs), w: voxels per unit
     uvec4 size;    // xyz: voxels a window; w: the draw's first item
     uvec4 mesh;    // x: its first index in Indices, y: its triangles, z: its base vertex, w: its copies
     uvec4 flags;   // x: skinned, y: a cut-out, z: the textures hold sRGB bytes (decode them), w: an emissive map (2: a
@@ -128,6 +128,8 @@ void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 
         normal = mat3(m) * normal;
     }
     position = (copies[copy].model * vec4(position, 1.0)).xyz;
+    if (p.origin.x > 0.0)
+        uv = position.xz * p.origin.x + 0.5;
     normal = mat3(copies[copy].normal0.xyz, copies[copy].normal1.xyz, copies[copy].normal2.xyz) * normal;
     if (p.terrain1.w > 0.5) {
         // The sample under the vertex (its grid's vertices sit on samples at every level), clamped to the terrain.
