@@ -5775,6 +5775,104 @@ Vulkan timestamps bracketed the surface pass only, with 35 samples per
 run after warm-up. GPU clocks varied under load, so these numbers give
 an approximate cost.
 
+### Atrium west wall after surface filtering
+
+Kin `62f227f4` and gallery `ecb0053` use the same 65,360 rays per frame.
+The [probe layer comparison](#atrium-probe-layers-and-the-north-wall-ledge)
+found that changing the ray rotation accounted for 60–64% of squared
+error on the west wall. That comparison used linear irradiance at sparse
+receivers and dense voxel traces. How much variation reaches the screen?
+
+Replay frames 180, 300 and 360 with batch rotation offsets 0, 1, 2 and 3.
+Subtract the matching Cycles image in display luma. Within each wall
+rectangle, subtract the 117 × 117 box average of this error from the
+29 × 29 average. At each pixel and frame, split the result into its
+four-run mean and the deviation of each run from that mean. Pool the
+squares over both rectangles and all three frames before taking roots.
+The last column gives the deviations' share of the total squared patch
+error. These are measurements of four runs, including their common bias.
+
+| West wall, display luma | Patch RMS | RMS of the four-run mean | RMS between runs | Share |
+| --- | ---: | ---: | ---: | ---: |
+| Surface filter off | 1.390 | 0.837 | 1.110 | 63.7% |
+| Surface filter on | 0.629 | 0.606 | 0.170 | 7.3% |
+
+Each pair uses the same Cycles reference. Only the Kin surface filter
+radius changes, from zero to 1.8 probe spacings.
+Filtering reduced the RMS variation across rotations by 85%. Averaging
+all four filtered results only reduced patch RMS by another 0.023 levels
+relative to the pooled single runs. For the light change from frame 300
+to 360, the variation accounted for 19.3% of squared error with filtering
+off and 5.2% with it on, using the full difference images in both masks.
+
+At frame 180 the upper-left patch (95, 208) averaged −5.74 levels with
+a spread of 0.23 across rotations. With filtering off the mean was −6.64
+and the spread was 1.79. All twelve filtered measurements of this patch
+were negative, from −6.08 to −3.22. The portal-edge patch (765, 436)
+was brighter than Cycles in all twelve, from +3.40 to +8.76.
+
+Two same-budget shader trials changed the direction sets in both the
+trace and the update. The first hashed the probe index before choosing
+the azimuth. The second cycled the axes of the staggered directions by
+index modulo three. This screening run used the default rotation offset
+and included frame 540 in the four-frame averages.
+
+| West wall | Mean absolute error | Patch RMS | MAE in the change from frame 300 to 360 |
+| --- | ---: | ---: | ---: |
+| Current | 2.364 | 0.632 | 3.007 |
+| Hashed azimuth | 2.429 | 0.641 | 2.911 |
+| Cycled axes | 2.368 | 0.635 | 2.950 |
+
+Both alternatives reduced the error in the light change slightly. Both
+increased the four-frame patch error, so the production directions stay
+unchanged.
+
+For the upper-left patch, edit both scenes at frame 180 and keep the
+default rotation. These are averages in the same 44 × 44 pixel square
+with filtering on. Differences use the unrounded values.
+
+| West patch (95, 208) | Kin | Cycles | Kin − Cycles |
+| --- | ---: | ---: | ---: |
+| Original | 62.35 | 68.22 | −5.87 |
+| Remove `column5` | 66.61 | 72.01 | −5.40 |
+| Black `column5` | 55.44 | 58.70 | −3.26 |
+| Remove columns 1, 2, 4 and 5 | 66.28 | 71.75 | −5.47 |
+| Solid terracotta | 57.67 | 62.88 | −5.21 |
+| Point lights off | 58.50 | 64.46 | −5.96 |
+| Portals closed | 61.58 | 68.24 | −6.66 |
+| Sun off | 49.47 | 53.12 | −3.65 |
+| Sky lighting off | 23.97 | 27.92 | −3.96 |
+
+The shaft, base and capital of `column5` stand at x = −9.6, z = 6.5 m.
+Inserting the black assembly (metallic 1, roughness 1) darkens the patch
+by 11.17 levels in Kin and 13.31 in Cycles. Restoring the materials
+brightens it by 6.91 and 9.52. These differences largely cancel in the
+net shadow of the original column (4.25 versus 3.78). Removing the
+column still leaves most of the dark patch. Closing the portals reduces
+the portal-edge error from +6.57 to +2.64 but increases the upper-left
+deficit. Cycles masks the opening in the linked scene.
+
+To measure the unevenness independently of a uniform brightness shift,
+subtract the mean signed error of the surrounding panel from each patch's
+signed error. Use the full left rectangle for (95, 208) and the full
+right rectangle for (765, 436). The sun control sets the directional
+light's colour to zero and keeps the sky. The sky control sets the
+environment intensity to zero and keeps the sun.
+
+| Frame 180 | Left mean error | Upper left relative to panel | Right mean error | Portal edge relative to panel |
+| --- | ---: | ---: | ---: | ---: |
+| Original | −1.53 | −4.34 | −0.04 | +6.61 |
+| Sun off | −3.59 | −0.06 | −2.50 | +0.28 |
+| Sky lighting off | −0.11 | −3.85 | −0.01 | +7.26 |
+
+With the sun off both patches have nearly the right contrast relative
+to their panels, even though both panels are too dark. Turning off sky
+lighting brings both panel means close to Cycles but leaves the local
+contrast errors. That points to the distribution of sunlight, including
+its bounces and paths through portals, as the next place to investigate.
+The controls measure changes in the final image after tone mapping.
+They cannot separate the energy of individual light paths.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
