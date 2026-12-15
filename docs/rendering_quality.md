@@ -5674,6 +5674,65 @@ at (95, 208) barely changed, from −4.85 to −4.84. Separating lamp
 history helps the shutter respond but does little for the persistent
 wall patches.
 
+### Atrium probe layers and the north wall ledge
+
+With Kin `ec198a91` and gallery `ecb0053`, replaying the eight probe
+contributions at all 768 wall samples reproduced the previous lookup
+within 0.000001 at frames 180, 300 and 360. Visibility was 1 for every
+contributing probe. At frame 180 the two layers typically sat 20 and
+50 cm from the wall. On the north right panel their mean signed errors
+against the 4,096 wall rays were −0.0300 and +0.0186 in linear luma of
+irradiance / π. The near layer carried 65% of the weight on average.
+
+The four ray rotations above give a way to distinguish sampling variation
+from a persistent spatial error. At each point and frame, subtract the
+four-run mean error from each run's error. Summing the squared deviations
+and dividing by the original sum of squared errors gives 54% on the north
+left, 27% on the north right, 60% on the west left and 64% on the west
+right. These fractions describe the four runs only.
+
+The largest change with height was near the terrazzo ledge on the north
+right. Its top is 50 cm above the floor and it projects 22.5 cm from the
+wall. At frame 180, tracing the same 4,096 directions at four distances
+from the wall gave the following means across the 12 horizontal samples.
+
+| Height above floor | 7 cm | 13.5 cm | 20 cm | 50 cm | Stored blend |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 70.7 cm | 0.4285 | 0.4586 | 0.5048 | 0.5335 | 0.4764 |
+| 85.0 cm | 0.4827 | 0.5039 | 0.5186 | 0.5439 | 0.4768 |
+| 100.0 cm | 0.5009 | 0.5178 | 0.5238 | 0.5509 | 0.4763 |
+
+At 70.7 cm, hits within 50 cm carried 15.85% of the valid cosine weight
+at the 7 cm origin, but only 2.75% at 20 cm. Removing just `band_north`
+increased the 7 cm result by 0.0572 and changed the 20 cm result by
+−0.0002. The stored blend fell by 0.0097. The probes miss the steep
+change in light close to the ledge. By 1.29 m the blend and the 7 cm
+sample agreed on the effect of removal within 0.001.
+
+The same removal in Cycles confirmed a local shadow deficit. In the
+bottom 28 rows of the right mask (x = 885–1094, y = 560–587), removing
+the ledge brightened Kin by 1.49 display levels and Cycles by 6.01.
+The signed error fell from +5.94 to +1.42. In the corresponding left
+strip *both* images darkened, by 1.36 and 0.54 respectively. A uniform
+darkening near the floor would miss this difference in reflected light.
+
+Two resolve shader trials kept visibility, coverage and the ray budget
+unchanged. One replaced each trilinear share `s` by `s / (1 + 6s)`.
+The other took square roots of only the two interpolation factors along
+the wall. Raw MAE uses the three frames above and the 7 cm reference.
+Display MAE and patch RMS use Cycles and include frame 540 as before.
+
+| Lookup | Raw MAE north / west | Display MAE north / west | Patch RMS north / west |
+| --- | ---: | ---: | ---: |
+| Current | 0.01688 / 0.01183 | 2.091 / 2.364 | 1.113 / 0.632 |
+| Reduced large shares | 0.01426 / 0.01054 | 2.138 / 2.357 | 1.108 / 0.634 |
+| Square roots along wall | 0.01604 / 0.01058 | 2.090 / 2.351 | 1.107 / 0.631 |
+
+Reducing large shares increased the north error at (968, 565) from
++5.52 to +6.01. The second trial barely changed that patch (+5.54) or
+the original column shadow at (209, 524) at frame 180 (6.31 → 6.30,
+versus 8.28 in Cycles). The production weights remain unchanged.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
