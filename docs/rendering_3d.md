@@ -3717,7 +3717,11 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   temporarily retain less irradiance history in the affected lamps' colour channels.
   Blocking a red beam leaves a nearby blue beam's history weight alone. Beams that share
   a channel still share its history. Slower GI levels give more weight to each new sample.
-  This leaves probe distance history and the ray budget unchanged. Detection uses
+  The history cap applies in full within one probe spacing of the receiving opening's centre.
+  Beyond that spacing, the cap eases back to 1 over a distance equal to the lamp's reach.
+  The usual probe age and hysteresis limits still apply. This keeps a moving lamp from repeatedly
+  discarding unrelated bounce on [distant walls](rendering_quality.md#atrium-lighting-through-a-portal-crossing).
+  Probe distance history and the ray budget stay unchanged. Detection uses
   bounding spheres and the opening edges, so large objects near a beam can still trigger it.
   Changes to a linked lamp or either opening shorten history in all channels around the old and
   new entry positions. Each region uses the longest lamp range on that link. The view tracks

@@ -5209,6 +5209,50 @@ wall-wide changes still averaged 0.116 west and 0.024 north. The peak change at 
 captures matched the diagnostic renders byte for byte. The GPU update test also checks an analytic disk
 shadow, the complementary emitter, constant lighting and unchanged visibility distances.
 
+### Atrium lighting through a portal crossing
+
+The baseline is Kin `1cb75c44` with gallery `f62a5af`. From frame 180 to 360, the north wall
+brightened by 2.82 display luma levels. Holding the orb at its frame 180 position for the whole
+run still gave a 2.75 increase. Other animation continued. On the west wall, the orb's 5 m light
+cutoff missed much of the approach to the portal. Cycles uses unbounded point lights.
+
+Gallery `ecb0053` extends the orb light to 16 m and sets GI intensity to 0.97. With these settings,
+the moving lamp refreshed both portal regions every frame. At a 55-frame sweep, each affected
+probe kept at most 0.6⁴ (about 13%) of its irradiance on each visit, even far from the opening.
+Kin now keeps the fast response within one spacing and fades the restriction over the lamp reach.
+The scene still schedules 65,360 rays per frame. Neither the ray count nor the exposure changed.
+
+These are the same fixed cameras, wall masks and Cycles settings as above. Frames 300 and 360
+straddle the crossing at frame 350. Positive signed error means Kin was brighter than Cycles.
+
+| Frame | West signed mean before → after | North signed mean before → after | West mean absolute error before → after | North mean absolute error before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 18 | −2.32 → −3.30 | −6.16 → −7.22 | 3.17 → 3.83 | 6.56 → 7.49 |
+| 180 | −0.22 → −0.47 | −0.70 → −2.27 | 2.73 → 2.88 | 2.42 → 3.18 |
+| 300 | −3.38 → −0.62 | +2.09 → +0.18 | 3.81 → 2.29 | 2.95 → 2.67 |
+| 360 | +3.43 → +1.87 | +2.93 → +0.91 | 4.11 → 3.29 | 3.41 → 2.48 |
+| 540 | +2.75 → +1.17 | +3.94 → +2.06 | 3.70 → 3.02 | 4.22 → 2.75 |
+
+Across the four samples from frame 180, mean absolute error fell from 3.59 to 2.87 west and
+3.25 to 2.77 north. Average patch RMS fell from 0.78 to 0.73 west and 1.15 to 1.14 north.
+Startup is darker, and the north wall still brightens as the probes settle.
+
+To separate the shader's effect, we also ran the new gallery settings on the original shader.
+The table gives the largest mean absolute change between adjacent frames in each 44 × 44 patch
+from frame 110 through 540, including scene motion. The rebuilt game matched both diagnostic
+captures at frame 360 byte for byte.
+
+| Patch | Baseline | Gallery changes alone | Gallery and shader |
+| --- | ---: | ---: | ---: |
+| West (1028, 236) | 3.01 | 3.00 | 2.54 |
+| North (364, 565) | 1.74 | 4.38 | 1.73 |
+
+The orb returns to the same position every 458 frames. At frames 180, 638 and 1096 the north
+wall's mean luma was 71.15, 76.85 and 76.62 before the changes and 69.58, 75.01 and 74.82 after.
+These are Kin readings with the other animation still running. Most of the first lap's drift
+remains. Over frames 541–1096 the mean absolute frame change on that wall rose slightly from
+0.021 to 0.023, and the peak at the north patch was 1.90 in both runs.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

@@ -343,6 +343,18 @@ void update_contracts(Window& window) {
     f.reset({0x4000, 0x4400, 0x4800, 0x4200});
     f.run();
     constant({1.36f, 3.5f, 7, 4});
+    // Halfway through the reach beyond the first spacing, the red cap is halfway
+    // back to unrestricted. The other channels and visibility keep their normal ages.
+    f.params.openings[1].area.x = 2;
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.run();
+    constant({1.68f, 3.5f, 7, 4});
+    near(f.moments[0], .625f, "a fading opening preserves distance history");
+    // Just inside the radius the ordinary history limit already wins.
+    f.params.openings[1].area.x = 2.99f;
+    f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+    f.run();
+    constant({1.75f, 3.5f, 7, 4});
     f.params.misc[3] = 0;
     f.params.misc[0] = .5f;
 

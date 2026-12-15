@@ -163,8 +163,14 @@ void main() {
             const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
             for (int i = 0; i < int(p.misc.w); ++i) {
                 const vec4 area = p.openings[i].area;
-                if (distance(at, area.xyz) <= area.w + spacing) {
-                    const vec3 cap = mix(vec3(1.0), vec3(p.openings[i].history[k]), p.openings[i].channels.rgb);
+                // A moving lamp can refresh this region every frame. Keep the fast response
+                // within one probe spacing of the opening, then relax the cap over its reach
+                // so a distant beam doesn't repeatedly discard unrelated bounce.
+                const float d = distance(at, area.xyz) - spacing;
+                if (d < area.w) {
+                    const float fade = smoothstep(0.0, area.w, d);
+                    const float limit = mix(p.openings[i].history[k], 1.0, fade);
+                    const vec3 cap = mix(vec3(1.0), vec3(limit), p.openings[i].channels.rgb);
                     irradiance_history = min(irradiance_history, cap);
                 }
             }
