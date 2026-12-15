@@ -28,7 +28,7 @@ layout(set = 0, binding = 13) uniform sampler2D uEnvIrradiance;
 const float PI = 3.14159265359;
 #include "kin_brdf.inc.glsl"
 struct LocalProbes {
-    vec4 probes; // xy: probe count and last specular level, z: exact area emitter count
+    vec4 probes; // xy: probe count and last specular level, z: exact area emitter count, w: SSR intensity
     vec4 probe[16 * 6];
 };
 struct Lamp {
@@ -180,7 +180,7 @@ vec4 screen_hit(uint i, vec3 position, vec3 way, out float distance) {
                    (1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(tap.w - clip.w)));
     }
     // The material applies intensity once to the final result.
-    float confidence = min(share / max(p.tuning.w, 1e-5), 1.0) * smoothstep(0.0, .5, sum.w) *
+    float confidence = min(share / max(p.local.probes.w, 1e-5), 1.0) * smoothstep(0.0, .5, sum.w) *
                        smoothstep(0.0, .13, min(edge.x, edge.y));
     return vec4(sum.rgb / max(sum.w, 1e-5), confidence);
 }
@@ -223,12 +223,16 @@ void main() {
             if (cosine > 0.0) {
                 float distance = 0.0;
                 vec4 screen = vec4(0);
-                if (p.pyramid_word != 0u)
-                    screen = screen_hit(i, origin - n * p.tuning.y, way, distance);
+                // Screen distances follow the mirror direction, never a stochastic GGX sample.
+                // Keep sharp screen detail and let the rough lobe use its own ray and history.
+                if (p.pyramid_word != 0u && roughness < .18) {
+                    screen = screen_hit(i, origin - n * p.tuning.y, reflect(incoming, n), distance);
+                    screen.a *= 1.0 - smoothstep(.06, .18, roughness);
+                }
                 // SSR can keep foreground detail. A picture at or behind a portal belongs to the camera's ray.
                 if (screen.a > 0.0 && p.portal_count > 0u) {
                     float limit = distance + p.tuning.z;
-                    if (next_portal(origin, way, limit) >= 0)
+                    if (next_portal(origin, reflect(incoming, n), limit) >= 0)
                         screen = vec4(0);
                 }
                 if (screen.a < .999)

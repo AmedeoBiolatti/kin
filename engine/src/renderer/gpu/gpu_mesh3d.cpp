@@ -553,17 +553,19 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         mesh->native_uniform_colour = std::all_of(data.vertices.begin(), data.vertices.end(),
                                                   [](const auto& vertex) { return vertex.color == colors::white; });
-        retain_triangles = retain_triangles || (!source.skinned() && !source.morphed() &&
-                                                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()),
-                                                                       "kin.vulkan.rt.enabled", false));
+        const bool rays = !mesh->dynamic && !source.morphed() &&
+                          SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()),
+                                                 "kin.vulkan.rt.enabled", false);
+        retain_triangles = retain_triangles || rays;
 #endif
         if (retain_triangles) {
             const std::size_t triangles = level0_count / 3;
             mesh->gi_triangles.reserve(triangles * 3);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             const bool mapped =
-                !mesh->dynamic && !source.skinned() && !source.morphed() &&
-                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+                rays && SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+            if (rays && mesh->skin)
+                mesh->native_skin.reserve(triangles * 3);
             if (mapped)
                 mesh->native_vertices.reserve(triangles * 3);
 #endif
@@ -571,6 +573,10 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                 const std::size_t v = data.indices.empty() ? i : data.indices[i];
                 mesh->gi_triangles.push_back(v < vertex_count ? data.vertices[v].position : Vec3f{});
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                if (rays && mesh->skin && v < vertex_count) {
+                    const auto& skin = source.skin[v];
+                    mesh->native_skin.push_back({skin.joints, quantise_skin_weights(skin.weights)});
+                }
                 if (mapped && v < vertex_count)
                     mesh->native_vertices.push_back({data.vertices[v].uv, data.vertices[v].normal});
 #endif

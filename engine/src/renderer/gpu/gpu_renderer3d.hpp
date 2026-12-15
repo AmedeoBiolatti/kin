@@ -218,6 +218,10 @@ public:
     std::vector<Vec3f> gi_triangles;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     bool native_uniform_colour = false;
+    struct NativeSkin {
+        std::array<u8, 4> joints, weights;
+    };
+    std::vector<NativeSkin> native_skin; // level-zero triangle order, quantised like the raster stream
     struct NativeVertex {
         Vec2f uv;
         Vec3f normal;
@@ -280,6 +284,7 @@ public:
     GpuTexture source; // the panorama, 4 x 2 faces' sides, mipmapped
     u32 side = 0;
     u64 captured = 0; // captures so far
+    u64 last_whole_capture = 0; // a full recapture invalidates temporal reflections
 };
 
 // A material's own fragment shader (Material3D::shader).
@@ -1160,6 +1165,13 @@ private:
         u64 source, budget, frame;
     };
     std::vector<ReflectionScene> _reflection_scenes;
+    struct ReflectionPose {
+        u64 source = 0, frame = 0;
+        std::vector<Mat4f> joints;
+        std::shared_ptr<GpuMesh3D> mesh;
+    };
+    std::vector<ReflectionPose> _reflection_poses;
+    Mesh3D reflection_pose(const GpuMesh3D&, std::span<const Mat4f>);
     void select_reflection_scene(GpuView3D&, const Scene3D& source, const Scene3D& geometry);
     static const GpuMesh3D* reflection_mesh(const Scene3D::Draw& draw);
     void reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies);
@@ -1278,7 +1290,10 @@ private:
     void release_gi_proxies();
     std::unordered_map<u64, GiProxy> _gi_proxies;
     Mesh3D _gi_proxy_quad;                                    // the UV square, facing +y
-    Texture _gi_proxy_unlit, _gi_proxy_dark, _gi_proxy_depth; // the bake's scratch targets
+    struct ProxyTargets {
+        Texture unlit, dark, depth;
+    };
+    std::array<ProxyTargets, 2> _gi_proxy_targets; // GI and detailed reflection bakes
     GpuShader _gi_proxy_shader;                               // gi_proxy.frag
     bool _gi_proxy_broken = false;                            // what a bake needs could not be made: none are
     bool _gi_available = false;

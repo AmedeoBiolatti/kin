@@ -405,6 +405,9 @@ void check_reflection_portal_lamps(Fixture& f) {
         Near,
         Far,
         Second,
+        Chain,
+        MiddleBlocker,
+        FinalBlocker,
         Short,
         NoShadow,
         Reach,
@@ -437,8 +440,17 @@ void check_reflection_portal_lamps(Fixture& f) {
             check(bool(scene.draw(f.blocker, Mat4f::translation(pos) * f.face * Mat4f::scaling({.35f, 1, .35f}), wall)),
                   "portal lamp blocker");
         }
+        const bool chain = path == Path::Chain || path == Path::MiddleBlocker || path == Path::FinalBlocker;
+        if (chain) {
+            scene.portals.push_back({{{10.5f, 0, .5f}, Quatf::axis_angle({0, 1, 0}, 180), {1, 1}},
+                                     {{50, 0, 0}, {}, {1, 1}}});
+            if (path != Path::Chain) {
+                const auto at = path == Path::MiddleBlocker ? Vec3f{10.25f, 0, .25f} : Vec3f{50.25f, 0, .25f};
+                check(bool(scene.draw(f.blocker, Mat4f::translation(at) * f.face, wall)), "chain blocker");
+            }
+        }
         const bool straight = path == Path::Reference || path == Path::Intercepted || path == Path::Beyond;
-        const Vec3f pos = straight ? image : source;
+        const Vec3f pos = chain ? Vec3f{50.5f, 0, .5f} : straight ? image : source;
         const Vec3f axis = straight ? Vec3f{-1, 0, 1} : Vec3f{-1, 0, -1};
         const float radius = path == Path::Short ? 2.2f : 4.5f;
         const LinearRgb colour{6, 0, 0};
@@ -478,6 +490,9 @@ void check_reflection_portal_lamps(Fixture& f) {
         check(sample(spot, Path::Near) < 8, "receiver-side blocker");
         check(sample(spot, Path::Far) < 8, "source-side blocker");
         check(sample(spot, Path::Second) < 8, "a second portal blocks the source segment");
+        check(std::abs(sample(spot, Path::Chain) - reference) <= 3, "two-link lamp matches unfolded radiance");
+        check(sample(spot, Path::MiddleBlocker) < 8 && sample(spot, Path::FinalBlocker) < 8,
+              "two-link lamp sees middle and final blockers");
         check(sample(spot, Path::Short) < 8, "radius applies to the whole path");
         check(sample(spot, Path::Full) < 8, "ordinary lamps take priority over portal images");
         check(sample(spot, Path::NoShadow) > 90, "unshadowed portal lamp");
@@ -504,7 +519,7 @@ void check_reflection_portal_sun(Fixture& f) {
     const PortalPose3D entry{{1, 0, 9}, {}, {.8f, 1}};
     const PortalPose3D exit{{10, 0, 0}, Quatf::axis_angle({0, 1, 0}, 90), {.8f, 1}};
     const Vec3f sun{1, 0, 1}, unfolded{1, 0, -1};
-    enum class Path { Open, Unlinked, Reference, Intercepted, Narrow, Turned, Before, After, Far, Baked };
+    enum class Path { Open, Unlinked, Reference, Intercepted, Narrow, Turned, Before, After, Chain, Far, Baked };
     const auto sample = [&](Path path, bool reflected = true, Vec3f blocker = {}, float strength = 1.f) {
         scene.clear();
         view.reset_history();
@@ -532,6 +547,9 @@ void check_reflection_portal_sun(Fixture& f) {
             scene.portals.push_back(link);
             scene.portals.push_back({link.exit, link.entry});
         }
+        if (path == Path::Chain)
+            scene.portals.push_back({{{10.5f, 0, .5f}, Quatf::axis_angle({0, 1, 0}, 180), {1, 1}},
+                                     {{50, 0, 0}, {}, {1, 1}}});
         if (path == Path::Before || path == Path::After) {
             const Vec3f pos = path == Path::Before ? Vec3f{.5f, 0, 9.5f} : Vec3f{10.5f, 0, .5f};
             scene.portals.push_back({{pos, {}, {.5f, 1}}, {{50, 0, 0}, Quatf::axis_angle({0, 1, 0}, -90), {1, 1}}});
@@ -561,6 +579,10 @@ void check_reflection_portal_sun(Fixture& f) {
     check(sample(Path::Unlinked) < 8 && sample(Path::Intercepted) < 8, "opening intercepts straight sunlight");
     check(sample(Path::Narrow) < 8 && sample(Path::Turned) < 8, "exit size and orientation bound the sun");
     check(sample(Path::Before) < 8 && sample(Path::After) < 8, "a second opening stops sunlight");
+    check(std::abs(sample(Path::Chain) - linked) <= 3, "two-link sunlight matches unfolded path");
+    check(std::abs(sample(Path::Chain, false) - linked) <= 10, "two-link raster and ray sunlight agree");
+    check(sample(Path::Chain, true, {10.25f, 0, .25f}) < 8 && sample(Path::Chain, true, {51, 0, 1}) < 8,
+          "two-link sunlight sees middle and final blockers");
     for (Vec3f behind : {Vec3f{1.5f, 0, 8.5f}, Vec3f{9.5f, 0, -.5f}})
         check(std::abs(sample(Path::Open, true, behind) - linked) <= 3, "ignore casters behind the openings");
     check(std::abs(sample(Path::Far) - linked) <= 3, "portal sunlight beyond shadow reach");
@@ -805,6 +827,7 @@ void check_reflection_materials(Fixture& f) {
             wall.roughness = .35f;
             wall.shader_params[0] = .1f;
             wall.shader_params[1] = wall.shader_params[6] = wall.shader_params[8] = 1;
+            wall.shader_params[2] = .5f;
             scene.lights.sun = {.direction = {0, 0, -1}, .color = {.15f, .15f, .15f}};
 
             // Bake GI at time .25 (roughness .35), then ask for reflections when the graph would be rough.
@@ -851,6 +874,13 @@ void check_reflection_materials(Fixture& f) {
             wall.shader_params[5] = 0;
             wall.shader_params[6] = 1;
             scene.lights.sun = {.direction = {0, 0, -1}, .color = {.15f, .15f, .15f}};
+            wall.shader_params[0] = .35f;
+            wall.shader_params[2] = 0;
+            const auto dull = compare();
+            wall.shader_params[2] = 1;
+            check(compare()[1] > dull[1] + 30, "dielectric specular changes the reflected highlight");
+            wall.shader_params[0] = 1;
+            wall.shader_params[2] = .5f;
             const auto bare = compare();
             wall.shader_params[9] = 1;
             wall.shader_params[10] = .25f;
@@ -1125,6 +1155,19 @@ void check_reflection_probes(Fixture& f) {
     shoot(true);
     shoot(true);
     check(stats.ray_glossy_history, "static probes retain glossy history");
+    auto& local = probes.back();
+    Scene3D room;
+    check(f.raster.capture_reflection(local.capture, room, local.position, {.faces = 3, .publish = false}) &&
+              f.raster.capture_reflection(local.capture, room, local.position, {.faces = 60}),
+          "publish a rolling probe");
+    shoot(true);
+    check(stats.ray_glossy_history && stats.reflection_filters == 1, "rolling probe refilters without a view reset");
+    check(bool(f.raster.capture_reflection(local.capture, room, local.position)), "recapture the whole probe");
+    shoot(true);
+    check(stats.ray_glossy_active && !stats.ray_glossy_history && stats.reflection_filters == 1,
+          "whole probe recapture resets glossy history");
+    shoot(true);
+    check(stats.ray_glossy_history, "history resumes after recapture");
     probes.back().intensity = .25f;
     shoot(true);
     check(stats.ray_glossy_active && !stats.ray_glossy_history, "changed local light resets glossy history");
@@ -1333,6 +1376,73 @@ void check_hybrid_reflections(Fixture& f, bool native) {
                            stats.ray_reflections_tlas_builds == 1)),
           "offscreen lamp after SSR warms up");
 
+    if (native) {
+        // Only a reflected ray sees this animated mesh. Two copies have different palettes, and
+        // neither the camera nor the instance matrices move when their joint matrices change.
+        auto data = meshes::plane({1.2f, .8f});
+        data.skin.resize(data.vertices.size(), {{0, 1, 0, 0}, {.25f, .75f, 0, 0}});
+        const auto skin = f.raster.create_mesh(data).value_or({});
+        const auto behind = Mat4f::translation({0, 0, 8}) * f.face;
+        const std::array still{Mat4f::identity(), Mat4f::identity()};
+        const std::array away{Mat4f::identity(), Mat4f::translation({4, 0, 0})};
+        auto red = lamp;
+        red.set_emission({1, 0, 0});
+        scene.clear();
+        view.reset_history();
+        check(skin && scene.draw(f.receiver, f.face, mirror) && scene.draw_skinned(skin, still, behind, lamp) &&
+                  scene.draw_skinned(skin, away, behind, red), "two reflection poses");
+        auto posed = f.picture(view);
+        check(stats.ray_reflection_instances == 3 && center(posed, 1) > 160 && center(posed, 0) < 20,
+              "offscreen skinned lamp: " + stats.ray_reflections_fallback);
+        // Dispatch publishes build counts at submission, after the render stats are sampled.
+        f.picture(view);
+        const auto builds = stats.ray_reflections_blas_builds;
+        f.picture(view);
+        check(stats.ray_reflections_blas_builds == builds, "a held pose reuses its BLAS");
+        check(scene.update_joint_matrices(0, away) && scene.update_joint_matrices(2, still), "move reflected poses");
+        posed = f.picture(view);
+        check(stats.ray_reflections_active && center(posed, 0) > 160 && center(posed, 1) < 20,
+              "reflected copies follow independent joint poses");
+        const std::array moved{Mat4f::identity(), Mat4f::translation({-3, 0, 0})};
+        check(bool(scene.update_joint_matrices(2, moved)), "move red lamp away");
+        posed = f.picture(view);
+        check(stats.ray_reflections_active && center(posed, 0) < 20 && center(posed, 1) < 20 &&
+                  stats.ray_reflections_blas_builds == builds, "swapped palettes reuse both poses");
+        f.picture(view);
+        check(stats.ray_reflections_blas_builds == builds + 1, "only the changed pose rebuilds");
+        // A TAA view uses a single-sample prepass even when the view also supports MSAA.
+        scene.taa.enabled = true;
+        scene.ssr.intensity = .45f;
+        scene.ssr.max_roughness = .8f;
+        scene.clear();
+        auto satin = mirror;
+        satin.roughness = .19f;
+        scene.add_point_light({.position = {2, 1, 0}, .color = {0, 0, .1f}});
+        check(scene.draw_skinned(skin, still, f.face * Mat4f::scaling({8, 1, 8}), satin) &&
+                  scene.draw_skinned(skin, still, behind, lamp), "glossy skinned receiver and lamp");
+        check(bool(f.raster.warm_up(view, scene)), "warm up glossy velocity pass");
+        view.reset_history();
+        check(center(f.picture(view), 1) > 40 && stats.ray_glossy_active && !stats.ray_glossy_history &&
+                  stats.ray_reflections_hybrid, "hybrid glossy cold start: " + stats.ray_reflections_fallback);
+        for (int i = 0; i < 4; ++i) {
+            (void)f.picture(view);
+            check(stats.ray_glossy_active && stats.ray_glossy_history && stats.ssr_traces,
+                  "hybrid glossy resolve keeps separate SSR history");
+        }
+        view.reset_history();
+        check(scene.update_joint_matrices(2, moved) && center(f.picture(view), 1) < 20 &&
+                  !stats.ray_glossy_history && !stats.ssr_traces, "hybrid cut discards both histories");
+        scene.sky.enabled = true;
+        (void)f.picture(view);
+        check(stats.ray_glossy_active && !stats.ray_glossy_history, "sky velocity and reflection guide coexist");
+        (void)f.picture(view);
+        check(stats.ray_glossy_history, "glossy history survives sky rendering");
+        scene.sky.enabled = false;
+        scene.taa.enabled = false;
+        scene.ssr.intensity = 1;
+        std::cout << "PASS skinned reflections and mixed glossy history with fog, local light and a cut\n";
+    }
+
     // The surface overrides the green lamp with blue emission. Its stand-in is needed even with GI off.
     if (native && shader_compiler_available() &&
         SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(f.gpu->native_device().handle()), "kin.vulkan.rt.maps",
@@ -1348,6 +1458,36 @@ void check_hybrid_reflections(Fixture& f, bool native) {
         check(stats.ray_reflection_proxies == 1 && stats.ray_reflection_instances == 2 && center(blue, 2) > 160 &&
                   center(blue, 1) < 10,
               "offscreen stand-in uses surface emission: " + stats.ray_reflections_fallback);
+
+        // A live planar picture changes independently of the ray materials and their baked finishes.
+        scene.taa.enabled = true;
+        auto picture = lamp;
+        picture.surface = SurfaceShader3D{lamp.surface.backend(), {.gi = SurfaceGi3D::Fields}};
+        Material3D water{.blend = Blend3D::Alpha};
+        const u8 ripple[] = {128, 128, 255, 255};
+        water.normal = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, ripple);
+        const auto mixed = [&] {
+            scene.clear();
+            auto pool = water;
+            pool.blend = Blend3D::Opaque;
+            check(water.normal && scene.draw(f.receiver, f.face, mirror) &&
+                      scene.draw(f.blocker, Mat4f::translation({-6, 0, 0}) * f.face, pool) &&
+                      scene.draw(f.blocker, Mat4f::translation({-4, 0, 0}) * f.face, water) &&
+                      scene.draw(f.blocker, Mat4f::translation({0, 0, 8}) * f.face, lamp) &&
+                      scene.draw(f.blocker, Mat4f::translation({4, 0, 0}) * f.face, picture),
+                  "live picture beside a baked surface");
+            f.picture(view);
+        };
+        mixed();
+        picture.shader_params[4] = 1;
+        water.uv_offset.x = .25f;
+        mixed();
+        check(stats.ray_glossy_active && stats.ray_glossy_history && stats.ray_reflection_proxies == 1,
+              "a planar picture and scrolling pool normals preserve glossy history");
+        lamp.shader_params[4] = 1;
+        mixed();
+        check(!stats.ray_glossy_history, "changing a reflected graph still invalidates history");
+        scene.taa.enabled = false;
     }
 
     // The box is visible but unlit, so only SSR can reflect it. The floor is the only ray instance.

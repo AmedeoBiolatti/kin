@@ -22,6 +22,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 
 namespace kin::gpu {
 
@@ -466,6 +467,8 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
     SDL_EndGPUComputePass(pass);
     SDL_GenerateMipmapsForGPUTexture(commands, capture->source.handle());
     ++capture->captured;
+    if ((options.faces & 0x3fu) == 0x3fu)
+        capture->last_whole_capture = capture->captured;
     ++stats.reflection_captures;
     return true;
 }
@@ -474,14 +477,17 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
 bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     auto& view = *ctx.view;
     const auto& scene = ctx.scene;
-    if (ctx.hybrid_reflections || !ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy ||
-        !ctx.taa || !ctx.previous_storage || view._samples != 1 || view.extent() != view._size ||
-        _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || scene.fog.enabled || !scene.decals().empty() ||
-        ctx.sky_pass || scene.overlay_if_any() ||
+    if (!ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy ||
+        !ctx.taa || !ctx.previous_storage || view.extent() != view._size ||
+        _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || !scene.decals().empty() ||
+        scene.overlay_if_any() ||
         !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
         return false;
-    // The guide uses the stock rigid vertex shader. Never substitute it for
-    // other vertex or alpha programs, including on an eventual SSR fallback.
+    // TAA replaces MSAA. The guide reuses the ordinary rigid and skinned velocity vertices, but
+    // cannot replace a surface's own vertex offsets or alpha program, even on an SSR fallback.
+    taa_hash(ctx.glossy_key, ctx.hybrid_reflections);
+    taa_hash(ctx.glossy_key, ctx.sky_pass);
+    taa_hash(ctx.glossy_key, scene.ssr.intensity);
     taa_hash(ctx.glossy_key, scene.ssr.max_distance);
     taa_hash(ctx.glossy_key, scene.ssr.max_roughness);
     taa_hash(ctx.glossy_key, scene.ssr.native_second_bounce);
@@ -498,17 +504,34 @@ bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     for (const auto& draw : scene.draws()) {
         if (!draw.count)
             continue;
-        if (draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() || draw.material.shader ||
-            draw.material.surface)
+        if (draw.mesh.morph_target_count() || draw.material.shader)
             return false;
-        // The receiver's guide cannot detect a change of finish on a distant hit.
+        if (draw.material.surface) {
+            const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(draw.material.surface.backend().get());
+            if (!surface || surface->offsets() || (surface->masks() && draw.material.blend == Blend3D::Mask))
+                return false;
+            // The camera updates planar pictures every frame. They have no baked finish.
+            const auto* proxy = gi_proxy(draw.material);
+            if (!proxy)
+                continue;
+            taa_hash(ctx.glossy_key, gi_proxy_key(draw.material));
+            taa_hash(ctx.glossy_key, bool(proxy->finish));
+        }
+        // A scrolling normal on transparent water cannot change a distant ray hit.
+        // Keep emitter switches even when the mesh is only an area light.
         const auto& m = draw.material;
+        if (ctx.hybrid_reflections && !m.emits_light() && !reflection_mesh(draw))
+            continue;
+        // The receiver's guide cannot detect a change of finish on a distant hit.
         taa_hash(ctx.glossy_key, m.metallic);
         taa_hash(ctx.glossy_key, m.roughness);
         if (m.metallic_roughness || m.normal || m.occlusion) {
             taa_hash(ctx.glossy_key, m.normal_scale);
             taa_hash(ctx.glossy_key, m.uv_scale);
-            taa_hash(ctx.glossy_key, m.uv_offset);
+            // A pool can scroll just its normals every frame. Let the per-pixel guide
+            // reject changing reflections without clearing the entire view's history.
+            if (!ctx.hybrid_reflections || m.metallic_roughness || m.occlusion)
+                taa_hash(ctx.glossy_key, m.uv_offset);
             taa_hash(ctx.glossy_key, m.wrap_u);
             taa_hash(ctx.glossy_key, m.wrap_v);
             taa_hash(ctx.glossy_key, sampler_identity(m.texture_samplers[1]));
@@ -602,12 +625,14 @@ static constexpr u32 reflection_instance_limit = 2048;
 
 const GpuMesh3D* GpuRenderer3D::reflection_mesh(const Scene3D::Draw& draw) {
     const auto& m = draw.material;
-    if (!draw.count || draw.skinned || draw.mesh.skinned() || draw.mesh.morph_target_count() ||
+    if (!draw.count || draw.skinned != draw.mesh.skinned() || draw.mesh.morph_target_count() ||
         draw.clip == DrawClip3D::whole_if_cut || m.wireframe || m.shader || !m.casts_shadow || !m.receives_shadow ||
         m.unlit || (m.blend != Blend3D::Opaque && m.blend != Blend3D::Mask))
         return nullptr;
     const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
     if (!mesh || mesh->dynamic || mesh->gi_triangles.empty() || !mesh->native_uniform_colour)
+        return nullptr;
+    if (draw.skinned && mesh->native_skin.size() != mesh->gi_triangles.size())
         return nullptr;
     if (m.surface) {
         const auto* surface = dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get());
@@ -617,9 +642,61 @@ const GpuMesh3D* GpuRenderer3D::reflection_mesh(const Scene3D::Draw& draw) {
     return mesh;
 }
 
-// Keep the full authored scene in the raster passes. The secondary rays can only shade rigid geometry.
-// Use the same colour and emission stand-ins as voxel GI. A portal picture or deformed mesh stays screen-only.
+// Pose level zero once per distinct palette, including copies outside the frustum. The private mesh only
+// supplies the ray builder. Its content revision replaces the BLAS, whose older snapshots stay in flight.
+Mesh3D GpuRenderer3D::reflection_pose(const GpuMesh3D& source, std::span<const Mat4f> joints) {
+    const auto frame = _owner->_frame_serial;
+    ReflectionPose* slot = nullptr;
+    for (auto& pose : _reflection_poses) {
+        if (pose.source != source.serial)
+            continue;
+        if (std::ranges::equal(pose.joints, joints)) {
+            slot = &pose;
+            break;
+        }
+        if (pose.frame != frame)
+            slot = &pose;
+    }
+    if (!slot) {
+        slot = &_reflection_poses.emplace_back();
+        slot->source = source.serial;
+        slot->mesh = std::make_shared<GpuMesh3D>(source.device);
+        slot->mesh->serial = _next_mesh_serial++;
+        slot->mesh->native_uniform_colour = true;
+    }
+    slot->frame = frame;
+    auto& mesh = *slot->mesh;
+    if (!std::ranges::equal(slot->joints, joints)) {
+        mesh.gi_triangles.resize(source.gi_triangles.size());
+        mesh.native_vertices.resize(source.native_vertices.size());
+        for (std::size_t i = 0; i < mesh.gi_triangles.size(); ++i) {
+            const auto& skin = source.native_skin[i];
+            Vec3f position{}, normal{};
+            for (u32 k = 0; k < 4; ++k) {
+                if (!skin.weights[k])
+                    continue;
+                if (skin.joints[k] >= joints.size())
+                    throw std::runtime_error("invalid reflection skin joint");
+                const auto& joint = joints[skin.joints[k]];
+                const float weight = skin.weights[k] / 255.f;
+                position += joint.apply(source.gi_triangles[i]) * weight;
+                if (!mesh.native_vertices.empty())
+                    normal += joint.apply_vector(source.native_vertices[i].normal) * weight;
+            }
+            mesh.gi_triangles[i] = position;
+            if (!mesh.native_vertices.empty())
+                mesh.native_vertices[i] = {source.native_vertices[i].uv, normalize(normal)};
+        }
+        slot->joints.assign(joints.begin(), joints.end());
+        ++mesh.content;
+    }
+    const auto count = u32(mesh.gi_triangles.size());
+    return Mesh3D{slot->mesh, count, count, {}};
+}
+
 void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies) {
+    u64 pose_bytes = 0;
+    std::unordered_set<const void*> poses;
     for (const auto& draw : scene.draws()) {
         const auto& m = draw.material;
         const auto* mesh = reflection_mesh(draw);
@@ -654,6 +731,32 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
         }
         if (draw.count > reflection_instance_limit - rigid.instances().size())
             throw std::runtime_error("native instance budget exhausted");
+        if (draw.skinned) {
+            const auto offsets = scene.skin_offsets();
+            const auto joints = scene.joint_matrices();
+            const auto count = draw.mesh.skin_joint_count();
+            if (draw.skin_first > offsets.size() || draw.count > offsets.size() - draw.skin_first)
+                throw std::runtime_error("invalid reflection palette range");
+            for (u32 i = 0; i < draw.count; ++i) {
+                const auto& row = rows[draw.first + i];
+                const auto first = offsets[draw.skin_first + i];
+                if (!count || first > joints.size() || count > joints.size() - first)
+                    throw std::runtime_error("invalid reflection palette");
+                auto posed = reflection_pose(*mesh, joints.subspan(first, count));
+                // Bound CPU staging before the native arena gets a chance to reject a large crowd.
+                if (poses.insert(posed.backend().get()).second) {
+                    pose_bytes += mesh->gi_triangles.size() * sizeof(Vec3f);
+                    if (pose_bytes > scene.ssr.max_native_bytes)
+                        throw std::runtime_error("native pose input budget exhausted");
+                }
+                auto copy = rigid.add_instances(posed, 1, look).value_or({});
+                if (copy.empty())
+                    throw std::runtime_error("invalid posed reflection geometry");
+                copy[0].transform = row.transform;
+                copy[0].tint = !m.surface || m.surface.traits().vertex_color ? row.tint : colors::white;
+            }
+            continue;
+        }
         auto copies = rigid.add_instances(draw.mesh, draw.count, look).value_or({});
         if (copies.size() != draw.count)
             throw std::runtime_error("invalid hybrid reflection geometry");
@@ -665,7 +768,7 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
         }
     }
     if (rigid.draws().empty())
-        throw std::runtime_error("no rigid geometry available for hybrid reflections");
+        throw std::runtime_error("no geometry available for hybrid reflections");
 }
 
 void GpuRenderer3D::select_reflection_scene(GpuView3D& view, const Scene3D& source, const Scene3D& geometry) {
@@ -769,11 +872,49 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         // As in voxel lighting, reserve the ordinary lights first and rank images without camera culling.
         // If a non-finite transform was discarded, its link indices are no longer safe to use.
         if (ctx.portal_sun.count && params.portal_count == ctx.portal_sun.count) {
+            // The projections can be disjoint even if the planes face each other.
+            // Reject impossible pairs here, then test the exact apertures at each hit.
+            const auto in_front = [](const PortalPose3D& plane, const PortalPose3D& rectangle) {
+                const auto normal = plane.rotation.rotate({0, 0, 1});
+                const auto local = rectangle.rotation.conjugate().rotate(normal);
+                return dot(normal, rectangle.position - plane.position) +
+                           .5f * (std::abs(local.x) * rectangle.size.x + std::abs(local.y) * rectangle.size.y) > 1e-4f;
+            };
+            for (u32 i = 0; i < links.size(); ++i) {
+                u32 mask = 0;
+                for (u32 j = 0; j < links.size(); ++j)
+                    if (i != j && in_front(links[i].exit, links[j].entry) && in_front(links[j].entry, links[i].exit))
+                        mask |= 1u << j;
+                params.portals[i].opening.z = f32(mask);
+            }
             const auto spare = params.lamps.size() - params.batch[2];
-            for (const auto& lamp : portal_lamps(scene, ctx.portal_sun, nullptr, ctx.baked != nullptr, spare)) {
+            const auto images = portal_lamps(scene, ctx.portal_sun, nullptr, ctx.baked != nullptr, spare);
+            const auto append = [&](const PortalLamp& lamp, u32 second) {
                 auto image = lamp.packed();
                 image.cone[1] = shadow_reach(lamp.image);
+                image.cone[3] = f32(second); // the native path has no shadow atlas or point-image flag
                 params.lamps[params.batch[2]++] = image;
+            };
+            for (const auto& lamp : images)
+                append(lamp, 0);
+            // Give the ordinary lamps and first images priority within the same 32 slots.
+            for (const auto& lamp : images) {
+                for (u32 i = 0; i < links.size() && params.batch[2] < params.lamps.size(); ++i) {
+                    const auto& opening = params.portals[i].opening;
+                    if (!(u32(opening.z) & (1u << lamp.link)))
+                        continue;
+                    const auto& [entry, exit] = links[i];
+                    const auto point = exit.rotation.conjugate().rotate(lamp.image.position - exit.position);
+                    const Vec3f nearest{std::max(std::abs(point.x) - opening.x, 0.f),
+                                        std::max(std::abs(point.y) - opening.y, 0.f), point.z};
+                    if (point.z <= 1e-4f || length_squared(nearest) >= lamp.image.radius * lamp.image.radius)
+                        continue;
+                    auto twice = lamp;
+                    twice.link = i;
+                    twice.image.position = portal_point(exit, entry, lamp.image.position);
+                    twice.image.direction = portal_rotation(exit, entry).rotate(lamp.image.direction);
+                    append(twice, lamp.link + 1);
+                }
             }
         }
         const auto& source = _gi_borrowed ? *_gi_borrowed : view;
@@ -813,7 +954,7 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
                 params.pyramid_word = ssr_layout(view._size, extent).pyramid_word;
                 params.prior_grid = view._ssr_prior_grid;
                 params.previous = view._ssr_prior;
-                params.tuning.w = std::clamp(settings.intensity, 0.f, 1.f);
+                params.local_probes.w = std::clamp(settings.intensity, 0.f, 1.f);
             }
             if (ctx.fog) {
                 const auto& fog = scene.fog;
@@ -1257,9 +1398,11 @@ void GpuRenderer3D::prepare_reflections(FrameCtx& ctx) {
         if (c.offscreen)
             ctx.offscreen_probes |= 1u << ctx.probe_count;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-        if (rays && ctx.scene.ssr.native_glossy && !ctx.hybrid_reflections) {
+        if (rays && ctx.scene.ssr.native_glossy) {
             taa_hash(ctx.glossy_key, c.capture.get());
-            taa_hash(ctx.glossy_key, capture.captured);
+            // A live probe publishes a rolling set of faces. Refilter every publication,
+            // but only reset the entire view on replacement or a full recapture.
+            taa_hash(ctx.glossy_key, capture.last_whole_capture);
             taa_hash(ctx.glossy_key, r, 24 * sizeof(f32));
         }
 #endif

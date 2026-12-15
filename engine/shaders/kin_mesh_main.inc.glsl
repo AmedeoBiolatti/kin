@@ -77,8 +77,12 @@ void main() {
     // Only the private reflection bake consumes these alpha channels. An old shader writes
     // coverage (one) to both, which decodes to an uncoated surface.
     if (frame.time.w > 0.5) {
-        if (frame.time.z == 2.0)
+        if (frame.time.z == 2.0) {
+            // The finish stores only tangent XZ. Reserve values below -1 in the unused
+            // normal component so precompiled shaders still decode to the stock specular.
+            FragColor.g = -2.0 - s.specular;
             FragColor.a = 1.0 - s.clearcoat;
+        }
         if (frame.time.z == 3.0)
             FragColor.a = s.clearcoat_roughness;
     }

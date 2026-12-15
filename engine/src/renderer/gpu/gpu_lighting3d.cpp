@@ -1384,7 +1384,9 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     f.time[2] = static_cast<f32>(static_cast<u32>(ctx.scene.debug.surface_channel)); // (a bake's: kin_mesh_main)
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // Only the private stand-in draws have spare alpha. Snapshot and debug channels retain coverage.
-    if (ctx.surface_only && _gi_proxy_depth && ctx.surface_depth == &gpu_texture(_gi_proxy_depth)->texture())
+    if (ctx.surface_only && std::ranges::any_of(_gi_proxy_targets, [&](const ProxyTargets& targets) {
+            return targets.depth && ctx.surface_depth == &gpu_texture(targets.depth)->texture();
+        }))
         f.time[3] = 1.f;
 #endif
     if (ctx.environment) {

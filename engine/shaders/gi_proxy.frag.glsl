@@ -19,7 +19,8 @@ void main() {
     const vec4 unlit = texelFetch(uUnlit, at, 0);
     if (flags.y > 1.5) {
         const vec4 orm = texelFetch(uEmission, at, 0);
-        FragColor = vec4(orm.r, 1.0 - unlit.a, orm.a, 1.0);
+        float specular = unlit.g < -1.5 ? -2.0 - unlit.g : 0.5;
+        FragColor = vec4(orm.r, 1.0 - unlit.a, orm.a, specular);
         return;
     }
     if (flags.y > 0.5) {

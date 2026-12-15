@@ -74,17 +74,17 @@ void apply_maps(inout Material m, HitAttributes hit, float distance) {
 
 #ifdef KIN_REFLECTIONS
 vec3 reflection_maps(inout Material m, HitAttributes hit, float distance, vec3 n, float front,
-                     inout vec3 layers) {
+                     inout vec4 layers) {
     uint mr = m.triangles.w & 255u;
     uint normal = (m.triangles.w >> 8u) & 255u;
     uint finish = (m.triangles.w >> 16u) & 255u;
     uint occlusion = m.triangles.w >> 24u;
-    vec3 orm;
+    vec4 orm;
     if (occlusion != 0u) {
-        orm = sample_map(occlusion, hit, distance, false).rgb;
+        orm = sample_map(occlusion, hit, distance, false);
         layers.x = mix(1.0, orm.r, float(m.maps.z >> 16u) / 65535.0);
         if (finish != 0u)
-            layers.yz = orm.gb; // only the stand-in packs coat and coat roughness here
+            layers.yzw = orm.gba; // stand-in only: coat, coat roughness and dielectric specular
     }
     vec3 v;
     if (finish != 0u) {

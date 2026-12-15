@@ -792,23 +792,13 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         const bool morph = !retained && ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
                            (ref.skinned ? bool(_prepass_velocity_morph_skinned_vertex_shader)
                                         : bool(_prepass_velocity_morph_vertex_shader));
-        SDL_GPUGraphicsPipeline* p;
+        SDL_GPUShader* guide = nullptr;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-        if (ctx.glossy && which == 0) {
-            p = _owner->_pipelines.get(GpuPipelineKey{
-                .vertex = (retained ? _prepass_velocity_indexed_vertex : _prepass_velocity_vertex_shader).handle(),
-                .fragment = _glossy_shader.handle(),
-                .blend = GpuBlendMode::Replace,
-                .format = hdr_format,
-                .layout = GpuVertexLayout::MeshVertices,
-                .depth_stencil = depth_format,
-                .depth = GpuDepthTest::TestWrite,
-                .cull = occluder.double_sided ? GpuCull::None : GpuCull::Back,
-                .extra_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                .extra_write = true});
-        } else
+        if (ctx.glossy && which == 0)
+            guide = _glossy_shader.handle();
 #endif
-            p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph, retained);
+        auto* p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph,
+                                    retained, guide);
         if (!p) {
             continue;
         }
@@ -837,13 +827,16 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         }
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (ctx.glossy && which == 0) {
+            const auto* proxy = occluder.surface && !cutout ? gi_proxy(occluder) : nullptr;
+            const bool baked = proxy && proxy->finish;
             const std::array<SDL_GPUTextureSamplerBinding, 2> maps{
                 texture_binding(occluder.texture, occluder.wrap_u, occluder.wrap_v, occluder.texture_samplers[0]),
-                texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
-                                occluder.texture_samplers[1])};
+                baked ? texture_binding(proxy->finish, Wrap3D::Repeat, Wrap3D::Repeat)
+                      : texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
+                                        occluder.texture_samplers[1])};
             SDL_BindGPUFragmentSamplers(target_pass, 0, maps.data(), u32(maps.size()));
             const Vec4f guide[2]{
-                {cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, 0, 0},
+                {cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, baked ? 1.f : 0.f, 0},
                 {occluder.uv_scale.x, occluder.uv_scale.y, occluder.uv_offset.x, occluder.uv_offset.y}};
             SDL_PushGPUFragmentUniformData(commands, 0, guide, sizeof(guide));
         }

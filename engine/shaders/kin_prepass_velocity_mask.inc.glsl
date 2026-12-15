@@ -23,7 +23,10 @@ void main() {
     vec2 normal = octahedral(kin_prepass_normal());
 #ifdef KIN_GLOSSY_GUIDE
     vec2 uv = vUV * material.uv.xy + material.uv.zw;
-    float roughness = clamp(texture(uMetalRough, uv).g * material.cutoff.y, .045, 1.0);
+    // The baked graph already includes the UV transform and stores evaluated roughness in blue.
+    bool baked = material.cutoff.z > .5;
+    vec4 finish = texture(uMetalRough, baked ? vUV : uv);
+    float roughness = clamp(baked ? finish.b : finish.g * material.cutoff.y, .045, 1.0);
     FragGuide = vec4(normal * .5 + .5, roughness, 1.0);
 #endif
     if (kin_cutout_alpha(vUV, vWorld, vAlpha) < material.cutoff.x) {

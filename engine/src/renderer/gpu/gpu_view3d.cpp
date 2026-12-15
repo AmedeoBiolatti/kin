@@ -60,6 +60,10 @@ std::optional<f32> GpuRenderer3D::read_exposure(IViewBackend3D& base) {
 }
 
 void GpuRenderer3D::on_frame_submitted() {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // A readback and presentation can submit separate command buffers between two pictures.
+    std::erase_if(_reflection_poses, [&](const auto& pose) { return pose.frame + 3 < _owner->_frame_serial; });
+#endif
     // Auto exposure's copies recorded in the frame just submitted: one fence after it says when they can be read.
     if (!_post._exposure_unfenced.empty()) {
         std::erase_if(_post._exposure_unfenced, [](const auto& weak) { return weak.expired(); });
