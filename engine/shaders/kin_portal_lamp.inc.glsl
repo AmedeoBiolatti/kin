@@ -39,6 +39,44 @@ float kin_lamp_path(vec3 world, vec3 to, int link) {
     return kin_light_path(world, to, link, 1.0);
 }
 
+#if defined(KIN_PORTAL_SUN) && !defined(KIN_LAMP_RAYS)
+// Physical openings are followed by two-link beams. Their route records occupy
+// the tail of the same block so the frame uniforms still fit in 4 KiB.
+float kin_sun_beam(int i, vec3 world, vec3 offset, sampler2DArrayShadow depth, bool shadows) {
+    const vec4 config = KIN_LAMP_FRAME.portal_sun;
+    const int count = int(config.x);
+    const KinPortalSun beam = KIN_LAMP_FRAME.portal[i];
+    float seen = kin_portal_sunlight(beam, world, offset, depth, config.y, config.z, shadows);
+    if (seen <= 0.0 || config.w < 0.5) return seen;
+    const vec3 toward = beam.direction.xyz;
+    const float t = -dot(beam.plane, vec4(world, 1)) / dot(beam.plane.xyz, toward);
+    const vec4 at = vec4(world + t * toward, 1);
+    if (i < count) {
+        // A straight continuation across a second aperture is no longer a one-link beam,
+        // even for receivers that opt out of geometry shadows.
+        for (int k = 0; k < int(config.w); ++k) {
+            const KinPortalSun route = KIN_LAMP_FRAME.portal[7 - k];
+            if (int(route.aperture.x) != i) continue;
+            const vec3 exit_point = (route.shadow_matrix * at).xyz;
+            const vec3 sun = mat3(route.shadow_matrix) * toward;
+            if (kin_light_path(exit_point + sun * 0.001, sun, 0, 1e30) < 0.0)
+                return 0.0;
+            break;
+        }
+        return seen;
+    }
+    const KinPortalSun route = KIN_LAMP_FRAME.portal[7 - (i - count)];
+    const int first = int(route.aperture.x), second = int(route.aperture.y);
+    if (kin_light_path(world, toward, first + 1, 1e30) < 0.0) return 0.0;
+    const KinPortalSun next = KIN_LAMP_FRAME.portal[second];
+    const vec3 exit_point = (route.shadow_matrix * at).xyz + next.direction.xyz * 0.001;
+    if (kin_light_path(exit_point, next.direction.xyz, second + 1, 1e30) < 0.0) return 0.0;
+    // The second map contains the middle and final segments. Start just past the exit
+    // to avoid self-shadowing on the reciprocal opening. Apply shadow strength only once.
+    return min(seen, kin_portal_sunlight(next, exit_point, vec3(0), depth, config.y, config.z, shadows));
+}
+#endif
+
 #ifdef KIN_LIGHTS_BINDING
 // The map fills both axes. local_a gives the larger texel size for depth bias.
 vec2 kin_lamp_texel(vec2 half_size, float depth, int layer) {

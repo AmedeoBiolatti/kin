@@ -160,7 +160,7 @@ void GpuRenderer3D::fit_sun_shadow(FrameCtx& ctx) {
     }
     if (ctx.shadows && !ctx.public_shadow) {
         u32 at = ctx.cascades;
-        for (u32 i = 0; i < ctx.portal_sun.count; ++i) {
+        for (u32 i = 0; i < ctx.portal_sun.count + ctx.portal_sun.chains; ++i) {
             auto& layer = ctx.portal_sun.lights[i].aperture[3];
             if (layer < -1.5f)
                 continue;

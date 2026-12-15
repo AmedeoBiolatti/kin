@@ -198,9 +198,8 @@ vec3 reaching(vec3 world, float cell, vec3 n) {
         if (!crossing) {
             light += p.sun_colour.rgb * mix(max(dot(n, p.sun_direction.xyz), 0.0), seen, p.sun_direction.w);
         }
-        for (int i = 0; i < int(p.portal_sun.x); ++i) {
-            const float visibility = kin_portal_sunlight(p.portal[i], world + n * cell, n, uPortalSun,
-                                                        p.portal_sun.y, p.portal_sun.z, true);
+        for (int i = 0; i < int(p.portal_sun.x + p.portal_sun.w); ++i) {
+            const float visibility = kin_sun_beam(i, world + n * cell, n, uPortalSun, true);
             light += p.sun_colour.rgb * (max(dot(n, p.portal[i].direction.xyz), 0.0) * visibility);
         }
     }

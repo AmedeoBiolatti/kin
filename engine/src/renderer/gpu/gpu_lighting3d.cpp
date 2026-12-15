@@ -1339,7 +1339,9 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         f.portal_sun[0] = f32(ctx.portal_sun.count);
         f.portal_sun[1] = ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0;
         f.portal_sun[2] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
-        std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.count, f.portal);
+        f.portal_sun[3] = f32(ctx.portal_sun.chains);
+        std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.chains ? max_portal_sun_maps : ctx.portal_sun.count,
+                    f.portal);
     }
     const Mat4f to_space = s == 0 ? Mat4f{} : ctx.scenes[1]->camera.view().inverse() * scene.camera.view();
     // The sun's disc: the sky's where it draws one, else the real sun's (0.53 degrees across).

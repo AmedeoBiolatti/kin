@@ -1727,6 +1727,16 @@ void test_portal_sun(Gpu& g) {
             assert(scene.draw(g.box, Mat4f::trs({7, 1, 0}, {}, {.25f, 2, 3}), black));
         if (blocker == 4)
             assert(scene.draw(g.box, Mat4f::trs({0, 3, -1}, {}, {3, 3, .25f}), black));
+        if (blocker >= 7) {
+            scene.portals.push_back({{{9, 3, 0}, Quatf::axis_angle({0, 1, 0}, -90), {3, 4}},
+                                     {{12, 2, 0}, Quatf::axis_angle({0, 1, 0}, 90), {3, 4}}});
+            if (blocker == 8)
+                assert(scene.draw(g.box, Mat4f::trs({8.5f, 2.5f, 0}, {}, {.2f, 3, 3}), black));
+            if (blocker == 9)
+                assert(scene.draw(g.box, Mat4f::trs({13, 3, 0}, {}, {.25f, 4, 3}), black));
+            if (blocker == 10)
+                assert(scene.draw(g.box, Mat4f::trs({0, .8f, 1.2f}, {}, {3, .25f, .4f}), black));
+        }
         if (blocker == 5 || blocker == 6) {
             const PortalPose3D obstacle = blocker == 5
                                               ? PortalPose3D{{9, 3, 0}, Quatf::axis_angle({0, 1, 0}, 90), {3, 4}}
@@ -1762,6 +1772,10 @@ void test_portal_sun(Gpu& g) {
     assert(std::abs(source_behind.r - open.r) <= 8 && std::abs(target_behind.r - open.r) <= 8);
     assert(std::abs(moved.r - open.r) <= 8);
     assert(source_portal.r < 25 && target_portal.r < 25);
+    assert(std::abs(run("sun-two-links", true, 7).r - open.r) <= 8);
+    assert(run("sun-middle-blocked", true, 8).r < 25);
+    assert(run("sun-final-blocked", true, 9).r < 25);
+    assert(run("sun-first-blocked", true, 10).r < 25);
     const auto bounce = [&](bool gi, bool blocked) {
         Scene3D scene;
         scene.camera = Camera3D::look_at({0, 1.5f, 3}, {0, 1.5f, 4});

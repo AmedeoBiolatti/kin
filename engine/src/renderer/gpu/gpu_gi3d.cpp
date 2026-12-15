@@ -2962,7 +2962,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 u.portal_sun[0] = f32(portals.count);
                 u.portal_sun[1] = portal_texel;
                 u.portal_sun[2] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
-                std::copy_n(portals.lights.data(), portals.count, u.portal);
+                u.portal_sun[3] = f32(portals.chains);
+                std::copy_n(portals.lights.data(), portals.chains ? max_portal_sun_maps : portals.count, u.portal);
                 for (u32 i = 0; i < portals.count; ++i) {
                     const auto& [entry, exit] = portals.links[i];
                     u.through[i] = Mat4f::translation(exit.position) * Mat4f::rotation(portal_rotation(entry, exit)) *

@@ -1544,12 +1544,11 @@ vec3 kin_lit_surface(KinSurface surface) {
     }
 #endif
     // (A baked sun's light through them too: it is drawn nowhere, and has no shadow map.)
-    for (int i = 0; i < (frame.sun_color.w < 0.5 ? int(frame.portal_sun.x) : 0); ++i) {
+    for (int i = 0; i < (frame.sun_color.w < 0.5 ? int(frame.portal_sun.x + frame.portal_sun.w) : 0); ++i) {
         const KinPortalSun p = frame.portal[i];
         const vec3 portal_offset = shadow_offset_normal(n);
         const vec3 offset = dot(n, p.direction.xyz) <= 0.0 && kin_backlit(s) ? -portal_offset : portal_offset;
-        const float seen = kin_portal_sunlight(p, vWorld, offset, uShadow, frame.portal_sun.y,
-                                              frame.portal_sun.z, material.params.z > 0.5);
+        const float seen = kin_sun_beam(i, vWorld, offset, uShadow, material.params.z > 0.5);
         Surface sun_surface = s;
         sun_surface.alpha = max(s.alpha, frame.sun_direction.w);
         sun_surface.coat_alpha = max(s.coat_alpha, frame.sun_direction.w);

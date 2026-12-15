@@ -544,13 +544,15 @@ bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
         return true;
     auto original = std::move(_local_views);
     _local_views = std::move(ctx.portal_lamp_views);
-    for (u32 i = 0; i < ctx.portal_sun.count; ++i) {
+    for (u32 i = 0; i < ctx.portal_sun.count + ctx.portal_sun.chains; ++i) {
         const auto& light = ctx.portal_sun.lights[i];
         if (light.aperture[3] < 0)
             continue;
         Mat4f receiver;
         std::memcpy(receiver.m, light.shadow_matrix, sizeof(receiver.m));
-        for (u32 source = 0; source < 2; ++source) {
+        // The extra beams borrow the second opening's two phases and need only the near phase.
+        const u32 phases = i < ctx.portal_sun.count ? 2 : 1;
+        for (u32 source = 0; source < phases; ++source) {
             LocalView view;
             view.view_projection = source ? ctx.portal_sun.source_projection[i] : receiver;
             view.frustum = frustum_of(view.view_projection);
@@ -582,14 +584,16 @@ bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
     build_local_shadows(ctx);
     ctx.stats.local_shadow_maps += maps;
     ctx.stats.local_shadow_drawn += drawn;
-    for (u32 i = 0; i + 1 < _local_views.size(); i += 2) {
-        auto& receiver = _local_views[i];
-        auto& source = _local_views[i + 1];
-        if (receiver.cached && source.cached) {
-            receiver.drawn = source.drawn = false;
-            ctx.stats.local_shadow_drawn -= 2;
-            ctx.stats.local_shadow_cached += 2;
+    for (u32 i = 0; i < _local_views.size();) {
+        const bool pair = i + 1 < _local_views.size() && _local_views[i + 1].append_depth;
+        const u32 phases = pair ? 2 : 1;
+        if (_local_views[i].cached && (!pair || _local_views[i + 1].cached)) {
+            for (u32 j = 0; j < phases; ++j)
+                _local_views[i + j].drawn = false;
+            ctx.stats.local_shadow_drawn -= phases;
+            ctx.stats.local_shadow_cached += phases;
         }
+        i += phases;
     }
     upload_particle_casts(ctx);
     _owner->flush_to_frame();
