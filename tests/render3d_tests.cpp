@@ -4468,28 +4468,50 @@ void test_gpu_gi_probes_startup() {
             }
         }
 
+        // Move the room into empty space before its probes come up. They must keep their first
+        // update even if the original room could have used those slots for another bounce.
+        gi.probes.per_render = 128;
+        auto moving = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        settle(renderer, r3d, moving, scene, 2);
+        auto raised = GiRooms::dark(camera);
+        raised.global_illumination = gi;
+        rooms.quad(raised, {0, 3.2f, 0}, 'y', 6.4f, 6.4f, {.color = Color::rgb(180, 180, 180)});
+        rooms.quad(raised, {0, 5.2f, 0}, 'Y', 6.4f, 6.4f, {.color = kin::colors::white, .emissive = 1.0f});
+        const auto lit = settle(renderer, r3d, moving, raised, 30);
+        float light = 0;
+        for (float z : {-1.2f, -.4f, .4f, 1.2f})
+            for (float x : {-1.2f, -.4f, .4f, 1.2f})
+                light += block_at(lit, camera, {x, 3.2f, z})[1];
+        assert(light / 16 > 60);
+
         // Light the left half of the floor. The coplanar right half receives the bounce
         // from the ceiling while the first sweep is still incomplete. A black ceiling
         // measures the residual light from the emitter at grazing angles.
         const auto bounce = [&](Color ceiling) {
             auto room = GiRooms::dark(camera);
             room.global_illumination = gi;
-            room.global_illumination.probes.per_render = 128;
             rooms.quad(room, {-1.6f, 0, 0}, 'y', 3.2f, 6.4f, {.color = kin::colors::white, .emissive = 1.0f});
             rooms.quad(room, {1.6f, 0, 0}, 'y', 3.2f, 6.4f, {.color = Color::rgb(180, 180, 180)});
             rooms.quad(room, {0, 2, 0}, 'Y', 6.4f, 6.4f, {.color = ceiling});
             auto fresh = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
-            const auto floor = settle(renderer, r3d, fresh, room, 16);
-            assert(r3d.debug_stats().gi_probes > 16 * room.global_illumination.probes.per_render);
-            float mean = 0;
-            for (float z : {-1.2f, -.4f, .4f, 1.2f})
-                for (float x : {.8f, 1.6f, 2.4f})
-                    mean += block_at(floor, camera, {x, 0, z})[1];
-            return mean / 12;
+            const auto advance = [&] {
+                const auto floor = settle(renderer, r3d, fresh, room, 16);
+                float mean = 0;
+                for (float z : {-1.2f, -.4f, .4f, 1.2f})
+                    for (float x : {.8f, 1.6f, 2.4f})
+                        mean += block_at(floor, camera, {x, 0, z})[1];
+                return mean / 12;
+            };
+            const float first = advance();
+            const float second = advance();
+            assert(r3d.debug_stats().gi_probes > 32 * room.global_illumination.probes.per_render);
+            return std::array{first, second};
         };
-        const float black = bounce(kin::colors::black);
-        const float white = bounce(kin::colors::white);
-        assert(black < 5 && white - black > 34);
+        const auto black = bounce(kin::colors::black);
+        const auto white = bounce(kin::colors::white);
+        assert(black[0] < 5 && white[0] - black[0] > 34);
+        // The second pass should pick up the now-lit ceiling before the regular rotation begins.
+        assert(black[1] < 5 && white[1] - white[0] > 12);
     });
 }
 

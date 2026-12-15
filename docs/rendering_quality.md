@@ -5295,6 +5295,41 @@ before and 38.5 after. A separate check used the thin partition in `test_gpu_gi_
 128 updates per frame. Across eight samples from frame 4 to 64 the dark room's mean over 16
 floor patches peaked at 2.40 before and 2.57 after. The nearest patches were 0.4 m from the wall.
 
+### Atrium second visits during startup
+
+The same scene and cameras compare Kin `51700093` with a second visit to probes near meshes.
+Of 44,928 probes, 17,064 fall within the initial lookup range of a mesh. That leaves enough
+empty slots to revisit all of them during the first sweep. Each render still schedules 817
+probes with 80 rays each. The regular rotation starts on the same frame. Both frame 180
+captures from the rebuilt game matched the diagnostic run byte for byte.
+
+| North wall mean luma | Frame 55 | Frame 180 | Frame 638 | Frame 1096 | First lap increase | Mean increase over 99 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 67.75 | 71.76 | 75.13 | 74.83 | 3.37 | 2.62 |
+| Second visits | 71.31 | 72.67 | 75.17 | 74.83 | 2.51 | 2.02 |
+
+Across frames 541–1096 the north wall's mean absolute frame change stayed at 0.023.
+The earlier convergence brings out the north wall's positive bias against Cycles sooner.
+The table averages the same four frames as above (180, 300, 360 and 540). The spatial
+variation in the error changed very little.
+
+| Wall | Frame 180 mean absolute error | Four-frame mean absolute error | Four-frame mean patch RMS |
+| --- | ---: | ---: | ---: |
+| West | 2.74 → 2.62 | 2.84 → 2.81 | 0.728 → 0.727 |
+| North | 2.31 → 2.27 | 2.67 → 2.76 | 1.147 → 1.144 |
+
+Revisiting surfaces can take more GPU time than visiting empty space. On an RTX 4080
+Laptop GPU, two alternating runs per version of the north camera gave a median ray
+pass of 0.092 → 0.181 ms during frames 21–42, then 0.093 ms in both versions during
+frames 43–55. These are Vulkan timestamps with per-frame image readback disabled.
+
+In the split-floor test the receiving side rose from 40.8 to 63.7 green levels between
+frames 16 and 32 with a white ceiling. It stayed below 3 with a black ceiling. A second
+test raised the entire room after two frames. Reassigning empty slots unconditionally
+left the floor black at frame 32 after a 3.2 m move. Restoring slots within lookup range
+of the moved meshes recovered the previous 101.2 levels. All 33 sampled means matched
+the previous schedule across raises of 2.8, 3.2 and 3.4 m.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

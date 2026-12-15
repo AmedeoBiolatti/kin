@@ -773,6 +773,7 @@ private:
         std::array<std::array<i32, 3>, max_gi_levels> probe_origin{};
         std::vector<u32> pending; // probes to trace before the others (a stored index, the level in the top 8 bits)
         std::vector<u8> waiting;  // a probe each (level by level): 1 while it is in `pending`
+        std::vector<u32> initial_revisits; // empty-space probe -> receiver to revisit during a fixed grid's first sweep
         bool probes_valid = false;
         std::array<u32, max_gi_levels> next{}; // each level's turn: the probe it updates next
         u64 updates = 0;

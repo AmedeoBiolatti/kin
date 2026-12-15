@@ -356,41 +356,48 @@ u32 wrap(i32 v, i32 s) {
     return static_cast<u32>(r < 0 ? r + s : r);
 }
 
+// Paint the lookup footprint in wrapped probe storage. Bound the work on overlapping mesh bounds.
+template <typename T>
+bool mark_probe_bounds(std::span<T> values, T value, const std::array<u32, 3>& counts,
+                       const std::array<i32, 3>& origin, f32 pitch, f32 radius,
+                       std::span<const std::pair<u64, Bounds3D>> copies) {
+    std::size_t budget = 4 * values.size();
+    for (const auto& [key, box] : copies) {
+        std::array<i32, 3> lo{}, hi{};
+        u32 volume = 1;
+        for (int a = 0; a < 3; ++a) {
+            const f32 start = f32(origin[a]), end = start + f32(counts[a]);
+            lo[a] = i32(std::clamp(std::ceil(axis_of(box.min, a) / pitch - radius), start, end));
+            hi[a] = i32(std::clamp(std::floor(axis_of(box.max, a) / pitch + radius) + 1.f, start, end));
+            volume *= u32(hi[a] - lo[a]);
+        }
+        if (volume >= budget)
+            return false;
+        budget -= volume + 1;
+        if (!volume)
+            continue;
+        for (i32 z = lo[2]; z < hi[2]; ++z) {
+            const u32 slice = counts[1] * wrap(z, i32(counts[2]));
+            for (i32 y = lo[1]; y < hi[1]; ++y) {
+                const u32 row = counts[0] * (slice + wrap(y, i32(counts[1])));
+                for (i32 x = lo[0]; x < hi[0]; ++x)
+                    values[row + wrap(x, i32(counts[0]))] = value;
+            }
+        }
+    }
+    return true;
+}
+
 // A cold level can take dozens of frames to fill. Cover likely receivers across the window before empty space.
-// Use the placement scratch and rewrite just this level's entries, leaving scroll and refresh order alone.
-void order_initial_probes(std::span<u32> pending, std::span<u8> rank, u32 level, const std::array<u32, 3>& counts,
-                          const std::array<i32, 3>& origin, f32 pitch, f32 normal_bias,
-                          std::span<const std::pair<u64, Bounds3D>> copies) {
+// Return the length of the prefix within lookup range of a mesh.
+u32 order_initial_probes(std::span<u32> pending, std::span<u8> rank, u32 level, const std::array<u32, 3>& counts,
+                         const std::array<i32, 3>& origin, f32 pitch, f32 normal_bias,
+                         std::span<const std::pair<u64, Bounds3D>> copies) {
     // At a normal-biased lookup the nearest probe is within half a spacing on each axis, the other corners
     // within one. Mark the wider footprint first so overlapping copies always keep the higher priority.
     std::fill(rank.begin(), rank.end(), 16);
     const auto mark = [&](f32 radius, u8 priority) {
-        // Bound repeated work on overlapping mesh bounds. Dense levels can just use the spatial order below.
-        std::size_t budget = 4 * rank.size();
-        for (const auto& [key, box] : copies) {
-            std::array<i32, 3> lo{}, hi{};
-            u32 volume = 1;
-            for (int a = 0; a < 3; ++a) {
-                const f32 start = f32(origin[a]), end = start + f32(counts[a]);
-                lo[a] = i32(std::clamp(std::ceil(axis_of(box.min, a) / pitch - radius), start, end));
-                hi[a] = i32(std::clamp(std::floor(axis_of(box.max, a) / pitch + radius) + 1.f, start, end));
-                volume *= u32(hi[a] - lo[a]);
-            }
-            if (volume >= budget)
-                return false;
-            budget -= volume + 1;
-            if (!volume)
-                continue;
-            for (i32 z = lo[2]; z < hi[2]; ++z) {
-                const u32 slice = counts[1] * wrap(z, i32(counts[2]));
-                for (i32 y = lo[1]; y < hi[1]; ++y) {
-                    const u32 row = counts[0] * (slice + wrap(y, i32(counts[1])));
-                    for (i32 x = lo[0]; x < hi[0]; ++x)
-                        rank[row + wrap(x, i32(counts[0]))] = priority;
-                }
-            }
-        }
-        return true;
+        return mark_probe_bounds(rank, priority, counts, origin, pitch, radius, copies);
     };
     if (!mark(1.f + normal_bias, 8) || !mark(.5f + normal_bias, 0))
         std::fill(rank.begin(), rank.end(), 0);
@@ -405,6 +412,7 @@ void order_initial_probes(std::span<u32> pending, std::span<u8> rank, u32 level,
     std::exclusive_scan(offsets.begin(), offsets.end(), offsets.begin(), 0u);
     for (u32 i = 0; i < rank.size(); ++i)
         pending[offsets[rank[i]]++] = i | (level << 24);
+    return offsets[15];
 }
 
 // A box of a level's window, in its blocks of 8 x 8 x 8 (window coordinates), from `lo` up to, not with, `hi`.
@@ -1554,6 +1562,14 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     g.key = settings.value;
     if (!same_copies) {
         g.copies = std::move(now);
+        // Keep the original turn of any empty slot now within reach of a mesh. The distance flood
+        // extends well beyond the changed surfaces. Using its whole region would cancel unrelated visits.
+        if (!g.initial_revisits.empty()) {
+            const u32 end = static_cast<u32>(g.initial_revisits.size());
+            if (whole || !mark_probe_bounds(std::span{g.initial_revisits}, end, g.probe_counts, g.probe_origin[0],
+                                            g.cell * f32(g.spacing), 1.f + gi_normal_bias, g.copies))
+                g.initial_revisits.clear();
+        }
     }
     // Area lights (emitters Exact): the copies' triangles and emitters, made again when the copies change; nothing
     // without a copy that can be one (an emitter the GI numbers, without emissive or base-colour maps), so that such a
@@ -2780,6 +2796,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             g.lit = false;
             g.waiting.assign(total, 0);
             g.pending.clear();
+            g.initial_revisits.clear();
         }
     } catch (const std::exception& e) {
         KIN_LOG_WARN_F("render", "3D: the GI probes could not be made",
@@ -3174,8 +3191,15 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     if (fresh && batch_size < per_level) {
         for (u32 k = 0; k < levels; ++k) {
             const f32 pitch = g.cell * f32(spacing << k);
-            order_initial_probes(std::span{g.pending}.subspan(k * per_level, per_level), mark, k, counts,
-                                 probe_origin[k], pitch, gi_normal_bias, g.copies);
+            const u32 receivers = order_initial_probes(std::span{g.pending}.subspan(k * per_level, per_level), mark,
+                                                      k, counts, probe_origin[k], pitch, gi_normal_bias, g.copies);
+            // Let the first bounce feed a second pass before the regular rotation. Only borrow empty slots
+            // if the entire footprint fits again, so no part of the room gets preferential treatment.
+            if (levels == 1 && g.fixed_outer && receivers >= batch_size && receivers <= per_level / 2) {
+                g.initial_revisits.assign(per_level, per_level);
+                for (u32 j = 0; j < receivers; ++j)
+                    g.initial_revisits[g.pending[receivers + j]] = g.pending[j];
+            }
         }
     }
     const u32 weights = (1u << levels) - 1;
@@ -3186,11 +3210,21 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     batch.reserve(batch_size);
     const std::size_t taken = std::min<std::size_t>(g.pending.size(), batch_size);
     for (std::size_t i = 0; i < taken; ++i) {
-        const u32 entry = g.pending[i];
+        u32 entry = g.pending[i];
+        if (!g.initial_revisits.empty()) {
+            const u32 revisit = g.initial_revisits[entry];
+            // An increased ray budget can put both visits in the same dispatch.
+            if (revisit < per_level && !g.waiting[revisit]) {
+                g.waiting[entry] = 0;
+                entry = revisit;
+            }
+        }
         batch.push_back(entry);
         g.waiting[(entry >> 24) * per_level + (entry & 0xffffffu)] = 2;
     }
     g.pending.erase(g.pending.begin(), g.pending.begin() + static_cast<std::ptrdiff_t>(taken));
+    if (g.pending.empty() && !g.initial_revisits.empty())
+        std::vector<u32>{}.swap(g.initial_revisits);
     {
         const u32 room = static_cast<u32>(batch_size - batch.size());
         u32 given = 0;

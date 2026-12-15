@@ -1353,7 +1353,13 @@ the plan's G5b results.
   corners of their lookup cells, then the remaining probes. It estimates the first two groups from mesh bounds
   expanded by half and one probe spacing respectively, plus the normal bias. Within each group it visits one
   corner of every 2 × 2 × 2 cell at a time, in opposite pairs. If too many bounds overlap, it uses that spatial
-  order alone to bound CPU work. This changes only the initial queue. Scrolling still prioritizes new probes.
+  order alone to bound CPU work.
+  On a fixed, single-level grid, Kin can revisit the first two groups during the initial fill. They must
+  span at least one batch and fit twice in the grid. The second pass uses slots outside the initial mesh
+  bounds and their lookup range, so light can bounce again before the first full rotation. If a mesh moves
+  within reach of a queued slot, the original probe keeps its turn. Increasing the budget
+  cannot dispatch the same probe twice in a batch. All slots take part in the regular rotation, which starts
+  at the usual time. Scrolling still prioritizes new probes.
   The others take turns. With three levels, 4 of 7 updates go to the first (round the camera, most of the picture),
   2 to the next and 1 to the third. Each probe keeps its irradiance (octahedral, 6 x 6 texels) and the mean and
   mean square of its rays' distances (14 x 14). It keeps up to `hysteresis` (0.97) of its previous light.
