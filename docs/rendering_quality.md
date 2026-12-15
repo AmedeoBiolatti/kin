@@ -6063,6 +6063,74 @@ a panel mean of −3.59 and a relative patch error of −0.06. The
 remaining broad bias is sensitive to sky lighting, while the
 local contrast still depends on sunlight.
 
+### What column 2 contributes to the north wall
+
+The [probe trace](#tracing-atrium-wall-light-back-to-probes) attributed
+39–41% of the incoming light at (968, 565) to the shaft and base.
+To test the error, compare three scenes in Kin `1cd67c5b` and Cycles
+with gallery `ecb0053`. Keep the brass capital throughout. First remove
+the shaft and base. Then insert them as absorbers. Finally restore
+their materials. The absorber sets only the two instances’ GI voxel
+albedo to zero in Kin, preserving occupancy, normals and shadow maps.
+Cycles uses black diffuse surfaces. Both panels see the wall directly.
+
+These are mean display levels over the same 44 × 44 pixels, with fog
+and bloom off. Error is Kin minus Cycles. Each middle row measures
+the change from the previous scene, so the first three rows sum to
+the original error up to rounding.
+
+| Lower right (968, 565) | Kin 180 | Cycles 180 | Error 180 | Kin 360 | Cycles 360 | Error 360 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shaft and base absent | 76.14 | 73.95 | +2.19 | 76.14 | 73.80 | +2.34 |
+| Change from adding absorbers | −15.48 | −18.45 | +2.97 | −15.79 | −19.87 | +4.08 |
+| Change from restoring materials | +24.35 | +26.72 | −2.37 | +25.67 | +27.18 | −1.51 |
+| Original scene | 85.01 | 82.23 | +2.79 | 86.02 | 81.11 | +4.91 |
+
+The shadow is too weak. The smaller increase from restoring the
+materials hides some of that error in the displayed image. This
+comparison includes later bounces, filtering and tone mapping. In
+scene-linear luma the original error was +0.00489 and +0.00902,
+while restoring the materials contributed −0.00161 and +0.00077.
+These estimates invert the unsaturated Kin channels through sRGB,
+ACES and exposure 0.95 and use the linear Cycles EXRs directly.
+
+Switching off the sun in both renderers left −2.79 and +0.25 display
+levels of error. Withholding direct sun only from the floor left
++1.30 and +3.96. For that pair, skip sunlight on upward floor voxels
+in Kin and exclude the floor from the sun’s receiver collection in
+Cycles. The floor accounts for part of the excess at both frames.
+Removing the north ledge instead left +2.99 and +4.71. These separate
+tests overlap with the column paths. Cycles still masks portals and
+its point lights lack Kin’s range cutoff.
+
+**Where the rays land.** At the lower patch, the shaft and base cover
+18.0% of a cosine-weighted hemisphere facing out from the wall. This
+uses four scrambled Sobol sets of 131,072 rays over the patch, testing
+the exported 40-sided shaft, base and intervening ledge. Summing the
+actual probe weights before multiplying by radiance gave 18.6% and
+18.5%. Similar total coverage can hide different individual hits.
+
+Reconstruct each stored ray from its probe index, update rotation
+and origin. The largest direction difference on recorded sky rays
+was 0.000025 in vector length. Intersect each ray credited with
+direct sun from the shaft against its convex mesh, expanding every
+face plane by 1 mm. The last two columns give the fraction of that
+shaft sunlight carried by rays that still miss the mesh. Use the
+original angular, history and receiver weights before filtering.
+
+| Patch | Shaft response error 180 | Shaft response error 360 | Miss share 180 | Miss share 360 |
+| --- | ---: | ---: | ---: | ---: |
+| Lower (968, 565) | −1.68 | −0.20 | 13.5% | 5.1% |
+| Upper (1072, 206) | +3.88 | +3.99 | 32.6% | 29.4% |
+
+Here the absorber replaces just the shaft. Expanding the mesh by
+3 mm gave the same rounded shares. A miss can expose a different
+lit surface, so its share does not predict the change in wall luma.
+The upper patch is a useful test of whether continuing past a
+conservative voxel hit recovers the right surface. Check the lower
+patch at the same time because the shaft response there already
+runs low in display levels.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
