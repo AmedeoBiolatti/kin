@@ -4,8 +4,8 @@
 Measure the difference between that estimate and the light arriving at
 selected visible surfaces. Reconstruct the **difference** across each surface.
 The [frozen-frame experiment](#triangle-gather-on-the-north-wall) found
-that triangle hits improve both north panels. Preserving that improvement
-with few samples remains open.
+that triangle hits improve both north panels. The [fixed-budget replay](#adaptive-filtering-at-a-fixed-query-budget)
+retains much of that gain on average, with too much variation between runs.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -231,6 +231,88 @@ rays before shadow or portal queries.
   inputs, capture sources and analysis. Extract it and run
   `python3 replay.py` with NumPy and SciPy to regenerate the tables.
 
+## Adaptive filtering at a fixed query budget
+
+**Decision, 16 December 2026.** Keep the existing renderer. Narrowing the
+filter as samples accumulate helped the patch. Narrowing too far brought
+back visible-scale noise. The best compromise below cleared all four
+numerical thresholds in only **29 of 64** comparisons on frames 180 and
+360, even with 256 frames of uninterrupted reuse.
+
+### What fits in a frame?
+
+On Kin `719d3eff` and gallery `ecb0053`, divide each original 8 × 8 set
+into four batches of 16 rays. Each batch takes one randomly assigned
+child from each 4 × 4 stratum. Count every ray query including shadows
+and portal segments. The three frozen frames averaged 2.20–2.38 queries
+per ray. At 13,072 available queries that would allow about 343–372
+complete batches per frame on average. A single batch reached 63 queries.
+
+Compare the same directions with three actual world fields. Keep
+817 × 80 as the reference. Try 817 × 64 or 653 × 80 to pay for the
+receiver rays. The latter reserves 48 additional slots which we leave
+unused. Allow the two masks 2,596 queries per simulated frame, their
+share by screen area. Shuffle anchors, finish each sweep before the
+next and defer the last batch if its recorded cost would exceed the
+limit. This assumes perfect knowledge of batch costs. Real scheduling,
+invalidation and GPU time remain open.
+
+Sweep all four grid phases at 16 px and nine at 24 px, retaining both
+borders. Use four disjoint ray sequences and two Cycles seeds per frame.
+At each of 16, 32, 64, 128 and 256 simulated frames, score the same
+samples as full light, filtered full light or a filtered signed difference.
+The two pitches averaged 337 and 687 rays per anchor respectively by
+frame 256. The baseline uses the stored half-float surface light here.
+Its MAE differs slightly from the earlier measurement before storage.
+The 80-ray control reproduced both original images byte for byte.
+
+### Where to stop narrowing
+
+Blend filtered differences linearly between Gaussian widths 0.5, 1, 2
+and 3 in anchor intervals. For the count rule use σ = 24 / √N with N
+accumulated rays, clamped to this range. For the noise rule divide the
+estimated relative standard error by 0.015 × √(4π), then clamp. This
+approximates a 1.5% noise target for a continuous Gaussian under independent
+sampling. Smooth both the variance of the mean and the light at σ = 1
+before taking the ratio. Neither rule sees the reference.
+
+| World probes × rays | Receiver at 16 px, 256 simulated frames | Wall MAE | Contrast RMS | Patch error | Absolute edge bias | Bottom 28 px MAE, right |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 817 × 80 | Current, no gather | 18.58 | 3.62 | 6.38 | 21.06 | 22.26 |
+| 817 × 64 | No gather | 18.39 | 4.46 | 8.53 | 20.43 | 35.09 |
+| 653 × 80 | No gather | 18.54 | 3.98 | 6.56 | 23.87 | 22.95 |
+| 817 × 64 | Count | 11.07 | 3.77 | 3.87 | 4.68 | 15.18 |
+| 653 × 80 | Fixed σ = 2 | 10.40 | 3.32 | 5.36 | 4.18 | 14.10 |
+| 653 × 80 | Noise | 10.54 | 4.01 | 3.19 | 3.68 | 13.64 |
+| 653 × 80 | Count | 10.44 | 3.72 | 3.58 | 3.76 | 13.68 |
+| 653 × 80 | Count with minimum width 1.5 | **10.39** | **3.52** | **4.04** | **3.85** | **13.76** |
+
+With 653 × 80, the count rule moved from 3.58 contrast RMS at 128
+frames to 3.72 at 256 even as patch error fell from 5.21 to 3.58.
+At 24 px it ended at 3.63 and 4.59. Averaging the four 16 px outputs
+before scoring gave 2.97 pooled contrast RMS at 256. Variation about
+that mean contributed 2.26 RMS in quadrature. This diagnostic costs
+four sequences. It suggests reducing sample noise before spending more
+work on filter weights.
+
+The last row is an **exploratory** follow-up after inspecting the results.
+It limits the blend to the midpoint between widths 1 and 2. It changes
+only the 256-frame checkpoint. Left and right MAE were 11.55 and 9.25.
+Absolute edge bias passed in all 64 cases, contrast RMS in 44 and patch
+error in 40. These comparisons share frames and reference images.
+Frame 300, a separate lamp position reserved for checking the original
+rules, gave 10.60 MAE, 3.43 contrast RMS and 3.76 patch error with the
+limit. It was already visible when choosing that limit.
+
+Next compare lower-variance direction sets using the same query ledger
+and early checkpoints. Preserve 80 rays per world update as a control.
+Refreshing 653 probes lengthens a sweep from 55 to 69 frames, so test
+moving lights and newly exposed surfaces before considering that trade.
+No live filter, motion, additional camera or frame-time claim follows
+from this static replay. The offline inputs, capture sources and tables
+are in `out/runs/gi-receiver-triangles/budget.zip`. Run `python3 replay.py`
+and `python3 limit.py` from the extracted directory with NumPy and SciPy.
+
 ## Proposed renderer
 
 ### 1. Keep the world estimate independent
@@ -394,5 +476,5 @@ Start with the main view only.
 | Cost control | Verify the inactive path is identical. Record added bytes, allocations and all GI phases including query preparation and reconstruction. Keep timed runs separate from instrumented captures per the [validation guide](rendering_validation.md#scene-quality-timing-and-memory-evaluation). |
 
 The frozen north-wall result supports keeping the world field intact.
-The next decision is whether a sparse estimate can preserve the measured
-contrast improvement within the frame budget.
+The next decision is whether lower-noise samples can preserve the
+contrast improvement within a short, bounded history.
