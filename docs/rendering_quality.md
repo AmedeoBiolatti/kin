@@ -6685,6 +6685,66 @@ with Kin's GI and 1.490 with the substitution. The latter is a
 diagnostic, with material, reflections, AO and directional shading
 still evaluated by Kin.
 
+### Sources of the north wall brightness error
+
+The right edge receives too much bounced sunlight from the shaft of
+column 2. Most of that excess is already present in the raw probe
+blend. The dark-looking patch at (1031, 533) has a different pattern.
+Its indirect light is slightly brighter than Cycles, but the wider
+neighborhood brightens even more. The shaft alone contributes little
+to that contrast error.
+
+Use frames 180 and 360 from the [lamp range comparison](#lamp-range-and-north-wall-brightness).
+Keep the original white receiver's meshes, material pages and sky,
+with the current camera and matched lamp settings. Measure indirect
+diffuse light on a white camera-only surface 0.2 mm in front of the
+wall. Exclude direct light on the receiver. In Cycles, render at
+640 × 360 with 256 samples per pixel, seed 0, without denoising.
+Apply a Gaussian with σ = 2 samples within each panel, then expand
+both renderers' measurements to the original pixel grid.
+
+For each group, subtract a run with direct sunlight withheld from
+those surfaces from the fully lit run. Keep geometry, lamps, sky,
+emission and subsequent bounces active. Use light linking in Cycles
+and mask sunlight at voxel lighting in Kin. Around (4.5, −8.4) in
+the horizontal plane, include the wider base footprint through
+0.48 m to catch cells occupied by its vertical sides. This can
+assign some low shaft fragments to the base. Measure groups together
+as well as separately because filtering and ledge correction make
+the response nonlinear. Rows overlap and need not sum to the total.
+
+Values are mean signed Kin minus Cycles in linear luminance of
+irradiance divided by π, scaled by 1,000, before wall material and AO.
+The edge covers x = 1047–1094 and y = 150–587. Patch contrast uses
+the same 44 × 44 region and 29 px minus 117 px means as above.
+
+| Indirect source | Right panel | Rightmost 48 px | Patch | Patch contrast |
+| --- | ---: | ---: | ---: | ---: |
+| All indirect light | +21.13 | +21.20 | +4.41 | −6.10 |
+| Bounced sunlight | +16.01 | +17.13 | −2.84 | −6.84 |
+| Sky, lamps and emission | +5.12 | +4.07 | +7.24 | +0.74 |
+| Floor | +0.52 | −2.64 | −2.75 | −0.70 |
+| Column 2 shaft | +6.41 | +18.93 | +5.69 | −0.10 |
+| Column 2 base | −2.02 | −1.77 | −2.27 | −0.10 |
+| Floor, shaft and base together | +5.63 | +15.39 | +0.68 | −3.93 |
+| Remaining sunlit surfaces | +10.38 | +1.74 | −3.51 | −2.91 |
+
+At the edge, the shaft error goes from +19.96 in the probe blend
+to +19.28 after temporal and surface filtering and +18.93 after ledge
+correction. Repeating Cycles with seed 37 gives +19.30 at the last
+stage. The combined floor, shaft and base patch contrast error goes
+from −3.93 to −4.75 with the second seed. Its sign is more reliable
+than its exact magnitude.
+
+**Filter trial.** Reducing weights for brighter neighbors and tapering
+the outer ring improved patch contrast error from −1.205 to −1.058
+display levels across frames 180, 300 and 360. North wall MAE went
+from 2.592 to 2.577, but with a second probe sequence it went from
+3.000 to 3.002. West wall MAE rose from 2.328 to 2.358 at 180 and
+360 against the older unlimited-lamp reference. Keep the existing
+filter. Inspect the hits on the shaft that feed the outermost probes
+before adjusting spatial weights further.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
