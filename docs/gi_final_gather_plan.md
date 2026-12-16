@@ -3,7 +3,9 @@
 **Proposal, 16 December 2026.** Keep the world probes for reusable light.
 Measure the difference between that estimate and the light arriving at
 selected visible surfaces. Reconstruct the **difference** across each surface.
-The first runtime prototype should use real triangle hits at those samples.
+The [frozen-frame experiment](#triangle-gather-on-the-north-wall) found
+that triangle hits improve both north panels. Preserving that improvement
+with few samples remains open.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -103,6 +105,131 @@ history lag or frame cost. Keep the 24 px case as a lower-density control.
 Local capture scripts and measurements are in `out/runs/gi-rethink/`
 (`gather.py`, `analysis.py`, `replay.py`, `voxel_replay.py`, `results.csv`
 and `replay.csv`). The reference arrays are in `out/runs/gi-north-spatial/`.
+
+## Triangle gather on the north wall
+
+**Decision, 16 December 2026.** Continue to the sparse reconstruction
+experiment. The high-sample gather clears all four numerical north-wall
+thresholds in each frame and seed with two ray sequences. The proposed
+16 px correction filter loses most of the patch improvement. Keep the
+live renderer unchanged.
+
+### Measuring the signal
+
+At Kin `5e1bf15f` and gallery `ecb0053`, a diagnostic Vulkan dispatch
+reused the hybrid reflection acceleration structure, triangle attributes,
+material maps, portals and world probe bindings. Run after normal GI on
+the same frames, panels and directions as the voxel trial above. Use
+geometric normals for the cosine and shadow origin, the GI directional
+metal response for sunlight, shadow rays to the sun and lamps, the GI sky
+level on misses and probe feedback at the hit. Count one-sided backs as
+black. Record the source sums and a sample instance, primitive, signed
+distance and luminance per anchor. Keep the result outside the render.
+
+The following rows use 4,096 rays per anchor and bilinear interpolation
+at about 8 px spacing. Only the 70 mm rows share both ray origins and
+directions across representations. The 2 mm start is a fixed offset for
+this flat wall. There were no hits within 1 mm or unresolved paths in
+either triangle sequence at that offset.
+
+| Estimate | Wall MAE | Left MAE | Right MAE | Contrast RMS | Patch error | Right edge bias | Bottom 28 px MAE, right |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current filtered GI | 18.70 | 16.16 | 21.22 | 3.62 | 6.38 | +21.20 | 22.37 |
+| Triangles, 70 mm | 13.76 | 14.11 | 13.42 | 2.99 | 2.34 | +6.79 | 25.47 |
+| Triangles, 2 mm | **10.10** | 11.14 | 9.06 | **2.28** | **0.99** | **+4.50** | **10.18** |
+| Triangles, 2 mm, second sequence | 9.83 | 10.81 | 8.85 | 2.29 | 1.60 | +4.11 | 9.96 |
+
+At 70 mm the comparable black-back voxel estimate gave 22.29 MAE and
+6.07 contrast RMS. The triangle path changes hit lighting as well as
+visibility. The comparison cannot assign the gain to geometry alone.
+Moving the triangles' ray origin closer also matters, especially at the
+bottom of the right panel.
+
+### Which surface supplied the light?
+
+The first triangle trial gave **47.55 MAE**. The reflection material
+defaults to clamping. Applying the floor's world XZ coordinates with
+that sampler extended the texture border across several metres.
+The [voxel path](../engine/src/renderer/gpu/gpu_gi3d.cpp) repeats the
+stand-in. Wrapping the floor UV into its four-metre square before reading
+the same maps fixed the diagnostic. This was an error in the trial.
+It does not explain the original renderer's wall error.
+
+For a direct check, render the white receiver in Cycles at 512 samples
+per pixel with only the sun, one bounce and no direct lighting on the
+receiver. With zero bounces this gave zero. Use light linking to illuminate
+only the floor or only the shaft of column 2, seed 0. Average the two
+frames. The numbers below are signed differences from those isolated
+first-bounce references. The earlier [source study](rendering_quality.md#sources-of-the-north-wall-brightness-error)
+also included later bounces.
+
+| First-bounce sun | Right panel | Right edge | Patch | Patch contrast |
+| --- | ---: | ---: | ---: | ---: |
+| Floor with clamped UV | −61.59 | −61.55 | −75.40 | −12.09 |
+| Floor with repeated UV | +3.76 | +2.81 | +9.14 | +0.54 |
+| Shaft, either trial | −0.65 | −1.17 | −4.93 | −0.37 |
+
+For the full corrected gather, compare with two-seed Cycles controls for
+one-bounce sun and directly visible sky and emission. Subtract both
+controls from the full reference to estimate the remainder. At the right
+edge, first-bounce sun contributes +3.86 error, visible sky and emission
++2.04, and lamps plus remaining transport −1.40. At the patch these
+contributions are +3.95, +3.03 and −9.59. Some errors still cancel.
+
+### What survives at lower density?
+
+Subsample the 2 mm gather at roughly 16 px, retaining both borders
+(812 anchors across both panels). Compare interpolated light with the
+filtered difference from current GI. Use the same fixed grid in each
+row. For each lower count, take four disjoint subsets starting at
+stratified sets 0, 16, 32 and 48 in the first sequence. Average metrics
+over subsets, frames and reference seeds. The subset replay uses half
+precision for the stored sums of 64 rays. At 4,096 rays the maximum
+change in an anchor from rounding was below 0.06.
+
+| Rays per anchor | Reconstruction | Wall MAE | Contrast RMS | Patch error | Bottom 28 px MAE, right |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4,096 | Interpolation only | 10.01 | 2.77 | 0.34 | 10.51 |
+| 4,096 | Difference, σ = 1 | 10.13 | 2.52 | 2.80 | 12.79 |
+| 4,096 | Difference, σ = 2 | 10.28 | 2.95 | 5.15 | 14.10 |
+| 256 | Interpolation only | 14.63 | 8.03 | 3.88 | 14.72 |
+| 256 | Difference, σ = 1 | 11.09 | 4.16 | 1.31 | 14.14 |
+| 256 | Difference, σ = 2 | 10.76 | 3.12 | 4.14 | 15.37 |
+| 64 | Difference, σ = 2 | 11.87 | 3.79 | 4.67 | 19.37 |
+
+The wide filter leaves the baseline's local contrast in place even after
+the sampled light has converged. At 64 rays, it still leaves more
+contrast error than current GI. The apparently better patch score at
+256 than 4,096 varies with the chosen subsets. Treat it as a noisy
+estimate. Next compare a narrower filter as confidence grows with
+unfiltered light and fixed widths, across grid phases and held-out views.
+Measure how quickly a bounded number of new paths can reach that
+confidence. Even 64 rays on just these panels require 51,968 primary
+rays before shadow or portal queries.
+
+### Checks and limits
+
+- The GPU control returned exactly 1 for a constant sky, 0 for an
+  absorbing wall and 0.75 for one quarter of paths absorbed. The first
+  lane at every anchor provided 2,294 triangle hits across both frames.
+  Reconstructing the points independently from the exported meshes gave
+  a maximum triangle discrepancy below 0.004 mm and no side mismatch.
+  These records cover one angular stratum. Both runs' ordinary output
+  matched the original frames byte for byte.
+- This is a partial scene test. The 55-instance hybrid scene lacks the
+  non-shadow-casting orb mesh and the planar mirror surface. The orb
+  lamp remains active. Portals use Kin links, which the Cycles snapshot
+  does not reproduce. The scene has no explicit area emitters. The
+  diagnostic identified the projected floor from its captured instance.
+  A live implementation must carry projection and wrapping with the
+  material and verify GI scene coverage, including emissive geometry.
+- No live reconstruction, displayed correction, motion or timing was
+  tested. The diagnostic uses 12,386,304 primary rays per full estimate
+  per frame. The inactive path and other scenes remain unchanged.
+  Local evidence under `out/runs/gi-receiver-triangles/` includes the
+  signed error maps in `north.png` and an offline `replay.zip` with
+  inputs, capture sources and analysis. Extract it and run
+  `python3 replay.py` with NumPy and SciPy to regenerate the tables.
 
 ## Proposed renderer
 
@@ -266,6 +393,6 @@ Start with the main view only.
 | Time | Run paired A/A then alternating A/B on identical hardware at 720p and 1440p. Target parity. Reject a repeatable increase above 2% in median or 5% in p95 whole-frame time on any covered workload. If noise masks those limits, leave the result open. Report cold start, first appearance, crossings, CPU, GPU and p99 separately. |
 | Cost control | Verify the inactive path is identical. Record added bytes, allocations and all GI phases including query preparation and reconstruction. Keep timed runs separate from instrumented captures per the [validation guide](rendering_validation.md#scene-quality-timing-and-memory-evaluation). |
 
-The first decision is whether accurate intersections and hit lighting can
-deliver a useful correction with the world field left intact. A successful
-reference replay alone does not justify changing Kin's defaults.
+The frozen north-wall result supports keeping the world field intact.
+The next decision is whether a sparse estimate can preserve the measured
+contrast improvement within the frame budget.
