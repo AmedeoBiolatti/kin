@@ -6273,6 +6273,74 @@ display error warrants a separate test of direct and material shading.
 Repeating the full Cycles controls with seed 83 gave correlations of
 0.95–0.97 between the two resulting local error maps after replacement.
 
+### Bounced sunlight on the Atrium north wall
+
+The dark patch at (1031, 533) sits about 65 cm above the terrazzo
+ledge. Removing the ledge in both renderers left most of the local
+contrast error. In frames 180 and 360 the signed error went from
+−1.69 and −1.68 to −1.37 and −1.31 display levels. The bright strip
+below the patch contributes to the contrast.
+
+**Trace the incoming light.** Repeat the [white receiver test](#do-probe-weights-cause-the-dark-patches-in-atrium)
+on Kin `d66dfad7` and gallery `ecb0053`. Use the same 256-sample Cycles
+seed 0 on both sides of each subtraction. Withhold sunlight from
+all GI surfaces, just the floor, or just column 2's shaft and base.
+In Kin, skip sunlight on upward floor voxels or in the bounds of
+the shaft and base, excluding the floor. In Cycles select the meshes
+by light linking. Keep the sky and lamps. Each row gives the original
+minus the corresponding control, including later bounces. Filtering
+and the ledge correction are nonlinear, so the rows need not add up.
+
+At (1031, 533), average the 29 px minus 117 px contrast over the same
+44 × 44 pixels. Values are linear luma of irradiance / π × 1,000,
+with frames 180 and 360 paired in each cell.
+
+| Sunlight contribution | Cycles | Probe blend | After smoothing | Original ledge correction | Revised correction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All bounces | 24.59 / 24.77 | 4.32 / 19.79 | 1.81 / 3.20 | 9.67 / 11.08 | 11.98 / 13.40 |
+| Sun on floor | 12.43 / 12.48 | −2.34 / 3.13 | −1.05 / −0.30 | 6.12 / 6.95 | 8.23 / 9.09 |
+| Sun on column 2 | 10.70 / 10.68 | 10.20 / 20.53 | 3.95 / 4.37 | 6.80 / 6.51 | 7.63 / 7.14 |
+
+With bounced sunlight disabled, the original indirect contrast error
+was only +0.22 and +0.24 in these units. The blend already misses
+the floor gradient. Smoothing also weakens the column signal, whose
+raw estimate varies by a factor of two between frames.
+
+**Correct the ledge area.** The lookup along the receiver normal
+ends at the centre of the last voxel. Include the outer half-cell in
+the strip's area when estimating its solid angle. The sample positions,
+ray budget, history and 20% limit stay fixed. In the bottom 28 rows
+of the right panel, removing the ledge increased indirect light by
+43.08 / 43.17 in Cycles (mean of seeds 0 and 37). Kin recovered
+35.69 / 30.39, up from 27.26 / 22.01.
+
+Compare the rendered wall to Cycles in frames 180, 300, 360 and 540.
+Average each frame's metric in display levels. The lower right region
+uses x = 885–1094 and y = 476–587. Compute local contrast over the
+full panel before cropping.
+
+| North wall measurement | Before | After |
+| --- | ---: | ---: |
+| Mean absolute error across both panels | 1.937 | 1.927 |
+| Local contrast RMS across both panels | 0.866 | 0.860 |
+| Local contrast RMS in the lower right | 1.113 | 0.957 |
+| Mean absolute error in the bottom 28 rows on the right | 3.389 | 2.838 |
+| Signed local error at (1031, 533) | −1.723 | −1.436 |
+
+The dark patch itself changed by less than 0.001 display levels on
+average in each frame. Darkening the nearby strip reduced the contrast
+error. The last six rows on the right still receive substantial
+screen-space occlusion. Their mean signed error went from +0.68 to
+−0.77 and their mean absolute error from 2.09 to 2.08. Frame 180
+worsened there from 1.80 to 2.37. Widening the radial falloff as well
+raised whole-wall contrast RMS to 0.874, so the falloff stays unchanged.
+
+A second probe rotation sequence (offset 7,313) reduced lower-right
+contrast RMS from 1.17 to 1.02 and 1.19 to 1.01 in frames 180 and
+360. Across both panels it increased RMS by less than 0.003 in each.
+West MAE and contrast RMS changed by less than 0.00001 on average
+over those two frames with the original sequence.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

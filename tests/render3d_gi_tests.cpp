@@ -1451,11 +1451,12 @@ void surface_reconstruction_contracts(Window& window) {
                     need(std::abs(channel - .025f) < .001f, "edge shifted the ramp by a texel or more");
                 else if (name == "filter_narrow_strip")
                     need(channel >= .0249f && channel <= .0401f, "one-sided filter overshot its input range");
-                else if (name == "filter_contact_dark")
-                    need(channel >= .0199f && channel < .024f, "missing or excessive ledge shadow");
-                else if (name == "filter_contact_bright")
-                    need(channel > .026f && channel <= .0301f, "missing or excessive reflected light");
-                else
+                else if (name == "filter_contact_dark" || name == "filter_contact_bright") {
+                    // For a long strip of depth 2 seen from 1.5 cells above, the diffuse view factor is
+                    // (1 - 1.5 / sqrt(1.5^2 + 2^2)) / 2 = 0.20. Allow a quarter for the finite footprint.
+                    const float change = (channel / .025f - 1) * (name == "filter_contact_dark" ? -1 : 1);
+                    need(change >= .15f && change <= .204f, name + ": incorrect fraction of light replaced");
+                } else
                     need(std::abs(channel - (name == "filter_dark" ? .004f : .025f)) < .0001f,
                          name + ": mixed incompatible lighting");
             } else if (name == "partial_confidence")

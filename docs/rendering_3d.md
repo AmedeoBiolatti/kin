@@ -1517,14 +1517,17 @@ the plan's G5b results.
   ending within the first two voxel layers in front of the receiver. It samples a 6 × 6 footprint on up to
   two slices of the finest window, interpolating between them. A face that continues into the next voxel
   along the dominant normal axis is treated as part of a larger surface already visible to the probes.
-  For each candidate, the shader estimates the solid angle from the face plane and compares its outgoing
-  radiance with the directional lighting it would replace. A dark ledge can cast a local shadow and a
-  bright one can return light. The correction fades in between brightness ratios of 2 and 4 and changes
-  each channel by at most 20%. It fades out for ambiguous axes and near the edge of the finest window.
+  For each candidate, the shader estimates the solid angle from the face plane. It treats the ledge as a
+  strip one cell wide, extending half a cell beyond the sample centre to the outer edge of the last voxel.
+  It compares the outgoing radiance with the directional lighting it would replace. A dark ledge can cast
+  a local shadow and a bright one can return light. The correction fades in between brightness ratios of
+  2 and 4 and changes each channel by at most 20%. It fades out for ambiguous axes and near the edge of
+  the finest window.
   This estimate cannot resolve multiple overlapping blockers or details smaller than a voxel. It uses
   the existing voxel textures without tracing rays or writing back into history. Native triangle gathers,
   receivers needing visibility repair and the default zero filter radius skip the correction.
-  See the [Atrium ledge measurements](rendering_quality.md#atrium-short-range-light-at-ledges).
+  See the [Atrium ledge measurements](rendering_quality.md#atrium-short-range-light-at-ledges) and
+  [north wall comparison](rendering_quality.md#bounced-sunlight-on-the-atrium-north-wall).
 
   Extra half-size storage for the reconstruction pass is 20 bytes
   a texel (raw coverage plus repaired light/slope): about 4.4 MiB at 1280 x 720, 17.6 MiB at 2560 x 1440. A

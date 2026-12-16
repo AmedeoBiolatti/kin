@@ -129,6 +129,8 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
     const vec3 axis = abs(n);
     const int d = axis.x > max(axis.y, axis.z) ? 0 : axis.y > axis.z ? 1 : 2;
     const float reach = min(1.5, 0.2 * params.repair.x / cell);
+    // The sample lies at the centre of the last cell. The one-cell-wide strip extends to its far edge.
+    const float strip_area = reach + 0.5;
     const vec3 centre = local + n * reach;
     const vec3 edge = min(centre, size - centre);
     const float fade = smoothstep(0.71, 0.95, axis[d]) * smoothstep(3.0, 4.0, min(min(edge.x, edge.y), edge.z)) *
@@ -164,7 +166,7 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
                 const float r2 = max(dot(delta, delta), 1.0);
                 const float cosine = max(dot(n, delta), 0.0) * max(-dot(face, delta), 0.0) / r2;
                 const float weight = share * (1.0 - smoothstep(4.0, 9.0, dot(across, across))) *
-                                     cosine * reach / (3.14159265 * r2 + reach);
+                                     cosine * strip_area / (3.14159265 * r2 + strip_area);
                 if (weight <= 0.0) continue;
                 // Cosine convolution scales the linear term in the directional fit by 2/3. Limit the
                 // inverse fit and the change per channel, especially near small bright emitters.
