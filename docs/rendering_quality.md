@@ -6626,6 +6626,65 @@ on frames 180 and 360 also improved. In linear luma of irradiance / π
 × 1,000, bottom-28-row MAE on the right fell from 30.79 to 26.69 and
 lower right contrast RMS fell from 5.48 to 4.55.
 
+### Lamp range and north wall brightness
+
+The patch at (1031, 533) still looks dark relative to its surroundings
+even when it is brighter than Cycles. The reference's unlimited point
+lights account for most of the brightness difference left after
+substituting indirect diffuse light. The local contrast error mainly
+comes from the spatial distribution of that indirect light.
+
+Use Kin `b7682830` and gallery `ecb0053`. Take fresh north snapshots
+with `--at 0 300 -260 180 0 --camera 0 --reflections hybrid`, setting
+`--frames` to 180, 300 and 360 and `--cycles-snapshot` to a separate
+directory for each. All three Kin images matched the directional
+captures byte for byte. Older snapshots stored an orb radius of 5 m
+and portal lamp radii of 7 m. The current radii are 16 m and 12 m.
+Run `tools/cycles/compare.py` with `--samples 128 --denoise`, then
+again with `--kin-light-range` on the same snapshots. The option
+applies Kin's distance window to both direct and bounced light in
+Cycles. The sun and the Kin image stay fixed.
+
+Values are signed Kin minus Cycles in display luma levels. The patch
+uses the same 44 × 44 pixels, with contrast given by the 29 px mean
+minus the 117 px mean. The last three columns use matched lamp ranges.
+
+| Frame | Patch, unlimited | Patch, matched | Patch contrast | Right panel mean |
+| ---: | ---: | ---: | ---: | ---: |
+| 180 | −2.711 | −0.974 | −1.249 | +1.660 |
+| 300 | −2.354 | −0.873 | −1.267 | +1.653 |
+| 360 | −0.964 | +0.640 | −1.099 | +2.545 |
+
+**Direct light.** In Cycles, use a camera-only copy of the actual
+terracotta 0.2 mm in front of the north wall. Withhold each lamp from
+that copy alone by light linking. Keep all original objects lit for
+secondary rays. Measure the loss after tone mapping with 512 samples
+per pixel, seed 0, without denoising. In Kin, suppress point lights in
+the north wall's surface shader with the original white receiver
+control active. The first three columns after the frame give separate
+losses for unlimited Cycles lamps. The totals use all lamps together.
+
+| Frame | Orb | West portal | East portal | Unlimited total | Matched total | Kin total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 180 | 0.607 | 0.308 | 0.626 | 1.553 | 0.051 | 0.064 |
+| 360 | 0.511 | 0.308 | 0.631 | 1.456 | 0.055 | 0.091 |
+
+**Diffuse GI.** Repeat the [white receiver substitution](#why-the-north-wall-looks-dark-above-the-ledge)
+at 180 and 360, measuring the incident light separately for each
+lamp model. The mean patch bias after substitution goes from −2.001
+with unlimited lights to −0.564 with matched ranges. That accounts
+for 72% of the residual brightness bias.
+
+With matched ranges, replacing Kin's diffuse GI reduces mean signed
+contrast error from −1.174 to −0.347. At frame 360, Kin's diffuse GI
+adds 1.20 levels over the measured GI in the 29 px average and 1.96
+in the 117 px average. The broader region brightens more. A uniform
+increase would worsen the right panel's positive bias. Across the two
+frames, whole north wall MAE against the matched reference is 2.595
+with Kin's GI and 1.490 with the substitution. The latter is a
+diagnostic, with material, reflections, AO and directional shading
+still evaluated by Kin.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

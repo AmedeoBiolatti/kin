@@ -6665,8 +6665,15 @@ python3 tools/cycles/compare.py out/runs/cycles/view --samples 512 --denoise
 ```
 
 `compare.py` writes `cycles/compare.png` (kin, Cycles, the difference times four) and `cycles/report.json`, and prints
-the mean difference, PSNR and SSIM over the compared pixels. Lights are mapped as `tools/reference/blender_truth.py`
-maps them (a point light's power 4π² times its colour; Cycles has no fade at the radius).
+the mean difference, PSNR and SSIM over the compared pixels. By default point and spot lamps have power 4π²
+times their colour and unlimited range, as in `tools/reference/blender_truth.py`.
+
+For a scene with lamps near the edge of their reach, add `--kin-light-range` to `compare.py`. Cycles then
+multiplies each point and spot lamp's emission by `max(1 − (distance / radius)⁴, 0)²` using the distance
+from the receiver to the lamp centre, for direct light and bounces. It still traces visibility and samples
+the finite emitter. Use a snapshot from the current scene so the radii in `scene.json` are up to date.
+The comparison goes to `cycles-kin-range/`. With `--reuse`, each mode reads its own directory. See the
+[Atrium north wall comparison](rendering_quality.md#lamp-range-and-north-wall-brightness).
 
 ## API names, colour inputs and 2D builds
 
