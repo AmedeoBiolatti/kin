@@ -6745,6 +6745,11 @@ from 2.592 to 2.577, but with a second probe sequence it went from
 filter. Inspect the hits on the shaft that feed the outermost probes
 before adjusting spatial weights further.
 
+The [surface final gather proposal](gi_final_gather_plan.md) compares
+tracing directly from the receiver with reconstructing the difference
+between a sparse measurement and the current GI estimate. It includes
+the cost and movement checks required before changing the renderer.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

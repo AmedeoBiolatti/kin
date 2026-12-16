@@ -1,0 +1,271 @@
+# A surface final gather for Kin's diffuse GI
+
+**Proposal, 16 December 2026.** Keep the world probes for reusable light.
+Measure the difference between that estimate and the light arriving at
+selected visible surfaces. Reconstruct the **difference** across each surface.
+The first runtime prototype should use real triangle hits at those samples.
+The current renderer stays the default until this wins on quality, movement
+and cost. No new scene setting or content migration is needed for the experiment.
+
+## Why split the work here?
+
+A wall needs the projected area of each lit surface **as seen from that point
+on the wall**. A nearby probe sees a different silhouette. Kin integrates
+those directions into irradiance before it knows the receiver. Changing
+eight weights afterwards cannot recover which side of a column the ray
+should have seen. Even a perfectly placed ray can inherit the wrong
+material or normal when a single voxel owner represents several faces.
+
+| Evidence in Kin | Design consequence |
+| --- | --- |
+| [Probe weights](rendering_quality.md#do-probe-weights-cause-the-dark-patches-in-atrium) barely changed the two wall errors when visibility was bypassed. [Dense probes](rendering_quality.md#separating-probe-interpolation-ray-sampling-and-history) still disagreed most on the north right panel. | Preserve visibility for thin walls. Evaluate the final segment from the receiver. |
+| [Triangle bounds](rendering_quality.md#checking-atrium-probe-hits-against-triangle-depth) still credited some rays missing the shaft. [Source isolation](rendering_quality.md#sources-of-the-north-wall-brightness-error) found +18.93 shaft error at an edge with +21.20 total error. | Check the actual first hit, its side and its lighting. Treat attribution as a diagnostic, never as an object-specific gain. |
+| [The patch](rendering_quality.md#why-the-north-wall-looks-dark-above-the-ledge) is brighter than its reference in indirect light, yet too dark relative to its neighbors. The ledge fade also makes source contributions interact. | Score local contrast and total light independently. Avoid another brightness-dependent contact rule. |
+| [West wall](rendering_quality.md#atrium-west-wall-after-surface-filtering) filtering suppressed variation across rotations. [Bistro](rendering_quality.md#q20-lighting-controls) had excess sky and deficient bounced sun. | Keep the stable estimate wherever a correction lacks support. Track sky, sun and lamps individually in diagnostics. A global gain would move some errors the wrong way. |
+| [Timed room trials](rendering_quality.md#q26-hardware-ray-queries) found better lit-side accuracy with triangles. [Portal lamps](rendering_quality.md#atrium-lamp-history) need independent response through later bounces. | Test triangles for the visible segment first. Retain the existing world history, portal and emission rules. |
+
+The separation between visible samples and cached secondary lighting has
+precedent in [AMD GI-1.0, sections 2.1–2.2](https://gpuopen.com/download/GPUOpen2022_GI1_0.pdf)
+and [Lumen's screen probe gather and world cache](https://dev.epicgames.com/documentation/en-us/unreal-engine/lumen-performance-guide-for-unreal-engine).
+Kin already has a world field and a half-resolution resolve. The question
+here is how much a small, independent receiver estimate can improve them.
+
+## Two experiments before changing the renderer
+
+Use Kin `6643d81c`, gallery `ecb0053`, hybrid reflections, fog and bloom off,
+1280 × 720, frames 180 and 360. Use both north panels and the
+[white receiver with matched lamp ranges](rendering_quality.md#sources-of-the-north-wall-brightness-error).
+All errors below are in linear luminance of irradiance / π × 1,000,
+before the wall material, AO and tone mapping. Average the metrics over
+frames and reference seeds 0 and 37. Contrast RMS uses the 29 px mean
+minus the 117 px mean of signed error, separately within each panel.
+Patch error is the absolute value of the mean of that contrast error over
+44 × 44 pixels at (1031, 533), taken **before** averaging cases.
+
+### Can we just trace more rays from the wall?
+
+A temporary GPU capture reused `gi_probe_trace.comp.glsl`, including portal
+traversal, directional metals, sky and the current frame's lit voxels.
+Sample 27 × 56 locations per panel at about 8 px spacing, including the
+ends. At each location trace 64 independently jittered 8 × 8 stratified
+sets on a cosine-weighted hemisphere, 4,096 rays in total. Apply the
+scene's 0.97 intensity once and interpolate bilinearly. Exclude local
+one-sided back hits from the denominator as in the probe update. The
+black control retains their weight with zero light.
+
+| Estimate | Wall MAE | Contrast RMS | Patch error | Right edge bias |
+| --- | ---: | ---: | ---: | ---: |
+| Current filtered GI | 18.70 | 3.62 | 6.38 | +21.20 |
+| Gather 70 mm in front of wall | 29.98 | 4.79 | 0.51 | +36.32 |
+| Same, count backs as black | 22.29 | 6.07 | 8.63 | +21.56 |
+| Gather 135 mm in front of wall | 34.08 | 5.00 | 5.89 | +37.59 |
+
+At 2 mm every ray reported a hit within 1 mm of its origin. At 70 mm
+the fraction was 0.88%. Moving the start clear of the wall changes which
+nearby surfaces are visible. The 70 mm result looks good at one patch
+while the rest of the wall gets worse. Reconstructing a filtered difference
+from that same 70 mm gather at roughly 16 px spacing still gave 30.72 MAE.
+These tests share the same voxel lighting and feedback. They establish a
+failure of this combination, without isolating how much bias comes from
+geometry, lighting, feedback or different portal transport in Cycles.
+All six instrumented beauty frames matched the originals byte for byte.
+The extra 12,386,304 diagnostic rays per captured frame are outside the
+runtime budget.
+
+### What should we reconstruct?
+
+Take one **raw** 256-sample Cycles pixel per anchor from one seed. Score
+against the other seed's dense panel smoothed at σ = 2 half-size texels.
+Swap the seeds. At each pitch use all four combinations of zero and
+half-pitch offsets, retaining both panel boundaries. Filter on the coarse
+grid with a Gaussian of σ = 2 **anchor intervals** and reflected borders,
+then interpolate bilinearly. Compare filtering the measured light with
+filtering the measured light minus Kin's current final GI and adding the
+result to Kin. Both use identical anchors. The last row samples an already
+smoothed dense Cycles image to separate interpolation limits from noise.
+
+| Input and reconstruction | Wall MAE | Contrast RMS | Patch error | Bottom 28 px MAE, right |
+| --- | ---: | ---: | ---: | ---: |
+| Current filtered GI | 18.70 | 3.62 | 6.38 | 22.37 |
+| Raw light, 16 px, interpolation only | 15.81 | 11.64 | 6.92 | 19.61 |
+| Raw light, 16 px, filtered | 7.16 | 5.72 | 14.15 | 18.86 |
+| Difference, 16 px, filtered | **5.51** | **3.26** | **3.62** | **10.62** |
+| Difference, 24 px, filtered | 6.16 | 3.27 | 4.64 | 12.31 |
+| Dense reference sampled every 16 px, interpolation only | 3.82 | 2.33 | 0.75 | 5.14 |
+
+The 16 px difference improved MAE and contrast RMS in all 16 comparisons
+and patch error in 15. These are correlated replays of two frames.
+The two smoothed Cycles seeds themselves differ by 4.35 MAE and 2.30
+contrast RMS. The 16 px grid uses 841–870 samples over the two masks,
+each supplied by a path tracer. This tests reconstruction on planar
+surfaces. It says nothing yet about attainable real-time sample accuracy,
+history lag or frame cost. Keep the 24 px case as a lower-density control.
+Local capture scripts and measurements are in `out/runs/gi-rethink/`
+(`gather.py`, `analysis.py`, `replay.py`, `voxel_replay.py`, `results.csv`
+and `replay.csv`). The reference arrays are in `out/runs/gi-north-spatial/`.
+
+## Proposed renderer
+
+### 1. Keep the world estimate independent
+
+Let `B(x)` be the final linear RGB indirect light from
+[gi_surface](../engine/shaders/gi_surface.comp.glsl) at a half-resolution
+receiver. It already includes GI intensity, existing history, surface
+reconstruction and ledge correction. Keep the current clipmaps, probe
+schedule, visibility, feedback and material inputs for the first comparison.
+The world estimate serves every offscreen bounce and is the complete
+fallback. Never feed the visible correction back into the world field.
+Otherwise moving the camera would change the room's stored light.
+
+### 2. Measure the same quantity along a better path
+
+Use the depth and geometric normal from the prepass. Select a real point
+on a continuous opaque surface in each scheduled tile. Skip ambiguous
+depth footprints, sky, unsupported materials and incomplete GI coverage.
+Start at the receiver with a scale-aware geometric error bound. Reject a
+numerical self-hit without skipping another face of the same mesh.
+
+Trace cosine-weighted directions about the receiver normal. For this PDF
+the mean incident radiance directly estimates irradiance divided by π.
+Give valid black paths their full weight. A true miss sees the same sky
+as the probe path. Incomplete geometry, exhausted work or an unresolved
+portal is a failed estimate. Never turn it into sky or silently normalize
+over only the bright survivors. Reject the affected batch and use `B`.
+
+At the first triangle, evaluate the actual side, UV, material, sun visibility
+and direct lighting at the intersection. Use world probes at the hit for
+subsequent diffuse bounces. Match the current emitter exclusion, including
+the exception after a portal, directionality of metal, lamp ranges and
+linked beams. Do not copy fog, screen color, camera specular or direct
+lighting at the receiver into this estimate. Apply receiver intensity
+once. Call the result `S`. Test with a uniform sky and a black absorber
+before using the gallery.
+
+Start with a frozen, complete triangle scene. For the live experiment,
+reuse compatible geometry and hit routines from the
+[reflection queries](../experimental/vulkan_native_access/reflection.comp.glsl)
+and [lighting](../experimental/vulkan_native_access/reflection_lighting.inc.glsl).
+Check that recording, masks, material revisions, cutouts, poses and
+apertures match the GI scene before sharing. A hybrid reflection scene
+can omit geometry that matters to GI. Kin's existing native **probe**
+gather excludes linked rooms and several Atrium material and light types.
+Enabling that flag cannot implement this experiment. Keep the voxel field
+active. If the required geometry is absent or only available later in the
+frame, use the baseline. Do not build a second scene just for this pass.
+
+### 3. Reconstruct the signed correction
+
+Start with a fixed tile grid and one anchor per tile. Preserve the anchor's
+actual world position through reprojection. Compute the difference against
+the **current** baseline at that same point in the same units.
+
+```text
+delta[i] = S[i] - B(anchor[i])
+weight[i] = surface_match[i] * spatial_weight[i] * confidence[i]
+correction = sum(weight[i] * delta[i]) / sum(weight[i])
+result = max(0, B(x) + support(x) * correction)
+```
+
+For zero support or weight, return `B(x)` exactly. Support in [0, 1]
+depends on valid spatial coverage, age and uncertainty. Normalization
+alone would let one weak tap replace the whole estimate. Keep negative
+differences through filtering. Use common RGB weights. Matching surfaces
+must agree in position, plane and normal along the path between them.
+Reject silhouette, portal, thin-wall and disocclusion crossings. Never
+extend domain coverage. Bound the gather in world and screen space.
+
+In [gi_resolve](../engine/src/renderer/gpu/gpu_gi3d.cpp), finish the current
+surface pass first. Compute anchor differences from that immutable output.
+In the prototype write corrected RGB and original depth to a separate
+half-size target before [GTAO](../engine/src/renderer/gpu/gpu_lighting3d.cpp).
+No neighbor reads from a target being written. Leave raw history, slope,
+coverage and contact channels intact for the RGB isolation test. Compare
+flat and normal-mapped walls with AO on and off. A corrected flat receiver
+does not validate the directional slope or contact occlusion. Reject a
+candidate that double-darkens contacts or distorts normal-map response.
+Only remove the old ledge estimate in a later controlled comparison that
+recomputes both sides of the subtraction and the corresponding AO input.
+
+### 4. Reuse samples without preserving yesterday's error
+
+Store the independent estimate, sample moments, world point, normal,
+age and revision per anchor. Recompute the difference each frame.
+A cached difference would keep compensating for an old probe estimate
+after the probes converge. Reproject only within the same view and
+surface. Expire changed visibility, material, pose or light paths.
+Reset on a camera cut, resize, incompatible GI change or portal edit.
+Use the existing separate lamp response as the reference for moving lights.
+If a change cannot be localized safely, drop confidence. Track how much
+time the feature actually spends falling back.
+
+Give newly exposed and uncertain surfaces first access to a bounded
+queue, then refresh older samples in rotation. Keep independent sample
+sequences across anchors and visits. Do not select solely on local
+brightness variation. The right edge shows that a smooth estimate can
+still carry a large bias. Keep sparse exploratory coverage on quiet surfaces.
+Borrowed views keep the lender's world lighting and their own histories.
+Start with the main view only.
+
+## Paying for the work
+
+- **Inactive path.** Preserve the current code path and shaders for GI off,
+  baked-only, unsupported and nonparticipating views. Require zero added
+  resources, dispatches, scene builds and pipeline warm-up there. No global
+  increase in grid density, resolution or rays.
+- **First live budget trial.** Atrium schedules 817 × 80 = 65,360 world
+  rays per regular frame. Compare that with 817 × 64 = 52,288, leaving
+  13,072 candidate segment slots. At two queries per sample this buys at
+  most 408 anchors × 16 samples. Linked segments, shadow tests and extra
+  lights consume that allowance too. Prebudget complete paths or reduce
+  the batch. Report actual queries, sleeping probes and costs separately.
+  Protect initial visits and scrolling first. Measure a 64-ray world-only
+  control to expose lost feedback quality. Equal scheduled slots do not
+  imply equal work.
+- **Convergence risk.** At 720p, a full 16 px grid has 3,600 tiles.
+  At 408 anchors per frame a sweep takes nine frames. Accumulating 256
+  samples everywhere would take about 142 frames even before invalidation.
+  The replay used Cycles paths, which can do more work per sample. Treat
+  sparse reuse and rapid recovery as conditions for feasibility. Fall
+  back during motion if the estimate cannot converge fast enough.
+- **Memory.** A separate RGBA16F half-size result costs 1.76 MiB at 720p
+  and 7.03 MiB at 1440p. Two 64-byte records per 16 px tile would add
+  0.44 and 1.76 MiB respectively. These are design estimates. Count queue,
+  filtering, descriptors and any acceleration structure changes as well.
+  Use fixed capacity and fence-safe lifetime. No per-frame CPU readback.
+
+## Order of work and rejection criteria
+
+1. **Validate the signal.** At high sample count on frozen frames, compare
+   receiver triangles with the voxel control, using identical origins
+   and directions where valid. Record primitive, side, distance and
+   source lighting for each anchor. Compare direct sun alone at the
+   hit, then sky, lamps, emission and feedback. If a truly surface-based
+   gather still misses the wall gradient, isolate hit shading and later
+   bounces before spending time on a denoiser.
+2. **Test reconstruction at the budget.** Compare full light, the signed
+   difference and the unmodified renderer at 16 and 24 px, using the same
+   samples. Sweep grid phase and ray sequence, withhold additional camera
+   positions and lighting states from tuning. Keep the fixed baseline
+   and reduced world-only control in every run.
+3. **Test movement and generality.** Add validated reuse only after the
+   static signal wins. Run north and west, portal shutters and crossings,
+   the moving orb and character, thin and thick rooms, Cornell emitters,
+   Sponza, and Bistro day, night and street motion. Match lamp ranges
+   and use unfolded portal controls where possible. Label unmatched
+   transport separately. Extend the existing GI resolve, hit, history,
+   reconstruction, area-light and portal tests, including fallback identity.
+4. **Decide on deployment.** Use the proposed acceptance thresholds
+   below. Keep the current path if gains require scene-specific tuning,
+   another full geometry build, or sustained added frame cost. Consider a
+   portable triangle refinement path only after the signal proves useful.
+
+| Gate | Proposed requirement |
+| --- | --- |
+| North wall | At least 30% lower linear MAE and absolute patch contrast error, halve absolute right-edge bias and improve whole-wall contrast RMS. Check both panels, bottom strip and displayed images separately. |
+| Other scenes | No repeatable regression beyond reference and baseline variation in local or full-frame quality, light leaks, flicker, ghosting, startup or response to light changes. Require zero new history leaks through a shutter or cut. |
+| Time | Run paired A/A then alternating A/B on identical hardware at 720p and 1440p. Target parity. Reject a repeatable increase above 2% in median or 5% in p95 whole-frame time on any covered workload. If noise masks those limits, leave the result open. Report cold start, first appearance, crossings, CPU, GPU and p99 separately. |
+| Cost control | Verify the inactive path is identical. Record added bytes, allocations and all GI phases including query preparation and reconstruction. Keep timed runs separate from instrumented captures per the [validation guide](rendering_validation.md#scene-quality-timing-and-memory-evaluation). |
+
+The first decision is whether accurate intersections and hit lighting can
+deliver a useful correction with the world field left intact. A successful
+reference replay alone does not justify changing Kin's defaults.
