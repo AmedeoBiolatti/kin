@@ -6573,6 +6573,59 @@ RMS changed by less than 0.0001 with the original sequence on those
 two frames. Keep both changes experimental given the repeatable loss
 of uniformity on the left.
 
+### Directional light at a partially lit ledge
+
+The [distance experiment](#why-the-north-wall-looks-dark-above-the-ledge)
+reduced the contrast error above the north ledge, but made the left
+panel less uniform. Test whether the four-direction irradiance fit can
+distinguish a shadowed ledge from a strongly side-lit wall. Use Kin
+`49c4b922`, gallery `ecb0053` and the same Cycles references.
+
+For receiver normal `n` and relative irradiance fit `w + dot(g, d)`,
+the minimum over unit directions `d` tangent to the wall is
+`w − length(cross(g, n))`. In rows 560–581 the median minimum was
+24% of wall irradiance on the left and 47% on the right, pooling
+frames 180, 300 and 360. Using just the gradient toward the ledge
+also darkened the wall beside the mirror frame. The minimum checks
+whether the ledge is dark even compared with the dimmest side.
+
+Keep the original contrast fade within one voxel. For darker,
+perpendicular ledges, increase the weight toward the geometric
+estimate as the distance grows from one to 1.5 voxels. Allow this
+increase when reflected luma falls 12.5% below the fitted minimum,
+reaching full weight at 25% below. This margin limits the effect of
+small differences in the fit. A nonpositive minimum allows no extra
+weight. The [surface pass](rendering_3d.md#global-illumination)
+computes the minimum once per receiver. No extra rays, texture
+samples or buffers are needed.
+
+Mean display errors against Cycles over the three frames. The lower
+right uses rows 476–587. The last column uses the directional test
+with the margin.
+
+| North wall measurement | Original | Distance only | Directional |
+| --- | ---: | ---: | ---: |
+| Lower right contrast RMS | 0.887 | 0.767 | 0.772 |
+| Signed contrast error at (1031, 533) | −1.247 | −1.080 | −1.088 |
+| Left panel contrast RMS | 0.741 | 0.771 | 0.741 |
+| Bottom 28 rows on the right, MAE | 2.444 | 2.029 | 2.122 |
+| Bottom six rows, MAE | 1.844 | 1.845 | 1.843 |
+| Whole wall contrast RMS | 0.832 | 0.834 | 0.817 |
+| Whole wall MAE | 1.924 | 1.910 | 1.913 |
+
+The patch's mean signed brightness error stayed near −2.01 levels.
+The strip below it became darker. All three original-sequence frames
+matched the baseline pixel for pixel on the left panel. With rotation
+offset 7,313 on frames 180 and 360, lower right contrast RMS fell from
+0.972 to 0.857. One left-panel pixel changed by one level across those
+two frames. West MAE and contrast RMS stayed at 2.328 and 0.591 with
+the original sequence on the same two frames.
+
+Before shading the material, the two-seed white receiver comparison
+on frames 180 and 360 also improved. In linear luma of irradiance / π
+× 1,000, bottom-28-row MAE on the right fell from 30.79 to 26.69 and
+lower right contrast RMS fell from 5.48 to 4.55.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

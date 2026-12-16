@@ -148,6 +148,11 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light, inout vec3 bloc
     const ivec3 forward = ivec3(d == 0, d == 1, d == 2) * int(sign(n[d]));
     ivec3 base = ivec3(floor(centre + 0.5));
     base[d] = int(floor(centre[d] - 0.5));
+    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+    const float brightness = dot(light, luma);
+    // The dimmest irradiance in the fitted field for normals tangent to the receiver.
+    // A strong sideways gradient lowers this bound even if one direction is very bright.
+    const float horizon = (slope.w - length(cross(slope.xyz, n))) * brightness;
     vec3 correction = vec3(0.0);
     float total = 0.0, near_weight = 0.0;
     for (int layer = 0; layer < 2; ++layer) {
@@ -176,8 +181,9 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light, inout vec3 bloc
                 const float h = -dot(face, delta), z = dot(n, delta);
                 if (h <= 0.0 || z <= 0.0) continue;
                 const float disk = (z * h / r2) * strip_area / (3.14159265 * r2 + strip_area);
-                const float near = (1.0 - smoothstep(1.0, 1.5, h)) *
-                                   (1.0 - smoothstep(0.01, 0.2, abs(dot(n, face))));
+                const float perpendicular = 1.0 - smoothstep(0.01, 0.2, abs(dot(n, face)));
+                const float disk_share = smoothstep(1.0, 1.5, h);
+                const float near = (1.0 - disk_share) * perpendicular;
                 float fraction = disk;
                 if (near > 0.0) {
                     const float along = dot(delta, cross(n, face));
@@ -191,12 +197,15 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light, inout vec3 bloc
                 const vec3 reflected = texelFetch(uRadiance, at, 0).rgb * params.repair.w;
                 // The fit cannot reliably separate similar brightnesses. Fade in as the brighter estimate
                 // rises from twice to four times the darker one, with a single weight for all channels.
-                const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-                const float a = dot(reflected, luma), b = source * dot(light, luma);
+                const float a = dot(reflected, luma), b = source * brightness;
                 const float contrast = abs(a - b) / max(max(a, b), 1e-6);
                 const vec3 change = clamp(reflected - source * light, -light, light);
                 const float replaced = weight * smoothstep(0.5, 0.75, contrast);
-                correction += replaced * change;
+                // Beyond the close strip, a ledge darker than the whole horizon can block light
+                // even at moderate contrast. Keep the original weight for the GTAO horizon.
+                const float dark = smoothstep(0.125, 0.25, (horizon - a) / max(horizon, 1e-6));
+                const float extra = a < b ? disk_share * perpendicular * dark : 0.0;
+                correction += mix(replaced, weight, extra) * change;
                 if (a < b) blocked -= face * replaced * near;
                 near_weight += weight * near;
                 total += weight;

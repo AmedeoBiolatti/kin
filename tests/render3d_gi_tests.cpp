@@ -1329,7 +1329,8 @@ void surface_reconstruction_contracts(Window& window) {
           "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial",
           "filter_edge_ramp", "filter_narrow_strip", "filter_contact_dark", "filter_contact_bright",
           "filter_contact_equal", "filter_contact_floor", "filter_contact_back", "filter_contact_off",
-          "filter_contact_outside", "filter_contact_near", "filter_contact_near_bright", "filter_contact_limit"}) {
+          "filter_contact_outside", "filter_contact_near", "filter_contact_near_bright", "filter_contact_limit",
+          "filter_contact_moderate", "filter_contact_side_moderate", "filter_contact_near_moderate"}) {
         const bool filter = name.starts_with("filter_");
         const bool contact = name.starts_with("filter_contact_");
         const bool near_ledge = name.starts_with("filter_contact_near") || name == "filter_contact_limit";
@@ -1361,6 +1362,8 @@ void surface_reconstruction_contracts(Window& window) {
                 const int i = y * f.hw + x;
                 const bool missing = hole(x, y);
                 raw[i * 4 + 3] = slope[i * 4 + 3] = 1;
+                if (name == "filter_contact_side_moderate")
+                    slope[i * 4] = .25f; // Same light on the wall, dimmer when facing along the ledge.
                 for (int c = 0; c < 3; ++c)
                     raw[i * 4 + c] = missing || name == "dark_neighbours" ? 0 : .04f * (c + 1);
                 if (missing || name == "no_donor")
@@ -1461,7 +1464,13 @@ void surface_reconstruction_contracts(Window& window) {
             params.level[0][2] = name == "filter_contact_outside" ? 0 : -16;
             params.level[0][3] = .125f;
             std::vector<float> albedo(4 * side * side * side), normal(albedo.size()), light(albedo.size());
-            const float radiance = name.ends_with("_bright") ? .2f : name == "filter_contact_equal" ? .05f : 0;
+            float radiance = 0;
+            if (name.ends_with("_bright"))
+                radiance = .2f;
+            else if (name.ends_with("_moderate"))
+                radiance = .035f;
+            else if (name == "filter_contact_equal")
+                radiance = .05f;
             for (int z = -8; z <= (name == "filter_contact_floor" ? -5 : -7); ++z) {
                 for (int x = 0; x < side; ++x) {
                     const int i = 4 * (((z + side) * side + side - (near_ledge ? 1 : 2)) * side + x);
@@ -1513,7 +1522,13 @@ void surface_reconstruction_contracts(Window& window) {
                     need(std::abs(channel - .025f) < .0005f, "edge shifted the ramp by at least half a texel");
                 else if (name == "filter_narrow_strip")
                     need(channel >= .0249f && channel <= .0401f, "one-sided filter overshot its input range");
-                else if (near_ledge) {
+                else if (name.ends_with("_moderate")) {
+                    // The ledge returns 70% of the wall's light. Under uniform lighting the distant
+                    // strip replaces about a sixth of it. A side-lit wall or a close strip keeps the fade.
+                    const float loss = 1 - channel / .025f;
+                    need(name == "filter_contact_moderate" ? loss > .04f && loss < .065f : std::abs(loss) < .001f,
+                         name + ": unexpected shadow for a partially lit ledge");
+                } else if (near_ledge) {
                     // At one cell the infinite strip covers 27.64%. At half a cell it exceeds one third.
                     const float change = (channel / .025f - 1) * (name.ends_with("_bright") ? 1 : -1);
                     need(name == "filter_contact_limit" ? std::abs(change - 1.f / 3) < .003f

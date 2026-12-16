@@ -1525,8 +1525,13 @@ the plan's G5b results.
   Within one cell of a nearly perpendicular ledge, it integrates the projected area of that rectangle.
   From one to 1.5 cells it blends back to the equal-area disk estimate used for distant and oblique faces.
   It compares the outgoing radiance with the directional lighting it would replace. A dark ledge can cast
-  a local shadow and a bright one can return light. The correction fades in between brightness ratios of
-  2 and 4. Each channel can change by at most 20% for the disk and one third for the rectangle, with a
+  a local shadow and a bright one can return light. The base correction fades in between brightness ratios
+  of 2 and 4. For nearly perpendicular ledges farther than one cell away, the shader also checks the
+  minimum fitted diffuse light over all directions tangent to the receiver. A ledge 12.5% to 25% darker
+  than this minimum gradually gets the full geometric weight when it blocks brighter light. This extra
+  correction fades in from one to 1.5 cells. It leaves the directional shadow used by GTAO unchanged.
+  See the [directional ledge comparison](rendering_quality.md#directional-light-at-a-partially-lit-ledge).
+  Each channel can change by at most 20% for the disk and one third for the rectangle, with a
   weighted limit in between. The correction fades out for ambiguous axes and near the edge of the finest window.
   This estimate cannot resolve multiple overlapping blockers or details smaller than a voxel. It uses
   the existing voxel textures without tracing rays or writing back into history. Native triangle gathers,
