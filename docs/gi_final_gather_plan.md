@@ -10,6 +10,10 @@ retains much of that gain on average, with too much variation between runs.
 variation, but smoothing still removes contrast the patch needs.
 [Splitting the samples](#restoring-detail-from-two-ray-sets) recovers
 some contrast at the cost of more visible-scale noise.
+[Sharing directions](#sharing-ray-directions-between-receivers) improves
+neighboring differences but creates broad blotches.
+The [cross-engine control](#north-wall-control-in-kin-unreal-and-godot)
+also shows how opposite errors can cancel within the marked patch.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -451,6 +455,142 @@ diagnostic controls. Extract the local archive
 `out/runs/gi-receiver-triangles/detail.zip` and run `python3 replay.py`
 with NumPy and SciPy to regenerate the tables.
 
+## Sharing ray directions between receivers
+
+**Decision, 16 December 2026.** Keep the coordinated 4 × 4 Sobol control
+for research. Giving nearby receivers identical directions reduces noise
+in their differences, but the error they share survives spatial averaging.
+The live renderer stays unchanged.
+
+On Kin `b08547b9` and gallery `ecb0053`, change only the scramble shared by
+receivers on each north panel. Trace from every receiver as before. Use the
+same sequence inside 32 px or 64 px tiles or across an entire panel. The
+coordinated control assigns different directions within a tile.
+
+Before filtering, with exactly 256 rays per anchor, RMS variation of the
+16 px neighbor differences was 21.69 for independent scrambles and 16.01
+with panel sharing. Variation of the panel mean rose from 0.25 to 2.83.
+Within 32 px tiles the differences varied by 15.95, but across tile
+boundaries by 22.44. The apparent benefit depends on which pairs are read.
+
+### Does the variation survive filtering?
+
+Return to the 2,596-query limit, the broad filter and 16 px pitch. Average
+frames 180 and 360, four grid phases, four sequences and both Cycles seeds
+at 256 simulated frames. Each sampler averaged about 337 rays per anchor.
+Broad variation measures how much the 117 px average fluctuates across
+sequences after removing the mean of each panel, pooled as an RMS.
+
+| Directions | Wall MAE | Contrast RMS | Broad variation | Patch error | Passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Coordinated 4 × 4 | 9.71 | 3.29 | 1.38 | 4.98 | 25/64 |
+| Independent | 9.78 | 3.34 | 1.60 | 5.79 | 8/64 |
+| Shared over 32 px | 10.47 | 3.84 | 2.30 | 4.80 | 15/64 |
+| Shared over 64 px | 10.35 | 4.05 | 2.86 | 5.65 | 2/64 |
+| Shared across the panel | 10.63 | 4.33 | 3.55 | 5.38 | 0/64 |
+
+The marked patch was too dark relative to its surroundings in all 320
+comparisons. The wider blotches varied with the sequence. Panel sharing
+also increased broad variation at 64 frames (2.82 to 6.69), at 24 px
+after 256 frames (1.14 to 1.91) and on frame 300 at 16 px (1.56 to 3.32).
+These comparisons share samples. The panel experiment has just four
+scrambles per panel. This measures sensitivity to sampling in frozen views.
+
+Try spending half the budget on coordinated broad light and half on the
+difference between narrow and broad. At 16 px, panel sharing for just that
+difference reduced patch error from 3.67 to 3.03 versus independent
+directions. Contrast RMS worsened from 3.97 to 4.34, with 1/64 passes.
+
+GPU readback matched the CPU direction check for 3,870,720 batch leaders
+and the earlier stratified control sums and query counts exactly. The CPU
+replay reproduced 3,120 earlier score rows within 1e-10. See
+`out/runs/gi-receiver-triangles/neighbors.png` and `neighbors.zip`.
+Run `python3 replay.py` with NumPy and SciPy in the extracted directory
+and `python3 maps.py` with Matplotlib for the heatmaps.
+
+## North wall control in Kin, Unreal and Godot
+
+**16 December 2026.** On a common static subset of the Atrium, Kin had
+the smallest whole-wall errors at both sun directions. Godot had the
+smallest error in the average contrast of the marked patch. That average
+hides differences between pixels inside the square.
+
+### Common scene and measurement
+
+Render the same 39 boxes in each engine and in Blender 5.2.2 Cycles.
+Take the Atrium floor, three walls, ledges, cornice, columns, frame and
+pool rim transforms from gallery `ecb0053`. Use rectangular shafts and
+solid side walls. Omit the sky, lamps, portals, mirror surface, water,
+props and characters. Set the north wall to diffuse white and the other
+surfaces to rough neutral grey (linear albedo 0.50289). The white wall
+also participates in bounces here. The full Atrium study above uses a
+camera-only white receiver. **The two sets of scores are separate.**
+
+Use the original 1280 × 720 north view, 55° vertical field of view and
+wall masks. Keep the sun elevation and aim just away from the receiver,
+then repeat from the opposite side. The two directions toward the sun
+are (±0.8328472, 0.5531467, −0.0198594). Use a white sun of strength
+2.3 in Kin and Godot and 2.3π in Cycles and Unreal. The wall receives
+only indirect light. Do not fit exposure or subtract a measured bias.
+
+| Renderer | Capture settings |
+| --- | --- |
+| Kin `b08547b9` | Existing voxel GI, 817 probes × 80 rays, 12.5 cm cells, Atrium filter radius 1.8, GI intensity set to 1. Read the half-resolution surface light directly. |
+| Unreal 5.8.4 | Vulkan SM6, software Lumen, GI scalability 3. Persistent SceneCapture2D with Lumen enabled explicitly, surface cache scale 1, manual exposure and linear HDR scene color. The higher-quality run sets scene detail and lighting quality to 2 and final gather quality to 4. |
+| Godot 4.7.2 | Forward+, linear HDR viewport, Lambert material, SDFGI with four cascades. Stock uses the default 20 cm cells, occlusion off and default light bake mode. Also test a static sun with occlusion on at 20 and 12.5 cm. |
+| Cycles | Diffuse materials, eight diffuse bounces, 640 × 360, 512 samples per pixel, seeds 0 and 37, no denoising. |
+
+Average 2 × 2 pixels of Unreal and Godot linear light to Kin's sampling
+grid. Apply the earlier σ = 2 texel Gaussian to each reference panel
+separately. Report luminance of irradiance divided by π and multiplied
+by 1,000. Use the same 29 and 117 px contrast windows, 44 × 44 px patch
+and 48 px right edge. Average the four measurements from the two sun
+directions and two reference seeds at frame 360.
+
+### Errors against Cycles
+
+| Renderer | Wall MAE | Contrast RMS | Patch error | Patch pixel MAE | Absolute edge bias |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Kin | 7.82 | 4.88 | 2.92 | 3.94 | 8.47 |
+| Unreal Lumen | 17.06 | 6.50 | 5.66 | 5.96 | 35.44 |
+| Unreal Lumen, higher quality | 16.38 | 5.94 | 4.33 | 4.77 | 35.05 |
+| Godot SDFGI, stock | 46.37 | 8.75 | 0.89 | 4.58 | 49.46 |
+| Godot SDFGI, static sun and occlusion, 20 cm | 44.31 | 10.19 | 6.35 | 6.70 | 48.89 |
+| Godot SDFGI, static sun and occlusion, 12.5 cm | 75.68 | 9.95 | 1.35 | 4.42 | 75.81 |
+| Difference between smoothed Cycles seeds | 1.42 | 0.71 | 0.16 | 0.57 | 0.17 |
+
+Patch error takes the absolute value **after** averaging signed contrast
+error over the square. Patch pixel MAE takes it **before** averaging.
+With the sun from the east, stock Godot scored 0.04 and 2.74 respectively.
+For Kin the scores were 0.13 and 0.90. With the sun from the west, Godot
+had the lower patch pixel MAE (6.43 against 6.97). Both directions matter.
+The prominent vertical band of contrast error switched sides in Kin
+and Lumen when the sun moved. Broad light error, measured as RMS of the
+117 px mean error after removing each panel's mean, was 4.26 in Kin,
+13.01 in Lumen and 35.80 in stock Godot. This is a spatial error against
+Cycles. The earlier sampling experiments measured variation across runs.
+
+### Calibration and limits
+
+Unshadowed front lighting at 0.25 and 0.75 gave 0.24988 and 0.74951
+in Unreal scene color and the requested values in Godot. Their GI-off
+controls were black throughout both masks. A zero-bounce Cycles check
+found five nonzero pixels in the final column of 46,209 sampled pixels
+with the sun from the west. Removing a one-texel border from every
+panel before scoring gave 7.72, 16.80 and 46.15 wall MAE for Kin,
+Lumen and stock Godot. The whole-wall order also held at 180 and 300
+frames. Each engine has its own material response, shadow implementation
+and update cadence. Kin's scene export reports a 0.53° sun angle, while
+Cycles and Lumen use a zero angle. Equal frame counts do not equalize GPU time. This
+control cannot rank general engine quality or predict the error of the
+moving, textured Atrium.
+
+See `out/runs/gi-receiver-triangles/contenders.png` and `contenders.zip`
+locally. Run `python3 scores.py` with NumPy and SciPy in the extracted
+directory, then `python3 maps.py` with Matplotlib for signed contrast and
+brightness maps. The archive includes the linear measurements, calibration
+controls, individual scores and capture sources.
+
 ## Proposed renderer
 
 ### 1. Keep the world estimate independent
@@ -614,8 +754,6 @@ Start with the main view only.
 | Cost control | Verify the inactive path is identical. Record added bytes, allocations and all GI phases including query preparation and reconstruction. Keep timed runs separate from instrumented captures per the [validation guide](rendering_validation.md#scene-quality-timing-and-memory-evaluation). |
 
 The frozen north-wall result supports keeping the world field intact.
-Next, test whether tracing the same directions at neighboring receivers
-reduces noise in their lighting difference. Keep the primary and shadow
-queries in the existing budget. Compare both the broad estimate and
-local differences against independent sampling, since correlated noise
-could make large patches worse even as individual gradients improve.
+Before changing the filter again, separate the signed error that persists
+at the patch from the variance of the sampled correction by light source.
+Check which sources need better integration across the wall.
