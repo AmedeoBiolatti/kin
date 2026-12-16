@@ -6200,6 +6200,79 @@ second series alone gave 6.43 and 6.32 ms respectively. The cause
 of those spikes is unresolved. These steady-view measurements do
 not isolate the cost of rebuilding dirty voxels.
 
+### Do probe weights cause the dark patches in Atrium?
+
+With Kin `ec0189bf` and gallery `ecb0053`, record the eight candidates
+at every half-resolution receiver touching either wall panel. Keep the
+[same views and masks](#checking-atrium-probe-hits-against-triangle-depth).
+The diagnostic PNGs matched the ordinary captures byte for byte at
+frames 180, 300, 360 and 540. Replaying the weights, probe values and
+gain of 0.97 reproduced the pre-filter luma within 0.000001 everywhere.
+
+Visibility reduced at least one active weight by more than 0.001% at
+77–91 of 46,209 north receivers per frame and 23–30 of 83,990 west
+receivers. These lie in the bottom four display rows north and the
+bottom two west. Inactive probes are a separate issue. Some of the
+eight were unavailable at 3,366 north and 3,864 west receivers near
+the openings. At least six were available everywhere.
+
+**Change one factor at a time.** Keep the probe updates and surface
+filter fixed. In the display lookup, omit visibility, replace facing
+by one, or replace each trilinear share by 1/8. The first four rows
+below show these comparisons against the original Cycles images with
+portal openings masked north and portal sunlight enabled west. Use
+frames 180 and 360 on both walls. Average the two frame metrics.
+Patch RMS measures the 29 px mean of signed error minus its 117 px
+mean within each panel. All values are in 8-bit display levels.
+
+| Display lookup | North MAE | North patch RMS | West MAE | West patch RMS |
+| --- | ---: | ---: | ---: | ---: |
+| Kin | 1.904 | 0.838 | 2.332 | 0.592 |
+| Ignore visibility | 1.905 | 0.839 | 2.331 | 0.592 |
+| Ignore facing | 1.895 | 0.838 | 2.338 | 0.592 |
+| Equal distance weights | 2.151 | 0.821 | 2.297 | 0.584 |
+| Replace filtered indirect RGB with Cycles | 2.466 | 0.755 | 2.009 | 0.544 |
+
+Equal distance weights reduce unevenness slightly but increase north
+MAE by 13% on these two frames, or 11% across all four. Keep the
+production weights. Removing visibility also risks admitting light
+through occluders elsewhere.
+
+**Isolate the incoming light.** In Cycles, put a camera-only white
+Lambertian copy 0.2 mm in front of the wall. Keep the original material
+for secondary rays. Link the sun and three point lights only to the
+original objects so the white copy sees sky, emission and bounces.
+At 640 × 360 average two undenoised 256-sample renders with seeds 0
+and 37. Smooth the linear RGB with a Gaussian of σ = 2 texels,
+normalizing within the panel. In Kin replace only the diffuse light
+after smoothing and ledge correction. Keep Kin’s directional fit,
+direct lights, material, reflections and tone mapping. Uploading the
+same data with the replacement disabled reproduced the original image.
+This tests sensitivity to the diffuse estimate. The two renderers
+still differ in lamp range and portal transport.
+
+The following samples average the signed local contrast error over
+44 × 44 pixels. Negative means darker than Cycles relative to the
+surrounding panel. All eight probes were active at both dark spots.
+
+| Sample | Kin 180 | Replacement 180 | Kin 360 | Replacement 360 |
+| --- | ---: | ---: | ---: | ---: |
+| North (1031, 533) | −1.69 | +0.06 | −1.68 | 0.00 |
+| North (968, 565) | +0.98 | −0.06 | +1.33 | +0.12 |
+| West (1082, 275) | −1.18 | −1.18 | −1.25 | −1.07 |
+| West (765, 436) | +1.21 | +1.16 | +1.08 | +1.27 |
+
+At north (1031, 533), the white receiver’s local increase in linear
+luma of irradiance / π was 0.0238 in frame 180. The probe blend gave
+0.0020, smoothing gave 0.0011 and ledge correction recovered 0.0090.
+The replacement largely restored the local contrast. The patch still
+averaged 2.14 display levels too dark, consistent with the broader
+north bias of −2.18 that frame. At west (1082, 275), the indirect
+contrast already agreed within 0.0007 in both frames. The remaining
+display error warrants a separate test of direct and material shading.
+Repeating the full Cycles controls with seed 83 gave correlations of
+0.95–0.97 between the two resulting local error maps after replacement.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
