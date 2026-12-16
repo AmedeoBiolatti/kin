@@ -8,6 +8,8 @@ that triangle hits improve both north panels. The [fixed-budget replay](#adaptiv
 retains much of that gain on average, with too much variation between runs.
 [Progressive sampling](#progressive-sampling-on-the-north-wall) reduces that
 variation, but smoothing still removes contrast the patch needs.
+[Splitting the samples](#restoring-detail-from-two-ray-sets) recovers
+some contrast at the cost of more visible-scale noise.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -379,6 +381,76 @@ remain untested. The local archive
 sources and a CPU replay. Run `python3 replay.py` from the extracted
 directory with NumPy and SciPy.
 
+## Restoring detail from two ray sets
+
+**Decision, 16 December 2026.** Leave the live renderer unchanged.
+Agreement between two noisy estimates recovers some of the missing
+contrast in the dark patch. The added detail varies too much between
+runs, especially early in the history.
+
+Reuse the preceding GPU captures on Kin `b5ed74dd`. Alternate two
+independently randomized sequences in blocks of 16 simulated frames,
+keeping the 2,596-query limit in each frame. At 16 frames only one set
+is available. Compare the split at 32, 64, 128 and 256 frames. At each
+checkpoint combine both sets by ray count. The broad correction uses
+the previous count rule with minimum width 1.5. The narrow one uses
+width 1. Define detail as narrow minus broad.
+
+Compute details `a` and `b` separately from the two sets, using the
+same widths based on their combined count. Test two ways to decide
+what to add to the broad correction. Neither uses the reference.
+
+- **Sign agreement** keeps the smaller magnitude with the common sign,
+  or zero when signs differ.
+- **Local power** multiplies the combined detail by
+  `max(0, 1 - G((a-b)²) / G((a+b)²))`, with zero weight for a zero
+  denominator. The Gaussian `G` has width 2 within each panel. The
+  difference estimates noise in the sum, assuming independent errors.
+
+### Results with the same rays
+
+Use the 4 × 4 Sobol sampler, 16 px spacing and 256 simulated frames.
+Each row uses the same 337 rays per anchor on average. Frames 180 and
+360, four grid phases, two reference seeds and all six pairings of four
+sequences give 96 correlated comparisons. Estimate spread from the RMS
+contrast difference between disjoint pairs divided by √2, across the
+three partitions. The previous table used a different spread estimator.
+
+| Correction | Wall MAE | Contrast RMS | Spread | Patch error | Absolute edge bias | Passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Broad | 10.18 | 3.32 | 1.95 | 4.53 | 3.86 | 49/96 |
+| Sign agreement | 10.22 | 3.57 | 2.53 | 3.91 | 3.68 | 32/96 |
+| Local power | 10.18 | 3.48 | 2.36 | 3.98 | 3.72 | 46/96 |
+| Narrow | 10.29 | 3.85 | 2.99 | 3.62 | 3.53 | 9/96 |
+
+Splitting itself changes the inputs. The unsplit broad control gave
+9.71 MAE, 3.29 contrast RMS and 4.98 patch error. On the split samples,
+local power reduced patch error by 12% while increasing spread by 21%.
+At 32, 64 and 128 frames it passed 0, 0 and 5 cases against 6, 13 and
+29 for broad. With stratified rays at 256 it passed 23/96 against 48/96.
+On frame 300 with Sobol it passed 33/48 against 32/48. At 24 px on
+frames 180 and 360 the gain was larger (55/216 against 23/216), but
+mean patch error was still 5.26 and spread grew from 0.97 to 1.35.
+
+### Is the weight or the detail too noisy?
+
+Hold the 16 px broad correction fixed. The following diagnostics spend
+additional rays outside the budget. Computing weights from the unused
+pair and applying them to the original detail gave 52/96 passes. Keeping
+the original weights and measuring just the detail with 4,096 stratified
+rays per anchor gave 56/96. Adding all of that better sampled detail
+gave **67/96**, 3.16 contrast RMS and 3.60 patch error. At 64 frames the
+same substitution improved the broad result from 13/96 to 71/96.
+This suggests the detail measurement itself needs less noise. Even the
+extra samples leave failures, and these frozen views cannot establish
+temporal stability or GPU cost.
+
+The CPU replay checked all 3,120 unsplit scores against the previous
+study, query parity across the four reconstructions and 1,728 shared
+diagnostic controls. Extract the local archive
+`out/runs/gi-receiver-triangles/detail.zip` and run `python3 replay.py`
+with NumPy and SciPy to regenerate the tables.
+
 ## Proposed renderer
 
 ### 1. Keep the world estimate independent
@@ -542,7 +614,8 @@ Start with the main view only.
 | Cost control | Verify the inactive path is identical. Record added bytes, allocations and all GI phases including query preparation and reconstruction. Keep timed runs separate from instrumented captures per the [validation guide](rendering_validation.md#scene-quality-timing-and-memory-evaluation). |
 
 The frozen north-wall result supports keeping the world field intact.
-Next, separate the broad correction from the detail lost to smoothing.
-Test restoring detail only where two independent sample sets agree,
-splitting the existing query budget between them. Check the early
-checkpoints as well as the final result.
+Next, test whether tracing the same directions at neighboring receivers
+reduces noise in their lighting difference. Keep the primary and shadow
+queries in the existing budget. Compare both the broad estimate and
+local differences against independent sampling, since correlated noise
+could make large patches worse even as individual gradients improve.
