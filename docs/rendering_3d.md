@@ -1483,8 +1483,9 @@ the plan's G5b results.
   held the render before (found where the last view put it, if it held the same surface, give or take its own pixels'
   spread), so that the jitter, which moves what a texel's pixels show at the edges of things, does not make the light
   flicker; a change of light shows within a few renders. The main pass takes the four texels round each pixel,
-  with the current GI coverage in a separate half-resolution R16F target (0.44 MiB at 1280 x 720, 1.76 MiB at
-  2560 x 1440; no coverage history), filtered with the same surface/depth choices as the light. Coverage follows the
+  with current GI coverage in the red channel of a half-resolution RGBA16F target. The remaining channels
+  carry a directional shadow estimate for GTAO. Neither uses history. The main pass filters coverage
+  with the same surface and depth choices as the light. Coverage follows the
   current window immediately; old lighting history cannot keep GI alive outside it. The light and slope are
   filtered: those on its own surface (their depth on the fragment's depth plane: a rim's side, as deep as its top at
   their edge, is not its top's), else the nearest to it (a thin thing between texels); for what the pre-pass did not
@@ -1521,18 +1522,21 @@ the plan's G5b results.
   along the dominant normal axis is treated as part of a larger surface already visible to the probes.
   For each candidate, the shader estimates the solid angle from the face plane. It treats the ledge as a
   strip one cell wide, extending half a cell beyond the sample centre to the outer edge of the last voxel.
+  Within one cell of a nearly perpendicular ledge, it integrates the projected area of that rectangle.
+  From one to 1.5 cells it blends back to the equal-area disk estimate used for distant and oblique faces.
   It compares the outgoing radiance with the directional lighting it would replace. A dark ledge can cast
   a local shadow and a bright one can return light. The correction fades in between brightness ratios of
-  2 and 4 and changes each channel by at most 20%. It fades out for ambiguous axes and near the edge of
-  the finest window.
+  2 and 4. Each channel can change by at most 20% for the disk and one third for the rectangle, with a
+  weighted limit in between. The correction fades out for ambiguous axes and near the edge of the finest window.
   This estimate cannot resolve multiple overlapping blockers or details smaller than a voxel. It uses
   the existing voxel textures without tracing rays or writing back into history. Native triangle gathers,
   receivers needing visibility repair and the default zero filter radius skip the correction.
   See the [Atrium ledge measurements](rendering_quality.md#atrium-short-range-light-at-ledges) and
-  [north wall comparison](rendering_quality.md#bounced-sunlight-on-the-atrium-north-wall).
+  [north wall comparison](rendering_quality.md#ledge-geometry-and-screen-space-occlusion).
 
-  Extra half-size storage for the reconstruction pass is 20 bytes
-  a texel (raw coverage plus repaired light/slope): about 4.4 MiB at 1280 x 720, 17.6 MiB at 2560 x 1440. A
+  Raw coverage, repaired light and slope, and final coverage with contact directions use 28 bytes per
+  half-size texel, about 6.2 MiB at 1280 x 720 and 24.6 MiB at 2560 x 1440. The contact directions
+  account for 1.32 and 5.27 MiB respectively, even when the filter is off. A
   room the size of the atrium does best in one window (`side` x `height` x `side` cells over the whole area: it stays,
   and walking or a portal that carries the camera across does not start the probes over). It turns that light to the
   normal map's
@@ -1542,17 +1546,24 @@ the plan's G5b results.
   maps still multiply both. GTAO keeps two visibility estimates from the same depth taps: the authored radius and
   the detail beneath the GI lookup's normal offset. Detail AO retains full weight out to that offset (0.3 finest
   probe spacings, at least one finest voxel), followed by the existing outer 61.5% falloff, with its radius capped
-  by the authored radius. Where the authored AO's full-weight reach is already inside the unresolved region, both channels retain the
-  authored AO. Resolved GI coverage blends toward the detail estimate; outside GI coverage the authored radius
+  by the authored radius. When both radii coincide the channels agree unless GI has resolved a nearby shadow.
+  Resolved GI coverage blends toward the detail estimate. Outside GI coverage the authored radius
   still applies. This reduces broad occlusion applied again over the probe field,
   while sub-grid contacts retain local depth visibility. The short-range value is normalized against the same slices without occluders, so the horizon
   approximation does not shade an open plane again; it is never darker than the full value.
+  Before GTAO, the GI surface pass accumulates the directions toward nearby darkening faces, weighted by
+  the fraction replaced. Opposite directions cancel. The pass converts the remaining fraction `f` to the
+  horizon rise of an equivalent long strip, `2 sqrt(f (1 − f))`. The reduction in AO fades in as the
+  total corrected footprint grows from 20% to one third of the cosine-weighted hemisphere.
+  GTAO reads this vector once per sample when GI filtering is enabled. It relaxes the detail horizon
+  on the matching side of each slice, leaving the full-radius
+  estimate unchanged. The direction is an approximation. Distinct occluders in the same direction can overlap.
   Both channels share the existing blur and reconstruction passes (RG8 instead of R8: 1.76 MiB extra for two full-size
   AO targets at 1280 x 720; 1.32 MiB extra with half-size AO and full-size reconstruction). Contact-shadow targets
   remain R8. No extra depth taps or compute dispatches are introduced. For diffuse shading, GI coverage also blends
   GTAO's albedo-based multi-bounce compensation toward raw visibility: the probe field already carries bounced
   light, and a pale receiver alone does not establish pale surroundings. This does not refine the voxel field or
-  change the lookup bias. Like GTAO itself, it only knows geometry in the current depth buffer.
+  change the lookup bias. The horizons still use only geometry in the current depth buffer.
   Only the stock shaders' light variants read them: with them on, those draw (`debug_stats().lights_variant`); a
   custom material shader keeps the sky's light, and the overlay its own.
 - **Where:** compute that writes 3D textures of half floats, 8-bit and four-half-float texels and reads and writes

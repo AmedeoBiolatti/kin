@@ -707,7 +707,7 @@ private:
         GpuTexture light, slope, last_light, last_slope;
         GpuTexture raw_coverage;                 // RG16F: visible share and domain/readiness before visibility
         GpuTexture surface_light, surface_slope; // reconstructed receivers; raw light/slope retain temporal history
-        GpuTexture coverage; // R16F, half size; current window/probe support, without temporal history
+        GpuTexture coverage; // RGBA16F, half size; window/probe support and directional contact shadow for GTAO
         // Area lights (GlobalIllumination3D::area_lights; gpu_area_lights3d.hpp): the copies' triangles in a hierarchy
         // and the emitters as the shaders read them (made again when the copies change), the GI emitters they light
         // (a flag each), and gi_area.comp's light on the view (RGBA16F, half size: rgb the light, a the coverage).
@@ -1014,7 +1014,7 @@ private:
     bool build_ao_chain(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Mat4f& projection, f32 radius);
     void compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Camera3D& camera,
                            const Mat4f& projection, const AmbientOcclusion3D& ao, f32 detail_reach,
-                           RenderDebugStats3D& stats, bool blur_too = true);
+                           bool gi_contacts, RenderDebugStats3D& stats, bool blur_too);
     // The blur of both, in one dispatch a direction (the two results at one size).
     void blur_screen_space_both(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Mat4f& projection,
                                 RenderDebugStats3D& stats, bool reference);

@@ -583,6 +583,8 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     kin_compile_glsl(_gi_test_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/gi_tests/shaders"
         SOURCES "${PROJECT_SOURCE_DIR}/engine/shaders/gi_resolve.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_surface.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gtao.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gtao_chain.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_trace.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update_adaptive.comp.glsl"

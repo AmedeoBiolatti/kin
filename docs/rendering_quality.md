@@ -6447,6 +6447,52 @@ excess. Keep the disk model for now. Test a more accurate ledge
 estimate together with a reduction of AO where the indirect light
 already accounts for the nearby surface.
 
+### Ledge geometry and screen-space occlusion
+
+Compare Kin `9f8184d5` with the revised [GI surface pass](rendering_3d.md#global-illumination)
+in gallery `ecb0053`. Keep the same north wall masks, Cycles references,
+0.9 m filter and 65,360 rays per frame. Integrate each nearby perpendicular
+strip over its finite width and depth. The geometry-only control keeps
+GTAO unchanged. The combined version also reduces short-range occlusion
+on the side facing a dark ledge as its footprint grows from 20% to one third
+of the cosine-weighted hemisphere. Full-radius AO stays unchanged.
+
+**Light before AO.** Repeat the floor sunlight subtraction on the right
+panel at frames 180 and 360 with Cycles seed 0. In rows 582–587 the mean
+floor contribution fell from 72.96 to 43.02 against 43.93 in Cycles.
+Floor MAE fell from 29.84 to 11.24 in those six rows and from 21.50 to
+17.14 over the bottom 28 rows. With all indirect sources and the two-seed
+white receiver reference, MAE in the last six rows fell from 49.06 to
+22.22. These values use linear luma of irradiance / π × 1,000.
+
+**Final image.** Mean of frames 180, 300 and 360 in display levels.
+The more accurate floor bounce exposed a second shadow from GTAO.
+Reducing this overlap brings both panels below their original error in
+the last six rows, with the largest improvement on the left.
+
+| Measurement | Before | Geometry only | Geometry and GTAO |
+| --- | ---: | ---: | ---: |
+| North MAE | 1.936 | 1.967 | 1.924 |
+| North contrast RMS | 0.847 | 0.874 | 0.832 |
+| Lower right contrast RMS | 0.877 | 0.977 | 0.887 |
+| Bottom 28 rows, MAE | 2.413 | 2.911 | 2.227 |
+| Bottom six rows, MAE | 2.706 | 5.060 | 1.844 |
+| Bottom six rows on the left, MAE | 3.172 | 4.034 | 1.675 |
+| Bottom six rows on the right, MAE | 2.245 | 6.076 | 2.010 |
+
+With probe rotation offset 7,313 at frames 180 and 360, bottom-six-row
+MAE fell from 2.415 to 1.838 across both panels. The left improved from
+2.502 to 1.203 while the right worsened from 2.329 to 2.467. Lower right
+contrast RMS rose from 0.954 to 0.972. On the west wall the original
+sequence gave the same MAE (2.3279) and contrast RMS (0.5910) to four
+decimals across those two frames.
+
+The dark patch around (1031, 533) persists. Its mean signed brightness
+error stayed at −2.005 levels with the original sequence. Changes to
+the surrounding wall shifted its local contrast error from −1.238 to
+−1.247. The ledge explains the error at the base of the wall, but the
+patch higher up needs a separate explanation.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a

@@ -2563,7 +2563,7 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         if (!g.coverage || g.coverage.width() != hw || g.coverage.height() != hh) {
             const SDL_GPUTextureUsageFlags usage =
                 SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
-            g.coverage = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, usage);
+            g.coverage = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
             g.raw_coverage = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT, usage);
             g.surface_light = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
             g.surface_slope = _device->create_target(hw, hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);

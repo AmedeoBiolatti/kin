@@ -1260,6 +1260,65 @@ void surface_hit_contracts(Window& window) {
     std::cout << "GI surface hits: false hits rejected; thin, back, double-sided and wrapped/coarser hits retained\n";
 }
 
+// Feed the actual contact from a dark ledge below the receiver into both horizon kernels.
+// Mirroring only the depth step moves the occlusion to the opposite side of the receiver.
+void contact_occlusion(Fixture& f, bool chain) {
+    const auto code = gi_test_shaders(chain ? "gtao_chain.comp.spv" : "gtao.comp.spv");
+    SDL_GPUComputePipelineCreateInfo info{};
+    info.code = code.data();
+    info.code_size = code.size();
+    info.entrypoint = "main";
+    info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    info.num_samplers = 3;
+    info.num_readwrite_storage_textures = info.num_uniform_buffers = 1;
+    info.threadcount_x = info.threadcount_y = 8;
+    info.threadcount_z = 1;
+    SDL_ReleaseGPUComputePipeline(f.d, f.pipeline);
+    f.pipeline = SDL_CreateGPUComputePipeline(f.d, &info);
+    need(f.pipeline, "contact occlusion pipeline unavailable");
+    auto output = f.device.create_target(f.width, f.height, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM,
+                                         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_TEXTUREUSAGE_SAMPLER);
+    struct {
+        float view[16], xy[4], zw[4], sizes[4], shape[4], detail[4];
+    } params{};
+    std::memcpy(&params, &f.params, 112); // identity view, orthographic projection
+    params.sizes[0] = params.sizes[2];
+    params.sizes[1] = params.sizes[3];
+    params.shape[0] = .8f;
+    params.shape[1] = params.shape[3] = 1;
+    params.shape[2] = float(f.height);
+    params.detail[0] = .15f;
+    const auto sample = [&](bool enabled) {
+        params.detail[1] = enabled ? 1.f : 0.f;
+        auto* cmd = SDL_AcquireGPUCommandBuffer(f.d);
+        const SDL_GPUStorageTextureReadWriteBinding target{.texture = output.handle()};
+        auto* pass = SDL_BeginGPUComputePass(cmd, &target, 1, nullptr, 0);
+        need(pass, "contact occlusion pass unavailable");
+        const SDL_GPUTextureSamplerBinding inputs[] = {
+            {f.inputs[0].handle(), f.sampler}, {f.inputs[1].handle(), f.sampler}, {f.coverage.handle(), f.sampler}};
+        SDL_BindGPUComputePipeline(pass, f.pipeline);
+        SDL_BindGPUComputeSamplers(pass, 0, inputs, 3);
+        SDL_PushGPUComputeUniformData(cmd, 0, &params, sizeof(params));
+        SDL_DispatchGPUCompute(pass, (f.width + 7) / 8, (f.height + 7) / 8, 1);
+        SDL_EndGPUComputePass(pass);
+        complete(f.d, cmd);
+        std::vector<u8> pixels;
+        need(f.device.read_texture_region(output, f.width / 2, f.height / 2, 1, 1, 2, pixels), "AO readback");
+        return pixels;
+    };
+    for (const int side : {-1, 1}) {
+        for (int y = 0; y < f.height; ++y) {
+            const float distance = (y - f.height / 2) * side > 1 ? .9f : 1.f;
+            const float depth = chain ? distance : (-distance - params.zw[1]) / params.zw[0];
+            std::fill_n(f.depth.begin() + y * f.width, f.width, depth);
+        }
+        f.upload(0, f.width, f.height, 1, f.depth);
+        const auto before = sample(false), after = sample(true);
+        need(before[1] < 245 && before[0] == after[0], "expected an occluder and unchanged full-radius AO");
+        need(side > 0 ? after[1] > before[1] + 5 : after[1] == before[1], "AO relaxed the wrong horizon");
+    }
+}
+
 void surface_reconstruction_contracts(Window& window) {
     gpu::GpuDevice device(window);
     gpu_ready = true;
@@ -1270,9 +1329,10 @@ void surface_reconstruction_contracts(Window& window) {
           "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial",
           "filter_edge_ramp", "filter_narrow_strip", "filter_contact_dark", "filter_contact_bright",
           "filter_contact_equal", "filter_contact_floor", "filter_contact_back", "filter_contact_off",
-          "filter_contact_outside"}) {
+          "filter_contact_outside", "filter_contact_near", "filter_contact_near_bright", "filter_contact_limit"}) {
         const bool filter = name.starts_with("filter_");
         const bool contact = name.starts_with("filter_contact_");
+        const bool near_ledge = name.starts_with("filter_contact_near") || name == "filter_contact_limit";
         Fixture f(device, 65, 49);
         const int cx = name == "odd_edge" ? f.hw - 1 : f.hw / 2;
         const int cy = name == "odd_edge" ? f.hh - 1 : f.hh / 2;
@@ -1363,8 +1423,8 @@ void surface_reconstruction_contracts(Window& window) {
         f.upload(5, f.hw, f.hh, 1, raw);
         f.upload(6, f.hw, f.hh, 1, slope);
         f.upload(8, f.hw, f.hh, 1, shares);
-        f.coverage = device.create_target(f.hw, f.hh, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, usage);
-        f.coverage_channels = 1;
+        f.coverage = device.create_target(f.hw, f.hh, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, usage);
+        f.coverage_channels = 4;
         SDL_ReleaseGPUComputePipeline(f.d, f.pipeline);
         f.pipeline = nullptr;
         const auto code = gi_test_shaders("gi_surface.comp.spv");
@@ -1401,11 +1461,13 @@ void surface_reconstruction_contracts(Window& window) {
             params.level[0][2] = name == "filter_contact_outside" ? 0 : -16;
             params.level[0][3] = .125f;
             std::vector<float> albedo(4 * side * side * side), normal(albedo.size()), light(albedo.size());
-            const float radiance = name == "filter_contact_bright" ? .2f : name == "filter_contact_equal" ? .05f : 0;
+            const float radiance = name.ends_with("_bright") ? .2f : name == "filter_contact_equal" ? .05f : 0;
             for (int z = -8; z <= (name == "filter_contact_floor" ? -5 : -7); ++z) {
                 for (int x = 0; x < side; ++x) {
-                    const int i = 4 * (((z + side) * side + side - 2) * side + x);
-                    albedo[i + 3] = 128.0f / 255;
+                    const int i = 4 * (((z + side) * side + side - (near_ledge ? 1 : 2)) * side + x);
+                    // Set the near face one cell below the receiver, or half a cell to exercise the cap.
+                    const float plane = name.starts_with("filter_contact_near") ? -.5f : 0;
+                    albedo[i + 3] = (128.0f + 127 * plane) / 255;
                     normal[i] = normal[i + 2] = .5f;
                     normal[i + 1] = name == "filter_contact_back" ? 0 : 1;
                     normal[i + 3] = 1;
@@ -1451,7 +1513,13 @@ void surface_reconstruction_contracts(Window& window) {
                     need(std::abs(channel - .025f) < .0005f, "edge shifted the ramp by at least half a texel");
                 else if (name == "filter_narrow_strip")
                     need(channel >= .0249f && channel <= .0401f, "one-sided filter overshot its input range");
-                else if (name == "filter_contact_dark" || name == "filter_contact_bright") {
+                else if (near_ledge) {
+                    // At one cell the infinite strip covers 27.64%. At half a cell it exceeds one third.
+                    const float change = (channel / .025f - 1) * (name.ends_with("_bright") ? 1 : -1);
+                    need(name == "filter_contact_limit" ? std::abs(change - 1.f / 3) < .003f
+                                                        : change > .24f && change < .28f,
+                         name + ": wrong near-ledge view factor");
+                } else if (name == "filter_contact_dark" || name == "filter_contact_bright") {
                     // For a long strip of depth 2 seen from 1.5 cells above, the diffuse view factor is
                     // (1 - 1.5 / sqrt(1.5^2 + 2^2)) / 2 = 0.20. Allow a quarter for the finite footprint.
                     const float change = (channel / .025f - 1) * (name == "filter_contact_dark" ? -1 : 1);
@@ -1470,6 +1538,19 @@ void surface_reconstruction_contracts(Window& window) {
         need(std::abs(coverage_at(f, cx, cy) - expected_coverage) < .001f,
              name + ": changed window/readiness coverage");
         need(std::abs(result[3] - 1) < .001f, name + ": changed receiver depth");
+        if (contact) {
+            const float down = -coverage_at(f, cx, cy, 2);
+            if (name == "filter_contact_near")
+                need(down > 0 && down < .9f, "expected a partial horizon below the receiver");
+            else if (name == "filter_contact_limit")
+                need(down > .9f && down <= 1, "expected a steep, bounded horizon below the receiver");
+            else
+                need(down == 0, name + ": unexpected contact shadow");
+        }
+        if (name == "filter_contact_near") {
+            contact_occlusion(f, false);
+            contact_occlusion(f, true);
+        }
         std::cout << "GI surface reconstruction " << name << ": light " << result[0] << ", coverage "
                   << coverage_at(f, cx, cy) << '\n';
     }

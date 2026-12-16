@@ -346,7 +346,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         point.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
         point.address_mode_u = point.address_mode_v = point.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         _point_sampler = SDL_CreateGPUSampler(handle, &point);
-        _gtao_pipeline = make_compute(handle, "gtao.comp.spv", {.samplers = 2});
+        _gtao_pipeline = make_compute(handle, "gtao.comp.spv", {.samplers = 3});
         _ao_blur_pipeline = make_compute(handle, "ao_blur.comp.spv", {.samplers = 2});
         _contact_blur_pipeline = make_compute(handle, "contact_blur.comp.spv", {.samplers = 2});
         _ao_upsample_pipeline = make_compute(handle, "ao_upsample.comp.spv", {.samplers = 3});
@@ -357,7 +357,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         // The occlusion over a linear depth chain; without these (or R32F storage) the first one is used.
         if (SDL_GPUTextureSupportsFormat(handle, hiz_format, SDL_GPU_TEXTURETYPE_2D,
                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
-            _gtao_chain_pipeline = make_compute(handle, "gtao_chain.comp.spv", {.samplers = 2});
+            _gtao_chain_pipeline = make_compute(handle, "gtao_chain.comp.spv", {.samplers = 3});
             _ao_blur_chain_pipeline = make_compute(handle, "ao_blur_chain.comp.spv", {.samplers = 2});
             _contact_blur_chain_pipeline = make_compute(handle, "contact_blur_chain.comp.spv", {.samplers = 2});
             _ao_blur_both_chain_pipeline =

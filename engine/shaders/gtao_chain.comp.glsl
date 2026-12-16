@@ -24,7 +24,7 @@ layout(set = 2, binding = 0) uniform Params {
     vec4 unproject_zw;   // e, f, g, h
     vec4 sizes;          // xy: the result's size, zw: the depth's
     vec4 shape;          // x: radius (units), y: the power of the result, z: pixels a unit spans at depth 1, w: 1 if orthographic
-    vec4 detail;         // x: full-weight reach beneath the GI lookup offset
+    vec4 detail;         // x: full-weight reach beneath the GI lookup offset, y: GI contact input available
 } params;
 
 const float PI = 3.14159265358979;
@@ -47,6 +47,7 @@ const float MIP_FIRST = 19.7;   // 2^4.3
 const float MOST_PIXELS_PER_VIEW = 0.12;
 
 #include "kin_depth.inc.glsl"
+#include "kin_gtao_contact.inc.glsl"
 #include "kin_chain.inc.glsl"
 
 void main() {
@@ -72,7 +73,8 @@ void main() {
     // The lookup offset bounds unresolved geometry. Preserve full occlusion inside it; the authored
     // falloff then fades that detail out, capped by the ordinary AO radius.
     const float detail_radius = min(params.detail.x / (1.0 - FALLOFF), radius);
-    const bool separate_detail = detail_radius < radius;
+    const vec3 blocked = gi_contact(at);
+    const bool separate_detail = detail_radius < radius || dot(blocked, blocked) > 0.0;
     const float detail_reach = min(params.shape.z * detail_radius / (ortho ? 1.0 : max(-p.z, 1e-3)),
                                   MOST_PIXELS_PER_VIEW * params.sizes.w);
     const bool gather_detail = separate_detail && detail_reach >= 1.5;
@@ -165,6 +167,7 @@ void main() {
         const float arc1 = (cos_n + 2.0 * h1 * sin(angle_n) - cos(2.0 * h1 - angle_n)) * 0.25;
         visibility += projected_length * (arc0 + arc1);
         if (gather_detail) {
+            remove_gi_contact(blocked, n, axis, low0, low1, detail0, detail1);
             // Residual visibility is relative to these same slices without local occluders. Their two-slice
             // approximation of the open hemisphere need not be one, especially at grazing normals.
             detail_open += projected_length * (cos_n + angle_n * sin(angle_n));

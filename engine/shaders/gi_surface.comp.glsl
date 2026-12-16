@@ -13,7 +13,7 @@ layout(set = 0, binding = 7) uniform sampler3D uRadiance;
 #include "kin_gi.inc.glsl"
 layout(set = 1, binding = 0, rgba16f) uniform writeonly image2D uSurfaceLight;
 layout(set = 1, binding = 1, rgba16f) uniform writeonly image2D uSurfaceSlope;
-layout(set = 1, binding = 2, r16f) uniform writeonly image2D uSurfaceCoverage;
+layout(set = 1, binding = 2, rgba16f) uniform writeonly image2D uSurfaceCoverage; // support, shadow toward a ledge
 layout(std140, set = 2, binding = 0) uniform Params {
     mat4 to_world;
     vec4 unproject_xy;
@@ -119,9 +119,17 @@ void filter_light(ivec2 xy, vec3 p, vec3 n, float pixels, inout vec3 light, inou
     slope = gradient / dot(sum, luma);
 }
 
+// Diffuse view factor of one cell of a perpendicular ledge. Integrate h*z / (pi*r^4) along the
+// ledge from x-0.5 to x+0.5 and out from the receiver from z=0 to depth, in units of one voxel.
+float strip_weight(float h, float x, float depth) {
+    const float r = sqrt(h * h + depth * depth);
+    const float ends = x * x - 0.25;
+    return max(0.0, atan(h, ends + h * h) - (h / r) * atan(r, ends + r * r)) / 6.28318531;
+}
+
 // A probe moved away from a wall can see past a short lip on it. Replace the light from those directions
 // with the lip's outgoing radiance. A surface that continues beyond the probe is already in its hemisphere.
-void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
+void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light, inout vec3 blocked) {
     const float cell = params.scene.level[0].w;
     const vec3 local = p / cell - params.scene.level[0].xyz;
     const vec3 size = params.scene.size.xyz;
@@ -141,7 +149,7 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
     ivec3 base = ivec3(floor(centre + 0.5));
     base[d] = int(floor(centre[d] - 0.5));
     vec3 correction = vec3(0.0);
-    float total = 0.0;
+    float total = 0.0, near_weight = 0.0;
     for (int layer = 0; layer < 2; ++layer) {
         // Interpolate between voxel centres so a moving receiver does not switch layers in a single frame.
         const float share = 1.0 - abs(float(base[d] + layer) + 0.5 - centre[d]);
@@ -158,16 +166,24 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
                 const vec4 next = texelFetch(uNormal, kin_gi_stored(params.scene, 0, q + forward), 0);
                 if (next.a > 0.0 && dot(face, next.xyz * 2.0 - 1.0) > 0.85) continue;
 
-                // Use the voxel owner's plane, as in gi_light. Approximate a strip one cell wide by a
-                // disk of equal area. The two cosines reject back faces and hits behind the receiver.
+                // Use the voxel owner's plane, as in gi_light. At grazing incidence a single point on
+                // the outer edge misses the part of the strip closest to the receiver.
                 const float plane = (texelFetch(uAlbedo, at, 0).a * 255.0 - 128.0) / 127.0;
                 vec3 across = vec3(q) + 0.5 - centre;
                 across[d] = 0.0;
                 const vec3 delta = vec3(q) + 0.5 - local + face * plane;
                 const float r2 = max(dot(delta, delta), 1.0);
-                const float cosine = max(dot(n, delta), 0.0) * max(-dot(face, delta), 0.0) / r2;
-                const float weight = share * (1.0 - smoothstep(4.0, 9.0, dot(across, across))) *
-                                     cosine * strip_area / (3.14159265 * r2 + strip_area);
+                const float h = -dot(face, delta), z = dot(n, delta);
+                if (h <= 0.0 || z <= 0.0) continue;
+                const float disk = (z * h / r2) * strip_area / (3.14159265 * r2 + strip_area);
+                const float near = (1.0 - smoothstep(1.0, 1.5, h)) *
+                                   (1.0 - smoothstep(0.01, 0.2, abs(dot(n, face))));
+                float fraction = disk;
+                if (near > 0.0) {
+                    const float along = dot(delta, cross(n, face));
+                    fraction = mix(disk, strip_weight(h, along, strip_area), near);
+                }
+                const float weight = share * (1.0 - smoothstep(4.0, 9.0, dot(across, across))) * fraction;
                 if (weight <= 0.0) continue;
                 // Cosine convolution scales the linear term in the directional fit by 2/3. Limit the
                 // inverse fit and the change per channel, especially near small bright emitters.
@@ -179,12 +195,27 @@ void contact_light(vec3 p, vec3 n, vec4 slope, inout vec3 light) {
                 const float a = dot(reflected, luma), b = source * dot(light, luma);
                 const float contrast = abs(a - b) / max(max(a, b), 1e-6);
                 const vec3 change = clamp(reflected - source * light, -light, light);
-                correction += weight * smoothstep(0.5, 0.75, contrast) * change;
+                const float replaced = weight * smoothstep(0.5, 0.75, contrast);
+                correction += replaced * change;
+                if (a < b) blocked -= face * replaced * near;
+                near_weight += weight * near;
                 total += weight;
             }
         }
     }
-    light = min(light + correction * (fade * min(1.0, 0.2 / max(total, 1e-6))), vec3(65000.0));
+    if (total <= 0.0) return;
+    // Only the near, integrated footprint can replace more than the disk limit.
+    const float disk_limit = 0.2, strip_limit = 1.0 / 3.0;
+    const float limit = mix(disk_limit, strip_limit, near_weight / total);
+    const float scale = fade * min(1.0, limit / total);
+    light = min(light + correction * scale, vec3(65000.0));
+
+    // Leave small contacts to GTAO. Opposing faces cancel before estimating the horizon of an
+    // equivalent long strip. Its diffuse fraction f = (1 - cos(angle)) / 2, so the horizon rises
+    // by sin(angle) = 2 * sqrt(f * (1 - f)) from the tangent. Fade in as the footprint grows.
+    const float trust = smoothstep(disk_limit, strip_limit, total * scale);
+    const float f = max(length(blocked) * scale, 1e-6);
+    blocked *= 2.0 * scale * sqrt(1.0 / f - 1.0) * trust;
 }
 
 void main() {
@@ -196,13 +227,14 @@ void main() {
     // conservative probe estimate rather than admitting unoccluded environment light. Only domain/readiness fades.
     const float coverage = shares.g;
     const float confidence = shares.g > 0.001 ? clamp(shares.r / shares.g, 0.0, 1.0) : 1.0;
+    vec3 blocked = vec3(0.0);
     vec3 p, n;
     if (params.repair.z > 0.0 && light.a > 0.0 && coverage > 0.001 && confidence >= 0.98 && receiver(xy, p, n)) {
         // Project a world radius to half-size texels. Linear depth scales the footprint only in perspective.
         const float scale = params.unproject_zw.z == 0.0 ? 1.0 : light.a;
         const float pixels = params.repair.z * params.sizes.z / (4.0 * abs(params.unproject_xy.x) * scale);
         filter_light(xy, p, n, min(pixels, 64.0), light.rgb, slope);
-        if (params.repair.w > 0.0) contact_light(p, n, slope, light.rgb);
+        if (params.repair.w > 0.0) contact_light(p, n, slope, light.rgb, blocked);
     } else if (light.a > 0.0 && confidence < 0.98 && receiver(xy, p, n)) {
         // Stop at the nearest ring with reliable lighting. The world-space bound keeps this local at every FOV and
         // resolution; intermediate receivers reject a shortcut across a silhouette or a gap between objects.
@@ -235,5 +267,5 @@ void main() {
     }
     imageStore(uSurfaceLight, xy, light);
     imageStore(uSurfaceSlope, xy, slope);
-    imageStore(uSurfaceCoverage, xy, vec4(coverage));
+    imageStore(uSurfaceCoverage, xy, vec4(coverage, blocked));
 }

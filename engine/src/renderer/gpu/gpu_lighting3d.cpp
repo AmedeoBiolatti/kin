@@ -70,7 +70,7 @@ struct OcclusionUniforms {
     f32 unproject_zw[4]; // e, f, g, h
     f32 sizes[4];        // the result's size, the depth's
     f32 shape[4];        // radius, power, pixels a unit spans at depth 1, 1 if orthographic
-    f32 detail[4];       // full-weight detail reach beneath the GI lookup offset
+    f32 detail[4];       // full-weight detail reach beneath the GI lookup offset, contact input available
 };
 static_assert(sizeof(OcclusionUniforms) == 144);
 // ao_blur.comp's.
@@ -274,7 +274,7 @@ bool GpuRenderer3D::build_ao_chain(SDL_GPUCommandBuffer* commands, GpuView3D& vi
 
 void GpuRenderer3D::compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Camera3D& camera,
                                       const Mat4f& projection, const AmbientOcclusion3D& ao, f32 detail_reach,
-                                      RenderDebugStats3D& stats, bool blur_too) {
+                                      bool gi_contacts, RenderDebugStats3D& stats, bool blur_too) {
     const PassMarker marker{commands, _gpu_markers, "kin3d.ao"};
     view._ao_upsampled_ready = false;
     const Unprojection unproject = unproject_coefficients(projection);
@@ -307,26 +307,33 @@ void GpuRenderer3D::compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D&
                           camera.projection == Projection3D::Orthographic ? 1.0f : 0.0f};
     std::memcpy(u.shape, shape, sizeof(shape));
     u.detail[0] = std::clamp(detail_reach, 0.001f, u.shape[0]);
+    u.detail[1] = gi_contacts ? 1.0f : 0.0f;
+    const auto horizons = [&](SDL_GPUComputePipeline* pipeline, const GpuTexture& input) {
+        const std::array<SDL_GPUTextureSamplerBinding, 3> inputs{
+            SDL_GPUTextureSamplerBinding{input.handle(), _point_sampler},
+            SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _point_sampler},
+            SDL_GPUTextureSamplerBinding{gi_contacts ? view._gi.coverage.handle() : _owner->_white.handle(),
+                                         _point_sampler}};
+        return compute_pass(commands, pipeline, view._ao_raw, inputs, &u, sizeof(u), part);
+    };
     const bool use_chain = static_cast<u64>(depth_w) * static_cast<u64>(depth_h) >= ao_chain_min_pixels;
     if (use_chain && build_ao_chain(commands, view, projection, u.shape[0])) {
         const PassMarker gtao_marker{commands, _gpu_markers, "kin3d.ao_horizons"};
         // The chain stands in for the depth as the first input.
-        const std::array<SDL_GPUTextureSamplerBinding, 2> inputs{
-            SDL_GPUTextureSamplerBinding{view._ao_chain.handle(), _point_sampler},
-            SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _point_sampler}};
-        if (compute_pass(commands, _gtao_chain_pipeline, view._ao_raw, inputs, &u, sizeof(u), part)) {
+        if (horizons(_gtao_chain_pipeline, view._ao_chain)) {
             ++stats.ao_dispatches;
             stats.ao_chain_built = 1;
             // The blurs (this one's, the contact shadows', the merged) read the chain's first level instead of the
             // depth.
             _chain_ready = _ao_blur_chain_pipeline && _ao_blur_both_chain_pipeline && _contact_blur_chain_pipeline;
             if (_chain_ready) {
-                depth = inputs[0];
+                depth.texture = view._ao_chain.handle();
             }
         }
     } else {
         const PassMarker gtao_marker{commands, _gpu_markers, "kin3d.ao_horizons"};
-        dispatch(_gtao_pipeline, view._ao_raw, view._ao_normals, &u, sizeof(u));
+        if (horizons(_gtao_pipeline, view._ao_depth))
+            ++stats.ao_dispatches;
     }
     if (!blur_too) {
         return;
@@ -1504,6 +1511,9 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     const auto& contact = scene.contact_shadows;
     const auto& lights = scene.lights;
     const bool want_contact = ctx.contact_wanted;
+    // The short-range AO horizons can now account for directions already shaded by the GI surface pass.
+    ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
+                                               ctx.temporal && !ctx.taa_reset, stats);
     // Both of them, at one size (the occlusion not at half): one blur serves both.
     const bool merge = ao.enabled && want_contact && _ao_blur_both_pipeline &&
                        view->_ao_raw.width() == view->_contact_raw.width() &&
@@ -1517,7 +1527,9 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
             // offset (at least a finest voxel); select it per surface using resolved GI coverage.
             detail_reach = std::max(gi.cell, gi_normal_bias * gi.cell * static_cast<f32>(gi.spacing));
         }
-        compute_occlusion(commands, *view, scene.camera, ctx.main_projection, ao, detail_reach, stats, !merge);
+        const bool gi_contacts = ctx.gi_resolved && scene.global_illumination.probes.filter_radius > 0;
+        compute_occlusion(commands, *view, scene.camera, ctx.main_projection, ao, detail_reach, gi_contacts, stats,
+                          !merge);
     }
     if (want_contact) {
         const PassMarker contact_marker{commands, _gpu_markers, "kin3d.contact_shadows"};
@@ -1546,8 +1558,6 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     }
 #endif
     ctx.cloud_shadowed = ctx.cloud_map && cloud_shadow_screen(ctx);
-    ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
-                                               ctx.temporal && !ctx.taa_reset, stats);
     // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
     view->_gi.area_resolved =
         !_gi_borrowed && ctx.gi_resolved && gi_area(commands, *view, scene, ctx.main_projection, stats);
