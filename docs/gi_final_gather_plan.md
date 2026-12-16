@@ -6,6 +6,8 @@ selected visible surfaces. Reconstruct the **difference** across each surface.
 The [frozen-frame experiment](#triangle-gather-on-the-north-wall) found
 that triangle hits improve both north panels. The [fixed-budget replay](#adaptive-filtering-at-a-fixed-query-budget)
 retains much of that gain on average, with too much variation between runs.
+[Progressive sampling](#progressive-sampling-on-the-north-wall) reduces that
+variation, but smoothing still removes contrast the patch needs.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -304,14 +306,78 @@ Frame 300, a separate lamp position reserved for checking the original
 rules, gave 10.60 MAE, 3.43 contrast RMS and 3.76 patch error with the
 limit. It was already visible when choosing that limit.
 
-Next compare lower-variance direction sets using the same query ledger
-and early checkpoints. Preserve 80 rays per world update as a control.
 Refreshing 653 probes lengthens a sweep from 55 to 69 frames, so test
 moving lights and newly exposed surfaces before considering that trade.
 No live filter, motion, additional camera or frame-time claim follows
 from this static replay. The offline inputs, capture sources and tables
 are in `out/runs/gi-receiver-triangles/budget.zip`. Run `python3 replay.py`
 and `python3 limit.py` from the extracted directory with NumPy and SciPy.
+
+## Progressive sampling on the north wall
+
+**Decision, 16 December 2026.** Keep the stratified control and the 4 × 4
+sampler for the next reconstruction test. The latter reduced variation
+across sequences by 16% but increased absolute patch error by 23% at the
+last checkpoint. Neither is ready for the live renderer.
+
+On Kin `b602794d` and gallery `ecb0053`, change only the directions in
+the triangle gather. Compare the stratified control with a scrambled
+Sobol sequence per anchor. For the coordinated variants, anchors in a
+tile share a scramble and use different digital shifts. For aligned
+groups of 16, 64, 256 or 1,024 samples, each anchor covers a square grid
+in squared radius and azimuth once. A complete tile on the regular grid
+also covers a finer grid once when pooled. This guarantee does not
+extend to partial sweeps or arbitrary windows. Every anchor still traces
+its own rays from the wall.
+
+Keep 653 × 80 world updates, the 2,596-query limit per simulated frame,
+and the count rule with minimum width 1.5. At 16 px and 256 simulated
+frames, each row covers frames 180 and 360, four grid phases, four
+sequences and two reference seeds. Spread is the RMS variation of
+reconstructed contrast about the four-sequence mean. Passes require all
+four north-wall thresholds against the corresponding current renderer.
+
+| Directions | Wall MAE | Contrast RMS | Spread | Patch error | Absolute edge bias | Passes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Stratified | 10.39 | 3.52 | 1.89 | 4.04 | 3.85 | 29/64 |
+| Independent Sobol | 9.78 | 3.34 | 1.59 | 5.79 | 3.01 | 8/64 |
+| Coordinated 2 × 2 | 9.86 | 3.34 | 1.64 | 5.05 | 3.25 | 24/64 |
+| Coordinated 4 × 4 | 9.71 | 3.29 | 1.59 | 4.98 | 3.41 | 25/64 |
+
+At 64 and 128 simulated frames the 4 × 4 sampler passed 10 and 24
+cases, compared with 3 and 18 for the control. That lead disappeared
+by 256. At 24 px the final pass counts were 9/144 and 18/144. At the
+other lamp position (frame 300, 16 px), contrast RMS fell from 3.43 to
+3.21 while patch error rose from 3.76 to 4.84. These cases share inputs.
+They measure sensitivity to the sampling choices, not independent trials.
+
+### Does the patch survive reconstruction?
+
+Remove the query limit for this diagnostic. Pool all four sequences for
+4,096 rays per anchor. Hold the 4 × 4 samples and 16 px grids fixed on
+frames 180 and 360, then change how the light reaches the output pixels.
+
+| Reconstruction | Wall MAE | Contrast RMS | Patch error |
+| --- | ---: | ---: | ---: |
+| Interpolate measured light | 9.17 | 2.44 | 1.49 |
+| Add the interpolated signed correction to the world estimate | 9.40 | 2.61 | 1.99 |
+| Smooth that correction equally at widths 1 and 2 before interpolation | 9.64 | 2.81 | 4.91 |
+
+The smoothed result was too dark relative to its surroundings by 4.91.
+The stratified control showed the same loss, from 2.09 to 4.88 absolute
+patch error. Even with many samples, smoothing the correction removes
+part of the local contrast change. This does not explain the remaining
+error in the measured light itself.
+
+The GPU coordinates of 3,870,720 batch leaders matched the CPU sequence
+check at 16 bits per coordinate. Repeating frame 180 reproduced the
+readback byte for byte. The control reproduced the earlier light sums
+and query counts, with all 1,668 matched scores agreeing within 1e-12.
+These are frozen views with offline scheduling. GPU time and motion
+remain untested. The local archive
+`out/runs/gi-receiver-triangles/sequences.zip` contains the capture
+sources and a CPU replay. Run `python3 replay.py` from the extracted
+directory with NumPy and SciPy.
 
 ## Proposed renderer
 
@@ -476,5 +542,7 @@ Start with the main view only.
 | Cost control | Verify the inactive path is identical. Record added bytes, allocations and all GI phases including query preparation and reconstruction. Keep timed runs separate from instrumented captures per the [validation guide](rendering_validation.md#scene-quality-timing-and-memory-evaluation). |
 
 The frozen north-wall result supports keeping the world field intact.
-The next decision is whether lower-noise samples can preserve the
-contrast improvement within a short, bounded history.
+Next, separate the broad correction from the detail lost to smoothing.
+Test restoring detail only where two independent sample sets agree,
+splitting the existing query budget between them. Check the early
+checkpoints as well as the final result.
