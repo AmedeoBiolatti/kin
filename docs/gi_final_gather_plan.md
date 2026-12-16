@@ -18,6 +18,9 @@ The [moving camera](#tracking-the-north-wall-through-camera-motion)
 separates intermittent probe updates from changes at column silhouettes.
 [Matching the rays](#matching-ray-rotations-across-probe-schedules) recovers
 most of the accuracy lost when spreading probe updates over the room.
+[Freezing bounce feedback](#probe-age-and-bounce-feedback) shows why the
+two schedules disagree most during a sweep. Delaying the switch until
+the probes have warmed up recovers more accuracy in this test.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -794,6 +797,100 @@ See `out/runs/gi-receiver-triangles/rotation.png` and `rotation.zip` locally.
 Extract the archive and follow its README to check visits, recompute the
 scores, repeat 180 single-frame cross-checks and redraw the chart. The
 archive includes the capture changes and both sets of GPU logs.
+
+## Probe age and bounce feedback
+
+**16 December 2026.** Which probes have refreshed explains most of the
+difference between schedules on the static north wall. With live bounce
+lighting, delaying the change in order until the grid had warmed up
+recovered 72% of the previous trial's excess wall MAE. The gain shrank
+on later traversals. Keep the current renderer while testing how long
+that gain lasts.
+
+### Hold the input to probe rays fixed
+
+Repeat the [matched-ray experiment](#matching-ray-rotations-across-probe-schedules)
+with two update orders and two sources of light. Use the same 36,337 wall
+points, six sun and ray combinations, frames 470–662 and 65,360 rays per
+frame. Keep the current surface filter in all four cases.
+
+Start every run in the current order. At frame 440, after lighting the
+voxels and before tracing probes, copy both front and back radiance
+volumes. For the frozen runs only, bind those copies to the probe trace
+through frame 662. Keep voxel lighting and the surface filter's local
+lookups live. The first 761 visits of frame 440 finish the eighth sweep.
+Switch to the room-wide spread for the remaining 56 visits and onward
+in the two reordered runs. Each probe retains its original ray sequence.
+All six live sequential runs reproduced the earlier filtered captures
+exactly.
+
+At each tracked point subtract the sequential result from the spread
+result. Do this separately for live and frozen light. Subtract the two
+signed differences before taking the RMS to measure how much changing
+the bounce input affects the comparison. Pool all points, frames and
+cases for each RMS. These are differences between schedules. The table
+below them measures accuracy against Cycles.
+
+| Difference between schedules | Before filtering | After filtering |
+| --- | ---: | ---: |
+| Live input | 3.564 | 1.585 |
+| Frozen input | 3.565 | 1.583 |
+| Live difference minus frozen difference | 0.178 | 0.159 |
+
+With frozen input the mean filtered difference was 2.211 RMS near the
+middle of a sweep and 0.144 just after it ended. The largest differences
+clustered near the floor and outer edges. At all 24 sweep boundaries
+(frames 495, 550, 605 and 660 in six cases), irradiance and distance
+hashes matched across frozen schedules for probes with equal visit
+counts. With live input the irradiance hashes differed at every boundary.
+
+Each boundary frame already contains 63–84 visits from the next sweep.
+For the original ray sequence and both suns, keep the first 84 slots
+in their original positions by swapping their destinations within each
+column. Now both frozen schedules have refreshed the same probes. All
+36,337 tracked points matched exactly before filtering at all eight
+boundaries. After filtering the mean difference was 0.011 RMS, with
+local voxel lighting still live.
+
+### What the schedule costs in accuracy
+
+Use the [same score definitions](#tracking-the-north-wall-through-camera-motion)
+as before. Add the silhouette fade to the live spread run and compare
+with the previous trial, which started spreading immediately after
+initial placement. The frozen rows are diagnostic. They stop later
+changes in voxel lighting from reaching probe rays.
+
+| Kin, 193 frames | Wall MAE | Contrast RMS | Patch pixel MAE | Step RMS | Step p95 | Peak |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 8.908 | 5.434 | 5.482 | 0.664 | 0.927 | 4.835 |
+| Spread after warmup | 8.927 | 5.431 | 5.482 | 0.593 | 0.967 | 1.575 |
+| Frozen, sequential | 8.801 | 5.437 | 5.482 | 0.663 | 0.927 | 4.807 |
+| Frozen, spread after warmup | 8.772 | 5.436 | 5.478 | 0.594 | 0.968 | 1.553 |
+| Spread after warmup with fade | 8.960 | 5.453 | 5.438 | 0.473 | 0.762 | 1.491 |
+| Previous spread with fade | 9.092 | 5.450 | 5.448 | 0.473 | 0.762 | 1.478 |
+
+Spreading updates changed wall MAE by +0.019 with live input and
+−0.028 with frozen input. The difference of +0.047 had the same sign
+in all six cases. Feedback consistently raised the relative MAE of the
+spread schedule even though most pointwise differences survived the freeze.
+
+With live lighting, the fade added 0.033 MAE and brought step p95 below
+current Kin in every case. Starting the spread earlier added another
+0.132 MAE. Delaying it left wall MAE 0.58% above current Kin and reduced
+the peak jump by 69%. Step RMS, p95 and peak improved on all 18 paired
+traversals. Contrast RMS still rose in all six full sequences.
+
+The delayed start's advantage over the previous trial fell from 0.169
+to 0.134 to 0.094 MAE over the three traversals. Extend the live runs
+past the influence of the shared warmup before choosing a schedule.
+This static test cannot establish responsiveness to changing light.
+The extra copies and readbacks serve the diagnostic only. This run
+does not establish GPU cost.
+
+The local `out/runs/gi-receiver-triangles/freeze.png` shows the spatial
+differences and the sweep cycle. The accompanying `freeze.zip` contains
+capture sources, readback hashes, tracked measurements and the replay
+commands in its README. The earlier scoring code agreed on 152 spot checks.
 
 ## Proposed renderer
 
