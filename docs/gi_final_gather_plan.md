@@ -21,6 +21,8 @@ most of the accuracy lost when spreading probe updates over the room.
 [Freezing bounce feedback](#probe-age-and-bounce-feedback) shows why the
 two schedules disagree most during a sweep. Delaying the switch until
 the probes have warmed up recovers more accuracy in this test.
+The [longer run](#how-long-the-warmup-advantage-lasts) shows that the
+accuracy advantage fades while the reduction in jumps persists.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -891,6 +893,85 @@ The local `out/runs/gi-receiver-triangles/freeze.png` shows the spatial
 differences and the sweep cycle. The accompanying `freeze.zip` contains
 capture sources, readback hashes, tracked measurements and the replay
 commands in its README. The earlier scoring code agreed on 152 spot checks.
+
+## How long the warmup advantage lasts
+
+**16 December 2026.** The start time had no measurable effect on the
+last three camera traversals. Both spread schedules produced exactly
+the same filtered wall samples. Against current Kin, the combined
+spread and fade still reduced the largest jump by 70% in that window,
+with 0.17% higher mean absolute error against Cycles.
+
+### Same rays, two start times
+
+Repeat the [live runs](#probe-age-and-bounce-feedback) without freezing
+or copying radiance. Compare current Kin with two trials using the same
+matched rays and silhouette fade. Start spreading updates after one
+probe sweep in the early trial and after eight in the delayed trial.
+Keep the Atrium's 0.6 history limit and 65,360 rays per frame. Use three
+ray sequences, two sun directions and the same two Cycles references.
+
+Continue the 64-step camera path without resetting probe history.
+Capture traversals 1–24 (frames 470–2006), keep rendering for another
+20 traversals, then capture 45–47 (3286–3478). Count each shared boundary
+frame once within a window. Skip the gap when measuring steps. The first
+193 frames matched the earlier captures exactly in all 18 runs.
+
+| Camera traversals | Early minus delayed wall MAE | RMS between schedules | Unequal samples |
+| --- | ---: | ---: | ---: |
+| 1–3 | 0.132107 | 0.272746 | 36,499,510 |
+| 4–6 | 0.047995 | 0.118849 | 17,809,550 |
+| 10–12 | 0.005790 | 0.040368 | 2,157,557 |
+| 22–24 | 0.000047 | 0.002353 | 21,038 |
+| 45–47 | 0 | 0 | 0 |
+
+Each row covers 42,078,246 point comparisons. Verify equality on the
+stored half-precision values at all 36,337 tracked points, including
+both panels. The last window starts about 52 probe sweeps after the
+delayed switch. The gap prevents locating the exact frame of agreement.
+This tests the visible wall under static lighting. It does not show
+that every probe in the scene has converged.
+
+### Does the reduction in jumps persist?
+
+Use the [moving-camera scores](#tracking-the-north-wall-through-camera-motion).
+For each window average the six cases except for peak, which takes the
+largest single jump. Compute each case's step p95 over the whole window.
+
+| Traversals | Mode | Wall MAE | Contrast RMS | Patch pixel MAE | Step RMS | Step p95 | Peak |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1–24 | Current | 9.840 | 5.387 | 5.385 | 0.646 | 0.928 | 5.693 |
+| 1–24 | Early spread and fade | 9.896 | 5.406 | 5.345 | 0.470 | 0.772 | 1.627 |
+| 1–24 | Delayed spread and fade | 9.870 | 5.407 | 5.344 | 0.470 | 0.773 | 1.631 |
+| 45–47 | Current | 9.922 | 5.372 | 5.614 | 0.612 | 0.897 | 4.498 |
+| 45–47 | Either spread and fade | 9.939 | 5.395 | 5.549 | 0.460 | 0.756 | 1.365 |
+
+The delayed version reduced step RMS and peak in all 162 paired
+traversals and step p95 in 149. In the last window the marked patch
+improved in all six cases while whole-wall contrast error rose in all
+six. The start delay helps during warmup. Changing the start time alone
+cannot remedy the persistent spatial error in this scene.
+
+### Cost and replay
+
+Time the west-lit view separately on the RTX 4080 Laptop GPU at
+1280 × 720, with SSR and no per-frame readbacks. Compare current (A)
+and delayed (B) in order ABBA then BAAB, using 192 native GPU view
+timestamps per run on frames 470–661. Sleep 9.5 ms on the host per frame
+to limit heating. Median view times across run medians were 3.859 and
+3.876 ms (+0.45%). The four paired changes ranged from −2.46% to +2.83%.
+None of the 346 telemetry readings in the measured intervals indicated
+thermal throttling. The GPU ran at low clocks, with run medians of
+525–570 MHz graphics and 810 MHz memory. These paced measurements leave
+full-speed cost unresolved.
+
+Keep the current renderer. The next useful check is how quickly light
+and shadow recover after a light moves or an occluder leaves the wall.
+The local `out/runs/gi-receiver-triangles/steady.png` plots the nine
+windows. Follow the README in `steady.zip` to replay the tables, graph,
+162 individual frame checks and GPU timings. It includes the complete
+tracked fields for the last window, plus frame scores, selected samples
+and capture scripts for the longer run.
 
 ## Proposed renderer
 
