@@ -1248,7 +1248,13 @@ the plan's G5b results.
   for occupancy and step length. Each surface voxel also keeps a byte of conservative triangle coverage in
   2 x 2 x 2 subcells, the union of every touching triangle that passes the voxelizer's cutout test. A probe
   ray checks the subcells it crosses before accepting either side of the voxel's owner. A ray through empty
-  subcells continues. Covered and unknown cells keep the coarse entry distance for probe visibility. The owner
+  subcells continues. In partially covered voxels, the voxelizer also bounds the depth of all contributing
+  triangles along a shared axis or face diagonal. A ray whose entire segment misses that interval
+  continues even through a covered subcell. The diagonal handles neighbouring facets that straddle two
+  dominant axes. This refinement requires a single-sided owner with zero encoded metal response, a shared
+  projection that survives normal quantization and a narrow interval after rounding outwards. Mixed
+  projections and broad intervals keep the subcell test alone.
+  Accepted hits keep the coarse entry distance for probe visibility. The owner
   still supplies one normal and material for the whole voxel. Probe placement, direct lighting and voxel debug
   views still use whole voxels. Made again only where
   something changed, by blocks of 8 x 8 x 8 voxels: those a
@@ -1335,8 +1341,12 @@ the plan's G5b results.
   Plain materials with metallic-roughness textures, cutout or emitting stand-ins and voxels with faces
   in both directions retain diffuse transport. Portal beams, lamps, sky, emission, probe feedback and
   short-range surface lookups keep their existing treatment.
-  The normal alpha byte stores the fraction in codes 128–191. `read_gi_scene` still reports 128 for
-  single-sided voxels. The unused back radiance slot stores the redirected RGB and the direction at
+  The normal alpha byte stores the fraction in codes 128–191. Codes 1–126 also mean zero response
+  and encode a depth range. Codes 1–96 cover up to six of sixteen axial slices. Codes 97–126 cover up
+  to three of ten diagonal slices. Each range uses `base + first_slice + slices * (slice_count - 1)`
+  with zero-based slices and a base of 1 or 97 respectively.
+  Zero means empty and 255 means two-sided. `read_gi_scene` reports 128 for all single-sided voxels.
+  The unused back radiance slot stores the redirected RGB and the direction at
   the last lighting update, so partial relighting keeps the two in sync. Two-sided voxels keep both slots.
 - **The GI's sun map:** the sun's light reaches a voxel through the sun's own view of the meshes, as the main pass's
   shadows, not through the voxels: an orthographic map (`gi_sun_map_side`, 4096, a side) along the sun over the whole

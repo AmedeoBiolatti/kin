@@ -1115,7 +1115,8 @@ void surface_hit_contracts(Window& window) {
     pipeline_info.threadcount_y = pipeline_info.threadcount_z = 1;
     auto* pipeline = SDL_CreateGPUComputePipeline(d, &pipeline_info);
     need(sampler && pipeline, "probe trace pipeline unavailable");
-    const auto run = [&](Vec3f first, Vec3f point, Vec3f direction, u8 mask, int levels = 1, bool two_sided = false) {
+    const auto run = [&](Vec3f first, Vec3f point, Vec3f direction, u8 mask, int levels = 1, bool two_sided = false,
+                         u8 side = 128, Vec3f face = {0, 0, 1}) {
         std::vector<float> distance(8 * 8 * 16, 1), normal(8 * 8 * 16 * 4, .5f), radiance(normal.size(), 0),
             back(normal.size(), 0), probes(2 * 2 * 2 * 4, 0), blank(normal.size(), 0);
         std::vector<u8> coverage(8 * 8 * 16, 0);
@@ -1136,8 +1137,10 @@ void surface_hit_contracts(Window& window) {
         const int partial = index(2, 0, 0);
         distance[partial] = 0;
         coverage[partial] = mask;
-        normal[partial * 4 + 2] = 1; // the column's stored normal faces +z
-        normal[partial * 4 + 3] = two_sided ? 1 : .5f;
+        normal[partial * 4] = face.x * .5f + .5f;
+        normal[partial * 4 + 1] = face.y * .5f + .5f;
+        normal[partial * 4 + 2] = face.z * .5f + .5f;
+        normal[partial * 4 + 3] = two_sided ? 1 : float(side) / 255.0f;
         radiance[partial * 4] = 1;
         radiance[partial * 4 + 3] = 3 - 2048;
         for (int i = 0; i < 8 * 8 * 16; ++i) {
@@ -1218,11 +1221,31 @@ void surface_hit_contracts(Window& window) {
         need(unknown_front[0] > .99f, "unknown coverage opened a front-facing surface");
         const auto thin = run(first, {.5f, .25f, .4f}, {1, 0, -.1f}, 15);
         need(thin[0] > .99f, "conservative thin-surface coverage leaked");
+        // The lower half is covered, but both faces lie between z = 4/16 and 6/16. A ray can
+        // miss them while staying in covered subcells, or cross them after entering the voxel.
+        constexpr u8 depth = 1 + 4 + 16;
+        const auto past = run(first, {.5f, .25f, .2f}, {1, 0, -.01f}, 15, 1, false, depth);
+        need(past[0] == 0 && past[1] > .99f && past[3] > 4, "a depth miss must continue to the green wall");
+        const auto crossing = run(first, {.5f, .25f, .8f}, {1, 0, -.25f}, 15, 1, false, depth);
+        need(crossing[0] > .99f && crossing[3] > 0, "depth test discarded a crossing after voxel entry");
+        const auto parallel = run(first, {.5f, .25f, .375f}, {1, 0, 0}, 15, 1, false, depth);
+        need(parallel[0] > .99f, "a parallel ray on the upper depth bound must remain covered");
+        const auto rear = run(first, {.5f, .25f, .15f}, {1, 0, .05f}, 15, 1, false, depth);
+        need(rear[3] < 0, "crossing the depth interval from behind must preserve the back hit");
+        // The diagonal band covers 0.7..0.8 along (z + 1 - x) / 2. At z = 0.25 the ray
+        // stays below the band. At z = 0.65 it enters above it, then crosses it.
+        constexpr u8 diagonal = 97 + 7;
+        const Vec3f facet{-.65f, 0, .76f};
+        const auto corner = run(first, {.5f, .25f, .25f}, {1, 0, 0}, 0x55, 1, false, diagonal, facet);
+        need(corner[1] > .99f && corner[3] > 4, "a diagonal miss blocked the green wall");
+        const auto facet_hit = run(first, {.5f, .25f, .65f}, {1, 0, 0}, 0x55, 1, false, diagonal, facet);
+        need(facet_hit[0] > .99f && facet_hit[3] > 0, "a crossing of the diagonal band leaked");
         const auto blocked = run(first, {6.5f, .25f, .25f}, {-1, 0, 0}, 15);
         need(blocked[3] < 0 && blocked[2] == 0, "real one-sided backface gained light");
         const auto both = run(first, {6.5f, .25f, .25f}, {-1, 0, 0}, 15, 1, true);
         need(both[2] > .99f && both[3] > 0, "double-sided surface lost its back's light");
         if (params.batch[3]) {
+            need(std::abs(past[5] - 7.f / 15) < .001f && past[4] == 0, "depth miss retained the first lamp");
             need(std::abs(clear[5] - 7.f / 15) < .001f && std::abs(thin[4] - .2f) < .001f,
                  "front lamp fractions must follow the actual hit");
             need(both[6] == 1 && both[7] == 0, "double-sided surface lost its back's lamp light");

@@ -216,6 +216,46 @@ bool needs_visit(Tri t, ivec3 voxel) {
 }
 
 #ifndef KIN_GI_ATTRIBUTES
+// Project the triangle inside this voxel onto a coordinate axis or a face diagonal. Neighbouring
+// facets of a curved surface can share a diagonal even if their dominant axes differ. Orient the
+// diagonal by its smallest normal component k and the relative sign of the other two components.
+// The gap between the two thresholds keeps k and both signs stable after RGB8 quantization.
+uint depth_bounds(Tri t, ivec3 voxel) {
+    const vec3 lo = max(vec3(0.0), min(t.v0, min(t.v1, t.v2)) - vec3(voxel));
+    const vec3 hi = min(vec3(1.0), max(t.v0, max(t.v1, t.v2)) - vec3(voxel));
+    const vec3 centre = (lo + hi) * 0.5;
+    const vec3 radius = (hi - lo) * 0.5;
+    const vec3 m = abs(t.n);
+    const int k = m.x < m.y && m.x < m.z ? 0 : m.y < m.z ? 1 : 2;
+    const int i = (k + 1) % 3, j = (k + 2) % 3;
+    const bool diagonal = min(m[i], m[j]) >= 0.5 * m[t.w] && m[k] < 0.4 * m[t.w];
+    // The existing sides word has face bits 0..5 and a subcell mask in 8..15. Bits 6 and 7 flag
+    // axial and diagonal contributions. In 16..31 mark both ends of a 16-slice axial interval,
+    // or use 10 slices and six bits to identify the diagonal. Atomic OR unions all contributors.
+    vec3 dir = vec3(0.0);
+    uint flags = 64u;
+    if (diagonal) {
+        const bool flip = t.n[i] * t.n[j] < 0.0;
+        dir[i] = 0.5;
+        dir[j] = flip ? -0.5 : 0.5;
+        flags = 128u | (1u << (26 + k * 2 + int(flip)));
+    } else {
+        dir[t.w] = 1.0;
+    }
+    // Restrict the triangle plane to the two transverse intervals of the clipped bounding box.
+    // Moving along them changes projected depth by dir - dir[w] * slope. Intersect the resulting
+    // interval with the box projection to retain the tighter bound on each side.
+    const vec3 slope = t.n / t.n[t.w];
+    const float box = 0.5 + dot(dir, centre - 0.5);
+    const float h = box + dir[t.w] * dot(slope, t.v0 - vec3(voxel) - centre);
+    const float spread = dot(abs(dir - dir[t.w] * slope), radius);
+    const float extent = dot(abs(dir), radius);
+    const float count = diagonal ? 10.0 : 16.0;
+    const uint first = uint(clamp(floor(count * max(box - extent, h - spread)), 0.0, count - 1.0));
+    const uint last = uint(clamp(floor(count * min(box + extent, h + spread)), 0.0, count - 1.0));
+    return flags | (1u << (16u + first)) | (1u << (16u + last));
+}
+
 // Conservative triangle coverage inside a coarse voxel. The same separating axes as touches(), applied to its
 // eight half-size boxes; keep a small geometric tolerance so a face on their boundary covers both neighbours.
 uint subcells_of(Tri t, ivec3 voxel) {
@@ -364,7 +404,22 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     const bool both_ways = ((ways & 0x15u) & ((ways >> 1u) & 0x15u)) != 0u;
     // 128..191 stay below the two-sided threshold (0.75). Two-sided voxels need both radiance slots.
     const float metal = p.origin.y < 0.0 ? base.a : p.origin.y;
-    const float side = p.material.z > 0.5 || both_ways ? 1.0 : (128.0 + round(63.0 * metal)) / 255.0;
+    float side = p.material.z > 0.5 || both_ways ? 1.0 : (128.0 + round(63.0 * metal)) / 255.0;
+    // Use spare single-sided codes only when all triangles agree on the projection. The probe
+    // trace infers the axis or diagonal from the owner's normal. Broad intervals, mixed projections
+    // and uncertain axes keep the ordinary encoding and the subcell test alone.
+    if (side == 128.0 / 255.0) {
+        const bool axial = (ways & 192u) == 64u && bitCount(ways & 63u) == 1;
+        const bool diagonal = (ways & 192u) == 128u && bitCount(ways >> 26u) == 1;
+        const uint bounds = (ways >> 16u) & (diagonal ? 1023u : 65535u);
+        const int first = findLSB(bounds);
+        const int span = findMSB(bounds) - first;
+        if (axial && span < 6 && abs(n[t.w]) > max(abs(n[t.u]), abs(n[t.v])) + 2.0 / 255.0) {
+            side = float(1 + first + 16 * span) / 255.0;
+        } else if (diagonal && span < 3) {
+            side = float(97 + first + 10 * span) / 255.0;
+        }
+    }
     imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, side));
     imageStore(uEmission, stored, vec4(min(emission, vec3(65000.0)), p.material.w));
     imageStore(uSubcells, stored, vec4(float((ways >> 8u) & 255u) / 255.0));
@@ -382,7 +437,8 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     const vec3 face = dot(t.n, facing) < 0.0 ? -t.n : t.n;
     const vec3 a = abs(face);
     const uint axis = a.x >= a.y && a.x >= a.z ? 0u : a.y >= a.z ? 1u : 2u;
-    atomicOr(sides[at], (1u << (axis * 2u + (face[axis] < 0.0 ? 1u : 0u))) | (subcells_of(t, voxel) << 8u));
+    atomicOr(sides[at], (1u << (axis * 2u + (face[axis] < 0.0 ? 1u : 0u))) |
+                           (subcells_of(t, voxel) << 8u) | depth_bounds(t, voxel));
 #endif
 }
 

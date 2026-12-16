@@ -61,6 +61,36 @@ ivec3 kin_gi_stored(KinGiScene g, int k, ivec3 local) {
 }
 
 #ifdef KIN_GI_SCENE
+#ifdef KIN_GI_SUBCELLS
+// Single-sided, non-metallic faces can carry a tighter depth interval than the half-cell mask.
+// Test the whole ray segment, including a margin for the walk's boundary step and plane roundoff.
+bool kin_gi_outside_surface(ivec3 at, vec3 entry, vec3 segment) {
+    const vec4 normal = texelFetch(uNormal, at, 0);
+    const int code = int(round(normal.a * 255.0)) - 1;
+    // Codes 1..96 cover 1..6 axial slices of 16. Codes 97..126 cover 1..3 diagonal slices of 10.
+    if (code < 0 || code >= 126) return false;
+    const vec3 n = normal.xyz * 2.0 - 1.0;
+    const vec3 m = abs(n);
+    float a, b, lo, hi;
+    if (code < 96) {
+        const int axis = m.x >= m.y && m.x >= m.z ? 0 : m.y >= m.z ? 1 : 2;
+        lo = float(code & 15) / 16.0;
+        hi = lo + float(1 + (code >> 4)) / 16.0;
+        a = entry[axis];
+        b = a + segment[axis];
+    } else {
+        const int k = m.x < m.y && m.x < m.z ? 0 : m.y < m.z ? 1 : 2;
+        const int i = (k + 1) % 3, j = (k + 2) % 3;
+        const float flip = n[i] * n[j] < 0.0 ? -1.0 : 1.0;
+        lo = float((code - 96) % 10) / 10.0;
+        hi = lo + float(1 + (code - 96) / 10) / 10.0;
+        a = 0.5 + 0.5 * ((entry[i] - 0.5) + flip * (entry[j] - 0.5));
+        b = a + 0.5 * (segment[i] + flip * segment[j]);
+    }
+    return max(a, b) < lo - 0.002 || min(a, b) > hi + 0.002;
+}
+#endif
+
 bool kin_gi_inside(KinGiScene g, vec3 at) {
     const int last = int(g.size.w) - 1;
     const vec3 q = at / g.level[last].w - g.level[last].xyz;
@@ -116,6 +146,10 @@ bool kin_gi_march(KinGiScene g, vec3 o, vec3 way, float far, int max_steps, out 
                     // hit conservatively rather than opening an uninitialized or numerically uncertain surface.
                     const vec3 end_times = (vec3(voxel) + step(vec3(0.0), way) - lo) * inv;
                     const float end = min(min(min(end_times.x, end_times.y), end_times.z), leave);
+                    if (kin_gi_outside_surface(at, q - vec3(voxel), way * (end - tv))) {
+                        tv = max(end, tv) + 1e-4;
+                        continue;
+                    }
                     float fine = tv;
                     for (int j = 0; j < 4 && fine < end; ++j) {
                         const vec3 point = lo + way * fine;

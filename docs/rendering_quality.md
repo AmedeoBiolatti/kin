@@ -6131,6 +6131,75 @@ conservative voxel hit recovers the right surface. Check the lower
 patch at the same time because the shaft response there already
 runs low in display levels.
 
+### Checking Atrium probe hits against triangle depth
+
+The [column test](#what-column-2-contributes-to-the-north-wall) found
+probe rays collecting sunlight from a shaft they pass beside. Keep
+the same cameras, 44 × 44 samples, gallery `ecb0053` and 1 mm hull
+expansion. Compare Kin `3346eecb` with the depth test. The percentages
+are shares of the direct sunlight attributed to the shaft before
+spatial filtering. Display errors include every light and bounce.
+
+| North sample | Frame | Miss share before | After | Kin − Cycles before | After |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lower (968, 565) | 180 | 13.49% | 4.23% | +2.79 | +1.61 |
+| Lower (968, 565) | 360 | 5.12% | 1.40% | +4.91 | +4.38 |
+| Upper (1072, 206) | 180 | 32.61% | 13.15% | +0.75 | +0.32 |
+| Upper (1072, 206) | 360 | 29.43% | 22.83% | −0.34 | −0.44 |
+
+**Why the diagonal matters.** A first attempt bounded depth along
+the dominant axis of each face. This left the upper miss share at
+31.18% and 27.17%. The original false hits carrying 93% and 91% of
+that patch’s misattributed shaft light still stopped at the same
+distance in a vertical strip centred on (x, z) = (4.1875, −8.6875).
+These voxels have six occupied subcells and faces pointing mostly
+toward −X or −Z. Both groups can use the same XZ diagonal.
+
+The voxelizer now bounds every contributing triangle along a shared
+axis or diagonal. Testing only the winning triangle’s plane could
+discard another triangle in the same voxel. The probe ray advances
+only if its entire segment misses the combined interval or its path
+crosses only empty subcells. An accepted hit still uses the voxel
+owner and coarse distance. This leaves false hits on curved surfaces.
+
+Match the original rays by update, probe and ray index, checking
+that the origins agree. Of the original false shaft light at the
+upper sample in frame 180, 39% now leads to a backface of the shaft,
+28% still to its front, 16% to the floor and 9% to the ring. These
+are weights from the original capture. The backface contributes no
+light and the other surfaces can have different radiance.
+
+**Wall comparisons.** Use mean absolute display error and the RMS of
+the difference between 29- and 117-pixel averages of signed error.
+North and masked west use frames 180, 300, 360 and 540. The west
+control with sunlight through the portal uses frames 180 and 360.
+
+| Cycles reference | MAE before | After | Patch RMS before | After |
+| --- | ---: | ---: | ---: | ---: |
+| North, portals masked | 2.019 | 1.937 | 0.869 | 0.866 |
+| West, portal sun | 2.634 | 2.332 | 0.590 | 0.592 |
+| West, portals masked | 2.160 | 2.181 | 0.586 | 0.597 |
+
+The north lower sample’s four-frame mean error fell from +4.02 to
++2.99. The west portal edge (765, 436) became too bright by +3.00
+levels on average, up from +2.00 with portal sun. Unevenness barely
+changed. Over 430 consecutive frame differences, mean absolute wall
+change went from 0.0215 to 0.0216 north and 0.0934 to 0.0924 west.
+Error in the change from frame 300 to 360 against the masked controls
+rose from 1.056 to 1.105 north and 2.961 to 2.985 west.
+
+**GPU time.** On the RTX 4080 Laptop GPU, the north view at
+1280 × 720 kept 65,360 rays per frame. The bounds reuse the existing
+voxelization word and normal texture. There are no new passes.
+Run both versions in ABBA and BAAB order and take frames 121–350
+of each run. Across 920 samples per version, median probe trace
+time went from 0.251 to 0.252 ms and p95 from 0.300 to 0.314 ms.
+Whole-view median went from 4.42 to 4.45 ms. One new run had large
+spikes, raising pooled whole-view p95 from 6.39 to 14.51 ms. The
+second series alone gave 6.43 and 6.32 ms respectively. The cause
+of those spikes is unresolved. These steady-view measurements do
+not isolate the cost of rebuilding dirty voxels.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
