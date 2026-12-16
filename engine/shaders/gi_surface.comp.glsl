@@ -106,10 +106,11 @@ void filter_light(ivec2 xy, vec3 p, vec3 n, float pixels, inout vec3 light, inou
     }
     // At a silhouette the surviving taps pull the average away from the receiver. Multiply each weight by
     // (1 - dot(shift, offset)) using the accumulated moments, without fetching the taps again. For a round
-    // footprint each axis has half the squared spread. Limit the change to 2/3 of any weight, even on a
-    // narrow strip. This keeps the result in range and leaves a balanced footprint unchanged.
+    // footprint each axis has half the squared spread. Bound the shift by the inverse of the farthest
+    // accepted radius. Then every multiplier stays in [0, 2], and the centre keeps its full weight.
+    // This lets the far side of a clipped disk drop out without extrapolating beyond the samples.
     if (spread > 0.0) {
-        const vec2 shift = moment / max(0.5 * spread, 1.5 * sqrt(farthest2 * dot(moment, moment)));
+        const vec2 shift = moment / max(0.5 * spread, sqrt(farthest2 * dot(moment, moment)));
         sum -= shift.x * light_x + shift.y * light_y;
         gradient -= shift.x * gradient_x + shift.y * gradient_y;
         total -= dot(shift, moment);

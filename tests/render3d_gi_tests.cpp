@@ -1448,7 +1448,7 @@ void surface_reconstruction_contracts(Window& window) {
                 if (name == "filter_plane" || name == "filter_perspective" || name == "filter_partial")
                     need(channel > .030f && channel <= .0401f, name + ": failed to reduce a local lighting dip");
                 else if (name == "filter_edge_ramp")
-                    need(std::abs(channel - .025f) < .001f, "edge shifted the ramp by a texel or more");
+                    need(std::abs(channel - .025f) < .0005f, "edge shifted the ramp by at least half a texel");
                 else if (name == "filter_narrow_strip")
                     need(channel >= .0249f && channel <= .0401f, "one-sided filter overshot its input range");
                 else if (name == "filter_contact_dark" || name == "filter_contact_bright") {

@@ -1507,7 +1507,9 @@ the plan's G5b results.
   differences. The outer ring gets 1.5 times the inner ring's base weight to retain smoothing across the disk.
   When a silhouette cuts off part of the disk, the remaining samples can pull a shadow toward the edge.
   The filter measures their weighted offset from the receiver and gives the overrepresented side less
-  influence. Each weight changes by at most two thirds so the light stays within the sampled range.
+  influence. The centre keeps its full weight. A neighbour can drop out or receive up to twice its
+  original weight. The [shift limit](rendering_quality.md#preserving-a-gradient-at-the-edge-of-a-gi-receiver)
+  keeps the weights nonnegative so the light stays within the sampled range.
   Irradiance and its directional gradient use the same weights before material shading. Coverage, probe
   feedback, history and direct shadows stay unchanged. Wider radii can still soften real indirect shadow
   detail, and thin gaps between depth samples can go undetected.

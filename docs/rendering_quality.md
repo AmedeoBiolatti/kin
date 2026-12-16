@@ -6341,6 +6341,112 @@ contrast RMS from 1.17 to 1.02 and 1.19 to 1.01 in frames 180 and
 West MAE and contrast RMS changed by less than 0.00001 on average
 over those two frames with the original sequence.
 
+### Preserving a gradient at the edge of a GI receiver
+
+Compare Kin `306494f8` with the revised [surface filter](rendering_3d.md#global-illumination)
+in gallery `ecb0053`. Keep the two rings, 0.9 m radius, 65,360 rays
+per frame and [ledge correction](#bounced-sunlight-on-the-atrium-north-wall)
+fixed. Reducing the outer ring's base weight from 1.5 to 0.5 improved
+local contrast at (1031, 533), but increased north MAE from 1.892 to
+1.897 across frames 180 and 360. Increasing the centre weight where
+samples were missing raised north contrast RMS from 0.827 to 0.832.
+
+The original filter kept at least a third of each accepted weight.
+Near a boundary this can keep the average too far from the receiver.
+Allow the farthest sample in the overrepresented direction to reach
+zero. Bounding the shift by the reciprocal of the farthest accepted
+distance keeps every multiplier between zero and two. The centre
+retains weight one. The [GPU ramp test](../tests/render3d_gi_tests.cpp)
+measures a shift of 0.38 half-resolution texels, down from 0.67.
+
+Mean of frames 180, 300 and 360 in display levels, using the same north
+masks, Cycles references and 29 px minus 117 px contrast measure.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| North MAE | 1.965 | 1.936 |
+| North contrast RMS | 0.863 | 0.847 |
+| Left panel contrast RMS | 0.769 | 0.778 |
+| Right panel contrast RMS | 0.945 | 0.909 |
+| Lower right contrast RMS | 0.943 | 0.877 |
+| Signed local error at (1031, 533) | −1.424 | −1.238 |
+| Bottom 28 rows on the right, MAE | 2.628 | 2.497 |
+| Bottom six rows on the right, MAE | 2.080 | 2.245 |
+
+With probe rotation offset 7,313, the lower right contrast RMS also
+fell, from 1.018 to 0.954 across frames 180 and 360. The tradeoff
+is slightly more variation between sequences. Over both panels,
+the RMS difference of the two contrast maps increased from 0.293
+to 0.309 display levels. This measures sensitivity to ray directions
+at matching frames. Averaging the two images per frame before computing
+contrast RMS reduced the lower right error from 0.955 to 0.888 with
+the change. West MAE went from 2.332 to 2.328 and contrast RMS from
+0.592 to 0.591 on the same two frames with the original sequence.
+
+**Separate the floor from the rest of the light.** Repeat the floor
+sunlight subtraction on the right panel with Cycles seed 0. The table
+averages frames 180 and 360. Use linear luma of irradiance / π × 1,000.
+The rightmost two columns include the ledge correction. Heights are
+means above the ledge over the indicated rows.
+
+| Rows | Height | Cycles | Raw blend | Revised filter alone | Before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 552–559 | 41 cm | 113.55 | 115.45 | 119.40 | 117.94 | 118.00 |
+| 560–567 | 32 cm | 99.85 | 114.87 | 118.93 | 104.41 | 104.78 |
+| 568–575 | 24 cm | 79.08 | 114.20 | 118.98 | 84.94 | 86.22 |
+| 576–581 | 16 cm | 54.44 | 113.70 | 118.49 | 69.59 | 70.73 |
+| 582–587 | 10 cm | 43.93 | 113.55 | 118.18 | 72.63 | 72.96 |
+
+The filter improves the combined image but cannot recover the missing
+floor gradient. Floor-only MAE in the bottom 28 rows rose slightly,
+from 21.33 to 21.50. The ledge correction accounts for almost the
+entire falloff there. Its estimate reverses in the last six rows.
+
+**Check the geometry independently.** The disk approximation evaluates
+the cosine at each voxel centre. As the receiver approaches the ledge
+plane, that cosine approaches zero. The measured total weight fell
+from 0.191 to 0.186 in the last two bands. For a long perpendicular
+strip of depth `d`, its fraction of the cosine-weighted hemisphere
+at height `h` is `(1 − h / sqrt(h² + d²)) / 2`. At the actual
+depth of 22.5 cm, the average fraction instead rises from 0.209 to
+0.302. Only 10% of samples hit the shader's 0.20 limit in the last
+six rows. Raising the limit alone would leave the rest unchanged.
+
+In an offline replay, scale the recorded correction by the ratio of
+this strip fraction to the capped weight, holding the directional
+fit and reflected light fixed. The last six rows' mean absolute
+floor error fell from 29.84 to 11.44. This uses known geometry and
+exceeds the runtime correction limit. The final image is already
+2.31 and 0.52 display levels too dark there. The previous ledge
+area comparison suggests another four levels of darkening, while
+disabling screen-space occlusion in the earlier control added about
+seven.
+
+**Isolate screen-space ambient occlusion (AO).** Repeat the earlier
+[white receiver substitution](#do-probe-weights-cause-the-dark-patches-in-atrium)
+with AO off. All four controls use the GI shaders from before the
+ledge area adjustment. Only frames 180 and 360 receive the substituted diffuse
+light. Frame 300 matched the original AO-off capture byte for byte.
+Kin still shades the material, direct lights and reflections. The
+AO switch also affects specular occlusion.
+
+Mean display error against Cycles in the right panel's bottom six
+rows (x = 885–1094, y = 582–587), averaged over frames 180 and 360.
+
+| Indirect diffuse input | AO | Signed error | MAE |
+| --- | --- | ---: | ---: |
+| Original Kin | On | +0.47 | 2.04 |
+| Original Kin | Off | +7.44 | 7.51 |
+| Cycles | On | −6.68 | 6.70 |
+| Cycles | Off | −0.09 | 1.19 |
+
+With the Cycles input, AO darkened the last six rows by 6.59 levels
+and rows 560–567 by only 0.01. Excess bounce light in Kin partly
+masks this darkening. Removing AO everywhere would expose the
+excess. Keep the disk model for now. Test a more accurate ledge
+estimate together with a reduction of AO where the indirect light
+already accounts for the nearby surface.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
