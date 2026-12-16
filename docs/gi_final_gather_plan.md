@@ -14,6 +14,8 @@ some contrast at the cost of more visible-scale noise.
 neighboring differences but creates broad blotches.
 The [cross-engine control](#north-wall-control-in-kin-unreal-and-godot)
 also shows how opposite errors can cancel within the marked patch.
+The [moving camera](#tracking-the-north-wall-through-camera-motion)
+separates intermittent probe updates from changes at column silhouettes.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -590,6 +592,123 @@ locally. Run `python3 scores.py` with NumPy and SciPy in the extracted
 directory, then `python3 maps.py` with Matplotlib for signed contrast and
 brightness maps. The archive includes the linear measurements, calibration
 controls, individual scores and capture sources.
+
+## Tracking the north wall through camera motion
+
+**16 December 2026.** Kin had the lowest mean lighting error in motion.
+Higher-quality Lumen had the lowest local contrast error. Godot SDFGI
+held its lighting nearly fixed, including its large spatial errors.
+Kin had the largest single jump. Keep the trial changes out of the
+renderer until they preserve spatial accuracy on later frames.
+
+### Measuring the same points
+
+Use the [static 39-box control](#north-wall-control-in-kin-unreal-and-godot),
+the same two sun directions and the same two Cycles seeds. The wall is
+diffuse and the lighting is fixed. A point on it should keep the same
+brightness as the camera moves. Keep the camera parallel to the wall,
+7.4 m away. Start at the centre on frame 360, move 34.24 cm right,
+68.48 cm left and return to the centre on frame 424. Each step moves
+the image of the wall exactly two pixels at 1280 × 720, or one texel
+on the comparison grid. Follow the projected positions without resampling.
+Run a separate fixed camera over the same frame numbers.
+
+At the extremes, the columns hide up to three outer texels. Trim eight
+texels on every side of each panel before filtering or scoring. Check
+projected box bounds at all 33 camera positions. At both turns and at
+the centre, check the Unreal and Godot masks under uniform front light.
+This keeps 36,337 points per frame. Trimming twelve texels instead kept
+the order of the four renderers on wall MAE, contrast RMS and step RMS.
+Use these masks for the whole sequence, including the stationary control.
+This changes the contrast windows near the edges compared with the
+earlier untrimmed scores.
+
+Use the same linear units as above. For spatial errors, average the
+individual frame and reference scores. For **step RMS**, take the RMS
+of the brightness change at each point over all 64 steps. **Peak** is
+the largest single step's wall RMS. **Temporal SD** is the RMS deviation
+from each point's own mean over the sequence. Average each measurement
+over both directions except peak, which takes the worse direction.
+
+| Renderer | Wall MAE | Contrast RMS | Still step RMS | Moving step RMS | Peak | Moving temporal SD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Kin | 8.05 | 5.48 | 0.593 | 0.745 | 3.440 | 1.584 |
+| Unreal Lumen | 17.78 | 5.70 | 0.604 | 0.943 | 1.777 | 2.754 |
+| Unreal Lumen, higher quality | 17.31 | 5.08 | 0.401 | 0.856 | 1.480 | 2.679 |
+| Godot SDFGI, stock | 44.61 | 9.07 | 0.009 | 0.007 | 0.039 | 0.015 |
+
+### Two sources of instability in Kin
+
+1. **Probe updates.** The biggest steps on both stationary and moving
+   views occur on frames 363 and 418. A full pass over 44,928 probes
+   at 817 per frame takes about 55 frames. The regular update loop visits
+   neighbouring probes together. Test spreading visits over the room
+   by rotating the order of the Z slots within each X,Y column by
+   `(19*x + 11*y) % countZ`. Every column still visits every slot once
+   per pass. Initial placement, pending updates and the 80 rays per
+   probe stay the same. This also changes which ray rotation a probe
+   receives. Its effect on spatial error can vary between sweeps.
+2. **Filter samples near silhouettes.** Subtract the stationary field
+   from the moving one at each point and frame. Before the surface pass,
+   the step RMS of this difference was below 0.002 in both directions.
+   After that pass it was 0.443 and 0.481. The strongest changes follow
+   the edges of the columns. For filter radii above eight texels, try
+   reducing an accepted sample's weight as the silhouette approaches it.
+   Count how many of the next three texels along its spoke have depth
+   within 4% of its depth. Multiply its weight by `(1 + count) / 4`.
+   Only the already accepted sample contributes light. The paired step
+   RMS fell to 0.234 and 0.253. This depth heuristic needs checks on
+   oblique surfaces and thin objects before wider use.
+
+### Does it hold on later frames?
+
+Start a fresh run, hold the camera still until frame 470, then traverse
+the same path three times through frame 662. These are later probe
+updates on the same scene. Consecutive sweeps share a boundary frame.
+All four runs use 65,360 rays per frame.
+
+| Kin, 193 frames | Wall MAE | Contrast RMS | Patch pixel MAE | Step RMS | Peak | Temporal SD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 8.76 | 5.43 | 5.33 | 0.676 | 3.680 | 2.616 |
+| Fade filter samples | 8.79 | 5.45 | 5.30 | 0.567 | 3.695 | 2.552 |
+| Spread probe updates | 9.05 | 5.47 | 5.57 | 0.573 | 1.402 | 2.290 |
+| Both | 9.08 | 5.48 | 5.49 | 0.460 | 1.239 | 2.230 |
+
+Combining the changes reduced peak and step RMS in each sweep in both
+directions. Wall MAE improved from 8.05 to 7.46 on frames 360–424, but
+the later result depended on the sun. With western light it went from
+9.76 to 9.40. With eastern light it went from 7.76 to 8.77. A smoother
+sequence can still carry the wrong amount of light.
+
+### Cost and reproducibility
+
+Time the west-lit path separately at 1280 × 720 on the RTX 4080 Laptop GPU.
+Keep three full cycles (192 samples) per run without per-frame image
+readback. Kin's Vulkan timestamp device reproduced all 65 west-lit
+measurements exactly with screen-space reflections. Two baseline runs
+gave 0.814 and 0.836 ms median for the view. Four alternating pairs
+(ABBA then BAAB) gave 0.855 ms for the current renderer and 0.865 ms
+for both changes, taking the median of run medians. The paired changes
+ranged from −0.9% to +5.3%. Median p95 was 0.905 and 0.906 ms. The GPU
+reported thermal throttling. This leaves cost parity unresolved.
+
+The other engines' counters have different scopes. Godot reported
+0.509 and 0.585 ms for the viewport. In Unreal, disable realtime
+rendering of the editor viewport and retain the persistent capture.
+The GPU frame counter still includes Slate. The two Lumen runs reported
+11.19 and 10.11 ms at median graphics clocks of 450 and 555 MHz. The
+higher quality runs reported 4.52 and 4.61 ms at 1,665 and 1,575 MHz.
+Those clock changes confound even the within-engine comparison.
+**Equal GPU cost across engines remains unverified.** These are short
+linear-light controls. They do not measure displayed flicker, a camera
+cut, moving lights or the full Atrium.
+
+See `out/runs/gi-receiver-triangles/motion.png` and `motion.zip` locally.
+Extract the archive and run `python3 verify.py`, `python3 score_motion.py`,
+`python3 crosscheck.py` and `python3 report.py` with NumPy and SciPy.
+`python3 times.py` summarizes the GPU runs and `python3 heat.py` draws
+the maps with Matplotlib. The single-frame scoring code agreed on 252
+spot checks, including the turns and the return to centre.
 
 ## Proposed renderer
 
