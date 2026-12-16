@@ -16,6 +16,8 @@ The [cross-engine control](#north-wall-control-in-kin-unreal-and-godot)
 also shows how opposite errors can cancel within the marked patch.
 The [moving camera](#tracking-the-north-wall-through-camera-motion)
 separates intermittent probe updates from changes at column silhouettes.
+[Matching the rays](#matching-ray-rotations-across-probe-schedules) recovers
+most of the accuracy lost when spreading probe updates over the room.
 The current renderer stays the default until this wins on quality, movement
 and cost. No new scene setting or content migration is needed for the experiment.
 
@@ -709,6 +711,89 @@ Extract the archive and run `python3 verify.py`, `python3 score_motion.py`,
 `python3 times.py` summarizes the GPU runs and `python3 heat.py` draws
 the maps with Matplotlib. The single-frame scoring code agreed on 252
 spot checks, including the turns and the return to centre.
+
+## Matching ray rotations across probe schedules
+
+**16 December 2026.** Keep Kin's current schedule for now. Spreading
+updates and fading filter samples while preserving each probe's rays
+reduced the largest jump by 69% and step RMS by 29%. Wall error against
+Cycles still rose 2.1%. The matched sequence is a useful control for
+testing why that difference remains.
+
+### What changes when a probe moves to another frame?
+
+Kin rotates the rays once per batch. Changing a probe's update frame
+also changes its directions. On the fixed 52 × 18 × 48 grid this changed
+the rotation assigned to 484,799 of 495,926 regular visits through frame
+662. To isolate update order, keep the first 44,928 priority visits
+intact, including revisits. For each later visit, reconstruct its batch
+in the original order. With zero-based visit number `v`, probe slot `i`
+and `N = 44,928`, the original visit is `q = floor(v / N) * N + i`.
+Use `ray_rotation(817 * floor(q / 817) + salt)` in both trace and update.
+The per-slot azimuth stays the same.
+
+The test stores a 16-bit slot and a 16-bit rotation index in each batch
+entry and appends the distinct 3 × 3 matrices to the same buffer.
+This only covers one fixed level. The room-wide spread moves a visit by
+up to 54 frames and adds a median 2,016 bytes per regular batch (peak
+3,744). Also try rotating by `(3*x + 5*y) % 8` inside each group of eight
+Z layers. That changes the permutation and limits displacement to nine
+frames, with a median 360 extra bytes (peak 684).
+
+Check all 540,854 recorded visits per schedule, including the last
+partial sweep. Both matched schedules assigned the original rotation
+to every regular visit. With the original order, loading rotations
+through the table reproduced all 130 tracked frames across both sun
+directions exactly. Repeating the current and spread-only controls also
+reproduced all 193 west-lit frames for each.
+
+### Accuracy and stability at the same ray count
+
+Repeat [the moving camera test](#tracking-the-north-wall-through-camera-motion)
+on frames 470–662 with 817 probes × 80 rays per frame. Use three sequences
+by adding 0, 2³² or 2³³ to the rotation input from startup. Average the
+six sequence and sun combinations. Step p95 is the mean of their 95th
+percentiles of single-step wall RMS. Peak takes the worst of all six.
+All trials except current Kin include the three depth checks near
+silhouettes. The previous trial uses the actual frame's rotation.
+
+| Kin, 193 frames | Wall MAE | Contrast RMS | Patch pixel MAE | Step RMS | Step p95 | Peak | Temporal SD |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current | 8.908 | 5.434 | 5.482 | 0.664 | 0.927 | 4.835 | 2.691 |
+| Previous trial | 9.416 | 5.498 | 5.403 | 0.478 | 0.808 | 1.635 | 2.534 |
+| Spread across room, matched rays | 9.092 | 5.450 | 5.448 | 0.473 | 0.762 | 1.478 | 2.416 |
+| Groups of eight, matched rays | 9.003 | 5.455 | 5.439 | 0.482 | 1.111 | 1.867 | 2.602 |
+
+Matching the rays recovered 64% of the previous trial's excess wall
+MAE on average. It improved MAE in four of six cases over that trial.
+Against current Kin the room-wide version improved step RMS, p95 and
+peak in all 18 paired camera traversals. Wall MAE and contrast RMS rose
+in all six full sequences. Groups of eight brought wall MAE closer to
+current Kin but raised step p95 in every case.
+
+To isolate the effect of ray choice, turn off the fade and use the
+original sequence. Compare the reordered field directly with current
+Kin just after each full probe sweep (frames 495, 550, 605 and 660).
+Across both sun directions the mean RMS difference fell from 4.608 to
+0.369 with matched rays. This measures agreement with Kin. The Cycles
+errors are in the table above. Next, hold the light sampled for secondary
+bounces fixed during a sweep to separate feedback from the effect of
+updating different probes at different times.
+
+### GPU cost and replay
+
+Time the same west-lit 1280 × 720 view as before. Thermal throttling
+affected both the initial run and a repeat with cooling breaks. In the
+repeat, two preliminary runs of current Kin gave medians of 0.809 and
+0.820 ms. Run the four modes in table order and then in reverse, taking
+192 samples per run. The medians of run medians were 0.818, 0.870, 0.855
+and 0.860 ms respectively. Both matched room-wide runs were slower than
+their paired baselines (+3.1%, +6.0%). Cost parity remains unverified.
+
+See `out/runs/gi-receiver-triangles/rotation.png` and `rotation.zip` locally.
+Extract the archive and follow its README to check visits, recompute the
+scores, repeat 180 single-frame cross-checks and redraw the chart. The
+archive includes the capture changes and both sets of GPU logs.
 
 ## Proposed renderer
 
