@@ -6493,6 +6493,86 @@ the surrounding wall shifted its local contrast error from −1.238 to
 −1.247. The ledge explains the error at the base of the wall, but the
 patch higher up needs a separate explanation.
 
+### Why the north wall looks dark above the ledge
+
+The appearance of the 44 × 44 patch centred at (1031, 533) depends
+on the brightness of its surroundings. On Kin `e3238574` and gallery
+`ecb0053`, replace just the bounced sunlight with the Cycles estimate.
+The signed local contrast error falls by 80% in magnitude. The patch
+still averages 1.52 display levels too dark.
+
+Use the [white receiver](#do-probe-weights-cause-the-dark-patches-in-atrium)
+at frames 180 and 360. Withhold sunlight from the floor, column 2's
+shaft and base, both together, or every GI surface. Subtract each
+control from the lit scene in each renderer. For the other sunlit
+surfaces, subtract the no-sun control from the run with both surfaces
+excluded. Include subsequent bounces. Use Cycles seed 0 for each pair
+and average seeds 0 and 37 for total indirect light.
+
+Smooth each Cycles input as in the white receiver test. Add the
+Cycles minus Kin RGB difference for the selected contribution after
+the GI surface pass, preserving directional shading, AO, material,
+direct lights and reflections. Reinjecting Kin's own RGB matched both
+original frames byte for byte. The unmodified frame 300 also matched
+in every substitution. All errors below use display levels. Contrast
+is the 29 px mean minus the 117 px mean, averaged over the patch.
+
+| Contribution replaced | Mean brightness error | Contrast error 180 | Contrast error 360 |
+| --- | ---: | ---: | ---: |
+| None | −1.844 | −1.256 | −1.185 |
+| Sun on the floor | −1.535 | −1.007 | −1.026 |
+| Sun on column 2 | −1.892 | −1.150 | −1.029 |
+| Sun on both | −1.579 | −0.525 | −0.606 |
+| Sun on the remaining surfaces | −1.776 | −0.924 | −0.861 |
+| All bounced sunlight | −1.517 | −0.203 | −0.284 |
+| Indirect light with the sun off | −2.399 | −1.296 | −1.216 |
+| All indirect diffuse light | −2.024 | −0.225 | −0.285 |
+
+With the sunlight substitution the 29 px mean brightened by 0.253
+levels while the 117 px mean darkened by 0.724. Both changes reduced
+the contrast error. Replacing all indirect diffuse light darkened
+both means, by 0.254 and 1.219 levels respectively. The residual
+brightness error also appears across the right panel (−1.838 levels).
+
+**Why separate tests understate the effect.** In linear luma of
+irradiance / π × 1,000, subtract the two individual sunlight responses
+from their joint response. This difference in local contrast averages
+0.000 in Cycles, +0.018 in Kin's probe blend and +0.004 after filtering.
+It stays within 0.001 of zero after applying the ledge area, directional
+fit and per-channel limits. The brightness-dependent fade then shifts
+it to −2.530. The fade compares each ledge face with the combined
+illumination it replaces. Removing either source can change that
+decision. Rows 555–587 below the patch contribute −2.514 to the final
+difference. This explains why the separate measurements understate
+the joint response error.
+
+**Test the fade.** The first shader experiment removes the fade from
+the GI correction. The second keeps the current fade within one voxel
+of the ledge plane. Between one and 1.5 voxels it gradually removes
+the fade for darkening, nearly perpendicular faces only. Both keep
+the original GTAO input. Compare frames 180, 300 and 360 in display
+levels, using the original ray directions.
+
+| North wall measurement | Current | No fade | Keep fade near ledge |
+| --- | ---: | ---: | ---: |
+| Signed contrast error at (1031, 533) | −1.247 | −0.945 | −1.080 |
+| Lower right contrast RMS | 0.887 | 0.793 | 0.767 |
+| Left panel contrast RMS | 0.741 | 0.893 | 0.771 |
+| Whole wall contrast RMS | 0.832 | 0.896 | 0.834 |
+| Bottom 28 rows, MAE | 2.227 | 2.307 | 1.796 |
+| Bottom six rows, MAE | 1.844 | 3.931 | 1.845 |
+| Whole wall MAE | 1.924 | 1.944 | 1.910 |
+
+Both experiments changed the patch's mean brightness by less than
+0.001 levels. Keeping the fade near the ledge improved the surrounding
+strip with little change to the last six rows. With probe rotation
+offset 7,313 on frames 180 and 360, bottom-28-row MAE also fell from
+2.818 to 2.116. Lower right contrast RMS fell from 0.972 to 0.833,
+but left contrast RMS rose from 0.753 to 0.792. West MAE and contrast
+RMS changed by less than 0.0001 with the original sequence on those
+two frames. Keep both changes experimental given the repeatable loss
+of uniformity on the left.
+
 ### Bistro moving camera
 
 The afternoon `start_walk` sequence uses frames 661–672 of a
