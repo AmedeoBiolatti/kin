@@ -1,3 +1,5 @@
+#include "skin_fixtures.hpp"
+
 #include <kin/renderer/backend.hpp>
 #include <cassert>
 #include <chrono>
@@ -6,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <kin/anim/events.hpp>
 #include <kin/assets/asset_manager.hpp>
 #include <kin/assets/content.hpp>
 #include <kin/ecs/component_schema.hpp>
@@ -399,8 +402,8 @@ void authored_settings_and_animation() {
     check(actor.ok() && resolve_animator3d_assets(animation, root).diagnostics.empty(), "CPU-only animator asset binding failed");
     const auto config = actor.root.get<AnimatorAsset3D>()->configuration;
     auto* animator = actor.root.get_mut<Animator3D>();
-    check(config && animator->machine && animator->blend_spaces.at("ground").entries.size() == 3 &&
-              animator->layers.empty() && animator->ik_constraints.size() == 3,
+    check(config && animator->machine && animator->blend_spaces.at("ground").matches_speed() &&
+              animator->layers.empty() && animator->ik_constraints.size() == 3 && animator->lean,
           "advanced animation configuration lost");
     animator->params.set_bool("airborne", true);
     const auto* transition = evaluate(*animator->machine, "ground", animator->params);
@@ -433,6 +436,194 @@ void authored_settings_and_animation() {
     check(malformed.size() == 1 && malformed[0].find("weght") != std::string::npos &&
               actor.root.get<AnimatorAsset3D>()->configuration == last_good,
           "malformed config did not preserve last good data or diagnose typo");
+
+    // States that end, a transition that waits for it, and the IK limits: all from files.
+    std::ofstream(scratch.path / "jump.kinanim") << "statemachine jumper\n  initial idle\n  state idle Idle\n"
+                                                    "  state jump Jump\n  transition idle -> jump when trigger:jump mode replace\n"
+                                                    "  transition jump -> idle when finished mode replace blend 0.15\n";
+    const auto resolve = [&](const std::string& rest) {
+        std::ofstream(path) << R"({"schema":"kin.animator3d/1",)" + rest + "}";
+        const auto diagnostics = resolve_animator3d_assets(animation, scratch.path).diagnostics;
+        return diagnostics.empty() ? std::string{} : diagnostics[0];
+    };
+    const std::string machine = R"("machine":{"asset":"jump.kinanim"})";
+    const std::string all = resolve(machine + R"(,"once":["jump"],"ik":[
+        {"name":"feet","kind":"foot_placer","joints":["pelvis","hip_L","knee_L","ankle_L"],"hinge_axis":[0,0,2],
+         "min_bend_degrees":3,"max_bend_degrees":150,"max_twist_degrees":45,"bend_swing_degrees_per_second":720,
+         "lock_feet":true,"lock_height":0.03,"lock_release_height":0.08,"lock_release_distance":0.2,"lock_replant_seconds":0.1},
+        {"name":"gaze","kind":"look_at","joints":["neck","head"],"aim_axis":[0,1,0],"up_axis":[0,0,1],"eye_offset":[0,0.1,0],
+         "look_smooth_seconds":0.1,"look_max_speed_degrees":240,"look_release_degrees":20,
+         "look_links":[{"weight":0.3,"max_yaw_degrees":30},{"weight":0.7,"max_yaw_degrees":50,"max_pitch_up_degrees":25,"max_pitch_down_degrees":35}]}])");
+    check(all.empty(), all.c_str());
+    animator = actor.root.get_mut<Animator3D>();
+    check(animator->once == std::vector<std::string>{"jump"} && animator->machine->transitions[1].blend == .15f &&
+              animator->ik_constraints.size() == 2,
+          "states played once or their transitions lost");
+    const auto& feet = animator->ik("feet");
+    check(feet.foot.lock_feet && feet.foot.lock_height == .03f && feet.foot.lock_release_height == .08f &&
+              feet.foot.lock_release_distance == .2f && feet.foot.lock_replant_seconds == .1f && feet.two_bone.hinge &&
+              feet.two_bone.hinge_axis == Vec3f(0, 0, 2) && feet.two_bone.min_bend_degrees == 3 &&
+              feet.two_bone.max_bend_degrees == 150 && feet.two_bone.max_twist_degrees == 45 &&
+              feet.two_bone.bend_swing_degrees_per_second == 720,
+          "foot lock or knee limits lost");
+    const auto& gaze = animator->ik("gaze");
+    check(gaze.look_at.aim_axis == Vec3f(0, 1, 0) && gaze.look_at.up_axis == Vec3f(0, 0, 1) &&
+              gaze.look_at.eye_offset == Vec3f(0, .1f, 0) && gaze.look_at.smooth_seconds == .1f &&
+              gaze.look_at.max_speed_degrees == 240 && gaze.look_at.release_degrees == 20 && gaze.look_links.size() == 2 &&
+              gaze.look_links[0].max_yaw_degrees == 30 && gaze.look_links[0].max_pitch_up_degrees == 180 &&
+              gaze.look_links[1].weight == .7f && gaze.look_links[1].max_pitch_down_degrees == 35,
+          "look-at limits lost");
+    const auto refused = [&](const std::string& rest, const char* why) {
+        const auto error = resolve(rest);
+        check(error.find(why) != std::string::npos, ("accepted, or not explained: " + rest + ": " + error).c_str());
+    };
+    refused(machine, "list it in 'once'"); // it waits for a state that repeats
+    refused(machine + R"(,"once":["jump","hop"])", "undefined state 'hop'");
+    refused(R"("once":["jump"])", "there is none");
+    const auto limb = [](const std::string& kind, const std::string& joints, const std::string& option) {
+        return R"("ik":[{"name":"x","kind":")" + kind + R"(","joints":)" + joints + "," + option + "}]";
+    };
+    refused(limb("look_at", R"(["head"])", R"("lock_feet":true)"), "does nothing for IK kind 'look_at'");
+    refused(limb("two_bone", R"(["a","b","c"])", R"("look_release_degrees":5)"), "does nothing for IK kind 'two_bone'");
+    refused(limb("two_bone", R"(["a","b","c"])", R"("hinge_axis":[0,0,0])"), "no direction");
+    refused(limb("two_bone", R"(["a","b","c"])", R"("min_bend_degrees":90,"max_bend_degrees":20)"), "exceeds");
+    refused(limb("look_at", R"(["neck","head"])", R"("look_links":[{"weight":1}])"), "one entry for each");
+
+    // Clips of other files, by path alone or with names of their own here, for a character with a skeleton of its own;
+    // joints by the part of the body, which the feet need not even name.
+    namespace biped = skin_fixtures::biped;
+    const auto person = skin_fixtures::make_biped();
+    AnimClip3D nod;
+    nod.name = "mixamo.com";
+    nod.duration = 1;
+    nod.channels.resize(biped::count);
+    nod.channels[biped::head].rotation.times = {0, 1};
+    nod.channels[biped::head].rotation.values = {Quatf{}, Quatf::axis_angle({1, 0, 0}, 40)};
+    std::ofstream(scratch.path / "Nod.gltf") << skin_fixtures::make_animation_gltf(person, {nod});
+    auto model = std::make_shared<Model3D>();
+    model->skeletons.push_back(person);
+    model->skeletons[0].names[biped::shoulder_l] = "LeftArm";
+    model->skeletons[0].names[biped::elbow_l] = "LeftForeArm";
+    actor.root.get_mut<SkinnedMeshRenderer3D>()->model = model;
+    const std::string lent = resolve(R"("clips":["Nod.gltf",
+        {"asset":"Nod.gltf","names":{"bow":"mixamo.com"},"joints":{"chest":"head"}}],
+        "layers":[{"clip":"Nod","mask_joint":"left_upper_arm"},{"clip":"bow"}],
+        "actions":[{"name":"yes","clip":"Nod","mask_joint":"chest"}],
+        "ik":[{"name":"feet","kind":"foot_placer"},
+              {"name":"hand","kind":"two_bone","joints":["left_upper_arm","left_lower_arm","left_hand"]}])");
+    check(lent.empty(), lent.c_str());
+    animator = actor.root.get_mut<Animator3D>();
+    const auto* yes = find_clip3d(actor.root, "Nod");
+    const auto* bow = find_clip3d(actor.root, "bow");
+    check(yes && bow && yes->name == "Nod" && !yes->channels[biped::head].rotation.empty() &&
+              !bow->channels[biped::chest].rotation.empty() && !find_clip3d(actor.root, "shrug"),
+          "clips of another file lost or not fitted");
+    check(animator->ik("feet").joints.size() == 7 && animator->ik("feet").joints[3] == "left_foot" &&
+              play_action3d(actor.root, "yes"),
+          "the feet's own joints, or an action of another file's clip, lost");
+    const auto lent_config = actor.root.get<AnimatorAsset3D>()->configuration;
+    check(resolve_animator3d_assets(animation, scratch.path).diagnostics.empty() &&
+              actor.root.get<AnimatorAsset3D>()->configuration == lent_config,
+          "files read again as they were reset the animation");
+    refused(R"("clips":["Shrug.gltf"])", "Shrug.gltf");
+    refused(R"("clips":[{"asset":"Nod.gltf","name":"nod"}])", "unknown field 'name'");
+    refused(R"("clips":[{"asset":"Nod.gltf","names":{"shrug":"Shrug"}}])", "it has mixamo.com");
+    refused(R"("clips":["Nod.gltf"],"layers":[{"clip":"Nodd"}])", "missing model clip 'Nodd'; there are Nod, mixamo.com");
+    refused(R"("clips":[{"asset":"Nod.gltf","joints":{"head":"tail"}}],"layers":[{"clip":"Nod"}])", "no joint 'tail'");
+    refused(R"("layers":[{"clip":"","mask_joint":"left_paw"}])", "layer requires a clip");
+    refused(R"("clips":["Nod.gltf"],"layers":[{"clip":"Nod","mask_joint":"left_paw"}])", "missing model joint 'left_paw'");
+    refused(limb("foot_placer", "[]", R"("weight":1)"), "invalid IK chain size");
+
+    // Walks at the speed of their own steps, which are heard as the feet come down.
+    const auto toes = skin_fixtures::make_biped_toes();
+    auto stand = nod;
+    stand.name = "Stand";
+    std::ofstream(scratch.path / "Moves.gltf") << skin_fixtures::make_animation_gltf(
+        toes, {stand, skin_fixtures::make_walk(toes, "Walk"),
+               skin_fixtures::make_walk(toes, "Run", {.speed = 4, .duration = .6f, .down = .3f})});
+    std::ofstream(scratch.path / "move.kinanim") << "statemachine mover\n  initial ground\n  state ground Stand\n";
+    const auto ground = [](const std::string& entries, const std::string& rest) {
+        return R"("clips":["Moves.gltf"],"machine":{"asset":"move.kinanim"},"blend_spaces":{"ground":{"parameter":"speed",)" +
+               entries + "}}" + rest;
+    };
+    const std::string steps = R"(,"footsteps":{"channel":"game","name":"step"})";
+    const std::string measured = resolve(ground(R"("entries":[{"clip":"Run"},{"clip":"Stand"},{"clip":"Walk"}])", steps));
+    check(measured.empty(), measured.c_str());
+    animator = actor.root.get_mut<Animator3D>();
+    const auto& space = animator->blend_spaces.at("ground");
+    check(space.matches_speed() && space.entries.size() == 3, "entries without positions lost, or not matched");
+    for (const auto& entry : space.entries) {
+        const f32 at = blend_point3d(space, entry, find_clip3d(actor.root, entry.clip)).position;
+        check(!entry.position && std::abs(at - (entry.clip == "Run" ? 4 : entry.clip == "Walk" ? 1.2f : 0)) < .15f,
+              "a clip is not at the speed of its steps");
+    }
+    animator->params.set_float("speed", 1.2f);
+    WorldRenderState3D walking{animation};
+    std::string heard;
+    AnimationEventDispatch dispatch;
+    dispatch.on("game", [&](kin::EcsEntity, const AnimationEvent& event) { heard += event.name + " " + event.value + ","; });
+    for (int i = 0; i < 120; ++i) {
+        walking.animate(.01f);
+        (void)dispatch_animation_events3d(animation, dispatch);
+    }
+    check(heard.find("step right,step left") != std::string::npos || heard.find("step left,step right") != std::string::npos,
+          ("footsteps lost: " + heard).c_str());
+    const std::string placed = R"("entries":[{"clip":"Stand","position":0},{"clip":"Walk","position":2}])";
+    check(resolve(ground(placed, "")).empty() &&
+              !actor.root.get<Animator3D>()->blend_spaces.at("ground").matches_speed() &&
+              resolve(ground(R"("match_speed":true,)" + placed, "")).empty() &&
+              actor.root.get<Animator3D>()->blend_spaces.at("ground").matches_speed(),
+          "positions given, or the speed matched with them, lost");
+    refused(ground(R"("entries":[{"clip":"Stand"},{"clip":"Walk","position":0}])", ""), "are both at 0");
+    refused(ground(R"("entries":[{"clip":"Stand"}])", steps), "finds no steps");
+    refused(ground(placed, R"(,"footsteps":{"name":"step"})"), "require a channel");
+
+    // Two parameters, layers that show by one, actions beside each other, a lean, and joints that swing.
+    const auto sideways = skin_fixtures::make_walk(toes, "Side", {.way = {-1, 0, 0}});
+    std::ofstream(scratch.path / "Side.gltf") << skin_fixtures::make_animation_gltf(toes, {sideways});
+    const std::string more = resolve(R"("clips":["Moves.gltf","Side.gltf"],"machine":{"asset":"move.kinanim"},
+        "blend_spaces":{"ground":{"parameter":"forward","across":"sideways",
+            "entries":[{"clip":"Stand"},{"clip":"Walk"},{"clip":"Side"},{"clip":"Run","position":5,"across":-1}]}},
+        "layers":[{"clip":"Stand","parameter":"aiming","fade_seconds":0.5},{"clip":"Stand"}],
+        "actions":[{"name":"reload","clip":"Stand","slot":2},{"name":"flinch","clip":"Stand"}],
+        "lean":{"amount":1,"seconds":0.1},
+        "springs":[{"joints":["head"],"frequency":3,"damping":0.5,"colliders":[{"joint":"left_hand","to":"chest",
+            "offset":[0,0.1,0],"radius":0.2}]},{"joints":["left_hand","right_hand"],"gravity":0}])");
+    check(more.empty(), more.c_str());
+    animator = actor.root.get_mut<Animator3D>();
+    const auto& ways = animator->blend_spaces.at("ground");
+    check(ways.across == "sideways" && ways.entries.size() == 4 && !ways.matches_speed(), "a second parameter lost");
+    for (const auto& entry : ways.entries) {
+        const auto at = blend_point3d(ways, entry, find_clip3d(actor.root, entry.clip));
+        const Vec2f is = entry.clip == "Run"    ? Vec2f{5, -1}
+                         : entry.clip == "Walk" ? Vec2f{1.2f, 0}
+                         : entry.clip == "Side" ? Vec2f{0, 1.2f}
+                                                : Vec2f{};
+        check(std::abs(at.position - is.x) < .1f && std::abs(at.across - is.y) < .1f, "a clip is not the way it goes");
+    }
+    check(animator->layers[0].parameter == "aiming" && animator->layers[0].fade_seconds == .5f &&
+              animator->layers[1].parameter.empty() && (*animator->actions)[0].playback.slot == 2,
+          "a layer's parameter or an action's slot lost");
+    check(animator->lean && animator->lean->amount == 1 && animator->lean->seconds == .1f && animator->springs.size() == 2 &&
+              animator->springs[0].frequency == 3 && animator->springs[0].colliders.at(0).offset.y == .1f &&
+              animator->springs[1].joints.size() == 2 && animator->springs[1].gravity == 0,
+          "a lean or springs lost");
+    check(play_action3d(actor.root, "reload") && play_action3d(actor.root, "flinch") && !play_action3d(actor.root, "flinch"),
+          "actions in two slots do not play together");
+    check(resolve(R"("clips":["Moves.gltf"])").empty() && !actor.root.get<Animator3D>()->lean &&
+              actor.root.get<Animator3D>()->springs.empty(),
+          "a lean or springs outlived their file");
+    refused(ground(R"("entries":[{"clip":"Stand","across":1}])", ""), "no such parameter");
+    refused(ground(R"("across":"sideways","entries":[{"clip":"Stand"},{"clip":"Walk","position":0}])", ""),
+            "are both at 0.000000, 0.000000");
+    refused(ground(R"("across":"s","entries":[{"clip":"Stand","across":1},{"clip":"Walk","across":1}])", ""), "duplicate");
+    refused(R"("actions":[{"name":"x","clip":"Stand","slot":4}])", "invalid number 'slot'");
+    refused(R"("actions":[{"name":"x","clip":"Stand","slot":0.5}])", "whole number");
+    refused(R"("springs":[{"frequency":2}])", "need the joints");
+    refused(R"("springs":[{"joints":["left_paw"]}])", "missing model joint 'left_paw'");
+    refused(R"("springs":[{"joints":["head"],"colliders":[{"joint":"left_paw"}]}])", "missing model joint 'left_paw'");
+    refused(R"("springs":[{"joints":["head"],"damping":2}])", "invalid number 'damping'");
+    refused(R"("lean":{"amount":-1})", "invalid number 'amount'");
 }
 
 void gpu_scene(Renderer2D& renderer) {

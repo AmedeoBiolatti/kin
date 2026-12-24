@@ -81,9 +81,13 @@ struct AnimatorConfiguration3D {
     std::unordered_map<std::string, Animator3D::BlendSpace> blend_spaces;
     std::vector<Animator3D::LayerConfig> layers;
     std::vector<Animator3D::Fade> fades;
+    std::vector<std::string> once; // states that play through once
     std::vector<IKConstraint3D> ik;
+    std::vector<SpringJoints3D> springs;
+    std::optional<Lean3D> lean;
     std::shared_ptr<const AnimationEventTracks3D> events;
     std::shared_ptr<const CharacterActions3D> actions;
+    std::shared_ptr<const ClipLibrary3D> library; // of the files under "clips"
     // Exact sources for explicit reload identity; shared once per loaded config.
     std::string source, machine_source;
     std::filesystem::path machine_asset;

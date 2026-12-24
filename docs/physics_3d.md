@@ -550,10 +550,12 @@ the parent, as a body is.
 code carries a character standing on it (`follow_transform`). `rebuild(entity)` makes the character again from the descriptor.
 
 **Animation.** `locomotion_animator()` is an `Animator3D` with a `ground` state (a 1D blend over `speed`: idle, walk, run clips) and an
-`air` state (a fall pose), crossfading on `airborne`; add a `CharacterAnimationLink3D` to the entity and the system sets `speed` (the
-ground speed), `airborne`, `crouching` and `vertical` after each step, and hands the animator's foot placer constraint `feet` the
+`air` state (a fall pose), changing on `airborne`; add a `CharacterAnimationLink3D` to the entity and the system sets `speed` (the
+ground speed), `forward` and `sideways` (the same the way the character faces, and to its right:
+[Walking one way and looking another](rendering_3d.md#walking-one-way-and-looking-another)), `airborne`, `crouching` and `vertical` after each step, and hands the animator's foot placer constraint `feet` the
 physics world as its ground (`ground_query_from_world`, the character's own capsule and sensors left out) with weight 1 on the ground
-and 0 in the air. `drive_character_animator(animator, state, world)` does the same by hand.
+and 0 in the air. `locomotion_animator({.match_speed = true})` puts the clips at the speeds of their own steps and keeps the feet from
+sliding ([Walking at the right speed](rendering_3d.md#walking-at-the-right-speed)). `drive_character_animator(animator, state, world)` does the same by hand.
 
 ### The test level and the harness
 
