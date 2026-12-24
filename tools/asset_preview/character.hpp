@@ -29,6 +29,7 @@ inline ui2::TextStyle words(Color color = colors::white) {
     return {.font = font, .scale = font.identity() == ui2::bitmap_font().identity() ? 1.5f : 1.f, .color = color};
 }
 
+#if KIN_ENABLE_PHYSICS3D // (the ECS that plays an animator is built with it)
 class Character {
     // What the animator asks of the game, and how far its slider goes.
     struct Parameter {
@@ -359,4 +360,26 @@ public:
         json.end_object().end_object();
     }
 };
+#else
+class Character {
+public:
+    float turn = 0;
+    static constexpr float width = 0;
+    Character(const std::filesystem::path&, const std::filesystem::path&, std::shared_ptr<const Model3D>,
+              const std::string&) {
+        throw std::runtime_error("--animator needs a build with KIN_ENABLE_PHYSICS3D");
+    }
+    void go_on_from(const Character&) {}
+    void set(const std::string&, float) {}
+    void play_action(std::size_t) {}
+    void step(float) {}
+    std::span<const std::filesystem::path> files() const { return {}; }
+    int skeleton() const { return -1; }
+    Pose3D pose() const { return {}; }
+    Vec3f position() const { return {}; }
+    Mat4f placement() const { return {}; }
+    void panel(ui2::Context&, Vec2f) {}
+    void write_report(JsonWriter&) const {}
+};
+#endif
 } // namespace kin::asset_preview
