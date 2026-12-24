@@ -16,7 +16,7 @@
 //     auto hero = std::make_shared<const kin::Model3D>(r3d.load_model("models/hero.glb").value_or({}));
 //     world.entity().set(kin::Transform3D{}).set(kin::SkinnedMeshRenderer3D{.model = hero})
 //                   .set(kin::Animator3D{.clip = "Walk"});
-//     ...each fixed step (or frame):  state.animate(dt);   // clips, state machine, crossfades, blends
+//     ...each fixed step (or frame):  state.animate(dt);   // clips, state machine, transitions, blends
 //     ...each frame:                  state.propagate_transforms(); state.collect(scene);
 //
 // Inverse kinematics on top of the clips (docs/rendering_3d.md, Inverse kinematics): constraints on the animator,
@@ -37,10 +37,12 @@
 #include <kin/ecs/component.hpp>
 #include <kin/ecs/world.hpp>
 #include <kin/render3d/animation3d.hpp>
+#include <kin/render3d/clip_library3d.hpp>
 #include <kin/render3d/ik3d.hpp>
 #include <kin/render3d/mesh3d.hpp>
 #include <kin/render3d/model3d.hpp>
 #include <kin/render3d/scene3d.hpp>
+#include <kin/render3d/spring3d.hpp>
 #include <kin/render3d/timeofday3d.hpp>
 #include <kin/scene/joint_attachment3d.hpp>
 #include <memory>
@@ -513,29 +515,46 @@ struct PoseOverride3D {
     }
 };
 
-// Shared, authored definitions. One playback slot per Animator3D; no action queue.
+// Shared, authored definitions. One playback in each slot (ActionPlayback3D::slot); no action queue.
 struct CharacterAction3D {
     std::string name, clip, mask_joint;
     ActionPlayback3D playback; // mask_joint index is resolved from the name
 };
 using CharacterActions3D = std::vector<CharacterAction3D>;
 
+// How far a character leans into its turns, starts and stops (Animator3D::lean).
+struct Lean3D {
+    f32 amount = 0.5f; // of what a body needs to keep its balance; 1: all of it
+    f32 max_degrees = 12.0f;
+    f32 seconds = 0.25f;   // how long it takes to follow
+    f32 level_head = 0.5f; // how much of it the head of a human is turned back by
+};
+
 // What plays on a skinned entity, as data: a clip by name, or a state machine (kin/anim's AnimationStateMachine, driven
-// by `params`) that chooses it, with crossfades and 1D blends by a parameter; layers over it with masks.
+// by `params`) that chooses it, with transitions and blends by one or two parameters; layers over it with masks.
 // WorldRenderState3D::animate steps it. A state `s` plays the blend space `blend_spaces[s]` if there is one, else the
 // clip `machine->states[s]` (the state's own name if the machine gives none). It poses the first skin of a
 // SkinnedMeshRenderer3D's model, or the node skeleton (Model3D::node_skeleton) of a ModelRenderer3D's: its clips,
 // layers' masks and IK joints are looked up in that one.
 struct Animator3D {
-    // One point of a 1D blend: `clip` plays at `position` of the parameter.
+    // One point of a blend: `clip` plays at `position` of the parameter, and `across` of the second. With neither it is
+    // at the speed that its feet go (AnimClip3D::gait): 0 for a clip that stands, below 0 for one that walks backwards;
+    // in a blend of two parameters at how fast that is ahead, and to its right.
     struct BlendEntry {
         std::string clip;
-        f32 position = 0.0f;
+        std::optional<f32> position{}, across{};
     };
-    // Two or more clips blended by the float parameter `parameter` of `params` (speed: walk at 1.5, run at 4.5).
+    // Two or more clips blended by the float parameter `parameter` of `params` (speed: walk at 1.5, run at 4.5); or by
+    // two, for a character that walks one way and looks another (forward and sideways).
     struct BlendSpace {
         std::string parameter;
         std::vector<BlendEntry> entries;
+        std::string across{}; // the second parameter; none: a blend along the first
+        // The parameters are the character's speed over the ground (what CharacterAnimationLink3D gives), and the clips
+        // play at the pace that keeps their feet from sliding, whatever the entity's scale (BlendPlayback3D). When not
+        // set: if no entry has a position.
+        std::optional<bool> match_speed{};
+        bool matches_speed() const;
     };
     // A layer over the base: `clip` on the joints of `mask_joint` and below (all, when empty), by `weight`; additive
     // layers add what the clip changes from its first frame (a lean, a breath).
@@ -547,15 +566,26 @@ struct Animator3D {
         f32 speed = 1.0f;
         bool loop = true;
         bool additive = false;
+        // The layer shows by this parameter: `weight` times it, a bool being 0 or 1 and a float held between them. It
+        // comes and goes over `fade_seconds`, and starts its clip again each time it comes. None: it always shows.
+        std::string parameter{};
+        // Also how long a change of the layer's clip or joints takes, as a change of the base clip does.
+        f32 fade_seconds = 0.2f;
     };
-    // How long the crossfade of a transition `from` to `to` takes; an empty name matches any.
+    // How long the change from state `from` to `to` takes; an empty name matches any. The first match decides; with
+    // none it is the machine's own time for that transition (AnimTransition::blend, when above 0), else `fade_seconds`.
     struct Fade {
         std::string from, to;
         f32 seconds = 0.2f;
     };
 
-    // Without a machine: the base clip's name (changing it crossfades over `fade_seconds`).
+    // Without a machine: the base clip's name. A change of clip or state is inertialized
+    // (AnimationPlayer3D::transition_to): the new one plays at once, and what the old picture differed by dies away
+    // over `fade_seconds`.
     std::string clip;
+    // Clips of other files, for the names the model itself has no clip for: here, and in states, blends, layers and
+    // actions. Fitted to the model's skeleton, whoever they were made for.
+    std::shared_ptr<const ClipLibrary3D> library;
     f32 speed = 1.0f;
     bool loop = true;
     bool playing = true;
@@ -577,6 +607,9 @@ struct Animator3D {
     std::string state;
     std::unordered_map<std::string, BlendSpace> blend_spaces;
     std::vector<Fade> fades;
+    // The states that play through once and hold their last frame (a jump, a landing), where `loop` has the others
+    // repeat. A transition on CondOp::Finished leaves such a state at its end; one that repeats never finishes.
+    std::vector<std::string> once;
 
     // Inverse kinematics, applied after the clips and layers, in this order, each seeing the one before's result (see
     // IKConstraint3D). An animator with none is exactly what it was without this field.
@@ -608,13 +641,23 @@ struct Animator3D {
         return ik_constraints.emplace_back(std::move(made));
     }
 
+    // Leaning into turns, starts and stops, as a runner does: the body tips about the model's origin, where it stands,
+    // by how its entity speeds up and turns, before the constraints.
+    std::optional<Lean3D> lean{};
+
     // Physics (or any puppeteer) writing over the pose: see PoseOverride3D. The constraints' result and `ik_pose` /
     // `ik_world` below include it when it is set.
     PoseOverride3D pose_override;
 
-    // After collect() (or apply_ik()) with constraints: the pose they made (the clips' pose with the IK on it), and the
+    // Hair, straps, a tail: joints that swing by themselves, after all of the above (see SpringJoints3D).
+    std::vector<SpringJoints3D> springs{};
+
+    // Whether the clips' pose is worked on as it is drawn: by constraints, a lean or springs.
+    bool adjusts_pose() const { return !ik_constraints.empty() || lean || !springs.empty(); }
+
+    // After collect() (or apply_ik()) with any of them: the pose they made (the clips' pose with the IK on it), and the
     // world matrices of its joints in the model's space, for gameplay that wants to know where the hand is. Empty
-    // without constraints.
+    // without.
     Pose3D ik_pose;
     std::vector<Mat4f> ik_world;
     f32 ik_dt = 0.0f; // the time animate() has stepped since the constraints were last solved (smoothing uses it). Not
@@ -632,12 +675,32 @@ struct Animator3D {
     // and replaced can come back at the same address, so what decides a rebind is `bound_model`'s owner (bound_to).
     const Model3D* bound = nullptr;
     std::weak_ptr<const Model3D> bound_model;
+    std::shared_ptr<const ClipLibrary3D> bound_library; // whose clips it may be playing
     bool bound_to(const std::shared_ptr<const Model3D>& model) const {
         return model && bound == model.get() && !bound_model.owner_before(model) && !model.owner_before(bound_model);
     }
     std::string applied;
     std::vector<std::string> applied_layers;
+    std::vector<f32> layer_shares; // how far each layer has come in, by its parameter
+    // For drawing it between two steps: the animate() that last stepped it, where its entity stood then, and whether
+    // that was a new place.
+    u64 step = 0;
+    Mat4f step_place{};
+    bool step_moved = false;
+    // How it leans (sideways off its up, for each unit up), before that step and after it, and how fast that changes;
+    // the speed it went at; and the joint of its head (-2: not looked up).
+    struct Leaning {
+        Vec3f before{}, now{}, rate{}, pace{};
+        i32 head = -2;
+    } leaning;
+    f64 sprung = -1e9; // the time its springs were last swung at
 };
+
+// The clip an animated entity plays for `name`: its model's own, else its animator's library's. Null: neither has it.
+const AnimClip3D* find_clip3d(EcsEntity actor, std::string_view name);
+// Where `clip`, found for `entry`, is in its blend: at the entry's position, or at the speed of its own steps.
+BlendPoint3D blend_point3d(const Animator3D::BlendSpace& space, const Animator3D::BlendEntry& entry,
+                           const AnimClip3D* clip);
 
 // Assets must already be resolved. Works before the first animate() as well as
 // during ordinary fixed-step systems; invalid requests/busy slots return zero.
@@ -690,6 +753,9 @@ public:
     using PosePresentation3D = std::function<const PoseOverride3D*(flecs::entity)>;
     // Optional collection-only hand target sampling; does not replace authored targets.
     using IKPresentation3D = std::function<std::optional<IKTargetPose3D>(const IKConstraint3D&)>;
+    // `alpha`: how far this frame is between the last two steps, for what is drawn between them: particles, and the
+    // pose of an animator whose entity `presentation` (or a RenderTransform3D) places between them too, or that stood
+    // still. One that moved with neither is drawn as the last step left it, so that its feet stay with its place.
     void collect(Scene3D& scene, const Presentation3D& presentation = {}, const PosePresentation3D& poses = {},
                  const IKPresentation3D& ik = {}, f32 alpha = 1);
     // Morph targets: for each entity with a MorphWeights3D and a model with targets, makes its own copies of the parts
@@ -701,7 +767,7 @@ public:
     // handles remain intact; the next collect rebuilds active buckets.
     void clear_collection_cache();
     // Steps every Animator3D by `dt` seconds (call it once per fixed step, or per frame): binds it to its entity's
-    // model, runs its state machine (one transition a step), crossfades, blends, advances the clips and layers, and
+    // model, runs its state machine (one transition a step), transitions, blends, advances the clips and layers, and
     // moves the entity by root motion if asked. Deterministic: the same dt, parameters and clips give the same poses,
     // byte for byte.
     void animate(f32 dt);
@@ -738,12 +804,24 @@ private:
     const IKPresentation3D* _ik_presentation = nullptr;
     const PoseOverride3D& pose_override_for(flecs::entity entity, const Animator3D& animator) const;
     const Presentation3D* _presentation = nullptr; // borrowed only during collect
+    f32 _alpha = 1.0f;                             // collect()'s, during it
+    u64 _step = 0;                                 // counts animate()
+    f64 _clock = 0.0;                              // the seconds they made, and the last of them
+    f32 _step_seconds = 0.0f;
+    Pose3D _drawn_pose, _leaning_pose; // drawn_pose()'s and solve_pose()'s, reused
+    // How far between its last two steps to draw `animator`, its entity standing at `world` and drawn at `placement`
+    // (see collect()); and the clips' pose there.
+    f32 drawn_alpha(const Animator3D& animator, const Mat4f& world, const Mat4f& placement) const;
+    const Pose3D& drawn_pose(const Animator3D& animator, f32 alpha);
     // One animator's constraints over `base` (the clips' pose); `world` is its entity's matrix.
     void solve_ik(Animator3D& animator, const Skeleton3D& skeleton, const Pose3D& base, const Mat4f& world,
                   const flecs::world& ecs, u64 epoch);
-    // The clips' pose with the constraints solved and the override applied, in animator.ik_pose / ik_world.
+    // The clips' pose, `alpha` between two steps, leaning, with the constraints solved, the override applied and the
+    // springs swung: in animator.ik_pose / ik_world.
     void solve_pose(Animator3D& animator, const Skeleton3D& skeleton, const Pose3D& base, const Mat4f& world,
-                    const flecs::world& ecs, u64 epoch, const PoseOverride3D* presented = nullptr);
+                    const flecs::world& ecs, u64 epoch, f32 alpha, const PoseOverride3D* presented = nullptr);
+    static void apply_override(Animator3D& animator, const Skeleton3D& skeleton, const PoseOverride3D& pose_override,
+                               const Mat4f& to_model);
     void prepare_joint_attachments();
     std::optional<Mat4f> draw_placement(flecs::entity entity, const WorldTransform3D& world,
                                         const RenderTransform3D* presentation) const;

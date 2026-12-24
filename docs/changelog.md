@@ -28,11 +28,42 @@ releases may change APIs.
 - Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
   with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
   before or after temporal resolve and reuse the view's depth and normals.
+- `AnimationPlayer3D::transition_to` and `transition_to_blend` [change clips by
+  inertialization](rendering_3d.md#skinned-meshes): the new clip plays at once and the old
+  pose's difference and speed die away. `previous_pose()` gives the pose of the step before.
+- `Animator3D::once` (`"once"` in a `.kinanimator`) lists the states that play through once, and
+  a transition on `finished` leaves them at their end.
+- `.kinanimator` files set [foot locking, knee and elbow hinges and look-at limits](rendering_3d.md#authored-animation-configuration),
+  which were C++ only.
+- 3D characters [play animations made for other rigs](rendering_3d.md#clips-from-other-files):
+  list the files under `"clips"` in a `.kinanimator`, or give `Animator3D::library` a
+  `ClipLibrary3D`. Human rigs are matched part by part from their joints' names; `retarget_clip`
+  and `read_model_clips` do one clip at a time.
+- 3D walks and runs [keep pace with the ground](rendering_3d.md#walking-at-the-right-speed): kin measures
+  how fast each clip's feet go, so blend entries need no positions and planted feet stay in place.
+  `"footsteps"` in a `.kinanimator` gives an event as each foot comes down.
+- 3D blends take a second parameter, for characters that [walk one way and look another](rendering_3d.md#walking-one-way-and-looking-another):
+  `BlendSpace::across`, with `forward` and `sideways` set by `CharacterAnimationLink3D`.
+- 3D characters [lean into turns, starts and stops](rendering_3d.md#leaning-and-joints-that-swing) (`Animator3D::lean`), and hair,
+  straps and tails [swing by themselves](rendering_3d.md#leaning-and-joints-that-swing) (`Animator3D::springs`).
+- An `Animator3D` layer can [show by a parameter](rendering_3d.md#layers-that-come-and-go), and one-shot actions play beside each
+  other in [different slots](rendering_3d.md#one-shot-character-actions).
+- Masks, IK chains, attachments and ragdoll subtrees take [parts of the body](rendering_3d.md#clips-from-other-files)
+  (`"left_hand"`) as well as joints' names, and a `foot_placer` finds the hips and legs by itself.
 - `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
   graph with per-operation CPU timings. The stock template remains available before rendering.
 
 ### Changed
 
+- 3D characters change clips and states by inertialization instead of a linear crossfade. A
+  one-shot action that replaces another goes straight into it instead of through the locomotion pose.
+- 3D blends line up the steps of their clips, so a walk and a run that start on different feet no
+  longer cross their legs, and an `Animator3D` changes between walking states without a skip. Feet are
+  put where they are in the clips on average, so they stay on the floor.
+- Giving an `Animator3D` layer another clip or mask changes the picture over the layer's
+  `fade_seconds` instead of at once (0 is a cut).
+- 3D characters are drawn in a pose between the last two fixed steps, as their bodies already were,
+  so they move evenly at display rates above the step rate.
 - Native 3D views batch compatible meshes submitted individually each frame and do less work
   for cascaded shadows and temporal anti-aliasing. See the [performance measurements](rendering_measurements.md#cascades-temporal-resolve-and-dynamic-submissions-2026-12-12)
   for the tested scenes and the cost of the new index uploads.
@@ -42,6 +73,9 @@ releases may change APIs.
 
 ### Fixed
 
+- 3D: a state machine's `finished` condition fires for a state that does not repeat (it never did),
+  and `.kinanimator` files accept it. A transition's `blend` time is used when the animator has no
+  entry in `fades` for it, instead of being ignored.
 - [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
   crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
   moving lamps more closely where their beams overlap.

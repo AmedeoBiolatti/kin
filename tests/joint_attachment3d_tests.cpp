@@ -138,6 +138,13 @@ void attachments(Renderer3D& renderer) {
     expected = rendered_joint(*session.scene(), model->skeletons[0], actor.id(), 2) * offset * local;
     check(close(drawn(*session.scene(), root.id()), expected), "attachment did not use character render placement");
     check(hash == session.physics()->state_hash(), "render placement changed physics hash");
+    // Drawn between two steps, the character is in a pose between theirs, and the attachment on its joint in that pose.
+    check(session.step(.1f) && session.collect(), "collect at the step failed");
+    const auto at_step = rendered_joint(*session.scene(), model->skeletons[0], actor.id(), 2);
+    check(session.collect(.5f), "collect between steps failed");
+    const auto between = rendered_joint(*session.scene(), model->skeletons[0], actor.id(), 2);
+    check(!close(between, at_step) && close(drawn(*session.scene(), root.id()), between * offset * local),
+          "attachment left its joint between steps");
     auto* animator = actor.get_mut<Animator3D>();
     animator->add_ik({.name = "reach", .kind = IKKind3D::TwoBone, .joints = {"base", "middle", "top"}, .weight = 1})
         .set_target({3.3f, 1.7f, 0});

@@ -6,6 +6,7 @@
 
 #include <kin/core/math3d.hpp>
 #include <kin/render3d/animation3d.hpp>
+#include <kin/render3d/ik3d.hpp>
 #include <kin/render3d/mesh3d.hpp>
 #include <kin/render3d/skeleton3d.hpp>
 
@@ -322,6 +323,55 @@ inline Gltf make_gltf(const GltfOptions& o = {}) {
 
 // --- a small biped for inverse kinematics --------------------------------------------------------------------------------
 
+// A glTF (its buffer within) of a skeleton and its clips with no mesh on them, as animations are exported without their
+// character: the nodes are the skeleton, under an Armature node placed by its root transform's scale and rotation.
+inline std::string make_animation_gltf(const kin::Skeleton3D& sk, const std::vector<kin::AnimClip3D>& clips) {
+    std::vector<std::uint8_t> buffer;
+    std::string views, accessors, nodes, animations;
+    int accessor_count = 0;
+    const auto numbers = [](std::initializer_list<float> values) {
+        std::ostringstream out;
+        out.precision(9);
+        for (const float v : values) out << (out.tellp() > 0 ? "," : "[") << v;
+        return out.str() + "]";
+    };
+    const auto accessor = [&](const auto& values, const char* type) {
+        const std::size_t size = values.size() * sizeof(values[0]);
+        views += std::string(views.empty() ? "" : ",") + "{\"buffer\":0,\"byteOffset\":" + std::to_string(buffer.size()) + ",\"byteLength\":" + std::to_string(size) + "}";
+        accessors += std::string(accessors.empty() ? "" : ",") + "{\"bufferView\":" + std::to_string(accessor_count) + ",\"componentType\":5126,\"count\":" + std::to_string(values.size()) + ",\"type\":\"" + type + "\"}";
+        const auto* bytes = reinterpret_cast<const std::uint8_t*>(values.data());
+        buffer.insert(buffer.end(), bytes, bytes + size);
+        return accessor_count++;
+    };
+    const auto placed = [&](const std::string& name, const kin::JointPose3D& p, int node) {
+        std::string children;
+        for (std::size_t j = 0; j < sk.parents.size(); ++j)
+            if (sk.parents[j] + 1 == node) children += (children.empty() ? "" : ",") + std::to_string(j + 1);
+        nodes += std::string(nodes.empty() ? "" : ",") + "{\"name\":\"" + name + "\",\"translation\":" + numbers({p.translation.x, p.translation.y, p.translation.z}) + ",\"rotation\":" + numbers({p.rotation.x, p.rotation.y, p.rotation.z, p.rotation.w}) + ",\"scale\":" + numbers({p.scale.x, p.scale.y, p.scale.z}) + (children.empty() ? "" : ",\"children\":[" + children + "]") + "}";
+    };
+    const Mat4f& up = sk.root_transform;
+    const float scale = std::cbrt(up.determinant());
+    placed("Armature", {{up.m[12], up.m[13], up.m[14]}, kin::rotation_of(up), {scale, scale, scale}}, 0);
+    for (std::size_t j = 0; j < sk.names.size(); ++j) placed(sk.names[j], sk.rest[j], static_cast<int>(j) + 1);
+    for (const kin::AnimClip3D& clip : clips) {
+        std::string samplers, channels;
+        int count = 0;
+        for (std::size_t j = 0; j < clip.channels.size(); ++j) {
+            const auto track = [&](const auto& t, const char* path, const char* type) {
+                if (t.empty()) return;
+                const int input = accessor(t.times, "SCALAR"), output = accessor(t.values, type);
+                samplers += std::string(count ? "," : "") + "{\"input\":" + std::to_string(input) + ",\"output\":" + std::to_string(output) + "}";
+                channels += std::string(count ? "," : "") + "{\"sampler\":" + std::to_string(count) + ",\"target\":{\"node\":" + std::to_string(j + 1) + ",\"path\":\"" + path + "\"}}";
+                ++count;
+            };
+            track(clip.channels[j].translation, "translation", "VEC3");
+            track(clip.channels[j].rotation, "rotation", "VEC4");
+        }
+        animations += std::string(animations.empty() ? "" : ",") + "{\"name\":\"" + clip.name + "\",\"samplers\":[" + samplers + "],\"channels\":[" + channels + "]}";
+    }
+    return "{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[" + nodes + "],\"animations\":[" + animations + "],\"accessors\":[" + accessors + "],\"bufferViews\":[" + views + "],\"buffers\":[{\"byteLength\":" + std::to_string(buffer.size()) + ",\"uri\":\"data:application/octet-stream;base64," + base64(buffer) + "\"}]}";
+}
+
 // Joint indices of make_biped(). A person of 1 m of leg and 0.95 m of arm, facing +Z, standing straight with the arms out
 // (so every limb chain is straight at rest: the bend plane is the pole's to give).
 namespace biped {
@@ -381,6 +431,57 @@ inline kin::Skeleton3D make_biped_toes() {
         sk.inverse_bind.push_back(m.inverse());
     }
     return sk;
+}
+
+// How make_walk() walks.
+struct Walk {
+    float speed = 1.2f, duration = 1.0f;
+    float lead = 0.0f;  // when in its stride the left foot comes down; the right one half a stride later
+    int strides = 1;    // in the clip
+    float down = 0.6f;  // the share of a stride that a foot is on the ground: less than half is a run
+    Vec3f way{0, 0, 1};
+    bool travels = false; // by its root; else it is on the spot
+};
+
+// A walk of make_biped_toes(), standing upright: a foot on the ground goes back under the body at exactly its speed.
+inline kin::AnimClip3D make_walk(const kin::Skeleton3D& sk, std::string name, const Walk& walk = {}) {
+    kin::AnimClip3D clip;
+    clip.name = std::move(name);
+    clip.duration = walk.duration;
+    clip.channels.resize(sk.joint_count());
+    const auto key = [](auto& track, float time, const auto& value) {
+        track.times.push_back(time);
+        track.values.push_back(value);
+    };
+    const int keys = static_cast<int>(walk.duration * 60.0f);
+    const float stride = walk.speed * walk.duration / static_cast<float>(walk.strides), half = 0.5f * stride * walk.down;
+    kin::TwoBoneOptions3D knee_forward;
+    knee_forward.pole_mode = kin::PoleMode3D::Direction;
+    knee_forward.pole = {0, 0, 1};
+    std::vector<Mat4f> world;
+    for (int k = 0; k <= keys; ++k) {
+        const float at = static_cast<float>(k) / static_cast<float>(keys), time = at * walk.duration;
+        kin::Pose3D pose = sk.rest_pose();
+        pose.joints[biped::pelvis].translation.y = 0.88f;
+        key(clip.channels[biped::pelvis].translation, time, pose.joints[biped::pelvis].translation);
+        if (walk.travels) key(clip.channels[biped::root].translation, time, walk.way * (walk.speed * time));
+        kin::compute_world_matrices(sk, pose, world);
+        for (int right = 0; right < 2; ++right) {
+            float s = at * static_cast<float>(walk.strides) - walk.lead - 0.5f * static_cast<float>(right);
+            s -= std::floor(s);
+            float along = half - stride * s, up = 0.0f;
+            if (s > walk.down) { // through the air to where it comes down, leaving and meeting the ground at its speed
+                const float u = (s - walk.down) / (1.0f - walk.down), slope = -stride * (1.0f - walk.down);
+                along = half * (2.0f * u * u * (3.0f - 2.0f * u) - 1.0f) + slope * u * (1.0f - u) * (1.0f - 2.0f * u);
+                up = 0.12f * std::sin(3.14159265f * u);
+            }
+            const int hip = right ? biped::hip_r : biped::hip_l;
+            kin::solve_two_bone(sk, pose, world, {hip, hip + 1, hip + 2}, Vec3f{right ? -0.1f : 0.1f, 0.05f + up, 0} + walk.way * along, knee_forward);
+            pose.joints[static_cast<std::size_t>(hip + 2)].rotation = kin::rotation_of(world[static_cast<std::size_t>(hip + 1)]).conjugate();
+            for (int j = hip; j < hip + 3; ++j) key(clip.channels[static_cast<std::size_t>(j)].rotation, time, pose.joints[static_cast<std::size_t>(j)].rotation);
+        }
+    }
+    return clip;
 }
 
 // A skinned body for the biped: a box along each bone (from the parent joint to the joint, the end at the parent bound to the

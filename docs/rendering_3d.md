@@ -2723,7 +2723,7 @@ player.play(open, /*loop=*/false);
 std::vector<kin::Mat4f> matrices;
 
 // each frame
-player.update(dt);                                      // crossfades, layers and events as for a character
+player.update(dt);                                      // transitions, layers and events as for a character
 player.joint_matrices(matrices);                        // the nodes' world matrices
 scene.draw(door, kin::Mat4f::translation(position), matrices);
 ```
@@ -2783,9 +2783,14 @@ GPU). `Pose3D` is the local `JointPose3D` of every joint. `AnimClip3D` holds, pe
 `CubicSpline` interpolation exactly as glTF specifies (rotations slerped; a cubic
 spline's tangents scaled by the time between keys). A joint with no track keeps its rest value.
 
+**Clips of other rigs.** `read_model_clips(path)` reads the skeletons and clips of a glTF, with or without a mesh, and
+`retarget_clip(clip, from, to)` (`kin/render3d/retarget3d.hpp`) makes a clip of one skeleton into one of another:
+two human rigs part by part (`find_humanoid` tells which joints those are), others by their joints' names.
+`ClipLibrary3D` does it by name for a whole cast; see [clips from other files](#clips-from-other-files).
+
 **Maths.** `sample_clip(clip, skeleton, time, loop, pose)`; `blend_poses(a, b, w)` (or `blend_poses(a, b, w, out)`, which
 may write over `a` or `b` and allocates nothing once `out` has room: the player blends this way, into scratch it keeps, so a
-1D blend, a crossfade or a layer allocates nothing after its first frame, and the ECS animator compares its state and layer
+1D blend, a transition, a crossfade or a layer allocates nothing after its first frame, and the ECS animator compares its state and layer
 keys without building the strings);
 `PoseMask3D::subtree(skeleton, joint)`, `::joints(skeleton, names)` and `blend_masked`
 for an upper-body layer over locomotion; `apply_additive(base, additive, reference,
@@ -2794,14 +2799,23 @@ and `remove_root_motion` for clips whose root joint carries the character's trav
 (you get the delta between two times, wrapping at a loop's end, or its start at a negative speed, and the pose with the root held at rest);
 `compute_joint_matrices(skeleton, pose, out)`.
 
-**Player.** `AnimationPlayer3D` plays a clip (`play`), fades to another
-(`crossfade_to(clip, seconds)`; a fade begun during a fade fades from the picture of
-that moment, held, so nothing jumps), and has layers (`layer(i)`: clip, weight, mask,
+**Player.** `AnimationPlayer3D` plays a clip (`play`), changes to another
+(`transition_to(clip, seconds)`, below), and has layers (`layer(i)`: clip, weight, mask,
 additive, loop, speed). `set_root_motion(true)` holds the base layer's root and reports the motion
-of the last `update` as `root_motion()`. The pointers to the skeleton and clips are
+of the last `update` as `root_motion()`. `previous_pose()` is the pose of the update before the last, to draw between
+two fixed steps. The pointers to the skeleton and clips are
 not owned: a `Model3D`'s stay put as long as the `Model3D` is not copied or changed (`ModelFile3D::poll()` replaces its model in
 place, so rebind a player after it returns true).
-Measured: about 2 us for a 24-joint character's `update` and matrices, 4.5 us with a crossfade.
+Measured: about 2 us for a 24-joint character's `update` and matrices, 4.5 us with a crossfade or in a transition;
+beginning a transition costs between four and five plain updates, once.
+
+*Transitions* are inertialized: the new clip plays alone from its first step, and what the old picture differed by, and how
+fast it was moving (for 0.2 s at most), dies away over `seconds`. Its feet keep their own steps instead of sliding between two
+clips', and a transition begun in the middle of another carries on from the picture and the speed of that moment. The
+difference never takes a joint past where the old picture had it, so it does not bend a knee backwards. At `seconds` the pose
+is exactly the new clip's; the length of the steps does not matter.
+Morph weights and root motion change the same way. `crossfade_to(clip, seconds)` is the linear mix of the two clips, both
+playing (a fade begun during a fade fades from the picture of that moment, held still): for a long, even mix.
 
 **Loading.** Asset loaders accept one distinct skin palette per file, with at
 most 256 joints including intermediate nodes. Equivalent skins with identical
@@ -2878,11 +2892,32 @@ moves redraws it, and the cache never serves a stale pose.
 Limits: a skinned mesh has no levels or clusters; a non-uniform scale in a joint skins normals approximately; the velocity of a
 copy matched by order with a changed count is a guess (give it an id); D3D12 and Metal are untested.
 
-**One-dimensional blends.** `player.play_blend(points, parameter)` / `crossfade_to_blend(points, parameter, seconds)` and
-`set_blend_parameter(p)`: the clips of `BlendPoint3D{clip, position}` blended by the parameter (the two points either side of it;
+**Blends.** `player.play_blend(points, parameter)` / `transition_to_blend(points, parameter, seconds)` /
+`crossfade_to_blend(points, parameter, seconds)` and `set_blend_parameter(p)`: the clips of `BlendPoint3D{clip, position}` blended by the parameter (the two points either side of it;
 held at the ends), each clip at the same phase of its own length. The base's `time()` is then a phase (0 to 1) that advances by
 `dt * speed / (the duration blended at the parameter now)`, so a walk and a run step in time and a changing parameter never jumps.
-Fades, root motion and layers work as for a clip.
+Transitions, fades, root motion and layers work as for a clip. Where the clips walk (`AnimClip3D::gait`), the legs are bent
+to put each foot where it is in the clips on average: with the joints' turns alone blended, a leg that is ahead in one clip and
+behind in the other comes out straight, and its foot under the floor.
+
+With a second parameter (`BlendPoint3D::across`, `BlendPlayback3D::across`, `set_blend_parameter(p, across)`) the points lie on a
+plane, and the three clips around the parameters are blended: walks ahead, back and to both sides for a character that walks one way
+and looks another. Outside all the points it is the nearest ones in the same direction from the middle, so a faster walk to the
+front left is still a walk to the front left. Up to about thirty points: which are blended with which is worked out when the blend
+starts.
+
+**Steps.** A clip of a human rig knows how it walks. `AnimClip3D::gait` holds which way and how fast its feet carry the body
+(`velocity`: the speed at which planted feet stay put) and when each foot comes down and leaves. It is measured from the movement
+of the feet when a file is read and when a clip is fitted to another rig; for a clip made in code, set it with
+`measure_gait(clip, skeleton)` (`kin/render3d/retarget3d.hpp`). It is empty for clips that stand, jump, fall or lunge.
+
+- Blends keep the feet together: the left foot of a walk and of a run come down at the same time, whatever moment of the stride
+  each clip starts at and however many strides it has.
+- `in_step(clip)` is where to start another clip for it to go on with the foot the base is on. `Animator3D` starts every state
+  that repeats this way, so a walk becomes a crouch without a skip.
+- With `match_speed` (`BlendPlayback3D`), the parameters are the character's speed over the
+  ground and the clips play at the pace that keeps planted feet where they are. Between a clip that stands and one that walks,
+  steps are both shorter and slower, as people's are; past the last point they get quicker, up to three times the clip's own pace.
 
 ## Morph targets
 
@@ -2928,9 +2963,9 @@ changed (its scene follows when something else makes it voxelize again; area-lig
 (an entity's own copies).
 
 **Animation.** `AnimationPlayer3D::morph_weights()` (by model part; an empty entry is a part no playing clip moves)
-blends the playing clips' weight channels as the pose is blended: crossfades (a fade in the middle of another fades out
-the held weights), 1D blends, layers by their weight (additive ones add their change from their first frame) and the
-action. A model needs a skeleton (a skin or animated nodes) for the player; weights-only animations of a model with
+blends the playing clips' weight channels as the pose is blended: transitions, crossfades (a fade in the middle of another
+fades out the held weights), blends, layers by their weight (additive ones add their change from their first frame) and
+actions. A model needs a skeleton (a skin or animated nodes) for the player; weights-only animations of a model with
 neither are applied with `apply_clip_morphs`.
 
 **Entities.** A `MorphWeights3D` on an entity with a `SkinnedMeshRenderer3D` or `ModelRenderer3D` gives it weights of
@@ -3131,11 +3166,13 @@ machine->initial = "idle";
 machine->states = {{"idle", "Idle"}, {"move", ""}, {"jump", "Jump"}};      // state -> clip name
 machine->transitions = {{"", "jump", {{.param = "jump", .op = kin::CondOp::TriggerSet}}},
                         {"idle", "move", {{.param = "speed", .op = kin::CondOp::Greater, .threshold = 0.1f}}},
-                        {"move", "idle", {{.param = "speed", .op = kin::CondOp::Less, .threshold = 0.05f}}}};
+                        {"move", "idle", {{.param = "speed", .op = kin::CondOp::Less, .threshold = 0.05f}}},
+                        {"jump", "idle", {{.op = kin::CondOp::Finished}}, .blend = 0.15f}};
 kin::Animator3D a;
 a.machine = machine;
 a.blend_spaces["move"] = {"speed", {{"Walk", 1.5f}, {"Run", 4.5f}}};         // 1D blend by the float `speed`
 a.fades = {{"idle", "move", 0.25f}, {"", "jump", 0.1f}};  a.fade_seconds = 0.3f;
+a.once = {"jump"};                                                          // plays through and holds its last frame
 a.layers = {{.clip = "Wave", .mask_joint = "UpperArm.R", .weight = 1.0f}};   // data: clip and mask by name
 world.entity().set(kin::Transform3D{}).set(kin::SkinnedMeshRenderer3D{.model = hero})
               .set(static_cast<const kin::Animator3D&>(a));   // a const lvalue: flecs's set() moves from a non-const one
@@ -3144,8 +3181,18 @@ animator->params.set_float("speed", velocity);  animator->params.set_trigger("ju
 state.animate(dt);
 ```
 
-Without a machine, `Animator3D::clip` names the base clip (changing it crossfades over `fade_seconds`). The state machine is
-`kin/anim`'s `AnimationStateMachine` and `AnimationParams`, evaluated with its own `evaluate()` (one transition a step, triggers
+Without a machine, `Animator3D::clip` names the base clip (changing it is a transition over `fade_seconds`). A change of state
+takes the time of the first of `fades` that matches, else the machine's own `blend` for that transition when it has one, else
+`fade_seconds`; for a cut, give `fades` an entry of 0 seconds. States repeat unless `once` lists them (`loop = false`: none
+repeats); a transition on `finished` leaves a state that does not repeat at its end, and never one that does.
+
+**Between fixed steps.** `collect(scene, presentation, poses, ik, alpha)` (what `SceneFrame3D` and `SceneSession3D` call) draws
+the pose between the last two steps' at `alpha`, for an entity that is itself drawn between them (a physics body or character, a
+`RenderTransform3D`, an attachment) or that stood still. One that game code moves by its `Transform3D` alone is drawn where the
+last step left it, so its pose is that step's too and its feet stay with the ground. IK is solved over the pose drawn;
+morph weights are the last step's.
+
+The state machine is `kin/anim`'s `AnimationStateMachine` and `AnimationParams`, evaluated with its own `evaluate()` (one transition a step, triggers
 consumed); no change to `kin/anim`. What is not bridged: `kin/anim` events and registered-property tracks (a skeletal clip is not
 one). `apply_root_motion` moves the entity's `Transform3D` by the base layer's root motion; `remove_root_motion` only holds the root
 (in place). The base animator settings and model asset reference can be authored
@@ -3218,7 +3265,7 @@ Initial registered authored fields:
 | `Collider3D` | primitive dimensions or referenced compound/hull/mesh recipe; local offset/rotation/scale |
 | `RigidBody3D` | static/kinematic/dynamic motion, mass/density, friction/restitution/damping, gravity, sensor/sleep/CCD, initial velocities, layer |
 | `CharacterController3D` | capsule dimensions, movement/jump/grounding settings, layer/mask, up/facing |
-| `CharacterAnimationLink3D` | animation parameter names, foot constraint name, ground-query mask |
+| `CharacterAnimationLink3D` | animation parameter names (speed, forward, sideways, airborne, ...), foot constraint name, ground-query mask |
 | `ParticleEmitter3D` | seed/emission/capacity, shape/ranges/forces/lifetime curves, texture/atlas/blend/facing, enabled/emitting |
 | `DecalRenderer3D` | texture and normal images, box size, colour, roughness/metallic, normal strength, emission, normal/depth fade, drawing order, visible |
 | `MorphWeights3D` | morph target weights by name (`"smile=0.8, blink=1"`), whether the animator's clips set the others |
@@ -3296,43 +3343,190 @@ the existing `.kinanim` machine format instead of introducing a second graph par
 ```json
 {
   "schema": "kin.animator3d/1",
+  "clips": ["animations/locomotion.glb"],
   "machine": {"asset": "animations/hero.kinanim", "name": "locomotion"},
   "blend_spaces": {"ground": {"parameter": "speed", "entries": [
-    {"clip": "Idle", "position": 0}, {"clip": "Walk", "position": 1.6},
-    {"clip": "Run", "position": 4.2}
+    {"clip": "Idle"}, {"clip": "Walk"}, {"clip": "Run"}
   ]}},
+  "footsteps": {"channel": "game", "name": "footstep"},
   "layers": [{"clip": "Wave", "mask_joint": "spine", "weight": 0.5, "additive": true}],
   "fades": [{"from": "ground", "to": "air", "seconds": 0.15}],
+  "once": ["jump", "land"],
   "ik": [{"name": "hand", "kind": "two_bone",
           "joints": ["shoulder_L", "elbow_L", "hand_L"], "weight": 0,
-          "fade_seconds": 0.12, "pole": [0.5,-0.7,-0.5], "max_stretch": 1.12}]
+          "fade_seconds": 0.12, "pole": [0.5,-0.7,-0.5], "max_stretch": 1.12},
+         {"name": "feet", "kind": "foot_placer",
+          "joints": ["pelvis", "hip_L", "knee_L", "ankle_L", "hip_R", "knee_R", "ankle_R"],
+          "hinge_axis": [1,0,0], "max_bend_degrees": 150, "lock_feet": true},
+         {"name": "gaze", "kind": "look_at", "joints": ["neck", "head"], "look_smooth_seconds": 0.15,
+          "look_links": [{"weight": 0.4, "max_yaw_degrees": 30}, {"weight": 0.6, "max_yaw_degrees": 50}]}]
 }
 ```
 
-Machine paths, like model paths, are relative to the common content root. A machine
+`lean` and `springs` are under [Leaning, and joints that swing](#leaning-and-joints-that-swing). Machine paths, like
+model paths, are relative to the common content root. A machine
 name is optional only when the file has exactly one machine. Skeletal machines use
 `replace` transitions; `push` is rejected because the 3D animator has no override stack.
-Blend entries are sorted and duplicate positions rejected. Layers also accept speed,
-loop and include_root; fades support empty-name wildcards. IK kinds are `two_bone`,
-`foot_placer`, `look_at`, `fabrik`; the initial schema covers named chains, weight/fade,
-model-direction poles, stretch, foot/toe heights, toe joints and foot smoothing/tilt.
+Blend entries without a `position` are placed by [their own speed](#walking-at-the-right-speed); two at the same
+place are refused. Layers also accept speed,
+loop, include_root and a [parameter to show by](#layers-that-come-and-go); fades support empty-name wildcards, and a transition without one takes
+the machine's `blend`. `once` lists the states that play through once; a machine that waits for
+`finished` in a state that repeats is refused. IK kinds are `two_bone`, `foot_placer`, `look_at`,
+`fabrik`, with named chains, weight/fade, model-direction poles and stretch. An option that does
+nothing for a constraint's kind is refused:
+
+| Kind | Options (the defaults are the C++ structures') |
+| --- | --- |
+| `two_bone`, `foot_placer` | `hinge_axis` (the middle joint's own axis: turns the hinge on), `min_bend_degrees`, `max_bend_degrees`, `max_twist_degrees`, `bend_swing_degrees_per_second` |
+| `foot_placer` | `lock_feet`, `lock_height`, `lock_release_height`, `lock_release_distance` (metres), `lock_replant_seconds` |
+| `look_at` | `look_links` (one for each of `joints`: `weight`, `max_yaw_degrees`, `max_pitch_up_degrees`, `max_pitch_down_degrees`), `aim_axis`, `up_axis`, `eye_offset`, `look_smooth_seconds`, `look_max_speed_degrees`, `look_release_degrees` |
+
+Foot and toe heights, toe joints and foot smoothing/tilt are accepted as before.
 The complete working locomotion and foot/hand rig is in the camp content's
 `animations/survivor.kinanimator` and `survivor.kinanim`.
 
+To see it move while you edit it, open the model and the file in
+[the asset preview](asset_preview.md#a-character-and-its-animator).
+
+#### Walking at the right speed
+
+Feet slide when a walk plays at a speed that it was not made for. Leave the blend entries' `position` out, as above, and
+kin measures it: each clip is at the speed its own feet go, 0 for one that stands and below 0 for one that walks
+backwards. The parameter is then the character's speed over the ground in metres a second (what `CharacterAnimationLink3D`
+sets), whatever the size the character is drawn at, and the clips play at the pace that keeps planted feet in place
+(`match_speed` under [Skinned meshes](#skinned-meshes)). From C++, leave out `BlendEntry::position`, or give
+`locomotion_animator` `.match_speed = true`.
+
+- `"position"` puts an entry at a speed of your choice, and the clips then play at their own pace, whatever the parameter
+  means. Add `"match_speed": true` beside `parameter` to have both: a position above the clip's own speed gives shorter and
+  quicker steps, which suits a run with exaggerated strides.
+- It takes a human rig (its feet are found by [the joints' names](#clips-from-other-files)) and a clip that repeats. Two
+  entries that come out at the same place are refused, with the clips' names: give them positions.
+- Clips on the spot and clips that travel can be mixed: all are played on the spot, and the game moves the character.
+- Below about a tenth of the slowest walking clip's speed the feet still slide: a run alone does down to a slow walk, and
+  a character that creeps needs a clip of it.
+
+`footsteps` gives an event each time a foot of a walking clip comes down, with `left` or `right` as its value, in every state
+that walks: nothing to time by hand. The rest of `events` is for [everything else](#timed-3d-animation-events).
+
+#### Walking one way and looking another
+
+A character that keeps facing its target while it steps back or to the side needs a blend of two parameters. Name the second one
+in `across` and list the clips; each is placed by the way its own feet go:
+
+```json
+"blend_spaces": {"ground": {"parameter": "forward", "across": "sideways", "entries": [
+  {"clip": "Idle"}, {"clip": "Walk"}, {"clip": "Run"}, {"clip": "Walk_Back"}, {"clip": "Step_Left"}, {"clip": "Step_Right"}
+]}}
+```
+
+`CharacterAnimationLink3D` sets both: `forward` is the character's speed the way it faces (below 0 going backwards) and `sideways`
+its speed to its right, in metres a second. The game only turns the character, with `CharacterController3D::facing`. Diagonal walks
+are blended from the clips on either side, so four directions and a clip that stands are enough to start with, and the feet keep
+pace with the ground as above. An entry can be given a place too, `"position"` along the first parameter and `"across"` along the
+second. A blend of two parameters has at most 32 entries.
+
+#### Layers that come and go
+
+A layer with a `parameter` shows only while that parameter asks for it:
+
+```json
+"layers": [{"clip": "Aim", "mask_joint": "spine", "parameter": "aiming", "fade_seconds": 0.15}]
+```
+
+A bool is all or nothing, and a number from 0 to 1 is how much. The layer comes and goes over `fade_seconds`, and its clip starts
+again each time it comes; with `"loop": false` it plays once and holds its last frame, which is what raising a weapon needs. When
+game code gives a layer another clip or mask, the picture changes over the same time instead of jumping.
+
+#### Leaning, and joints that swing
+
+Two things no clip has to be made for:
+
+```json
+"lean": {"amount": 0.5, "max_degrees": 12},
+"springs": [
+  {"joints": ["ponytail"], "frequency": 2, "damping": 0.3,
+   "colliders": [{"joint": "head", "radius": 0.11}, {"joint": "spine", "to": "neck", "radius": 0.14}]},
+  {"joints": ["strap_l", "strap_r"], "frequency": 4, "max_degrees": 25}
+]
+```
+
+`lean` tips the body into turns, forward as it starts and back as it stops, by how its entity's movement changes from step to step.
+`amount` 1 is as far as a body needs to keep its balance, `max_degrees` the most it tips, `seconds` how long it takes to follow, and
+`level_head` (0.5) how much of it the head is turned back by. Characters driven by physics, by code or by root motion all lean.
+
+`springs` are for hair, tails, straps and coats: `joints` names the first joint of each chain, and it and every joint below it are
+pulled back to where the clips have them while they stay behind as the body moves.
+
+| Option | What it does |
+| --- | --- |
+| `frequency` (2) | Swings a second. Low for long hair, high for a stiff strap |
+| `damping` (0.3) | How soon they come to rest: 0 never, 1 without swinging past it |
+| `drag` (0.2) | How much the air holds them back while the body moves on, 0 to 1 |
+| `gravity` (1) | How much they fall when the body tips over. Upright, they hang as they were modelled |
+| `max_degrees` (60) | The farthest each joint turns from the clips' pose |
+| `radius` (0) | The joints' own size against the colliders, in metres |
+| `colliders` | What they stay out of: balls at a `joint` (moved by `offset`, in its axes), or capsules from there `to` another joint |
+
+They move in the frames that are drawn, at any frame rate, and never affect the simulation: two runs of a game stay the same. A
+character put somewhere else takes them along, and joints that a ragdoll moves are left to it. From C++ these are `Animator3D::lean`
+and `Animator3D::springs` (`kin/render3d/spring3d.hpp`; `swing_joints` works without entities). The order is: clips, layers and
+actions, then the lean, IK constraints, a ragdoll's pose and the springs.
+
+#### Clips from other files
+
+A character can play animations made for another one. `clips` lists the glTF files they are in; states, blends,
+layers, actions and events then name those clips as they name the model's own, which come first:
+
+```json
+"clips": ["animations/locomotion.glb", "animations/Waving.glb",
+          {"asset": "animations/Crawl.glb", "names": {"crawl": "mixamo.com"}, "joints": {"tail_1": "Tail"}}]
+```
+
+Nothing has to be prepared. Human rigs are recognised by their joints' names and by how the joints hang together
+(Mixamo, Unreal, Blender and Rigify, Unity's asset kits, VRM, Character Creator, 3ds Max, Daz) and matched part by
+part, whatever their size, bind pose, facing and number of spine joints. Limbs point the way the original's do, feet
+are where the character's own legs put them, so they stand on the same ground, and the body travels in proportion to
+the legs. Any other skeletons (an animal's too, whatever its joints are called) are matched by their joints' names,
+and refused when too few are the same.
+
+- `names` gives the file's clips other names here (`{"here": "in the file"}`). A file's only clip can also be called
+  what the file is, without its extension: Mixamo calls every clip `mixamo.com`.
+- `joints` matches the joints whose names do not tell (`{"of this model": "of the file"}`).
+- The files need no mesh (Mixamo's download "without skin"), and FBX has to be converted to glTF first.
+- Root motion works whatever carries the character in the file, a root joint or, in Mixamo's clips, the hips: this
+  model's own root joint does it here, if it has one.
+- Arms turn as the original's do, so on longer or shorter arms a hand is not where the original's was: give the ones
+  that hold something a `two_bone` constraint. Scale and morph target tracks are not carried over.
+
+A clip is fitted when it is first asked for, in about a millisecond, and shared by every character with the same
+skeleton; animators that list the same files share them. From C++ it is `Animator3D::library`, a `ClipLibrary3D`
+(`kin/render3d/clip_library3d.hpp`), and `find_clip3d(entity, name)` gives the clip an entity plays for a name.
+
+**Joints by the part of the body.** Wherever a joint is named (`mask_joint`, an IK constraint's `joints` and
+`toe_joints`, `JointAttachment3D`, `set_ragdoll_subtree`), a human rig also understands `root`, `hips`, `spine`,
+`chest`, `neck`, `head` and, `left_` or `right_`, `shoulder` (the collarbone), `upper_arm`, `lower_arm`, `hand`,
+`upper_leg`, `lower_leg`, `foot`, `toes`, and `thumb_1` to `pinky_3`. A joint that has the name itself comes first. A
+`foot_placer` without `joints` takes the hips and both legs. With both, one `.kinanimator` serves characters whose
+rigs have nothing in common.
+
+#### Binding and reloading
+
 `resolve_render3d_assets` binds these after model loading. Tools can separately call
 `resolve_animator3d_assets(world, content_root)` with no renderer. Configuration and
-machine source reads are explicit, with a 1 MiB cap per source and bounded array sizes;
-there is no per-frame filesystem work or persistent owning lookup cache. Consumers
+machine source reads are explicit, with a 1 MiB cap per source (not of the files under `clips`) and bounded
+array sizes; there is no per-frame filesystem work or persistent owning lookup cache. Consumers
 share parsed configurations within a bind, including unchanged existing consumers.
 Unchanged content retains playback progress. Invalid JSON/fields, graph references,
-clips or joint names return contextual diagnostics and retain the previous configuration.
+clips or joint names return contextual diagnostics (a missing clip's lists those there are) and retain the
+previous configuration. A scene session also watches the files under `clips`.
 Clip/joint compatibility is checked once a runtime model is available.
 
 Changed configuration resets playback/IK runtime while retaining base component
 settings and gameplay parameters. Game code supplies parameters, targets and physics
 queries; existing ground callbacks are retained by matching IK names during rebinding.
-Specialized solver tuning, root-motion axis settings and gameplay callbacks remain
-C++ hooks. Summit uses the authored machine, speed blend and three IK constraints;
+Targets, the FABRIK solver's tuning, root-motion axis settings and gameplay callbacks
+remain C++ hooks. Summit uses the authored machine, speed blend and three IK constraints;
 its procedural fallback keeps the previous C++ setup.
 
 ## First person
@@ -5883,7 +6077,8 @@ Add the native `RenderTransform3D` component once during setup. Its `enabled` fl
 is false by default; disable it when no frame is available. It overrides world-space
 placement during collection for meshes, static/skinned model roots and point/spot
 lights. It never writes local/world simulation transforms, changes a controller,
-propagates to children, or resamples animation, IK, ropes or world-space particles.
+propagates to children, or resamples IK, ropes or world-space particles. A character
+placed this way is drawn in the pose between its last two steps, at the session's alpha.
 For attachments, set their own presentation placements. Pool reuse clears the override.
 
 The rig interpolates target translation/rotation and the shortest yaw arc, with
@@ -5983,13 +6178,17 @@ uses `hand_R`, shares the loaded meshes/textures, and creates no collision bodie
 Author markers alongside the existing machine, blends and IK in `.kinanimator`:
 
 ```json
+"footsteps": {"channel": "game", "name": "footstep"},
 "events": [
-  {"clip": "Walk", "markers": [
-    {"phase": 0.25, "channel": "game", "name": "footstep", "value": "right"},
-    {"phase": 0.75, "channel": "game", "name": "footstep", "value": "left"}
+  {"clip": "Sweep", "markers": [
+    {"phase": 0.25, "channel": "game", "name": "broom", "value": "left"},
+    {"phase": 0.75, "channel": "game", "name": "broom", "value": "right"}
   ]}
 ]
 ```
+
+`footsteps` needs no phases: the events come [as the feet do](#walking-at-the-right-speed), `left` and `right`. In C++ it is a
+`ClipEventTrack3D` with `footsteps` set and a marker for each foot.
 
 `phase` is normalized clip time in `[0,1)`, independent of clip duration. Markers
 use the same `AnimationEvent` channel/name/value payload and `EventInterpreter`
@@ -6018,12 +6217,13 @@ before the next animation step emits nothing. It does not touch the general
 3D markers accept channel/name/value only. Direct dispatch to an already resolved
 entity is also available as `AnimationEventDispatch::dispatch`.
 
-The incoming base owns events immediately when a crossfade starts, including an
-interrupted fade. In a 1D blend, the dominant clip owns the entire step (the upper
+The incoming base owns events immediately when a transition or crossfade starts,
+including an interrupted one. In a 1D blend, the dominant clip owns the entire step (the upper
 clip wins an exact 50/50 tie), at the shared phase and blended duration. Changing
 the blend parameter does not replay earlier markers. Outgoing clips and ordinary pose
-layers are silent; the dedicated action slot below has explicit marker ownership. Align contact phases across walk/run clips for smooth
-locomotion. One-shot action events use the dedicated action slot described below.
+layers are silent; the dedicated action slot below has explicit marker ownership. In a blend that matches the character's speed,
+a walking clip beside a standing one owns the step from a fifth of the picture on, so slow steps are heard too. One-shot action
+events use the dedicated action slot described below.
 
 Forward intervals are `(before,after]`; reverse-speed playback uses
 `[after,before)`. Loops cross phase zero normally. Play/restart and `set_time` do
@@ -6053,16 +6253,14 @@ allocation; the surrounding pose/blend and callback code has its own costs.
 Camp demonstrates grounded movement events with three dust particles per footstep,
 a 24-particle emitter, one 0.1-second synthesized mono sound, and eight sound
 voices. Dust/sound positions use the fixed-step controller's feet and facing,
-not render-only sockets or interpolated placement. They approximate foot contact;
-the sample phases 0.25/0.75 were chosen from the bundled clips' lowest foot
-heights. Markers can be retimed in content without changing game code. Camp reports
-event,
+not render-only sockets or interpolated placement. They approximate foot contact.
+The events are the `footsteps` of its `survivor.kinanimator`. Camp reports event,
 overflow, unhandled-channel and audio-request counts. Idle and airborne movement
 produce no footstep effects.
 
 ## One-shot character actions
 
-`Animator3D` has one bounded action slot over its normal locomotion and pose
+`Animator3D` plays one-shot actions over its normal locomotion and pose
 layers, before IK. Definitions live in the same `.kinanimator` configuration:
 
 ```json
@@ -6090,8 +6288,16 @@ const auto status = action_status3d(hero, next);
 ```
 
 `IfIdle` rejects while an action plays or fades out; no requests accumulate.
-`Replace` cuts the previous action and fades the new one from the underlying
-locomotion/layers. Replacement does not retain a frozen pose of the prior action.
+`Replace` goes straight from the previous action's picture into the new action, as a
+transition does: the new action is at full weight at once, so an arm raised by one does not
+come down before the next, and the difference dies away over `fade_in`, 0.2 s at least. A
+`fade_in` of 0 is a cut. From no action, the new one fades in over the underlying
+locomotion/layers.
+
+Actions wait for each other, or replace each other, in one slot. Give one another `"slot"`
+(0 to 3; 0 when left out) to have it play beside them, as a flinch during a reload. Where
+both move a joint, the higher slot is over the lower one. Each slot keeps its own token and
+status: `player.current_action(1)`, `action_busy(1)`.
 The base and its root motion continue. Actions are in-place: no action root motion
 is moved onto the physics/controller entity. Use an empty mask name for all joints,
 or a subtree with optional `include_root: false`. Action weight is `(0,1]`, speed
@@ -6124,7 +6330,7 @@ Marker tracks accept `source: "base"` (the backward-compatible default),
 `"action"`, or `"both"`. Use action-only tracks for contact/gameplay effects.
 Normal pose layers remain silent. Masked actions can keep locomotion footsteps
 with `base_events: true`; false suppresses base events for every step in which the
-action slot is busy, including its exit fade. Action and base crossings share the
+action's slot is busy, including its exit fade. Action and base crossings share the
 same **16-event** cap, ordered by time within the step; base wins exact ties.
 Overflow still counts all dropped crossings. Native consumers can inspect
 `AnimationEventBatch3D::actions[i]`: zero means base, otherwise the owning token.
@@ -6136,11 +6342,11 @@ completes the action before dispatch.
 
 There are at most 32 authored definitions; names/clip/joint strings are capped at
 95 bytes. Definitions and marker strings are shared. There is one reusable subtree
-mask per player's action, bounded by its validated skeleton size; `PoseMask3D::set_subtree`
+mask per slot of a player, bounded by its validated skeleton size; `PoseMask3D::set_subtree`
 reuses its storage. Playback creates no private model, clip, pose history, action
-queue or completion queue. The current 64-bit build uses an 88-byte inline action
-state in the player and 128 extra bytes per event batch for token ownership, plus
-one shared definition reference per animator. The first use of a mask may allocate
+queue or completion queue. In the current 64-bit build a player is 1,784 bytes with
+its four slots, and an event batch 280, 128 of them for token ownership; an animator
+holds one shared definition reference. The first use of a mask may allocate
 its joint weights; warmed play/restart/update needs no extra C++ allocation for
 this state. Ordinary blend/IK/handlers retain their own costs.
 
@@ -6523,7 +6729,7 @@ See [the 3D API migration guide](3d_api_migration.md) for `LinearRgb` light inpu
 Call `session.step(fixed_dt)` from the fixed update and
 `session.render(accumulator / fixed_dt)` once per displayed frame. The session
 interpolates dynamic/kinematic bodies, character positions and rotations,
-particle sprites and child draw placements without
+the animated poses on them, particle sprites and child draw placements without
 writing gameplay transforms or advancing physics. Joint attachments use the
 same root placement. Linked traversal hands sample moving holds and rope
 polylines at that alpha, including hand rotation and surface clearance.

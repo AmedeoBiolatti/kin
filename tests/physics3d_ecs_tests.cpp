@@ -999,6 +999,16 @@ void test_character_animation_link() {
         bodies.step(dt);
     }
     CHECK(near(params().get_float("speed"), 4.0f, 0.05f));
+    // The same as it sees it, which way it faces: +Z, then to its left, and away.
+    const Vec3f went = hero.get<CharacterController3D>()->state.velocity;
+    CHECK(near(params().get_float("forward"), went.z, 0.01f) && near(params().get_float("sideways"), -went.x, 0.01f));
+    for (const auto [turned, forward, sideways] : {std::array{90.0f, went.x, went.z}, std::array{180.0f, -went.z, went.x}}) {
+        hero.get_mut<CharacterController3D>()->facing = Quatf::axis_angle({0, 1, 0}, turned);
+        bodies.step(dt);
+        CHECK(near(params().get_float("forward"), forward, 0.05f));
+        CHECK(near(params().get_float("sideways"), sideways, 0.05f));
+    }
+    hero.get_mut<CharacterController3D>()->facing = {};
     press(hero, {0, 1}, {1, 0, 0}, true);
     bodies.step(dt);
     press(hero, {0, 1}, {1, 0, 0}, false);
@@ -1017,6 +1027,9 @@ void test_character_animation_link() {
     const Animator3D made = locomotion_animator({.idle = "idle", .walk = "walk", .run = "run", .fall = "fall"});
     CHECK(made.machine && made.machine->initial == "ground" && made.machine->transitions.size() == 2);
     CHECK(made.blend_spaces.at("ground").entries.size() == 3 && made.blend_spaces.at("ground").parameter == "speed");
+    CHECK(made.blend_spaces.at("ground").entries[1].position == 1.6f);
+    const Animator3D paced = locomotion_animator({.match_speed = true});
+    CHECK(paced.blend_spaces.at("ground").matches_speed() && !paced.blend_spaces.at("ground").entries[1].position);
 }
 
 // The foot placer on a character's own capsule: the biped of the P1b fixture stands on a floor (y = 0) with a 10 cm

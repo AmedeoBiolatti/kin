@@ -83,7 +83,7 @@ void WorldRenderState3D::prepare_joint_attachments() {
         const auto& skeleton = model->skeletons[0];
         if (attachment._model.lock() != model) {
             attachment._model = model;
-            attachment._index = skeleton.validate() ? skeleton.find(attachment.joint()) : -2;
+            attachment._index = skeleton.validate() ? find_joint(skeleton, attachment.joint()) : -2;
         }
         if (attachment._index == -2) {
             attachment._status = Status::UnsupportedTarget;
@@ -107,21 +107,23 @@ void WorldRenderState3D::prepare_joint_attachments() {
                                         ? (*_presentation)(target.raw()).value_or(world->matrix)
                                         : world->matrix;
         const bool playing = animator && animator->bound_to(model) && animator->player.skeleton() == &skeleton;
+        const f32 between = playing ? drawn_alpha(*animator, world->matrix, root_placement) : 1.0f;
+        const Pose3D* pose = playing ? &drawn_pose(*animator, between) : nullptr;
         const auto* override = animator ? &pose_override_for(target.raw(), *animator) : nullptr;
-        const bool solved = animator && ((playing && !animator->ik_constraints.empty()) || !override->empty());
+        const bool solved = animator && ((playing && animator->adjusts_pose()) || !override->empty());
         std::optional<Mat4f> joint;
         if (solved) {
             if (!attachment_pose_prepared(target.id())) {
                 if (!playing)
                     _rest_pose.joints = skeleton.rest;
-                solve_pose(*animator, skeleton, playing ? animator->player.pose() : _rest_pose, root_placement,
-                           target.raw().world(), _epoch, override);
+                solve_pose(*animator, skeleton, pose ? *pose : _rest_pose, root_placement, target.raw().world(), _epoch,
+                           between, override);
                 _attachment_poses[_attachment_pose_count++] = target.id();
             }
             if (std::size_t(attachment._index) < animator->ik_world.size())
                 joint = animator->ik_world[std::size_t(attachment._index)];
         } else
-            joint = joint_matrix(skeleton, playing ? &animator->player.pose() : nullptr, attachment._index);
+            joint = joint_matrix(skeleton, pose, attachment._index);
         if (!joint) {
             attachment._status = Status::InvalidTransform;
             return;
