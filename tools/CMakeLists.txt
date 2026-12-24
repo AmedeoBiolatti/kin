@@ -97,6 +97,7 @@ if(KIN_EXPERIMENTAL_3D)
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/asset_preview/smoke.py"
                     --binary $<TARGET_FILE:kin_asset_preview>
                     --model "${CMAKE_CURRENT_SOURCE_DIR}/../examples/content/models/crate.glb"
+                    --character "${CMAKE_CURRENT_SOURCE_DIR}/../examples/camp_walk/content"
                     --output "${CMAKE_CURRENT_BINARY_DIR}/asset-preview-smoke")
             set_tests_properties(kin-asset-preview PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE ENVIRONMENT "KIN_RENDER_BACKEND=gpu")
         endif()

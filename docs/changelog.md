@@ -50,6 +50,9 @@ releases may change APIs.
   other in [different slots](rendering_3d.md#one-shot-character-actions).
 - Masks, IK chains, attachments and ragdoll subtrees take [parts of the body](rendering_3d.md#clips-from-other-files)
   (`"left_hand"`) as well as joints' names, and a `foot_placer` finds the hips and legs by itself.
+- `kin_asset_preview --animator` plays a model by its `.kinanimator` [over the ground](asset_preview.md#a-character-and-its-animator),
+  with its parameters on sliders and its actions on buttons, and loads the files again as they are saved. `K` draws a
+  model's joints over it.
 - `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
   graph with per-operation CPU timings. The stock template remains available before rendering.
 

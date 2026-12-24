@@ -16,8 +16,9 @@ KIN_RENDER_BACKEND=gpu build/bin/kin_asset_preview \
 
 The matching `.kinmaterials` sidecar is loaded automatically when present.
 Use `--materials FILE --variant NAME` to select another binding or variant.
-Without `--root`, the model's parent is the asset root; supply the game root
-when sidecars refer to paths such as `3d/materials/...`.
+Without `--root`, the model's parent is the asset root (with an animator, the nearest
+folder over both that has the files it names); supply the game root when sidecars refer to paths
+such as `3d/materials/...`.
 
 | Control | Action |
 |---|---|
@@ -28,9 +29,12 @@ when sidecars refer to paths such as `3d/materials/...`.
 | B / G | Bounds / ground plane |
 | S / A | Sun shadows / ambient occlusion |
 | O | Perspective / orthographic |
-| Space | Freeze camera input, turntable and animation clock |
+| Space | Freeze camera input, turntable and animation clock (with an animator, only the clock) |
 | R | Reload model, textures, shader and material binding |
 | H | Preview information panel |
+| K | Joints, drawn over the model, with the name of the one under the pointer |
+| Right arrow | One step of 1/60 s, frozen |
+| 1 to 9 | Play one of the animator's actions |
 | F1 / F2 | Existing runtime diagnostic overlay / timing capture |
 
 The modes are `lit`, `base`, `normals`, `uv`, `metallic`, `roughness`, `alpha`
@@ -50,6 +54,35 @@ the bottom centre onto the floor without rescaling it; the HUD prints its origin
 dimensions. Skinned parts use their rest poses, or `--clip NAME --time SECONDS`
 samples the chosen animation using the existing sampler. A turntable rotates the
 camera with `--turntable DEGREES_PER_SECOND` on the fixed application clock.
+
+## A character and its animator
+
+`--animator` plays the model by a `.kinanimator`, as the `Animator3D` of a game would, so that blends, transitions,
+layers, actions, springs and leaning can be worked on without the game:
+
+```sh
+KIN_RENDER_BACKEND=gpu build/bin/kin_asset_preview --root examples/camp_walk/content \
+  --model kenney-character/survivor.glb --animator animations/survivor.kinanimator
+```
+
+A panel shows the state and the clips in the picture, with a slider for each parameter of its blends, layers and
+transitions, a switch or a button for a flag or a trigger, and a button for each action. A blend of two parameters is
+also a map of its clips, with a dot to drag among them. The last events, footsteps among them, are listed under them.
+"time" slows everything down, and Space with the right arrow goes through a transition step by step.
+
+The character goes over the ground as fast as the parameters of a blend that matches the speed say (see
+[blends](rendering_3d.md#authored-animation-configuration)), over lines that stay where they are: a foot that slides
+shows. "turning" sends it round a circle, for how it leans and its hair swings. Foot placers stand on that floor;
+targets for hands and eyes are a game's, and stay off.
+
+**What is saved is loaded again**: the `.kinanimator`, its `.kinanim`, the files of its `clips` and the model are
+watched while the window is open. The parameters stay as they are. With a mistake in a file the character goes on as it
+was, and the message is shown until it is put right.
+
+`--set speed=2.5` (as often as there are parameters; `true` and `false` for flags) and `--turn 90` are where they start,
+and `--time 2` how long it has been going when the first picture is made, for captures as below. `--clip NAME` is what
+an animator without a machine plays: with only `"clips"` in it, that shows how another file's animation fits the model.
+`--skeleton` starts with the joints shown, and `--no-panel` leaves the panel out.
 
 ## Repeatable captures
 
@@ -72,8 +105,8 @@ overlay. Its `preview.hud` action provides the compact information panel instead
 
 Reload prepares a replacement before changing the active asset. Missing/invalid
 models, bindings or clips retain the previous working model and report an error;
-the HUD shows it even when otherwise hidden. Reload is explicit and does not poll
-files or rebake Blender materials.
+the HUD shows it even when otherwise hidden. Except for a character and its animator,
+reload is explicit and does not poll files. Blender materials are not baked again.
 
 The viewer retains one asset, material table, bounded pose data and one view.
 It rejects model sources over 32 MiB, more than 256 parts or 16 skeletons; these
