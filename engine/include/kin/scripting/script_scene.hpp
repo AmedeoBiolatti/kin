@@ -134,6 +134,7 @@ private:
     bool load_script(bool clear_entities);
     void poll_hot_reload();
     void refresh_write_times();
+    void tell_step_error(std::string error, std::string function_name);
     void set_script_error(std::string error, std::string function_name = {});
     void clear_script_error();
 

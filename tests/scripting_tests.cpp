@@ -819,6 +819,16 @@ void test_lua_require_reports_missing_and_rejects_outside_paths() {
     }
 }
 
+void test_scene_scripts_cannot_load_other_code() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "kin-scripting-tests-no-load";
+    std::filesystem::create_directories(dir);
+    write_text(dir / "scene.lua", "assert(load == nil and loadfile == nil and dofile == nil and io == nil and os == nil)\n");
+    assert(make_scene(dir, "scene.lua", false).script_loaded());
+    write_text(dir / "scene.lua", "\x1bLua compiled");
+    kin::ScriptScene compiled = make_scene(dir, "scene.lua", false);
+    assert(!compiled.script_loaded() && compiled.last_script_error().find("binary") != std::string::npos);
+}
+
 void test_lua_system_uses_required_module_after_reload(Fixture& fixture) {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "kin-scripting-tests-module-system";
     std::filesystem::create_directories(dir);
@@ -976,6 +986,7 @@ int main() {
     test_lua_require_loads_project_modules_and_hot_reloads_dependency(fixture);
     test_failed_module_reload_keeps_previous_script(fixture);
     test_lua_require_reports_missing_and_rejects_outside_paths();
+    test_scene_scripts_cannot_load_other_code();
     test_lua_system_uses_required_module_after_reload(fixture);
     test_lua_system_reports_invalid_data_component_patch();
     test_reload_replaces_script_entities(fixture);

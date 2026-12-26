@@ -119,6 +119,7 @@ that reaches outside the script or makes up numbers:
 - `require("a.b")` loads `a/b.lua` from `module_root` only, once per state;
   without a `module_root` there is no `require`;
 - `print` writes to kin's log (category `script`).
+- a script is Lua text: compiled chunks are refused.
 
 With the same script and the same calls, a run comes out the same, so scripted
 rules can run inside a deterministic simulation. kin builds Lua with a fixed
@@ -128,7 +129,7 @@ tables, functions or userdata walks in the order of their addresses, which
 differ between runs; use `ipairs`, or sort keys, where that order matters. A
 host that wants randomness should bind its own, seeded from the run's `RngKey`.
 
-Scene scripts (`ScriptEngine`, `ScriptScene`) keep `math.random`, seeded from
+Scene scripts (`ScriptEngine`, `ScriptScene`) keep `collectgarbage`, and `math.random`, seeded from
 the run's `--seed` when the scene enters (before that, from a fixed seed): the
 same numbers in every run with the same seed. 3D scenes take the run's key in
 `SceneScriptOptions3D::rng`.

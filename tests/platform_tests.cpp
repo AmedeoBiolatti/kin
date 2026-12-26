@@ -104,6 +104,34 @@ void test_logging() {
     std::filesystem::remove(log_path);
 }
 
+// A log file with a bound keeps the latest lines, in it and in the one before it.
+void test_log_file_bound() {
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / "kin-platform-log-bound";
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+    constexpr kin::u64 bound = 4096;
+    kin::set_logger_config({.sdl_sink = false, .file_path = dir / "log.txt", .max_file_bytes = bound});
+    constexpr int lines = 200;
+    for (int i = 0; i < lines; ++i) {
+        KIN_LOG_WARN("platform", "line " + std::to_string(i) + ".");
+    }
+    kin::set_logger_config({.sdl_sink = false});
+    const auto text_of = [](const std::filesystem::path& path) {
+        std::ifstream in{path, std::ios::binary};
+        return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+    const std::string older = text_of(dir / "log.older.txt"), latest = text_of(dir / "log.txt");
+    assert(!older.empty() && older.size() <= bound && !latest.empty() && latest.size() <= bound);
+    const std::string kept = older + latest;
+    const auto count = std::ranges::count(kept, '\n');
+    for (int i = lines - static_cast<int>(count); i < lines; ++i) { // the last ones, none missing between the two
+        assert(kept.find("line " + std::to_string(i) + ".") != std::string::npos);
+    }
+    assert(count > 10 && count < lines);
+    assert(std::ranges::distance(std::filesystem::directory_iterator{dir}) == 2);
+    std::filesystem::remove_all(dir);
+}
+
 } // namespace
 
 // Steps per frame for `frames` frame times, as App::run's accumulator takes them.
@@ -675,6 +703,7 @@ int main() {
     const auto driver_set = SDL_setenv_unsafe("SDL_VIDEO_DRIVER", "dummy", 1);
     assert(driver_set == 0);
     test_logging();
+    test_log_file_bound();
     test_frame_time_snapper();
     test_window_area_at();
     // Its own App, before the one below: each App inits and quits SDL.

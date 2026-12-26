@@ -800,6 +800,14 @@ bool content_file_exists(const std::filesystem::path& path) {
     return std::filesystem::is_regular_file(path, error);
 }
 
+bool is_content_path(const std::filesystem::path& path) {
+    if (path.empty() || path.has_root_path()) {
+        return false;
+    }
+    const std::filesystem::path normal = path.lexically_normal();
+    return normal != "." && *normal.begin() != "..";
+}
+
 bool content_directory_exists(const std::filesystem::path& path) {
     if (const std::optional<PackLocation> location = locate(path)) {
         if (location->inner.empty()) {
@@ -1016,6 +1024,11 @@ std::filesystem::path find_content_root(const ContentSearch& search, int argc, c
             override_path = std::filesystem::path{env};
             override_source = "KIN_CONTENT";
         }
+    }
+    if (override_path && !search.allow_override) {
+        KIN_LOG_WARN_F("content", "the game uses its own content only",
+                       (LogFields{{.name = "ignored", .value = std::string{override_source}}}));
+        override_path.reset();
     }
     if (override_path) {
         std::filesystem::path root = use_content(*override_path, override_source);

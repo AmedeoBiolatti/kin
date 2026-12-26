@@ -1,5 +1,6 @@
 #include <kin/ecs/saving.hpp>
 
+#include <kin/assets/content.hpp>
 #include <kin/core/json.hpp>
 #include <kin/ecs/component.hpp>
 #include <kin/ecs/render.hpp>
@@ -102,6 +103,15 @@ void SceneSaves::put_back(EcsWorld& world, EcsEntity entity, const JsonValue& st
     }
     EcsComponentRegistry& components = world.components();
     const std::string who = std::string(entity.raw().name().c_str());
+    const Saved* saved = entity.raw().get<Saved>();
+    if (!saved) {
+        _problems.push_back(who + " is not marked Saved now");
+        return;
+    }
+    // Only what the entity says it keeps: a save may come from someone else, and must not give an entity components
+    // the game never keeps (a script to run). Read first, as Saved may itself be put back.
+    const std::vector<std::string> keeps = saved_components(*saved);
+    const bool keeps_script = saved->script;
     bool moved = false;
     for (const auto& [name, fields] : state.members()) {
         if (name == "script" || name == "gone" || name == "prefab") {
@@ -110,6 +120,10 @@ void SceneSaves::put_back(EcsWorld& world, EcsEntity entity, const JsonValue& st
         const ComponentDescriptor* descriptor = components.find(name);
         if (!descriptor) {
             _problems.push_back(who + ": no component is called " + name + " now");
+            continue;
+        }
+        if (std::ranges::find(keeps, name) == keeps.end()) {
+            _problems.push_back(who + ": " + name + " is not kept now");
             continue;
         }
         if (fields.is_null()) {
@@ -144,7 +158,7 @@ void SceneSaves::put_back(EcsWorld& world, EcsEntity entity, const JsonValue& st
 #else
     (void)moved;
 #endif
-    if (const JsonValue* script = state.find("script"); script && _scripts.read) {
+    if (const JsonValue* script = state.find("script"); script && keeps_script && _scripts.read) {
         _scripts.read(entity, *script);
     }
 }
@@ -174,6 +188,10 @@ void SceneSaves::enter(EcsWorld& world, std::string scene) {
             if (!entity || !entity.raw().is_alive()) {
                 continue; // no longer in the scene's file
             }
+            if (!entity.raw().has<Saved>()) {
+                _problems.push_back(id + " is not marked Saved now");
+                continue;
+            }
             if (kept.bool_at("gone")) {
                 world.entities().destroy(entity);
                 continue;
@@ -185,6 +203,10 @@ void SceneSaves::enter(EcsWorld& world, std::string scene) {
         std::map<std::string, std::optional<PrefabAsset>, std::less<>> prefabs;
         for (const JsonValue& kept : spawned->items()) {
             const std::string path = kept.string_at("prefab");
+            if (!is_content_path(path)) {
+                _problems.push_back("a prefab outside the content was not made again: " + path);
+                continue;
+            }
             auto [loaded, fresh] = prefabs.try_emplace(path);
             if (fresh) {
                 PrefabLoadResult read = load_prefab_asset(_content / path, world.components());
@@ -314,6 +336,10 @@ std::optional<std::string> SceneSaves::read(std::string_view slot, std::string& 
     std::string scene = payload.string_at("scene");
     if (scene.empty()) {
         error = "the slot names no scene";
+        return std::nullopt;
+    }
+    if (!is_content_path(scene)) {
+        error = "the slot names a scene outside the content";
         return std::nullopt;
     }
     _scenes.clear();

@@ -75,7 +75,10 @@ that file when it exports.
 these that exists is used:
 
 1. `--content=<folder or .kinpak>` on the command line, then the `KIN_CONTENT`
-   environment variable: to try a pack, or another set of content.
+   environment variable: to try a pack, or another set of content. Shipping
+   builds ignore both, with a warning in the log, as other content brings its
+   own scripts. A game that wants players to choose its content sets
+   `ContentSearch::allow_override`.
 2. The source content folder, in development builds. It is read in place, so
    edits hot-reload ([assets](assets.md#hot-reloading-game-data)). Shipping
    builds leave this out.
@@ -208,7 +211,9 @@ new build folder):
 | `--probe-render`, `--check-determinism` | Built in | Left out |
 | Profiling in Release (`KIN_ENABLE_RELEASE_PROFILING`) | On | Off |
 | Content pack | Built on request (`<game>_content`) | Built with the game |
-| Log | The console | Also `log.txt` in the game's user data folder (the previous run's is kept as `log.previous.txt`), when the game sets `GameInfo::id` |
+| Log | The console | Also `log.txt` in the game's user data folder (the previous run's is kept as `log.previous.txt`), when the game sets `GameInfo::id`. Past 4 MB it goes on in a new `log.txt`, the lines before it in `log.older.txt` |
+| `--content`, `KIN_CONTENT` | Used | Ignored |
+| Arguments in a web page's address (`?arg=`) | Used | Ignored by kin |
 | GPU shaders (`KIN_REQUIRE_GPU_SHADERS`) | Optional | Required: glslc or `KIN_SPIRV_DIR` |
 | Windows | Console app, shared runtime | Windowed app, static runtime |
 | Linux | | libstdc++ and libgcc linked in |

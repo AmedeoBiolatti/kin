@@ -4,6 +4,7 @@
 // own values and the scenes kept go into a slot and come back from it; a
 // script's values go through the hooks it gives.
 
+#include <kin/core/json.hpp>
 #include <kin/ecs/render.hpp>
 #include <kin/ecs/saving.hpp>
 #include <kin/ecs/world.hpp>
@@ -213,6 +214,67 @@ void test_slot_overwrite_and_scene_change() {
     fs::remove_all(content);
 }
 
+// A save someone else made: only what the entities keep comes back, from the content.
+void test_hostile_save() {
+    const fs::path root = fs::temp_directory_path() / "kin_saving_hostile_test";
+    fs::remove_all(root);
+    const fs::path content = make_content(root / "content");
+    // Outside the content, and there to be read.
+    const std::string intruder = R"({"schema": "kin.prefab/1", "id": "intruder", "root": "intruder", "entities": [
+      {"id": "intruder", "name": "Intruder", "components": {"Transform2D": {}, "Saved": {}}}]})";
+    write(root / "intruder.kinprefab", intruder);
+    write(content / "prefabs/crate.kinprefab", intruder); // (known by its name when made)
+    SceneSaves saves{{.game_id = "saving_hostile", .root_override = root / "store"}, content};
+    const auto write_slot = [&](std::string_view slot, const std::string& scene, const std::string& scenes) {
+        const JsonParseResult parsed = parse_json(scenes);
+        assert(parsed.value);
+        const SaveSlotInfo info{.slot_id = std::string(slot)};
+        assert(saves.store().write_slot(slot, info, [&](JsonWriter& json) {
+            json.begin_object();
+            json.field("schema", "kin.scene_saves/1");
+            json.field("scene", std::string_view{scene});
+            json.key("scenes");
+            write_json(json, *parsed.value);
+            json.end_object();
+        }).ok);
+    };
+    write_slot("evil", scene_path, R"({"scenes/field.kinscene": {
+      "entities": {
+        "hero": {"Transform2D": {"pos": {"x": 5, "y": 6}}, "Saved": {"keep": "Name", "script": true},
+                 "SpriteRenderer": {}, "script": {"gold": 1}},
+        "coin_2": {"Transform2D": {"pos": {"x": 5, "y": 6}}},
+        "rock": {"gone": true, "Transform2D": {"pos": {"x": 5, "y": 6}}}},
+      "spawned": [{"prefab": "../intruder.kinprefab"},
+                  {"prefab": ")" + (root / "intruder.kinprefab").generic_string() + R"("},
+                  {"prefab": "prefabs/crate.kinprefab", "Transform2D": {"pos": {"x": 7, "y": 8}}}]}})");
+    int scripts_given = 0;
+    saves.set_scripts({.write = {}, .read = [&](kin::EcsEntity, const JsonValue&) { ++scripts_given; }});
+    std::string error;
+    assert(saves.read("evil", error) == scene_path);
+    kin::EcsWorld world;
+    const SceneInstance made = read_field(world, content);
+    saves.enter(world, scene_path);
+    const kin::EcsEntity hero = made.by_authored_id.at("hero");
+    assert(near(hero.raw().get<Transform2D>()->pos, {5.0f, 6.0f})); // kept, so put back
+    assert(!world.components().has(hero, "SpriteRenderer") && hero.raw().get<Saved>()->keep == "Transform2D, RectRenderer");
+    assert(scripts_given == 0); // the hero keeps no script values
+    assert(near(made.by_authored_id.at("coin_2").raw().get<Transform2D>()->pos, {60.0f, 0.0f}));
+    assert(near(world.entities().find_by_authored_id("rock").raw().get<Transform2D>()->pos, {1.0f, 1.0f}));
+    int spawned = 0;
+    world.raw().each([&](flecs::entity entity, const SpawnedPrefab& from) {
+        assert(from.prefab == "prefabs/crate.kinprefab" && near(entity.get<Transform2D>()->pos, {7.0f, 8.0f}));
+        ++spawned;
+    });
+    assert(spawned == 1);
+    assert(saves.problems().size() == 6); // two of the hero's, the coin's, the rock and two prefabs
+
+    write_slot("elsewhere", "../field.kinscene", "{}");
+    assert(!saves.read("elsewhere", error) && error.find("outside the content") != std::string::npos);
+    write_slot("absolute", (content / scene_path).generic_string(), "{}");
+    assert(!saves.read("absolute", error));
+    fs::remove_all(root);
+}
+
 void test_script_hooks() {
     const fs::path content = make_content(fs::temp_directory_path() / "kin_saving_hooks_test");
     SceneSaves saves{{.game_id = "saving_hooks", .game_version = "1", .root_override = content / "store"}, content};
@@ -268,6 +330,7 @@ int main() {
     test_saved_components();
     test_scenes_kept_and_slots();
     test_slot_overwrite_and_scene_change();
+    test_hostile_save();
     test_script_hooks();
 #if KIN_ENABLE_PHYSICS
     test_bodies_teleported();

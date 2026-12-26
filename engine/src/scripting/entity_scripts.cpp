@@ -4,6 +4,7 @@
 #include "lua_state_copy.hpp"
 #include "lua_vm.hpp"
 
+#include <kin/assets/content.hpp>
 #include <kin/ecs/dialogue.hpp>
 #include <kin/ecs/render.hpp>
 #include <kin/ecs/saving.hpp>
@@ -55,10 +56,13 @@ std::unique_ptr<LuaScript> EntityScripts::Impl::make_script(const std::string& p
         .limits = config.runtime_limits,
         .on_error =
             [this, path](std::string_view message) {
+                std::string& kept = problems[path];
+                if (kept == message) {
+                    return; // told already: on_update fails at every step, for every entity that runs it
+                }
+                kept = std::string(message);
                 KIN_LOG_WARN_F("script", "script error",
-                               (LogFields{{.name = "script", .value = path},
-                                          {.name = "error", .value = std::string(message)}}));
-                problems[path] = std::string(message);
+                               (LogFields{{.name = "script", .value = path}, {.name = "error", .value = kept}}));
             },
     });
 }
@@ -79,6 +83,12 @@ EntityScripts::Impl::File& EntityScripts::Impl::file(const std::string& path) {
     File& made = found->second;
     if (fresh) {
         made.script = make_script(path);
+        if (!is_content_path(path)) { // a save may name it
+            problems[path] = "the script is outside the content folder";
+            KIN_LOG_WARN_F("script", "script outside the content not run",
+                           (LogFields{{.name = "script", .value = path}}));
+            return made;
+        }
         if (made.script->load_file(config.content / path)) {
             problems.erase(path);
             ++made.generation;

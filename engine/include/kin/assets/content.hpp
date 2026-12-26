@@ -162,6 +162,11 @@ struct ContentBytes {
 };
 std::optional<ContentBytes> view_content_file(const std::filesystem::path& path);
 bool content_file_exists(const std::filesystem::path& path);
+// Whether `path`, relative to a content folder, stays in it: neither absolute
+// (a drive, a network share) nor led out by "..". For paths read from files a
+// player may have been given, such as saves. Told from the path's text alone,
+// without looking at the disk; links in the content are not followed.
+bool is_content_path(const std::filesystem::path& path);
 // True for a folder on disk, and for a folder inside a mounted pack (a mount
 // point, or a prefix of one of its files).
 bool content_directory_exists(const std::filesystem::path& path);
@@ -177,6 +182,14 @@ struct ContentSearch {
     // The source content folder, read in place in development builds so edits
     // hot-reload. Empty in shipping builds.
     std::filesystem::path dev_dir;
+    // Whether --content and KIN_CONTENT may name other content. Not in a
+    // shipping build: it would bring its own scripts, and a link that starts
+    // the game can carry arguments.
+#if defined(KIN_SHIPPING)
+    bool allow_override = false;
+#else
+    bool allow_override = true;
+#endif
 };
 
 // kin_add_game sets KIN_GAME_CONTENT_NAME (and, outside shipping builds,

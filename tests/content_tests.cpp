@@ -269,6 +269,20 @@ void test_reads(const fs::path& root) {
 #endif
 }
 
+void test_content_paths() {
+    for (const char* inside : {"a.lua", "scripts/a.lua", "scripts/../a.lua", "./a.lua", "..a/b"}) {
+        assert(kin::is_content_path(inside));
+    }
+    for (const char* outside : {"", ".", "..", "../a.lua", "scripts/../../a.lua", "/a.lua", "//server/share/a.lua"}) {
+        assert(!kin::is_content_path(outside));
+    }
+#if defined(_WIN32)
+    for (const char* outside : {"C:/a.lua", "C:a.lua", "\\a.lua", "\\\\server\\share\\a.lua", "..\\a.lua"}) {
+        assert(!kin::is_content_path(outside));
+    }
+#endif
+}
+
 void test_mounts(const fs::path& work, const fs::path& source) {
     test_reads(source);
 
@@ -342,6 +356,11 @@ void test_find_content_root(const fs::path& work, const fs::path& source) {
     char* split[] = {program, flag.data(), folder.data()};
     assert(kin::find_content_root({.name = "game", .dev_dir = {}}, 3, split) == source.lexically_normal());
 
+    // A shipping build's own content only, whatever the arguments say.
+    fs::create_directories(work / "own");
+    assert(kin::find_content_root({.name = "game", .dev_dir = work / "own", .allow_override = false}, 2, argv) ==
+           (work / "own").lexically_normal());
+
     // Nothing there: an empty root, the content not found.
     std::string missing = "--content=" + (work / "nowhere").string();
     char* none[] = {program, missing.data()};
@@ -359,6 +378,7 @@ int main() try {
     fs::create_directories(work);
     const fs::path source = make_content(work / "source", some_font());
 
+    test_content_paths();
     test_pack_round_trip(work, source);
     test_pack_excludes(work);
     test_damaged_packs(work);

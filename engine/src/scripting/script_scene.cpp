@@ -322,12 +322,10 @@ void ScriptScene::update(SceneContext& ctx) {
     update_reflected_timers(ecs(), ctx.dt);
     update_reflected_lifetimes(ecs(), ctx.dt);
     if (!ecs().run_frame(ctx.dt)) {
-        set_script_error(ecs().systems().last_error(), "system");
-        KIN_LOG_ERROR_F("script", _last_error, (LogFields{{.name = "path", .value = resolved_script_path().string()}}));
+        tell_step_error(ecs().systems().last_error(), "system");
     }
     if (_script && !_script->call_update(ctx)) {
-        set_script_error(_script->last_error(), "update");
-        KIN_LOG_ERROR_F("script", _last_error, (LogFields{{.name = "path", .value = resolved_script_path().string()}}));
+        tell_step_error(_script->last_error(), "update");
     }
 }
 
@@ -493,6 +491,14 @@ void ScriptScene::refresh_write_times() {
         if (!error) {
             _script_write_times[dependency_key(path)] = write_time;
         }
+    }
+}
+
+void ScriptScene::tell_step_error(std::string error, std::string function_name) {
+    const bool told = error == _last_error; // it fails at every step: logged once
+    set_script_error(std::move(error), std::move(function_name));
+    if (!told) {
+        KIN_LOG_ERROR_F("script", _last_error, (LogFields{{.name = "path", .value = resolved_script_path().string()}}));
     }
 }
 

@@ -60,7 +60,7 @@ std::optional<sol::load_result> load_lua_file(sol::state_view lua, const std::fi
     if (!code) {
         return std::nullopt;
     }
-    return lua.load(*code, "@" + path.string());
+    return lua.load(*code, "@" + path.string(), sol::load_mode::text); // (as LuaScript::run)
 }
 
 void write_lua_report_value(JsonWriter& json, const sol::object& value, i32 depth);
@@ -115,6 +115,10 @@ ScriptEngine::ScriptEngine(const std::function<void(sol::state&)>& bind, LuaRunt
     package["loaded"] = _impl->lua().create_table();
     package["path"] = "";
     _impl->lua()["package"] = package;
+    // Code comes from the content's files, by require.
+    for (const char* name : {"dofile", "loadfile", "load"}) {
+        _impl->lua()[name] = sol::lua_nil;
+    }
     register_bindings();
     if (bind) {
         bind(_impl->lua());
