@@ -79,7 +79,7 @@ private:
 }
 CompactRenderer2DBackend::CompactRenderer2DBackend(Window& window, bool vsync)
     : _owned_host(std::make_unique<SdlFramebufferHost>(static_cast<SDL_Window*>(window.native_handle()), vsync)),
-      _host(_owned_host.get()) {
+      _host(_owned_host.get()), _vsync(vsync) {
     sync_size();
 }
 } // namespace kin

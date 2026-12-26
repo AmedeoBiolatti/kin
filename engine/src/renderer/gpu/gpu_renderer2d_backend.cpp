@@ -1032,6 +1032,9 @@ void GpuRenderer2DBackend::present() {
         }
     }
     end_frame();
+    if (const std::optional<bool> on = std::exchange(_vsync_asked, std::nullopt); on && *on != vsync()) {
+        _device.set_present_mode(*on ? SDL_GPU_PRESENTMODE_VSYNC : SDL_GPU_PRESENTMODE_IMMEDIATE);
+    }
     // In the targets' own pixels, over the screen's: a scene drawn in logical
     // coordinates is shaded at its native size.
     _stats.last_pixels_drawn = _batch.take_pixels();

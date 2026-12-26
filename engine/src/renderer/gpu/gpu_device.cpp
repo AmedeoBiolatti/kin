@@ -149,7 +149,7 @@ std::string gpu_support_report() {
 GpuDevice::GpuDevice(Window& window, bool debug) : GpuDevice(window, GpuDeviceOptions{.debug = debug}) {}
 
 GpuDevice::GpuDevice(Window& window, GpuDeviceOptions options)
-    : _window(static_cast<SDL_Window*>(window.native_handle())), _present_mode(options.present_mode) {
+    : _window(static_cast<SDL_Window*>(window.native_handle())) {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     _device = options.native_ray_query ? kin_vk_create_device(options.debug, true, nullptr)
                                       : SDL_CreateGPUDevice(SupportedShaderFormats, options.debug, nullptr);
@@ -170,22 +170,9 @@ GpuDevice::GpuDevice(Window& window, GpuDeviceOptions options)
         throw sdl_error("SDL_ClaimWindowForGPUDevice failed");
     }
 
-    // The present mode asked for if the window's swapchain takes it. Without vsync (IMMEDIATE) MAILBOX comes next: it
-    // does not wait for the screen either (a finished frame replaces one still waiting to be shown) and does not tear;
-    // NVIDIA's Vulkan on Wayland has no IMMEDIATE, and VSYNC there held frames to whole refreshes. Non-fatal: some
-    // (notably visible/resizable) windows reject explicit swapchain params; the default swapchain from ClaimWindow
-    // (SDR + VSYNC) works fine.
-    const SDL_GPUPresentMode asked = _present_mode;
-    _present_mode = SDL_GPU_PRESENTMODE_VSYNC;
-    for (const SDL_GPUPresentMode mode :
-         {asked, asked == SDL_GPU_PRESENTMODE_IMMEDIATE ? SDL_GPU_PRESENTMODE_MAILBOX : asked}) {
-        if (SDL_WindowSupportsGPUPresentMode(_device, _window, mode) &&
-            SDL_SetGPUSwapchainParameters(_device, _window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode)) {
-            _present_mode = mode;
-            break;
-        }
-        SDL_ClearError();
-    }
+    // Non-fatal: some (notably visible/resizable) windows reject explicit swapchain params; the default swapchain from
+    // ClaimWindow (SDR + VSYNC) works fine.
+    set_present_mode(options.present_mode);
 
     _swapchain_format = SDL_GetGPUSwapchainTextureFormat(_device, _window);
     if (_swapchain_format == SDL_GPU_TEXTUREFORMAT_INVALID) {
@@ -261,6 +248,21 @@ GpuDevice::GpuDevice(GpuDevice&& other) noexcept
     _native_submissions = std::move(other._native_submissions);
     _native_resources = std::move(other._native_resources);
 #endif
+}
+
+void GpuDevice::set_present_mode(SDL_GPUPresentMode asked) {
+    // The mode asked for if the window's swapchain takes it. Without vsync (IMMEDIATE) MAILBOX comes next: it does not
+    // wait for the screen either (a finished frame replaces one still waiting to be shown) and does not tear; NVIDIA's
+    // Vulkan on Wayland has no IMMEDIATE, and VSYNC there held frames to whole refreshes.
+    for (const SDL_GPUPresentMode mode :
+         {asked, asked == SDL_GPU_PRESENTMODE_IMMEDIATE ? SDL_GPU_PRESENTMODE_MAILBOX : asked}) {
+        if (SDL_WindowSupportsGPUPresentMode(_device, _window, mode) &&
+            SDL_SetGPUSwapchainParameters(_device, _window, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, mode)) {
+            _present_mode = mode;
+            return;
+        }
+        SDL_ClearError();
+    }
 }
 
 GpuFrame GpuDevice::begin_frame(bool acquire_swapchain) {

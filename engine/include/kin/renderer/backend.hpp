@@ -41,6 +41,9 @@ public:
     virtual RendererBackendCapabilities capabilities() const { return {}; }
     virtual RendererBackendStats stats() const { return {}; }
     virtual void reset_stats() {}
+    // See Renderer2D::set_vsync. A backend that cannot change it keeps what it was made with.
+    virtual bool vsync() const { return false; }
+    virtual void set_vsync(bool) {}
     // Measures each frame's GPU time (stats().last_gpu_frame_ms) where supported.
     virtual void set_gpu_timing_enabled(bool) {}
     // The pipelines this run made, as text a later run passes to

@@ -278,9 +278,7 @@ SdlRenderer2DBackend::SdlRenderer2DBackend(Window& window, bool vsync) {
 
 #endif
 
-    if (vsync) {
-        SDL_SetRenderVSync(_handle, 1);
-    }
+    set_vsync(vsync);
     const char* driver_name = SDL_GetRendererName(_handle);
     if (driver_name && std::string_view{driver_name} == "software") {
         _soft_edge_pixels = 1.0f; // its triangles snap to half pixels: a half pixel fade would come and go
@@ -313,6 +311,12 @@ SdlRenderer2DBackend::SdlRenderer2DBackend(Window& window, bool vsync) {
                            {.name = "skip_present", .value = skip_present ? skip_present : ""},
                            {.name = "log_frame_stats", .value = log_frame_stats ? log_frame_stats : ""},
                        }));
+    }
+}
+
+void SdlRenderer2DBackend::set_vsync(bool on) {
+    if (on != _vsync && SDL_SetRenderVSync(_handle, on ? 1 : 0)) {
+        _vsync = on;
     }
 }
 

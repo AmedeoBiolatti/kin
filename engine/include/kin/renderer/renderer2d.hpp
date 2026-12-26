@@ -416,6 +416,12 @@ public:
     // counts may be left as they are (a mismatch is logged and the shader's
     // own used).
     ShaderHandle create_shader(const ShaderDesc& desc);
+    // Whether present() waits for the display, for a settings menu to change
+    // while the game runs (WindowedAppConfig::vsync sets how it starts). It
+    // holds from the next present(); vsync() then says what the display gave,
+    // which may not have the other. Phones and browsers always wait.
+    bool vsync() const;
+    void set_vsync(bool on);
     // The pipelines (shader, blend mode, target, vertex layout) this run made, as
     // text; a later run hands it to prewarm_pipelines, which makes them at once
     // (the engine's own) or as their shader is created, instead of at their

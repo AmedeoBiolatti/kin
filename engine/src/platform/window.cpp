@@ -296,6 +296,18 @@ bool Window::maximized() const {
     return _handle && ((SDL_GetWindowFlags(to_sdl_window(_handle)) & SDL_WINDOW_MAXIMIZED) != 0);
 }
 
+bool Window::minimized() const {
+    return _handle && ((SDL_GetWindowFlags(to_sdl_window(_handle)) & SDL_WINDOW_MINIMIZED) != 0);
+}
+
+bool Window::covered() const {
+    return _handle && ((SDL_GetWindowFlags(to_sdl_window(_handle)) & SDL_WINDOW_OCCLUDED) != 0);
+}
+
+bool Window::focused() const {
+    return _handle && ((SDL_GetWindowFlags(to_sdl_window(_handle)) & SDL_WINDOW_INPUT_FOCUS) != 0);
+}
+
 void Window::set_chrome(WindowChrome chrome) {
     if (!_handle) {
         return;

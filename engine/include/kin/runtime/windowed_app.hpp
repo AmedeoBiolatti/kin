@@ -30,7 +30,13 @@ struct WindowedAppConfig {
     f32 fixed_dt = default_fixed_dt;
     f32 max_frame_time = 0.25f;
     i32 max_steps = 8;
+    // Each frame waits for the display: no tearing, and no more frames than it shows. Off in development builds, whose
+    // speed is measured; Renderer2D::set_vsync changes it while the game runs.
+#if defined(KIN_SHIPPING)
+    bool vsync = true;
+#else
     bool vsync = false;
+#endif
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // Request optional native Vulkan ray queries before any scene creates meshes.
     bool native_ray_query = false;
@@ -38,6 +44,8 @@ struct WindowedAppConfig {
     bool yield_when_unpaced = true;
     // Most frames a second (0: the system's default: no cap, 60 on a phone; see AppConfig::max_fps).
     f32 max_fps = 0.0f;
+    // The same while its window is minimized or covered (see AppConfig::unseen_max_fps).
+    f32 unseen_max_fps = 20.0f;
     // Frame times this near whole fixed steps count as whole (see AppConfig).
     f32 snap_tolerance = 0.001f;
     i32 max_frames = 0;

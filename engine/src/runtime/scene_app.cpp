@@ -906,6 +906,9 @@ struct SceneAppSession::Impl {
         if (config.headless.max_fps) {
             window.max_fps = *config.headless.max_fps;
         }
+        if (config.headless.frames > 0 || config.headless.profile) {
+            window.unseen_max_fps = 0.0f; // a measured run, whatever covers its window
+        }
         // --profile measures the run as it is: windowed unless --headless (which
         // then defaults to a 600-frame pass). --profile-render is always a pass.
         if (config.headless.enabled || config.headless.list_actions || config.headless.profile_render) {

@@ -243,6 +243,9 @@ public:
     const SharedDevice& shared() const { return _shared; }
     SDL_GPUTextureFormat swapchain_format() const { return _swapchain_format; }
     SDL_GPUPresentMode present_mode() const { return _present_mode; }
+    // Not while a frame holds a swapchain image. Kept as it is if the window takes neither `asked` nor what stands in
+    // for it.
+    void set_present_mode(SDL_GPUPresentMode asked);
     const char* driver_name() const;
 
 private:

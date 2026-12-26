@@ -16,6 +16,7 @@ AppConfig app_config(const WindowedAppConfig& config) {
             .vsync = config.vsync,
             .yield_when_unpaced = config.yield_when_unpaced,
             .max_fps = config.max_fps,
+            .unseen_max_fps = config.unseen_max_fps,
             .snap_tolerance = config.snap_tolerance,
             .wait_for_events = config.wait_for_events,
             .max_idle_wait = config.max_idle_wait};
@@ -102,6 +103,7 @@ struct WindowedAppSession::Impl {
     void on_render(f32 alpha) {
         auto frame = context((config.fixed_dt > 0 ? config.fixed_dt : default_fixed_dt), alpha);
         render(frame);
+        app.set_vsync(renderer.vsync());
         if (config.max_frames > 0 && ++rendered >= config.max_frames)
             app.quit();
     }

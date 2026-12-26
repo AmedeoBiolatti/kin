@@ -72,6 +72,11 @@ public:
     void minimize();
     void toggle_maximized(); // maximized, or back to its size before
     bool maximized() const;
+    bool minimized() const;
+    // Wholly covered by other windows, where the system says so; else false.
+    bool covered() const;
+    // Has the keyboard: a game may pause, or lower its sound, without it.
+    bool focused() const;
     // What its own title bar does (see WindowChrome); replaces the last. Call it
     // each frame (ui2::Context::apply does), as the bar's layout may change.
     void set_chrome(WindowChrome chrome);

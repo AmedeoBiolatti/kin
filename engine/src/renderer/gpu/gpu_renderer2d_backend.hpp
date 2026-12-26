@@ -140,6 +140,8 @@ public:
         std::tie(stats.upload_staging_bytes, stats.upload_staging_allocations) = _device.staging_stats();
         return stats;
     }
+    bool vsync() const override { return _vsync_asked.value_or(_device.present_mode() == SDL_GPU_PRESENTMODE_VSYNC); }
+    void set_vsync(bool on) override { _vsync_asked = on; }
     void set_gpu_timing_enabled(bool enabled) override;
     void trim_upload_staging() override;
     std::string pipeline_record() const override;
@@ -402,6 +404,7 @@ private:
         gpu::GpuVertexLayout layout = gpu::GpuVertexLayout::Triangles;
     };
     std::vector<PipelineHint> _pipeline_hints;
+    std::optional<bool> _vsync_asked; // until present() has let go of the frame's swapchain image
     std::unordered_map<SDL_GPUShader*, u64> _fragment_ids; // created shaders' hashes
     void make_hinted_pipelines(u64 fragment_id, SDL_GPUShader* fragment);
     u32 _untimed_frames = 0; // submitted without a fence since the last timed one (timer full)

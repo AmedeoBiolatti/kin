@@ -183,6 +183,28 @@ void test_frame_rate_cap() {
     assert(app.max_fps() == 0.0f); // no cap
 }
 
+// A settings menu turns vsync on and off while the game runs; the loop, which paces frames that wait for nothing, knows.
+void test_vsync_while_running() {
+    std::vector<bool> waits;
+    kin::run_windowed_app({.title = "vsync-test", .width = 32, .height = 32, .vsync = false, .hidden = true},
+                          [](kin::FrameContext&) {}, [&](kin::FrameContext& ctx) {
+                              const std::size_t frame = waits.size();
+                              assert(frame == 0 || ctx.app.vsync() == waits.back());
+                              if (frame == 1 || frame == 3) {
+                                  ctx.renderer.set_vsync(frame == 1);
+                                  assert(ctx.renderer.vsync() == (frame == 1)); // as asked, for the menu to show
+                              }
+                              ctx.renderer.clear(0, 0, 0);
+                              ctx.renderer.present();
+                              waits.push_back(ctx.renderer.vsync());
+                              if (waits.size() == 5) {
+                                  ctx.app.quit();
+                              }
+                          });
+    assert(waits[1] && waits[2]);
+    assert(waits[3] == waits[0] && waits[4] == waits[0]); // off, or on still where the display has nothing else
+}
+
 int main() {
 #ifndef KIN_EXPERIMENTAL_3D
     {
@@ -191,6 +213,7 @@ int main() {
     }
 #endif
     test_frame_rate_cap();
+    test_vsync_while_running();
     char arg0[] = "game";
     char arg1[] = "--headless";
     char arg2[] = "--list-actions";
