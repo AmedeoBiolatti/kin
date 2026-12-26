@@ -49,10 +49,24 @@ const JsonValue::Array& array(const JsonValue& value, std::string_view key, size
 std::vector<std::string> names(const JsonValue& value, std::string_view key) {
     std::vector<std::string> result;
     for (const auto& name : array(value, key, 256)) {
-        require(name.is_string() && !name.as_string().empty(), "expected joint name in '" + std::string(key) + "'");
+        require(name.is_string() && !name.as_string().empty(), "expected a name in '" + std::string(key) + "'");
         result.push_back(name.as_string());
     }
     return result;
+}
+Vec3f vector(const JsonValue& value, std::string_view key, Vec3f fallback) {
+    const auto* member = value.find(key);
+    if (!member)
+        return fallback;
+    std::string error;
+    const auto parsed = component_field_value_from_json(ComponentFieldKind::Vec3f, *member, error);
+    require(parsed.has_value(), "invalid vector '" + std::string(key) + "': " + error);
+    return std::get<Vec3f>(*parsed);
+}
+Vec3f axis(const JsonValue& value, std::string_view key, Vec3f fallback) {
+    const Vec3f v = vector(value, key, fallback);
+    require(length(v) > 1e-6f, "'" + std::string(key) + "' has no direction");
+    return v;
 }
 
 std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path& path,
@@ -65,10 +79,38 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
     auto parsed = parse_json(*text);
     require(parsed.ok(), "invalid JSON: " + parsed.error);
     const auto& json = *parsed.value;
-    fields(json, {"schema", "machine", "blend_spaces", "layers", "fades", "ik", "events", "actions"});
+    fields(json, {"schema", "clips", "machine", "blend_spaces", "once", "layers", "fades", "ik", "lean", "springs",
+                  "events", "footsteps", "actions"});
     require(string(json, "schema") == "kin.animator3d/1", "unsupported animator schema");
     auto config = std::make_shared<AnimatorConfiguration3D>();
     config->source = std::move(*text);
+    std::vector<ClipLibrary3D::Source> lent;
+    for (const auto& value : array(json, "clips", 64)) {
+        if (!value.is_string())
+            fields(value, {"asset", "names", "joints"});
+        const auto asset = value.is_string() ? value.as_string() : string(value, "asset");
+        require(!asset.empty(), "'clips' lists files: each needs an asset");
+        ClipLibrary3D::Source& source = lent.emplace_back(ClipLibrary3D::Source{.file = root / asset});
+        // {the name here: the file's}
+        const auto pairs = [&](std::string_view key, const auto& add) {
+            const auto* member = value.is_string() ? nullptr : value.find(key);
+            require(!member || (member->is_object() && member->members().size() <= 256),
+                    "expected an object of at most 256 names in '" + std::string(key) + "'");
+            if (member)
+                for (const auto& [ours, theirs] : member->members()) {
+                    require(!ours.empty() && theirs.is_string() && !theirs.as_string().empty(),
+                            "expected a name in '" + std::string(key) + "'");
+                    add(ours, theirs.as_string());
+                }
+        };
+        pairs("names", [&](const auto& ours, const auto& theirs) { source.names.emplace_back(ours, theirs); });
+        pairs("joints", [&](const auto& ours, const auto& theirs) { source.options.joints.push_back({theirs, ours}); });
+    }
+    if (!lent.empty()) {
+        auto library = ClipLibrary3D::load(std::move(lent));
+        require(bool(library), diagnostics3d_text(library.diagnostics));
+        config->library = std::move(*library);
+    }
     if (const auto* machine = json.find("machine")) {
         fields(*machine, {"asset", "name"});
         const auto asset = string(*machine, "asset");
@@ -97,38 +139,69 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
                     "machine transition has undefined state");
             require(transition.mode == TransitionMode::ReplaceBase, "3D machines support replace transitions only");
             for (const auto& condition : transition.when)
-                require(!condition.param.empty() && std::isfinite(condition.threshold), "invalid machine condition");
+                require((condition.op == CondOp::Finished || !condition.param.empty()) &&
+                            std::isfinite(condition.threshold),
+                        "invalid machine condition");
         }
     }
+    config->once = names(json, "once");
+    require(config->machine || config->once.empty(), "'once' lists states of a machine, and there is none");
+    for (const auto& state : config->once)
+        require(config->machine->states.contains(state), "'once' has undefined state '" + state + "'");
+    if (config->machine)
+        for (const auto& t : config->machine->transitions) {
+            const bool ends =
+                t.from.empty() ? !config->once.empty() : std::ranges::find(config->once, t.from) != config->once.end();
+            require(ends || std::ranges::find(t.when, CondOp::Finished, &Condition::op) == t.when.end(),
+                    "transition " + (t.from.empty() ? std::string("any") : t.from) + " -> " + t.to +
+                        " waits for 'finished', but a state that repeats never does: list it in 'once'");
+        }
     if (const auto* spaces = json.find("blend_spaces")) {
         require(spaces->is_object() && spaces->members().size() <= 64, "invalid/oversized blend_spaces");
         for (const auto& [state, value] : spaces->members()) {
-            fields(value, {"parameter", "entries"});
+            fields(value, {"parameter", "across", "match_speed", "entries"});
             require(!config->machine || config->machine->states.contains(state),
                     "blend space has undefined state '" + state + "'");
-            Animator3D::BlendSpace space{.parameter = string(value, "parameter")};
+            Animator3D::BlendSpace space{.parameter = string(value, "parameter"), .across = string(value, "across")};
             require(!space.parameter.empty(), "blend space requires a parameter");
-            for (const auto& entry : array(value, "entries", 256)) {
-                fields(entry, {"clip", "position"});
-                space.entries.push_back({string(entry, "clip"), number(entry, "position", 0, -1e6f, 1e6f)});
-                require(!space.entries.back().clip.empty(), "blend entry requires a clip");
+            // (Which clips are blended with which is looked for among all of them when there are two parameters.)
+            for (const auto& entry : array(value, "entries", space.across.empty() ? 256 : 32)) {
+                fields(entry, {"clip", "position", "across"});
+                auto& point = space.entries.emplace_back(Animator3D::BlendEntry{string(entry, "clip")});
+                require(!point.clip.empty(), "blend entry requires a clip");
+                if (entry.find("position"))
+                    point.position = number(entry, "position", 0, -1e6f, 1e6f);
+                require(!entry.find("across") || !space.across.empty(),
+                        "blend entry has a place 'across', and its blend space no such parameter");
+                if (entry.find("across"))
+                    point.across = number(entry, "across", 0, -1e6f, 1e6f);
             }
             require(!space.entries.empty(), "blend space requires entries");
-            std::ranges::sort(space.entries, {}, &Animator3D::BlendEntry::position);
-            for (size_t i = 1; i < space.entries.size(); ++i)
-                require(space.entries[i - 1].position < space.entries[i].position, "duplicate blend positions");
+            if (value.find("match_speed"))
+                space.match_speed = boolean(value, "match_speed", false);
+            std::ranges::stable_sort(space.entries, {}, &Animator3D::BlendEntry::position);
+            const auto place = [](const Animator3D::BlendEntry& e) {
+                return std::pair{e.position.value_or(0), e.across.value_or(0)};
+            };
+            for (const auto& a : space.entries)
+                for (const auto& b : space.entries)
+                    require(&a == &b || !(a.position || a.across) || !(b.position || b.across) || place(a) != place(b),
+                            "duplicate blend positions");
             config->blend_spaces.emplace(state, std::move(space));
         }
     }
     for (const auto& value : array(json, "layers", 64)) {
-        fields(value, {"clip", "mask_joint", "include_root", "weight", "speed", "loop", "additive"});
+        fields(value, {"clip", "mask_joint", "include_root", "weight", "speed", "loop", "additive", "parameter",
+                       "fade_seconds"});
         config->layers.push_back({.clip = string(value, "clip"),
                                   .mask_joint = string(value, "mask_joint"),
                                   .include_root = boolean(value, "include_root", true),
                                   .weight = number(value, "weight", 1, 0, 1),
                                   .speed = number(value, "speed", 1, -1000, 1000),
                                   .loop = boolean(value, "loop", true),
-                                  .additive = boolean(value, "additive", false)});
+                                  .additive = boolean(value, "additive", false),
+                                  .parameter = string(value, "parameter"),
+                                  .fade_seconds = number(value, "fade_seconds", .2f, 0, 3600)});
         require(!config->layers.back().clip.empty(), "layer requires a clip");
     }
     for (const auto& value : array(json, "fades", 256)) {
@@ -171,13 +244,24 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
                          [](const auto& a, const auto& b) { return a.phase < b.phase; });
         event_tracks->push_back(std::move(track));
     }
+    if (const auto* feet = json.find("footsteps")) {
+        fields(*feet, {"channel", "name"});
+        ClipEventTrack3D track;
+        track.footsteps = true;
+        const auto channel = string(*feet, "channel"), name = string(*feet, "name");
+        require(!channel.empty() && !name.empty() && channel.size() <= 95 && name.size() <= 95,
+                "footsteps require a channel and a name of at most 95 characters");
+        for (const std::string_view side : {"left", "right"})
+            track.markers.push_back({.event = {.channel = channel, .name = name, .value = std::string(side)}});
+        event_tracks->push_back(std::move(track));
+    }
     if (!event_tracks->empty())
         config->events = std::move(event_tracks);
     auto actions = std::make_shared<CharacterActions3D>();
     std::unordered_set<std::string> action_names;
     for (const auto& value : array(json, "actions", 32)) {
         fields(value, {"name", "clip", "mask_joint", "include_root", "speed", "weight", "fade_in", "fade_out",
-                       "additive", "base_events"});
+                       "additive", "base_events", "slot"});
         CharacterAction3D action{
             .name = string(value, "name"), .clip = string(value, "clip"), .mask_joint = string(value, "mask_joint")};
         require(!action.name.empty() && action.name.size() <= 95 && action_names.insert(action.name).second,
@@ -192,14 +276,26 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
         o.include_root = boolean(value, "include_root", true);
         o.additive = boolean(value, "additive", false);
         o.base_events = boolean(value, "base_events", true);
+        const f32 slot = number(value, "slot", 0, 0, f32(ActionPlayback3D::slots - 1));
+        require(slot == std::floor(slot), "action slot must be a whole number");
+        o.slot = u32(slot);
         actions->push_back(std::move(action));
     }
     if (!actions->empty())
         config->actions = std::move(actions);
     std::unordered_set<std::string> constraints;
     for (const auto& value : array(json, "ik", 64)) {
-        fields(value, {"name", "kind", "joints", "weight", "fade_seconds", "pole", "max_stretch", "foot_heights",
-                       "toe_joints", "toe_heights", "foot_smooth_seconds", "toe_max_tilt_degrees"});
+        fields(value,
+               {"name", "kind", "joints", "weight", "fade_seconds", "pole", "max_stretch", "foot_heights", "toe_joints",
+                "toe_heights", "foot_smooth_seconds", "toe_max_tilt_degrees",
+                // two_bone, and the knees of a foot_placer
+                "hinge_axis", "min_bend_degrees", "max_bend_degrees", "max_twist_degrees",
+                "bend_swing_degrees_per_second",
+                // foot_placer
+                "lock_feet", "lock_height", "lock_release_height", "lock_release_distance", "lock_replant_seconds",
+                // look_at
+                "look_links", "aim_axis", "up_axis", "eye_offset", "look_smooth_seconds", "look_max_speed_degrees",
+                "look_release_degrees"});
         IKConstraint3D ik;
         ik.name = string(value, "name");
         require(!ik.name.empty() && constraints.insert(ik.name).second, "IK name missing or duplicated");
@@ -215,6 +311,11 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
         else
             require(false, "unknown IK kind '" + kind + "'");
         ik.joints = names(value, "joints");
+        if (ik.kind == IKKind3D::FootPlacer && !value.find("joints"))
+            for (const auto part :
+                 {HumanJoint3D::Hips, HumanJoint3D::LeftUpperLeg, HumanJoint3D::LeftLowerLeg, HumanJoint3D::LeftFoot,
+                  HumanJoint3D::RightUpperLeg, HumanJoint3D::RightLowerLeg, HumanJoint3D::RightFoot})
+                ik.joints.emplace_back(human_joint_name(part));
         require((ik.kind == IKKind3D::TwoBone && ik.joints.size() == 3) ||
                     (ik.kind == IKKind3D::FootPlacer && ik.joints.size() >= 4 && (ik.joints.size() - 1) % 3 == 0) ||
                     (ik.kind == IKKind3D::Fabrik && ik.joints.size() >= 2) ||
@@ -223,12 +324,9 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
         ik.weight = number(value, "weight", 1, 0, 1);
         ik.fade_seconds = number(value, "fade_seconds", 0, 0, 3600);
         ik.two_bone.max_stretch = number(value, "max_stretch", 1, 1, 10);
-        if (const auto* pole = value.find("pole")) {
-            std::string error;
-            auto vector = component_field_value_from_json(ComponentFieldKind::Vec3f, *pole, error);
-            require(vector.has_value(), "invalid IK pole: " + error);
+        if (value.find("pole")) {
             ik.pole = IKConstraint3D::Pole::ModelDirection;
-            ik.pole_vector = std::get<Vec3f>(*vector);
+            ik.pole_vector = vector(value, "pole", {});
         }
         ik.toe_joints = names(value, "toe_joints");
         const auto heights = [&](std::string_view key, std::vector<f32>& out) {
@@ -243,36 +341,149 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
         heights("toe_heights", ik.toe_heights);
         ik.foot.smooth_seconds = number(value, "foot_smooth_seconds", ik.foot.smooth_seconds, 0, 3600);
         ik.foot.toe_max_tilt_degrees = number(value, "toe_max_tilt_degrees", ik.foot.toe_max_tilt_degrees, 0, 180);
+        const auto only_for = [&](bool applies, std::initializer_list<std::string_view> options) {
+            for (const auto option : options)
+                require(applies || !value.find(option),
+                        "'" + std::string(option) + "' does nothing for IK kind '" + kind + "'");
+        };
+        only_for(ik.kind == IKKind3D::TwoBone || ik.kind == IKKind3D::FootPlacer,
+                 {"hinge_axis", "min_bend_degrees", "max_bend_degrees", "max_twist_degrees",
+                  "bend_swing_degrees_per_second"});
+        auto& bones = ik.two_bone;
+        bones.hinge = value.find("hinge_axis") != nullptr;
+        bones.hinge_axis = axis(value, "hinge_axis", bones.hinge_axis);
+        bones.min_bend_degrees = number(value, "min_bend_degrees", bones.min_bend_degrees, 0, 180);
+        bones.max_bend_degrees = number(value, "max_bend_degrees", bones.max_bend_degrees, 0, 180);
+        require(bones.min_bend_degrees <= bones.max_bend_degrees, "'min_bend_degrees' exceeds 'max_bend_degrees'");
+        bones.max_twist_degrees = number(value, "max_twist_degrees", bones.max_twist_degrees, 0, 180);
+        bones.bend_swing_degrees_per_second =
+            number(value, "bend_swing_degrees_per_second", bones.bend_swing_degrees_per_second, 0, 1e6f);
+        only_for(ik.kind == IKKind3D::FootPlacer,
+                 {"lock_feet", "lock_height", "lock_release_height", "lock_release_distance", "lock_replant_seconds"});
+        auto& foot = ik.foot;
+        foot.lock_feet = boolean(value, "lock_feet", foot.lock_feet);
+        foot.lock_height = number(value, "lock_height", foot.lock_height, 0, 10);
+        foot.lock_release_height = number(value, "lock_release_height", foot.lock_release_height, 0, 10);
+        require(foot.lock_height <= foot.lock_release_height, "'lock_height' exceeds 'lock_release_height'");
+        foot.lock_release_distance = number(value, "lock_release_distance", foot.lock_release_distance, 0, 10);
+        foot.lock_replant_seconds = number(value, "lock_replant_seconds", foot.lock_replant_seconds, 0, 3600);
+        only_for(ik.kind == IKKind3D::LookAt, {"look_links", "aim_axis", "up_axis", "eye_offset", "look_smooth_seconds",
+                                               "look_max_speed_degrees", "look_release_degrees"});
+        auto& look = ik.look_at;
+        look.aim_axis = axis(value, "aim_axis", look.aim_axis);
+        look.up_axis = axis(value, "up_axis", look.up_axis);
+        look.eye_offset = vector(value, "eye_offset", look.eye_offset);
+        look.smooth_seconds = number(value, "look_smooth_seconds", look.smooth_seconds, 0, 3600);
+        look.max_speed_degrees = number(value, "look_max_speed_degrees", look.max_speed_degrees, 0, 1e6f);
+        look.release_degrees = number(value, "look_release_degrees", look.release_degrees, 0, 180);
+        for (const auto& item : array(value, "look_links", 256)) {
+            fields(item, {"weight", "max_yaw_degrees", "max_pitch_up_degrees", "max_pitch_down_degrees"});
+            LookAtJoint3D link;
+            link.weight = number(item, "weight", link.weight, 0, 1e6f);
+            link.max_yaw_degrees = number(item, "max_yaw_degrees", link.max_yaw_degrees, 0, 180);
+            link.max_pitch_up_degrees = number(item, "max_pitch_up_degrees", link.max_pitch_up_degrees, 0, 180);
+            link.max_pitch_down_degrees = number(item, "max_pitch_down_degrees", link.max_pitch_down_degrees, 0, 180);
+            ik.look_links.push_back(link);
+        }
+        require(ik.look_links.empty() || ik.look_links.size() == ik.joints.size(),
+                "'look_links' needs one entry for each of 'joints'");
         config->ik.push_back(std::move(ik));
+    }
+    if (const auto* value = json.find("lean")) {
+        fields(*value, {"amount", "max_degrees", "seconds", "level_head"});
+        auto& lean = config->lean.emplace();
+        lean.amount = number(*value, "amount", lean.amount, 0, 10);
+        lean.max_degrees = number(*value, "max_degrees", lean.max_degrees, 0, 60);
+        lean.seconds = number(*value, "seconds", lean.seconds, 0, 3600);
+        lean.level_head = number(*value, "level_head", lean.level_head, 0, 1);
+    }
+    for (const auto& value : array(json, "springs", 32)) {
+        fields(value, {"joints", "frequency", "damping", "drag", "gravity", "max_degrees", "radius", "colliders"});
+        SpringJoints3D springs{.joints = names(value, "joints")};
+        require(!springs.joints.empty(), "'springs' need the joints that swing");
+        springs.frequency = number(value, "frequency", springs.frequency, .01f, 100);
+        springs.damping = number(value, "damping", springs.damping, 0, 1);
+        springs.drag = number(value, "drag", springs.drag, 0, 1);
+        springs.gravity = number(value, "gravity", springs.gravity, -100, 100);
+        springs.max_degrees = number(value, "max_degrees", springs.max_degrees, 0, 179);
+        springs.radius = number(value, "radius", springs.radius, 0, 1000);
+        for (const auto& item : array(value, "colliders", 32)) {
+            fields(item, {"joint", "to", "offset", "radius"});
+            SpringCollider3D ball{.joint = string(item, "joint"), .to = string(item, "to")};
+            require(!ball.joint.empty(), "a spring's collider needs a joint");
+            ball.offset = vector(item, "offset", {});
+            ball.radius = number(item, "radius", ball.radius, 0, 1000);
+            springs.colliders.push_back(std::move(ball));
+        }
+        config->springs.push_back(std::move(springs));
     }
     return config;
 }
 
 void validate_model(const AnimatorConfiguration3D& config, const Model3D& model) {
+    const auto find = [&](const std::string& name, std::string* why) {
+        const AnimClip3D* own = model.find_clip(name);
+        return own || !config.library || model.skeletons.empty() ? own
+                                                                 : config.library->find(name, model.skeletons[0], why);
+    };
     const auto clip = [&](const std::string& name) {
-        require(name.empty() || model.find_clip(name), "missing model clip '" + name + "'");
+        std::string why;
+        if (name.empty() || find(name, &why))
+            return;
+        auto known = config.library ? config.library->names() : std::vector<std::string>{};
+        for (const AnimClip3D& own : model.clips)
+            known.push_back(own.name);
+        std::string message = "missing model clip '" + name + "'";
+        if (std::ranges::find(known, name) != known.end()) {
+            message += ": " + why; // a file has it, for a skeleton it can't be fitted from
+        } else {
+            for (std::size_t i = 0; i < known.size() && i < 64; ++i)
+                message += (i ? ", " : "; there are ") + known[i];
+        }
+        require(false, message);
+    };
+    bool walks = false; // one of the clips that footsteps are given for
+    const auto base = [&](const std::string& name) {
+        clip(name);
+        const AnimClip3D* found = name.empty() ? nullptr : find(name, nullptr);
+        walks = walks || (found && found->gait);
+        return found;
     };
     if (config.machine)
         for (const auto& [state, name] : config.machine->states)
             if (!config.blend_spaces.contains(state))
-                clip(name);
+                base(name);
     for (const auto& [state, space] : config.blend_spaces) {
-        (void)state;
-        for (const auto& entry : space.entries)
-            clip(entry.clip);
+        std::vector<std::pair<std::pair<f32, f32>, std::string>> points;
+        for (const auto& entry : space.entries) {
+            const BlendPoint3D point = blend_point3d(space, entry, base(entry.clip));
+            points.push_back({{point.position, point.across}, entry.clip});
+        }
+        std::ranges::sort(points);
+        for (std::size_t i = 1; i < points.size(); ++i)
+            require(points[i - 1].first != points[i].first,
+                    "'" + points[i - 1].second + "' and '" + points[i].second + "' are both at " +
+                        std::to_string(points[i].first.first) +
+                        (space.across.empty() ? "" : ", " + std::to_string(points[i].first.second)) +
+                        " in blend space '" + state +
+                        "': a clip without a position is at the speed of its steps, 0 when it has none that kin can "
+                        "tell. Give them positions");
     }
     const auto joint = [&](const std::string& name) {
-        require(name.empty() || (!model.skeletons.empty() && model.skeletons[0].find(name) >= 0),
+        require(name.empty() || (!model.skeletons.empty() && find_joint(model.skeletons[0], name) >= 0),
                 "missing model joint '" + name + "'");
     };
     if (config.events)
-        for (const auto& track : *config.events)
+        for (const auto& track : *config.events) {
             clip(track.clip);
+            require(!track.footsteps || walks || !config.machine,
+                    "'footsteps' has none to give: kin finds no steps in the clips of the machine's states");
+        }
     if (config.actions)
         for (const auto& action : *config.actions) {
             clip(action.clip);
             joint(action.mask_joint);
-            require(model.find_clip(action.clip)->duration > 0, "action clip has no duration");
+            require(find(action.clip, nullptr)->duration > 0, "action clip has no duration");
         }
     for (const auto& layer : config.layers) {
         clip(layer.clip);
@@ -283,6 +494,14 @@ void validate_model(const AnimatorConfiguration3D& config, const Model3D& model)
             joint(name);
         for (const auto& name : ik.toe_joints)
             joint(name);
+    }
+    for (const auto& springs : config.springs) {
+        for (const auto& name : springs.joints)
+            joint(name);
+        for (const auto& ball : springs.colliders) {
+            joint(ball.joint);
+            joint(ball.to);
+        }
     }
 }
 
@@ -313,17 +532,20 @@ static std::vector<std::string> resolve_animator3d_assets_impl(EcsWorld& world,
             if (const auto* skin = entity.get<SkinnedMeshRenderer3D>(); skin && skin->model)
                 validate_model(*config, *skin->model);
             const auto previous = entity.get<AnimatorAsset3D>()->configuration;
-            if (previous && previous->source == config->source && previous->machine_source == config->machine_source) {
+            if (previous && previous->source == config->source && previous->machine_source == config->machine_source &&
+                previous->library == config->library) {
                 config = previous;
                 continue;
             }
             Animator3D animator;
             if (const auto* old = entity.get<Animator3D>())
                 animator = *old;
+            animator.library = config->library;
             animator.machine = config->machine;
             animator.blend_spaces = config->blend_spaces;
             animator.layers = config->layers;
             animator.fades = config->fades;
+            animator.once = config->once;
             animator.event_tracks = config->events;
             animator.events.clear();
             animator.actions = config->actions;
@@ -333,6 +555,8 @@ static std::vector<std::string> resolve_animator3d_assets_impl(EcsWorld& world,
                     if (constraint.name == old.name)
                         constraint.ground = old.ground;
             animator.ik_constraints = std::move(constraints);
+            animator.springs = config->springs;
+            animator.lean = config->lean;
             animator.player = AnimationPlayer3D{};
             animator.bound = nullptr;
             animator.applied.clear();

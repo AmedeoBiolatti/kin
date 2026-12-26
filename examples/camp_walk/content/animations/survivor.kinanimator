@@ -2,12 +2,10 @@
   "schema": "kin.animator3d/1",
   "machine": {"asset": "animations/survivor.kinanim", "name": "locomotion"},
   "blend_spaces": {
-    "ground": {"parameter": "speed", "entries": [
-      {"clip": "Idle", "position": 0},
-      {"clip": "Walk", "position": 1.6},
-      {"clip": "Run", "position": 4.2}
-    ]}
+    "ground": {"parameter": "speed", "entries": [{"clip": "Idle"}, {"clip": "Run"}]}
   },
+  "footsteps": {"channel": "camp", "name": "footstep"},
+  "lean": {"amount": 0.5, "max_degrees": 10},
   "actions": [
     {"name": "pickup", "clip": "Pickup", "mask_joint": "spine",
      "fade_in": 0.06, "fade_out": 0.08, "base_events": true}
@@ -15,14 +13,6 @@
   "events": [
     {"clip": "Pickup", "source": "action", "markers": [
       {"phase": 0.4, "channel": "camp", "name": "pickup_contact"}
-    ]},
-    {"clip": "Walk", "markers": [
-      {"phase": 0.25, "channel": "camp", "name": "footstep", "value": "right"},
-      {"phase": 0.75, "channel": "camp", "name": "footstep", "value": "left"}
-    ]},
-    {"clip": "Run", "markers": [
-      {"phase": 0.25, "channel": "camp", "name": "footstep", "value": "right"},
-      {"phase": 0.75, "channel": "camp", "name": "footstep", "value": "left"}
     ]}
   ],
   "layers": [],

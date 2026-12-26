@@ -1,9 +1,11 @@
 #include "asset_preview_shader.hpp"
+#include "character.hpp"
 #include "options.hpp"
 
 #include <cstdio>
 #include <iostream>
 #include <kin/assets/content.hpp>
+#include <kin/assets/file_watcher.hpp>
 #include <kin/core/json.hpp>
 #include <kin/render3d/assets3d.hpp>
 #include <kin/render3d/diagnostics3d.hpp>
@@ -18,6 +20,10 @@ namespace kin::asset_preview {
 namespace {
 class Preview final : public Scene {
     Options _options;
+    FileWatcher& _files; // of a character, to load again what is saved
+    std::vector<u32> _watches;
+    bool _model_changed = false, _animator_changed = false;
+    std::unique_ptr<Character> _character;
     std::unique_ptr<Renderer3D> _renderer;
     std::unique_ptr<Assets3D> _assets;
     std::shared_ptr<const Model3D> _model;
@@ -40,6 +46,43 @@ class Preview final : public Scene {
         auto native = r.scoped_native_coordinates();
         return r.output_size();
     }
+    // A character's own files go on changing as they are worked on.
+    void watch_files() {
+        for (const u32 id : _watches)
+            _files.unwatch(id);
+        _watches.clear();
+        if (!_character)
+            return;
+        for (const auto& file : _model->source_files)
+            _watches.push_back(_files.watch(file, [this](const auto&) { _model_changed = true; }));
+        for (const auto& file : _character->files())
+            _watches.push_back(_files.watch(file, [this](const auto&) { _animator_changed = true; }));
+    }
+    std::unique_ptr<Character> make_character(std::shared_ptr<const Model3D> model) const {
+        if (_options.animator.empty())
+            return nullptr;
+        auto character = std::make_unique<Character>(_options.root, _options.animator, std::move(model), _options.clip);
+        if (_character) {
+            character->go_on_from(*_character);
+            return character;
+        }
+        character->turn = _options.turn;
+        for (const auto& [name, value] : _options.parameters)
+            character->set(name, value);
+        return character;
+    }
+    // Only the animator, or a file it names, changed.
+    void reload_character() {
+        try {
+            _character = make_character(_model);
+            _error.clear();
+            ++_reloads;
+            watch_files();
+        } catch (const std::exception& error) {
+            _error = error.what();
+            std::cerr << "Asset preview reload: " << _error << '\n';
+        }
+    }
     bool reload() {
         try {
             const auto path = _options.model.is_absolute() ? _options.model : _options.root / _options.model;
@@ -58,8 +101,9 @@ class Preview final : public Scene {
                 throw std::runtime_error("model needs finite, nondegenerate bounds");
             if (_options.part >= int(candidate->parts.size()))
                 throw std::runtime_error("selected part is outside the model");
-            if (!_options.clip.empty() && !std::any_of(candidate->clips.begin(), candidate->clips.end(),
-                                                       [&](const auto& clip) { return clip.name == _options.clip; }))
+            if (_options.animator.empty() && !_options.clip.empty() &&
+                !std::any_of(candidate->clips.begin(), candidate->clips.end(),
+                             [&](const auto& clip) { return clip.name == _options.clip; }))
                 throw std::runtime_error("animation clip not found: " + _options.clip);
             auto sidecar = _options.materials;
             if (sidecar.empty()) {
@@ -84,7 +128,9 @@ class Preview final : public Scene {
                 joints.emplace_back();
                 compute_joint_matrices(skeleton, poses.back(), joints.back());
             }
+            auto character = make_character(candidate.shared());
             // Commit only after all import, binding and pose checks succeed.
+            _character = std::move(character);
             _model = candidate.shared();
             _binding = std::move(binding);
             _poses = std::move(poses);
@@ -96,6 +142,7 @@ class Preview final : public Scene {
             _error.clear();
             ++_reloads;
             _view.reset_history();
+            watch_files();
             return true;
         } catch (const std::exception& error) {
             _error = error.what();
@@ -127,26 +174,79 @@ class Preview final : public Scene {
         }
         _material_mode = _options.mode;
     }
-    void hud(SceneContext& ctx) {
-        if (!_options.hud && _error.empty())
+    // The joints over the picture, whatever is in front of them, and the name of the one under the pointer.
+    void draw_skeletons(Renderer2D& renderer, const Mat4f& placement) {
+        const auto size = renderer.output_size();
+        const Rectf area{0, 0, float(size.x), float(size.y)};
+        const Vec2f pointer = _ui.pointer();
+        const std::string* named = nullptr;
+        Vec2f at{};
+        float nearest = 12;
+        for (size_t i = 0; i < _model->skeletons.size(); ++i) {
+            const auto& skeleton = _model->skeletons[i];
+            compute_world_matrices(skeleton, _poses[i], _joint_places);
+            const auto shown = [&](size_t joint) {
+                return _scene.camera.project((placement * _joint_places[joint]).apply({}), area);
+            };
+            for (size_t j = 0; j < skeleton.parents.size(); ++j) {
+                const auto here = shown(j);
+                if (!here)
+                    continue;
+                if (const i32 parent = skeleton.parents[j]; parent >= 0)
+                    if (const auto from = shown(size_t(parent)))
+                        renderer.draw_line(from->pos, here->pos, Color::rgba(255, 205, 90, 230), 2);
+                renderer.fill_circle(here->pos, 2.5f, Color::rgb(255, 240, 205));
+                if (const float away = std::hypot(here->pos.x - pointer.x, here->pos.y - pointer.y); away < nearest) {
+                    nearest = away;
+                    named = &skeleton.names[j];
+                    at = here->pos;
+                }
+            }
+        }
+        if (!named)
             return;
-        const auto size = ctx.renderer.output_size();
+        const auto style = words();
+        const float wide = ui2::measure_text(style.font, *named, style.scale).x;
+        ui2::Panel back{.bounds = {at.x + 10, at.y - 11, wide + 16, 22}, .color = Color::rgba(15, 20, 28, 235)};
+        ui2::run(_ui, back);
+        ui2::Label name{.bounds = {at.x + 18, at.y - 10, wide, 20}, .text = *named, .text_style = style};
+        ui2::run(_ui, name);
+    }
+    // What is wrong with the files on disk, whole, whatever else is shown.
+    void show_error(Vec2f size) {
+        if (_error.empty())
+            return;
+        ui2::WrappedText text{.text = _error, .text_style = words(Color::rgb(255, 160, 120))};
+        const float wide = size.x - 36;
+        const ui2::TextWrapOptions lines{
+            .max_width = wide, .scale = text.text_style.scale, .line_spacing = text.line_spacing};
+        const float high = ui2::measure_wrapped_text(text.text_style.font, _error, lines).y;
+        ui2::Panel back{.bounds = {8, size.y - high - 28, size.x - 16, high + 20},
+                        .color = Color::rgba(15, 20, 28, 235)};
+        ui2::run(_ui, back);
+        text.bounds = {18, size.y - high - 18, wide, high};
+        ui2::run(_ui, text);
+    }
+    void hud(Renderer2D& renderer) {
+        if (!_options.hud)
+            return;
+        const auto size = renderer.output_size();
         const auto& stats = _renderer->stats();
-        const float width = std::min(700.f, float(size.x) - 16);
-        _ui.begin(ctx.input, ctx.renderer);
-        ui2::Panel panel{.bounds = {8, 8, width, 112}, .color = Color::rgba(15, 20, 28, 225)};
-        ui2::run(_ui, panel);
+        const bool panel = _character && _options.panel;
+        const float width = std::min(700.f, float(size.x) - 16 - (panel ? Character::width + 8 : 0));
+        ui2::Panel back{.bounds = {8, 8, width, 112}, .color = Color::rgba(15, 20, 28, 225)};
+        ui2::run(_ui, back);
         const auto label = [&](float y, std::string text, Color color = colors::white) {
             ui2::Label item{.bounds = {18, y, width - 20, 20},
                             .text = std::move(text),
-                            .text_style = {.scale = 1.5f, .color = color},
+                            .text_style = words(color),
                             .overflow = ui2::TextOverflow::Ellipsis};
             ui2::run(_ui, item);
         };
         label(12, _options.model.filename().string() + "   " + std::string(modes[_options.mode]) + "   " +
                       (_frozen ? "frozen" : "live") + "   F1 stats");
         label(33, "RMB orbit / MMB pan / wheel zoom / HOME frame / TAB mode / . part");
-        label(54, "R reload / B bounds / G floor / S sun / A AO / O ortho / SPACE freeze");
+        label(54, "R reload / B bounds / G floor / S sun / A AO / O ortho / K joints / SPACE freeze / RIGHT step");
         char line[160];
         std::snprintf(line, sizeof(line), "%u draws / %llu triangles / CPU record %.3f ms / feature targets %.2f MiB",
                       stats.draws, static_cast<unsigned long long>(stats.triangles), stats.cpu_ms,
@@ -155,14 +255,19 @@ class Preview final : public Scene {
         const auto dimensions = _model->bounds.size();
         std::snprintf(line, sizeof(line), "Authored units: %.3g x %.3g x %.3g / %zu parts / part %d / H hide HUD",
                       dimensions.x, dimensions.y, dimensions.z, _model->parts.size(), _options.part);
-        label(96, _error.empty() ? line : _error,
-              _error.empty() ? Color::rgb(175, 185, 205) : Color::rgb(255, 160, 120));
-        _ui.end();
+        label(96, line, Color::rgb(175, 185, 205));
+    }
+    // One step of the clock everything moves by.
+    void advance(float dt) {
+        _elapsed += dt;
+        if (_character)
+            _character->step(dt);
     }
     Vec3f _pan{};
+    std::vector<Mat4f> _joint_places;
 
 public:
-    explicit Preview(Options options) : _options(std::move(options)) {}
+    Preview(Options options, FileWatcher& files) : _options(std::move(options)), _files(files) {}
     std::string_view name() const override { return "Asset preview"; }
     void on_enter(SceneContext& ctx) override {
         _renderer = std::make_unique<Renderer3D>(ctx.renderer);
@@ -179,6 +284,9 @@ public:
         _box = _renderer->create_mesh(meshes::box({1, 1, 1})).value_or({});
         if (!reload())
             throw std::runtime_error(_error);
+        if (_character)
+            for (float time = 0; time < _options.time; time += 1.f / 60)
+                _character->step(1.f / 60);
         if (_options.inspect) {
             JsonWriter json(std::cout);
             json.begin_object();
@@ -188,6 +296,9 @@ public:
         }
     }
     void on_exit(SceneContext&) override {
+        for (const u32 id : _watches)
+            _files.unwatch(id);
+        _character.reset();
         _scene.clear();
         _materials.clear();
         _binding.reset();
@@ -200,8 +311,10 @@ public:
     }
     void collect_actions(InputActionContext& actions) const override {
         for (const auto* action : {"mode", "bounds", "ground", "shadows", "ao", "projection", "freeze", "reload",
-                                   "home", "part", "hud", "quit"})
+                                   "home", "part", "hud", "skeleton", "step", "quit"})
             actions.add("preview." + std::string(action), action);
+        for (int i = 1; _character && i <= max_action_keys; ++i)
+            actions.add("preview.action" + std::to_string(i), "play action " + std::to_string(i));
     }
     void update(SceneContext& ctx) override {
         const auto pressed = [&](const char* name) { return ctx.input.pressed("preview." + std::string(name)); };
@@ -225,6 +338,8 @@ public:
             _frozen = !_frozen;
         if (pressed("hud"))
             _options.hud = !_options.hud;
+        if (pressed("skeleton"))
+            _options.skeleton = !_options.skeleton;
         if (pressed("part"))
             _options.part = (_options.part + 2) % int(_model->parts.size() + 1) - 1;
         if (pressed("home")) {
@@ -234,10 +349,19 @@ public:
             _options.pitch = 25;
             _elapsed = 0;
         }
-        if (pressed("reload"))
+        if (pressed("reload") || _model_changed)
             reload();
-        if (!_frozen)
-            _elapsed += ctx.dt;
+        else if (_animator_changed)
+            reload_character();
+        _model_changed = _animator_changed = false;
+        for (int i = 0; _character && i < max_action_keys; ++i)
+            if (pressed(("action" + std::to_string(i + 1)).c_str()))
+                _character->play_action(size_t(i));
+        if (pressed("step")) {
+            _frozen = true;
+            advance(ctx.dt);
+        } else if (!_frozen)
+            advance(ctx.dt);
     }
     void render(SceneContext& ctx) override {
         auto& renderer = ctx.renderer;
@@ -247,7 +371,7 @@ public:
             return;
         if (size != _view.size() && !_renderer->resize(_view, size))
             throw std::runtime_error("preview resize failed");
-        if (!_frozen) {
+        if (!_frozen || _character) { // (a step of a transition is looked at from all sides)
             const auto delta = ctx.input.frame_mouse_motion();
             if (ctx.input.mouse_held(MouseButton::Right)) {
                 _options.yaw -= delta.x * .3f;
@@ -260,7 +384,10 @@ public:
         prepare_materials();
         _scene.clear();
         const float fit = 1 / std::min(1.f, float(size.x) / size.y);
-        const Vec3f target = Vec3f{0, _model->bounds.size().y * .5f, 0} + _pan;
+        // A character stands on the floor as it does in a game, and is followed as it goes; anything else is put on it.
+        const Vec3f origin = _character ? _character->position() : _offset;
+        const Vec3f floor = _character ? origin : Vec3f{};
+        const Vec3f target = origin + _model->bounds.center() + _pan;
         _scene.camera = Camera3D::orbit(target, _options.yaw + _elapsed * _options.turntable, _options.pitch,
                                         _radius * 3.2f * _zoom * fit, 45);
         _scene.camera.z_near = std::max(_radius * .001f, 1e-6f);
@@ -274,24 +401,28 @@ public:
         _scene.lights.ambient = {.3f, .35f, .42f};
         _scene.lights.shadow_resolution = 2048;
         _scene.lights.shadow_cascades = 1;
-        _scene.lights.shadow_area = {{-_radius * 2, -_radius * .05f, -_radius * 2},
-                                     {_radius * 2, _radius * 2.5f, _radius * 2}};
+        _scene.lights.shadow_area = {floor + Vec3f{-_radius * 2, -_radius * .05f, -_radius * 2},
+                                     floor + Vec3f{_radius * 2, _radius * 2.5f, _radius * 2}};
         if (!_options.shadows || _options.mode != 0)
             _scene.lights.shadow_area = {};
         _scene.ambient_occlusion.enabled = _options.ao && _options.mode == 0;
         _scene.ambient_occlusion.half_resolution = true;
         _scene.ambient_occlusion.radius = _radius * .12f;
         for (size_t i = 0; i < _model->skeletons.size(); ++i) {
-            if (const auto* clip = _model->find_clip(_options.clip, u32(i)); clip && !_options.clip.empty())
+            if (_character && _character->skeleton() == int(i))
+                _poses[i] = _character->pose();
+            else if (const auto* clip = _model->find_clip(_options.clip, u32(i)); clip && !_options.clip.empty())
                 sample_clip(*clip, _model->skeletons[i], _options.time + _elapsed, true, _poses[i]);
             compute_joint_matrices(_model->skeletons[i], _poses[i], _joints[i]);
         }
-        const auto placement = Mat4f::translation(_offset);
+        const auto placement = _character ? _character->placement() : Mat4f::translation(_offset);
         for (size_t i = 0; i < _model->parts.size(); ++i) {
             if (_options.part >= 0 && int(i) != _options.part)
                 continue;
             const auto& part = _model->parts[i];
-            const auto transform = placement * part.transform;
+            const auto transform =
+                placement * (part.node >= 0 ? _model->part_transform(i, _joints.at(size_t(_model->node_skeleton)))
+                                            : part.transform);
             if (part.skin >= 0)
                 (void)_scene.draw_skinned(part.mesh, _joints.at(size_t(part.skin)), transform, _materials[i]);
             else
@@ -299,13 +430,31 @@ public:
         }
         if (_options.ground)
             (void)_scene.draw(_box,
-                              Mat4f::translation({0, -_radius * .012f, 0}) *
+                              Mat4f::translation(floor + Vec3f{0, -_radius * .012f, 0}) *
                                   Mat4f::scaling({_radius * 4, _radius * .02f, _radius * 4}),
                               {.color = Color::rgb(95, 101, 109), .roughness = .85f});
+        if (_options.ground && _character) {
+            // Lines that stay where they are as it goes by: a unit apart (a metre), or ten or a tenth for its size.
+            const float apart = std::pow(10.f, std::round(std::log10(_radius))), reach = _radius * 2;
+            const Material3D line{.color = Color::rgb(58, 63, 71), .casts_shadow = false, .roughness = .85f};
+            const auto across = [&](float middle, auto&& place) {
+                for (float at = std::ceil((middle - reach) / apart) * apart; at < middle + reach; at += apart)
+                    place(at);
+            };
+            const float thin = _radius * .012f, high = _radius * .001f;
+            across(floor.x, [&](float x) {
+                (void)_scene.draw(_box, Mat4f::translation({x, 0, floor.z}) * Mat4f::scaling({thin, high, reach * 2}),
+                                  line);
+            });
+            across(floor.z, [&](float z) {
+                (void)_scene.draw(_box, Mat4f::translation({floor.x, 0, z}) * Mat4f::scaling({reach * 2, high, thin}),
+                                  line);
+            });
+        }
         if (_options.bounds) {
             const auto bounds = _model->bounds;
             (void)_scene.draw(
-                _box, Mat4f::translation(bounds.center() + _offset) * Mat4f::scaling(bounds.size()),
+                _box, placement * Mat4f::translation(bounds.center()) * Mat4f::scaling(bounds.size()),
                 {.color = Color::rgb(100, 240, 170), .unlit = true, .casts_shadow = false, .wireframe = true});
         }
         if (!_renderer->render(_view, _scene))
@@ -314,7 +463,14 @@ public:
         record_render3d_diagnostics(ctx.debug_options, _renderer->stats(), _view.size());
         const auto logical = renderer.output_size();
         renderer.draw_texture(_view.texture(), {0, 0, float(logical.x), float(logical.y)});
-        hud(ctx);
+        _ui.begin(ctx.input, renderer);
+        if (_options.skeleton)
+            draw_skeletons(renderer, placement);
+        hud(renderer);
+        if (_character && _options.panel)
+            _character->panel(_ui, {float(logical.x), float(logical.y)});
+        show_error({float(logical.x), float(logical.y)});
+        _ui.end();
     }
     void write_report(JsonWriter& json) const override {
         json.field("model", _options.model.generic_string())
@@ -328,7 +484,10 @@ public:
             .field("shadows", _options.shadows)
             .field("ao", _options.ao)
             .field("orthographic", _options.orthographic)
-            .field("hud", _options.hud);
+            .field("hud", _options.hud)
+            .field("skeleton", _options.skeleton);
+        if (_character)
+            _character->write_report(json);
         json.field("diagnostics_active", _diagnostics_active).field("time", _options.time + _elapsed);
         if (!_model)
             return;
@@ -382,7 +541,8 @@ int main(int argc, char** argv) {
         if (options.help) {
             std::cout << "kin_asset_preview --model FILE [--root ASSET_ROOT] [--materials FILE] [--variant NAME]\n"
                          "  --mode lit|base|normals|uv|metallic|roughness|alpha|wireframe\n"
-                         "  --part N --clip NAME --time SECONDS --turntable DEGREES_PER_SECOND\n"
+                         "  --part N --clip NAME --time SECONDS --turntable DEGREES_PER_SECOND --skeleton\n"
+                         "  --animator FILE.kinanimator --set PARAMETER=VALUE --turn DEGREES_PER_SECOND --no-panel\n"
                          "  --bounds --hud --ao --ortho --no-ground --no-shadows --inspect\n"
                          "  --width 960 --height 640 --yaw 35 --pitch 25\n"
                          "  Standard Kin --headless --frames=N --screenshot=FILE --report=FILE --server --profile\n"
@@ -395,9 +555,11 @@ int main(int argc, char** argv) {
                                       .height = options.height,
                                       .max_fps = 60,
                                       .input_map = kin::asset_preview::input_map()};
+        kin::FileWatcher files;
         kin::SceneManager scenes;
-        scenes.push(std::make_unique<kin::asset_preview::Preview>(std::move(options)));
-        return kin::run_scene_app({.window = window, .headless = headless, .render_headless = true}, scenes);
+        scenes.push(std::make_unique<kin::asset_preview::Preview>(std::move(options), files));
+        return kin::run_scene_app(
+            {.window = window, .headless = headless, .render_headless = true, .file_watcher = &files}, scenes);
     } catch (const std::exception& error) {
         std::cerr << "Asset preview: " << error.what() << '\n';
         return 1;

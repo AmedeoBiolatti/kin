@@ -93,10 +93,14 @@ if(KIN_EXPERIMENTAL_3D)
     if(BUILD_TESTING AND KIN_ENABLE_AGENT_SERVER AND _preview_spv AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            if(KIN_ENABLE_PHYSICS3D)
+                set(_preview_character --character "${CMAKE_CURRENT_SOURCE_DIR}/../examples/camp_walk/content")
+            endif()
             add_test(NAME kin-asset-preview
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/asset_preview/smoke.py"
                     --binary $<TARGET_FILE:kin_asset_preview>
                     --model "${CMAKE_CURRENT_SOURCE_DIR}/../examples/content/models/crate.glb"
+                    ${_preview_character}
                     --output "${CMAKE_CURRENT_BINARY_DIR}/asset-preview-smoke")
             set_tests_properties(kin-asset-preview PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE ENVIRONMENT "KIN_RENDER_BACKEND=gpu")
         endif()

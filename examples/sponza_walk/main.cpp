@@ -1378,7 +1378,7 @@ private:
             a->params.set_float("blend", _s.char_blend);
             Transform3D* t = e.get_mut<Transform3D>();
             t->scale = {_s.char_scale, _s.char_scale, _s.char_scale};
-            // Changing the clip is a change of state: the animator crossfades over fade_seconds.
+            // Changing the clip is a change of state: the animator makes a transition over fade_seconds.
             static const char* states[] = {"Sway", "Bend", "Wave", "Blend"};
             a->state = states[std::clamp(_s.char_clip, 0, 3)];
             if (person) {

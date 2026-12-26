@@ -217,6 +217,10 @@ struct CharacterAnimationLink3D {
     Quatf hand_offset{};
     // What the foot rays hit: all layers but the character layers and sensors.
     Layer3DMask ground_mask = all_layers3d & ~layer_bit(layers3d::Character) & ~layer_bit(layers3d::Sensor);
+    // The ground speed as the character sees it, for a blend of two parameters: the way it faces (below 0 going
+    // backwards), and to its right.
+    std::string forward = "forward";
+    std::string sideways = "sideways";
 };
 
 // A ragdoll on a skinned entity (see the rules at the top). `desc` is read when the ragdoll is made; with no bones it
@@ -664,7 +668,7 @@ private:
 };
 
 // An Animator3D for a character: a machine with `ground` (a 1D blend over `speed`: `idle` at 0, `walk` at walk_speed,
-// `run` at run_speed) and `air` (the clip `fall`), crossfading on `airborne`. The clips are looked up by name when it
+// `run` at run_speed) and `air` (the clip `fall`), changing on `airborne`. The clips are looked up by name when it
 // plays; a name that is empty or missing is left out of the blend. Pair it with CharacterAnimationLink3D (same names).
 struct LocomotionClips3D {
     std::string idle = "idle";
@@ -680,13 +684,17 @@ struct LocomotionClips3D {
     std::string speed_param = "speed";
     std::string airborne_param = "airborne";
     std::string hanging_param = "hanging";
+    // Instead of at walk_speed and run_speed, each clip is at the speed of its own steps (AnimClip3D::gait), and they
+    // keep pace with the character, so that its feet do not slide (Animator3D::BlendSpace::match_speed).
+    bool match_speed = false;
 };
 Animator3D locomotion_animator(const LocomotionClips3D& clips = {});
 
 // Drives `animator` from the state as the component's system does (see CharacterAnimationLink3D); for entities that are
-// not driven by the system (a replay, a puppet). `world` is where the foot rays go (`state.body` is ignored).
+// not driven by the system (a replay, a puppet). `world` is where the foot rays go (`state.body` is ignored), `facing`
+// the character's rotation in the world.
 void drive_character_animator(Animator3D& animator, const CharacterState3D& state, const World3D& world,
-                              const CharacterAnimationLink3D& link = {});
+                              const CharacterAnimationLink3D& link = {}, Quatf facing = {});
 // The hands of the same: each limb in `link.hands` puts its constraint's target on the grip, in the world, with the
 // weight of its phase. `up` and `facing` give a ceiling's frame. Called by drive_character_animator's system after it.
 void drive_traversal_animator(Animator3D& animator, const TraversalState3D& traversal,

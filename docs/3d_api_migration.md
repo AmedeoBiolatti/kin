@@ -89,6 +89,20 @@ readback errors instead of converting them into successful misses.
   and rope-polyline motion; manually edited targets retain gameplay control.
   Camera rigs retain their own matching alpha. Headless
   `SceneApp` supplies `alpha=1`; remove per-host `headless() ? 1 : alpha` workarounds.
+- `Animator3D` changes clips and states by inertialization
+  ([transitions](rendering_3d.md#skinned-meshes)) instead of a linear crossfade:
+  the new clip plays at once, and what the old pose differed by dies away over the same time.
+  `AnimationPlayer3D::crossfade_to` is unchanged; `transition_to` is what the animator uses.
+  A `.kinanim` transition's `blend` now applies when no entry of `fades` matches, where
+  `fade_seconds` used to: add an entry to keep another time (0 seconds for a cut).
+- `Animator3D::BlendEntry::position` is a `std::optional<f32>`. Code that sets it is as before; code that reads it
+  needs `position.value_or(0)`. An entry without one is at
+  [the speed of its clip's own steps](rendering_3d.md#walking-at-the-right-speed), where it used to be at 0.
+- An action started with `ActionStart3D::Replace` over another goes from that action's
+  pose into the new one over `fade_in` (0.2 s at least; 0 is still a cut), at full weight
+  from the start. It used to drop to the locomotion pose and fade in from there.
+- `collect(alpha)` and `render(alpha)` also draw animated poses between the last two
+  steps, for characters whose placement is (or that stand still). `alpha=1` is as before.
 - Lua `scene3d.handle(ecs_entity)` converts a reflected `KinEntity` to a checked
   session handle; `scene3d.resolve(handle)` returns a reflected entity or nil if
   stale. Use these around physics hits, prefab roots and ordinary ECS queries.
