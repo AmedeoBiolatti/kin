@@ -34,12 +34,18 @@ constexpr i32 cost_cardinal = 10;
 constexpr i32 cost_diagonal = 14;
 
 i32 heuristic(Vec2i a, Vec2i b, GridPathOptions options) {
-    const i32 dx = std::abs(a.x - b.x);
-    const i32 dy = std::abs(a.y - b.y);
-    if (!options.allow_diagonal) {
-        return cost_cardinal * (dx + dy);
+    if (options.min_step_cost <= 0) {
+        return 0;
     }
-    return cost_cardinal * std::max(dx, dy) + (cost_diagonal - cost_cardinal) * std::min(dx, dy);
+    const i64 dx = std::abs(a.x - b.x);
+    const i64 dy = std::abs(a.y - b.y);
+    // Rounded as find_path rounds a diagonal step, so that it is never more than one costs.
+    const i64 cardinal = options.min_step_cost;
+    const i64 diagonal = cost_diagonal * cardinal / cost_cardinal;
+    const i64 estimate = options.allow_diagonal
+                             ? cardinal * std::max(dx, dy) + (diagonal - cardinal) * std::min(dx, dy)
+                             : cardinal * (dx + dy);
+    return static_cast<i32>(std::min<i64>(estimate, std::numeric_limits<i32>::max() / 2));
 }
 
 std::size_t cell_count(const GridNav& nav) {
@@ -181,10 +187,11 @@ std::vector<Vec2i> find_path(const GridNav& nav, Vec2i start, Vec2i goal, GridPa
 
             best_cost[next_index] = next_g;
             came_from[next_index] = current.tile;
+            const i32 estimate = heuristic(next, goal, options);
             open.push({
                 .tile = next,
                 .g = next_g,
-                .f = next_g + heuristic(next, goal, options),
+                .f = next_g > inf - estimate ? inf : next_g + estimate,
             });
         }
     }

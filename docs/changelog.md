@@ -113,6 +113,8 @@ releases may change APIs.
   scene change before the new scene has entered.
 - Async assets finish loading in the language originally requested. Unloading selects the current language's
   file. Driven servers finish loading assets before each tick even when drawing frames.
+- `GridPathOptions::min_step_cost` lets square-grid paths be the cheapest when some tiles cost less than 10, as
+  `HexPathOptions::min_step_cost` does for hex grids. Paths are the same as before unless it is set.
 - The caret in `ui2::TextEdit` can move across soft wraps with the arrow keys.
 - Terrain collision reports failed physics updates and retries them.
 - 3D: a state machine's `finished` condition fires for a state that does not repeat (it never did),
