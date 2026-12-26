@@ -65,6 +65,8 @@ releases may change APIs.
 
 ### Fixed
 
+- GPU: keep upload staging reusable across frames. `Renderer2D::trim_upload_staging()` moves optional shrinking to
+  app-selected loading boundaries, where a submission can reclaim the old Vulkan allocations.
 - [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
   crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
   moving lamps more closely where their beams overlap.
