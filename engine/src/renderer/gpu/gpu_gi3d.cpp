@@ -3482,11 +3482,23 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             const std::array<i32, 3> blocks{static_cast<i32>(size[0] / 8), static_cast<i32>(size[1] / 8),
                                             static_cast<i32>(size[2] / 8)};
             const u32 per = static_cast<u32>(blocks[0] * blocks[1] * blocks[2]), all = per * levels;
-            std::vector<u32> lit_blocks = light_all ? std::vector<u32>{} : g.made;
+            // Those made this render first (gi_light.comp lights them afresh), and not again in their turn: the two
+            // would race, one with the area light kept from before.
+            std::vector<u32> lit_blocks = g.made;
+            std::vector<bool> listed(all);
+            for (const u32 b : g.made) {
+                const u32 x = b & 255u, y = (b >> 8) & 255u, z = (b >> 16) & 255u;
+                listed[(b >> 24) * per + x + static_cast<u32>(blocks[0]) * (y + static_cast<u32>(blocks[1]) * z)] =
+                    true;
+            }
             const u32 share = (all + gi_light_turns - 1) / gi_light_turns;
-            const u32 from = light_all ? 0 : static_cast<u32>(g.renders % gi_light_turns) * share;
+            const u32 turn = static_cast<u32>(g.renders % gi_light_turns);
+            const u32 from = light_all ? 0 : turn * share;
             const u32 until = light_all ? all : std::min(from + share, all);
             for (u32 i = from; i < until; ++i) {
+                if (listed[i]) {
+                    continue;
+                }
                 const u32 k = i / per, b = i % per;
                 const u32 x = b % static_cast<u32>(blocks[0]),
                           y = (b / static_cast<u32>(blocks[0])) % static_cast<u32>(blocks[1]),
@@ -3547,8 +3559,12 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                                                    SDL_GPU_TEXTUREUSAGE_SAMPLER |
                                                        SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
                         g.area_epoch = g.area_epoch % 1024 + 1;
+                        g.area_unlit = (1u << gi_light_turns) - 1u;
                     }
-                    u.count[2] = static_cast<u32>(g.made.size()); // the first entries, made this render: lit afresh
+                    // The first entries, lit afresh: those made this render, or all while the cache is new.
+                    const u32 turns = light_all ? (1u << gi_light_turns) - 1u : 1u << turn;
+                    u.count[2] = static_cast<u32>(g.area_unlit & turns ? lit_blocks.size() : g.made.size());
+                    g.area_unlit &= ~turns;
                 }
                 if (area_on) {
                     put4(u.area, static_cast<f32>(g.area_emitter_count), static_cast<f32>(g.area_epoch),

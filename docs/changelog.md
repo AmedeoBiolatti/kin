@@ -70,6 +70,8 @@ releases may change APIs.
   moving lamps more closely where their beams overlap.
 - 3D [screen-space reflections](rendering_quality.md#q3-reflections) fall back to local probes or the
   environment when a newly visible surface would otherwise reflect the previous frame's blocker.
+- 3D: a new view with GI and exact area lights no longer starts with area light left in its memory by
+  an earlier view, and repeated runs of such a scene draw the same picture.
 - 3D GI probes now trace through empty parts of partially covered voxels on both sides of surfaces.
   Local one-sided back hits no longer dim the irradiance of an active probe. See the
   [quality and cost measurements](rendering_quality.md#q2-indirect-light).

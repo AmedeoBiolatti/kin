@@ -4035,10 +4035,9 @@ void test_gpu_gi_emitter_strength() {
 // texels change at 9; two glowing batches whose copies move, at times out of the area, one of them alike but for its
 // strength too; a posed box, left out from 24 to 27 (skinned). One box's strength changes at 14 and another's colour at
 // 15, at 30 the scene is submitted again with a box moved and one more, and from 40 on it has copies that may be
-// written to unannounced. The camera moves, so that the first level's window does; the area lights come at 20 (from
-// then on two runs of one program can differ by a step in a few pixels: what is made of the scene is compared to the
-// bit, its picture to a step); and after frames 16 and 33 another view shows another scene, which takes the renderer's
-// lists.
+// written to unannounced. The camera moves, so that the first level's window does; the area lights come at 20 (the
+// second run's views get the first's memory, whose area light they must not take for their own); and after frames 16
+// and 33 another view shows another scene, which takes the renderer's lists.
 void test_gpu_gi_kept_scene() {
     with_gpu("test_gpu_gi_kept_scene", [](kin::Renderer2D& renderer) {
         kin::Renderer3D r3d{renderer};
@@ -4184,9 +4183,9 @@ void test_gpu_gi_kept_scene() {
             int off = 0;
             for (std::size_t k = 0; k < a.picture.rgba.size(); ++k)
                 off = std::max(off, std::abs(int(a.picture.rgba[k]) - int(b.picture.rgba[k])));
-            if (off > (i < 20 ? 0 : 1))
+            if (off > 0)
                 std::cerr << "gi: kept scene, frame " << i << ": its picture is off by " << off << '\n';
-            assert(a.made == b.made && a.counted == b.counted && off <= (i < 20 ? 0 : 1));
+            assert(a.made == b.made && a.counted == b.counted && off == 0);
             built += a.counted[0] != 0;
         }
         std::cerr << "gi: kept scene: made something in " << built << " of " << kept.size() << " frames\n";

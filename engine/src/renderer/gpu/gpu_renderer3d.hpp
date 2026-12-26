@@ -811,8 +811,10 @@ private:
         std::shared_ptr<GpuBuffer> area_shading;
         // Each voxel's area light (its front's, before the probes' strength), kept while the epoch stays: the epoch
         // (1 to 1024, in the alpha) moves on when the area lights' scene or the GI emitters' strengths change.
+        // A new texture holds whatever its memory did, another view's light and epochs even: `area_unlit` has a bit for
+        // each of gi_light's turns whose blocks have not been lit since.
         GpuTexture area_cache;
-        u32 area_epoch = 1;
+        u32 area_epoch = 1, area_unlit = 0;
         std::vector<Vec4f> area_strengths;
         u64 area_settled_signature = 0;
         std::array<u32, 2> area_settled_at{};
