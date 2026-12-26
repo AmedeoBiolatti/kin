@@ -87,13 +87,13 @@ Result3D<ImportedMaterial3D> import_unreal_graph(const std::filesystem::path& so
 Result3D<ImportedMaterial3D> import_unity_graph(const std::filesystem::path& source,
                                                 const MaterialImportOptions3D& options);
 
-// Godot 4 (a ShaderMaterial whose shader is a VisualShader: its own file or inline; StandardMaterial3D and
-// ORMMaterial3D as import_godot_material): the fragment stage's parameters (the material's values), Texture (its
+// Godot 4 StandardMaterial3D and ORMMaterial3D use the standard import with a graph for backlighting.
+// For a ShaderMaterial with a VisualShader (inline or separate), imports fragment parameters, Texture (its
 // own texture or a sampler parameter's), Input (uv, time, color; vertex, normal and view as kin's world ones, said),
 // float and vector constants, operators and functions, Mix, Clamp, Step, SmoothStep, Remap, MultiplyAdd, Dot
 // Product, Length, Distance, Vector Compose and Decompose, Fresnel, UV Func, If, Switch, Compare (scalars),
-// Reroute, Expression (one output, one assignment); Albedo, Alpha, Metallic, Roughness, Emission, AO, Normal Map
-// (and its depth), the alpha scissor threshold; cull and unshaded.
+// Reroute and Expression (one output, one assignment). Outputs include Albedo, Alpha, Metallic, Roughness,
+// Emission, AO, Backlight, Normal Map and its depth. Also reads the alpha scissor threshold, cull and unshaded.
 Result3D<ImportedMaterial3D> import_godot_graph(const std::filesystem::path& source,
                                                 const MaterialImportOptions3D& options);
 

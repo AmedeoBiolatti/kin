@@ -132,11 +132,13 @@ void main() {
                 if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
                 const vec4 before = texelFetch(uLastLight, q, 0);
                 if (before.a <= 0.0 || abs(before.a - expected) > 0.03 * expected + spread) continue;
+                // The four full-size normals under it, gathered about their shared corner.
+                const vec2 corner = vec2(q * 2 + 1) / vec2(textureSize(uPastNormals, 0));
+                const vec4 old_x = textureGather(uPastNormals, corner, 0);
+                const vec4 old_y = textureGather(uPastNormals, corner, 1);
                 bool same_surface = true;
                 for (int z = 0; z < 4; ++z) {
-                    const ivec2 at = min(q * 2 + ivec2(z & 1, z >> 1), textureSize(uPastNormals, 0) - 1);
-                    const vec3 old_n = decode_normal(texelFetch(uPastNormals, at, 0).rg);
-                    same_surface = same_surface && dot(n, old_n) > 0.98;
+                    same_surface = same_surface && dot(n, decode_normal(vec2(old_x[z], old_y[z]))) > 0.98;
                 }
                 if (!same_surface) continue;
                 const vec2 w = mix(1.0 - f, f, vec2(offset));

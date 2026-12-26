@@ -1038,8 +1038,8 @@ void shadows_shared_by_views(Renderer2D& renderer) {
 }
 
 // Sun-shadow casters that follow on are drawn as one run: the picture is the one the same copies make as a single
-// instanced draw (no runs to join), with 1 and 4 cascades, through draws that break a run (another facing, a cut-out,
-// another mesh) and copies the sun's reach leaves out of the middle of a run.
+// instanced draw (no runs to join), with 1 through 4 cascades, through draws that break a run (another facing, a
+// cut-out, another mesh) and copies the sun's reach leaves out of the middle of a run.
 void shadow_runs(Renderer2D& renderer) {
     Renderer3D r3d{renderer};
     const auto mesh = r3d.create_mesh(meshes::box({.4f, .9f, .4f})).value_or({});
@@ -1054,10 +1054,12 @@ void shadow_runs(Renderer2D& renderer) {
     assert(mesh && other_mesh && mask && view);
     const Material3D plain{.color = Color::rgb(200, 200, 200)};
     std::vector<MeshInstance3D> copies;
-    for (u32 i = 0; i < 288; ++i) { // (256 copies or more: a scene's table is made only for that many)
+    // Cross a 512-copy worker boundary. The instanced draw needs a reduction across pieces, the singles do not.
+    constexpr u32 run = 88;
+    for (u32 i = 0; i < 6 * run; ++i) {
         // A few far off to one side: beyond the shadow area, out of the casters' lists between their neighbours.
         const f32 x = i % 37 == 5 ? 80.0f : f32(i % 24) * .9f - 10.f;
-        copies.push_back({Mat4f::translation({x, .45f, f32(i / 24) * .9f - 7.f}), colors::white, i + 1});
+        copies.push_back({Mat4f::translation({x, .45f, f32(i / 24) * .5f - 7.f}), colors::white, i + 1});
     }
     const auto make = [&](bool singles, u32 cascades) {
         Scene3D scene;
@@ -1081,15 +1083,15 @@ void shadow_runs(Renderer2D& renderer) {
         if (singles) {
             for (u32 i = 0; i < copies.size(); ++i) {
                 assert(scene.draw(mesh, copies[i].transform, {.color = colour(i)}, colors::white, copies[i].id));
-                if (i % 48 == 47)
-                    shadowless(i / 48);
+                if (i % run == run - 1)
+                    shadowless(i / run);
             }
         } else {
             std::vector<MeshInstance3D> tinted = copies;
             for (u32 i = 0; i < tinted.size(); ++i)
                 tinted[i].tint = colour(i);
             assert(scene.draw_instanced(mesh, tinted, {.color = colors::white}));
-            for (u32 n = 0; n < copies.size() / 48; ++n)
+            for (u32 n = 0; n < copies.size() / run; ++n)
                 shadowless(n);
         }
         // Breaks in the order: another facing, a cut-out, another mesh (each drawn after the boxes in both scenes).
@@ -1110,7 +1112,7 @@ void shadow_runs(Renderer2D& renderer) {
         renderer.present();
         return shot;
     };
-    for (const u32 cascades : {1u, 4u}) {
+    for (const u32 cascades : {1u, 2u, 3u, 4u}) {
         // The singles drawn again keep their records in a table of the scene's (Scene3D kept): runs over its rows.
         const Scene3D singles = make(true, cascades), one = make(false, cascades);
         for (u32 i = 0; i < 2; ++i)
@@ -1124,7 +1126,7 @@ void shadow_runs(Renderer2D& renderer) {
         assert(streamed == instanced && streamed_stats.shadow_casters == instanced_stats.shadow_casters);
         assert(joined_stats.shadow_casters == instanced_stats.shadow_casters &&
                joined_stats.cascade_casters == instanced_stats.cascade_casters);
-        // The 288 boxes' draws join into a few shadow draws (one a run between two boxes that cast none, each cascade's
+        // The boxes' draws join into a few shadow draws (one a run between two boxes that cast none, each cascade's
         // list too): not one each.
         assert(joined_stats.shadow_draws <= instanced_stats.shadow_draws + 6 * cascades &&
                streamed_stats.shadow_draws <= instanced_stats.shadow_draws + 6 * cascades);
@@ -1161,24 +1163,34 @@ void taa_retained(Renderer2D& renderer) {
     place(0);
     auto batch = InstanceBatch3D::create(small, moving).value_or({});
     assert(batch);
-    const auto stills = [&](Scene3D& scene) {
+    const auto populate = [&](Scene3D& scene, bool use_batch) {
         scene.camera.z_far = 60;
         scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
         scene.lights.ambient = {.2f, .2f, .2f};
         scene.taa.enabled = true;
         assert(scene.draw(floor, Mat4f::translation({0, -.4f, 0}), {.color = Color::rgb(120, 120, 130)}));
-        for (u32 i = 0; i < 300; ++i)
+        for (u32 i = 0; i < 300; ++i) {
+            // Split the box history into runs. The batch interrupts the flat matrix list while the boxes
+            // stay adjacent in the direct table. The streamed glass leaves a hole in both.
+            if (i == 100) {
+                const Material3D orange{.color = Color::rgb(230, 160, 60)};
+                if (use_batch)
+                    assert(scene.draw_instanced(batch, orange));
+                else
+                    assert(scene.draw_instanced(small, moving, orange));
+            }
+            if (i == 200)
+                assert(scene.draw(box, Mat4f::translation({2, 1.5f, 1}),
+                                  {.color = Color::rgba(60, 120, 230, 120), .blend = Blend3D::Alpha}));
             assert(scene.draw(box, Mat4f::translation({f32(i % 20) * .9f - 9.f, 0, f32(i / 20) * .9f - 10.f}),
                               {.color = Color::rgb(u8(90 + i % 120), u8(140 + i % 70), 160)}, colors::white,
                               i % 7 == 0 ? 3u : i + 1));
+        }
         assert(scene.draw(box, Mat4f::translation({-2, 1.5f, 1}),
                           {.color = colors::white, .blend = Blend3D::Mask, .texture = mask}));
-        assert(scene.draw(box, Mat4f::translation({2, 1.5f, 1}),
-                          {.color = Color::rgba(60, 120, 230, 120), .blend = Blend3D::Alpha}));
     };
     Scene3D kept; // never edited: its copies stay in its table
-    stills(kept);
-    assert(kept.draw_instanced(batch, {.color = Color::rgb(230, 160, 60)}));
+    populate(kept, true);
     auto retained = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
     auto streamed = r3d.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
     assert(retained && streamed);
@@ -1203,8 +1215,7 @@ void taa_retained(Renderer2D& renderer) {
             const Camera3D camera = Camera3D::look_at({-1 + .25f * f32(frame), 7, 9}, {0, 0, -3});
             kept.camera = camera;
             Scene3D loose; // the same draws, every copy streamed
-            stills(loose);
-            assert(loose.draw_instanced(small, moving, {.color = Color::rgb(230, 160, 60)}));
+            populate(loose, false);
             loose.debug.retain_scene_instances = false;
             loose.camera = camera;
             loose.ambient_occlusion = kept.ambient_occlusion;

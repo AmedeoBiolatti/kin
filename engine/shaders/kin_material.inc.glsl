@@ -169,6 +169,7 @@ layout(std430, set = 2, binding = 15 + KIN_STORAGE_SHIFT) readonly buffer KinGri
 
 const float PI = 3.14159265358979;
 #include "kin_material_uniforms.inc.glsl"
+#include "kin_features.inc.glsl"
 // kin's stock lit material's block and a surface shader's have subsurface scattering's (material.subsurface,
 // subsurface_radius); a custom shader's and the materials' table do not.
 #if !defined(KIN_DRAW_MATERIALS) && !defined(KIN_CUSTOM_MATERIAL)
@@ -255,78 +256,9 @@ float kin_reflection_footprint(vec3 n) {
 }
 
 #ifdef KIN_LIGHT_GRID
-// The reflection probes' light at `p` along `r` (unit), at the level `lod`: every probe whose influence box holds `p`, in
-// the renderer's order (by priority, then the smaller), each taking its weight of what the ones before left; .a the
-// share they took (the rest is the environment's). A probe with a parallax box is read toward where the ray leaves it,
-// from where it was captured (reflection_probe_direction in reflection_probes3d.cpp does the same on the CPU). `own`: the
-// share taken by probes without parallax (a shiny thing's own, captured from its centre), which the screen-space
-// reflections leave alone.
-vec4 kin_probe_reflection(vec3 p, vec3 r, float lod, out float own) {
-    vec3 sum = vec3(0.0);
-    float share = 0.0;
-    own = 0.0;
-    const int count = int(frame.probes.x);
-    for (int i = 0; i < count && share < 0.999; ++i) {
-        const vec4 a0 = frame.probe[i * 6], a1 = frame.probe[i * 6 + 1], a2 = frame.probe[i * 6 + 2];
-        const vec4 a3 = frame.probe[i * 6 + 3], a4 = frame.probe[i * 6 + 4], a5 = frame.probe[i * 6 + 5];
-        const vec3 centre = vec3(a0.w, a1.w, a2.w);
-        const vec3 q = p - centre;
-        const vec3 local = vec3(dot(a0.xyz, q), dot(a1.xyz, q), dot(a2.xyz, q));
-        const vec3 room = a3.xyz - abs(local);
-        const float inside = min(min(room.x, room.y), room.z);
-        if (inside <= 0.0)
-            continue;
-        const float weight = a3.w > 0.0 ? min(inside / a3.w, 1.0) : 1.0;
-        vec3 way = r;
-        const vec3 half_box = a4.xyz;
-        if (half_box.x > 0.0 && all(lessThanEqual(abs(local), half_box))) {
-            const vec3 d = vec3(dot(a0.xyz, r), dot(a1.xyz, r), dot(a2.xyz, r));
-            // Where the ray leaves the box: the nearest of the faces it heads for.
-            const vec3 face = mix(-half_box, half_box, step(0.0, d));
-            vec3 leave = vec3(1e30);
-            for (int k = 0; k < 3; ++k)
-                if (abs(d[k]) > 1e-8)
-                    leave[k] = (face[k] - local[k]) / d[k];
-            const float t = min(min(leave.x, leave.y), leave.z);
-            const vec3 hit = centre + mat3(a0.xyz, a1.xyz, a2.xyz) * (local + d * t);
-            const vec3 toward = hit - a5.xyz;
-            way = dot(toward, toward) > 1e-12 ? normalize(toward) : r;
-        }
-        const vec2 uv = vec2(0.5 + atan(way.z, way.x) / (2.0 * PI), 0.5 - asin(clamp(way.y, -1.0, 1.0)) / PI);
-        const float take = weight * (1.0 - share);
-        sum += textureLod(uEnvSpecular, vec3(uv, abs(a5.w)), lod).rgb * a4.w * take;
-        share += take;
-        own += half_box.x > 0.0 ? 0.0 : take;
-    }
-    return vec4(sum, share);
-}
-
-// The reflection probes' diffuse light for a surface at `p` facing `n` (what one facing that way receives, over pi: the
-// level after their specular ones), blended by their boxes as kin_probe_reflection blends; .a their share. Only the
-// probes that give it (a positive layer: ReflectionProbeSource3D::diffuse), read as if infinitely far (diffuse light
-// barely moves with the parallax).
-vec4 kin_probe_irradiance(vec3 p, vec3 n) {
-    vec3 sum = vec3(0.0);
-    float share = 0.0;
-    const int count = int(frame.probes.x);
-    const vec2 uv = vec2(0.5 + atan(n.z, n.x) / (2.0 * PI), 0.5 - asin(clamp(n.y, -1.0, 1.0)) / PI);
-    for (int i = 0; i < count && share < 0.999; ++i) {
-        const vec4 a5 = frame.probe[i * 6 + 5];
-        if (a5.w < 0.0)
-            continue;
-        const vec4 a0 = frame.probe[i * 6], a1 = frame.probe[i * 6 + 1], a2 = frame.probe[i * 6 + 2];
-        const vec4 a3 = frame.probe[i * 6 + 3];
-        const vec3 q = p - vec3(a0.w, a1.w, a2.w);
-        const vec3 room = a3.xyz - abs(vec3(dot(a0.xyz, q), dot(a1.xyz, q), dot(a2.xyz, q)));
-        const float inside = min(min(room.x, room.y), room.z);
-        if (inside <= 0.0)
-            continue;
-        const float take = (a3.w > 0.0 ? min(inside / a3.w, 1.0) : 1.0) * (1.0 - share);
-        sum += textureLod(uEnvSpecular, vec3(uv, a5.w), frame.probes.y + 1.0).rgb * frame.probe[i * 6 + 4].w * take;
-        share += take;
-    }
-    return vec4(sum, share);
-}
+#define KIN_PROBE_FRAME frame
+#include "kin_reflection_probes.inc.glsl"
+#undef KIN_PROBE_FRAME
 #endif
 
 #if defined(KIN_LIGHT_GRID) && defined(KIN_GI)
@@ -350,7 +282,7 @@ ivec2 kin_ssr_prior_grid() {
     return packed > 0.5 ? ivec2(int(mod(packed, 4096.0)), int(packed / 4096.0)) : (ivec2(frame.ssr.yz) + 1) / 2;
 }
 // A texel of the previous frame's picture at `level` of its pyramid (ssr_pyramid.comp), clamped to the level.
-vec3 kin_ssr_texel(int level, ivec2 q) {
+vec4 kin_ssr_texel(int level, ivec2 q, float depth) {
     const ivec2 grid = kin_ssr_prior_grid();
     uint first = uint(frame.ssr_pyramid.z);
     ivec2 size = grid;
@@ -360,21 +292,51 @@ vec3 kin_ssr_texel(int level, ivec2 q) {
     }
     q = clamp(q, ivec2(0), size - 1);
     const uint at = first + uint(q.y * size.x + q.x) * 2u;
-    return vec3(unpackHalf2x16(kin_ssr[at]), unpackHalf2x16(kin_ssr[at + 1u]).x);
+    const vec4 sample_value = vec4(unpackHalf2x16(kin_ssr[at]), unpackHalf2x16(kin_ssr[at + 1u]));
+    if (depth <= 0.0)
+        return sample_value;
+    // Reject coarse texels across a depth edge or with too many missing rays.
+    const float weight = 1.0 - smoothstep(0.03, 0.12, abs(sample_value.a - depth) / depth);
+    return vec4(sample_value.rgb * weight, weight);
 }
 // The picture at `uv` (0..1, top row first), bilinear in a level, mixed between two levels.
-vec3 kin_ssr_picture(vec2 uv, float level) {
-    vec3 c[2];
+vec4 kin_ssr_filtered(vec2 uv, float level, float depth) {
+    vec4 c[2];
     for (int i = 0; i < 2; ++i) {
         const int l = min(int(level) + i, int(frame.ssr_pyramid.x) - 1);
         const ivec2 size = max(kin_ssr_prior_grid() >> l, ivec2(1));
         const vec2 at = uv * vec2(size) - 0.5;
         const ivec2 base = ivec2(floor(at));
         const vec2 f = at - vec2(base);
-        c[i] = mix(mix(kin_ssr_texel(l, base), kin_ssr_texel(l, base + ivec2(1, 0)), f.x),
-                   mix(kin_ssr_texel(l, base + ivec2(0, 1)), kin_ssr_texel(l, base + ivec2(1, 1)), f.x), f.y);
+        c[i] = mix(mix(kin_ssr_texel(l, base, depth), kin_ssr_texel(l, base + ivec2(1, 0), depth), f.x),
+                   mix(kin_ssr_texel(l, base + ivec2(0, 1), depth), kin_ssr_texel(l, base + ivec2(1, 1), depth), f.x), f.y);
     }
     return mix(c[0], c[1], fract(level));
+}
+vec3 kin_ssr_picture(vec2 uv, float level) {
+    return kin_ssr_filtered(uv, level, 0.0).rgb;
+}
+// Native hits carry current linear radiance and distance. Keep sharp reflections at full resolution.
+vec4 kin_ray_reflection(float depth, float roughness) {
+    const ivec2 grid = ivec2(frame.ssr.yz);
+    const ivec2 at = clamp(ivec2(gl_FragCoord.xy), ivec2(0), grid - 1);
+    const bool glossy = frame.ssr_pyramid.x < 0.0;
+    const uint i = uint(at.y * grid.x + at.x) * (glossy ? 4u : 3u);
+    if (depth <= 0.0 || abs(uintBitsToFloat(kin_ssr[i + 2u]) - depth) > 0.002 * depth + 0.001)
+        return vec4(0.0);
+    const vec4 hit = vec4(unpackHalf2x16(kin_ssr[i]), unpackHalf2x16(kin_ssr[i + 1u]));
+    if (hit.w <= 0.0)
+        return vec4(0.0);
+    if (glossy)
+        return vec4(hit.rgb / max(hit.w, 1e-5), hit.w * (frame.ssr.x - 2.0));
+    const float width = roughness * roughness * hit.w / (depth + hit.w) * frame.ssr_pyramid.y * 0.5 * float(grid.y);
+    vec3 colour = hit.rgb;
+    if (width > 0.5 && frame.ssr_pyramid.x > 0.5) {
+        const float level = clamp(log2(width * 0.5), 0.0, frame.ssr_pyramid.x - 1.0);
+        const vec4 blurred = kin_ssr_filtered(gl_FragCoord.xy / vec2(grid), level, depth);
+        colour = mix(colour, blurred.rgb / max(blurred.a, 1e-4), smoothstep(0.5, 2.0, width) * blurred.a);
+    }
+    return vec4(colour, frame.ssr.x - 2.0);
 }
 // The reflection at `p` (world) along `r` (this fragment's own: its normal map's) and its share (a). The grid texels
 // round the pixel (its own: the trace is a texel a pixel) that traced this fragment's surface (by their depth: an edge's other side, or what glass is in
@@ -383,90 +345,82 @@ vec3 kin_ssr_picture(vec2 uv, float level) {
 // surface is rougher and the hit further): blurred for a rough surface. Each texel's own look-up, weighed (not their
 // distances averaged: along a reflected edge one meets the thing and the next what is behind it, and a distance
 // between the two reads neither, in steps of the grid).
-vec4 kin_ssr_reflection(float depth, vec3 p, vec3 r, float roughness) {
-    const ivec2 grid = ivec2(frame.ssr.yz);
-    const vec2 at = gl_FragCoord.xy - 0.5; // (a texel a pixel: its own)
-    const ivec2 base = ivec2(floor(at));
-    const vec2 f = at - vec2(base);
-    const float alpha = roughness * roughness;
-    vec3 colour = vec3(0.0);
-    float shown = 0.0, weights = 0.0, hit_distance = 0.0;
+// Only use the previous picture where that camera saw the hit. Allow for the half-size
+// depth grid and for the normal map turning the reflection away from the traced direction.
+float kin_ssr_visibility(vec2 uv, float depth, ivec2 prior) {
+    // Test the same four texels that contribute to a sharp reflection. At a silhouette a
+    // single depth can belong to the background while most of the colour is foreground.
+    const vec2 centre_uv = uv * vec2(prior) - 0.5;
+    const ivec2 base = ivec2(floor(centre_uv));
+    const vec2 f = fract(centre_uv);
+    const float tolerance = 0.05 + 0.03 * depth;
+    float support = 0.0;
     for (int k = 0; k < 4; ++k) {
         const ivec2 o = ivec2(k & 1, k >> 1);
-        const ivec2 q = clamp(base + o, ivec2(0), grid - 1);
-        const uint i = uint(q.y * grid.x + q.x) * 3u;
-        const float traced = uintBitsToFloat(kin_ssr[i + 2u]);
-        const float near = abs(traced - depth) < 0.02 * depth + 0.05 ? 1.0 : 0.0;
-        const float w = (o.x == 1 ? f.x : 1.0 - f.x) * (o.y == 1 ? f.y : 1.0 - f.y) * near;
-        weights += w;
-        const float share = unpackHalf2x16(kin_ssr[i + 1u]).x;
-        if (w <= 0.0 || share <= 0.0)
-            continue;
-        const float distance = uintBitsToFloat(kin_ssr[i]);
-        const vec4 clip = frame.ssr_previous * vec4(p + r * distance, 1.0);
-        if (clip.w <= 1e-4)
-            continue;
-        const vec2 ndc = clip.xy / clip.w;
-        const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        const vec2 edge = min(uv, 1.0 - uv);
-        const float s = share * smoothstep(0.0, 0.08, min(edge.x, edge.y)) * w;
-        if (s <= 0.0)
-            continue;
-        // The lobe's width where it meets what it reflects (GGX's, about alpha a unit away), in the grid's pixels there.
-        const float width =
-            1.5 * alpha * distance * frame.ssr_pyramid.y / clip.w * 0.5 * float(kin_ssr_prior_grid().y);
-        const float level = clamp(log2(max(width, 1.0)), 0.0, frame.ssr_pyramid.x - 1.0);
-        colour += kin_ssr_picture(uv, level) * s;
-        shown += s;
-        hit_distance += distance * s;
+        const ivec2 q = clamp(base + o, ivec2(0), prior - 1);
+        const uint word = uint(frame.ssr_pyramid.z) + uint(q.y * prior.x + q.x) * 2u + 1u;
+        const float seen = unpackHalf2x16(kin_ssr[word]).y;
+        const float valid = seen > 0.0 ? 1.0 - smoothstep(tolerance, 2.0 * tolerance, abs(seen - depth)) : 0.0;
+        const vec2 weights = mix(1.0 - f, f, vec2(o));
+        support += weights.x * weights.y * valid;
     }
-    // A rough surface's lobe spreads over its neighbours' rays: where some hit and some miss (the edge of what it
-    // reflects), its reflection fades in over the lobe's width, as a path tracer's does, rather than at the one texel
-    // where its own ray stops hitting. Twelve more texels on two rings as wide as the lobe is on the screen here (the
-    // hits' own distance, else a metre's), their hits and misses counted (their colour: this texel's look-up, or the
-    // ring's hits' mean distance's).
-    const float lobe = 1.5 * alpha * (shown > 1e-4 ? hit_distance / shown : 1.0);
+    return smoothstep(0.0, 0.5, support);
+}
+
+// A trace texel covers one pixel. Use its own hit distance along the fragment's mapped reflection.
+// On rough surfaces nearby hits also soften the transition to the probe at a reflected silhouette.
+vec4 kin_ssr_reflection(float depth, vec3 p, vec3 r, float roughness) {
+    const ivec2 grid = ivec2(frame.ssr.yz);
+    const ivec2 at = clamp(ivec2(gl_FragCoord.xy), ivec2(0), grid - 1);
+    const uint centre = uint(at.y * grid.x + at.x) * 3u;
+    if (abs(uintBitsToFloat(kin_ssr[centre + 2u]) - depth) >= 0.02 * depth + 0.05)
+        return vec4(0.0); // a different receiver (e.g. behind glass)
+
+    float share = unpackHalf2x16(kin_ssr[centre + 1u]).x;
+    float distance = uintBitsToFloat(kin_ssr[centre]);
+    const float alpha = roughness * roughness;
+    const float lobe = 1.5 * alpha * (share > 0.0 ? distance : 1.0);
     const float radius = min(lobe * frame.ssr_pyramid.y / max(depth, 1e-3) * 0.5 * float(grid.y), 16.0);
     if (radius >= 1.5) {
-        const float own = weights > 1e-4 ? shown / weights : 0.0;
         float ring_shown = 0.0, ring_weights = 0.0, ring_distance = 0.0;
         for (int k = 0; k < 12; ++k) {
             const float turn = float(k) * 1.0471976 + (k >= 6 ? 0.5235988 : 0.0);
             const vec2 offset = vec2(cos(turn), sin(turn)) * (k >= 6 ? radius : 0.5 * radius);
-            const ivec2 q = clamp(ivec2(floor(at + offset + 0.5)), ivec2(0), grid - 1);
+            const ivec2 q = clamp(at + ivec2(floor(offset + 0.5)), ivec2(0), grid - 1);
             const uint i = uint(q.y * grid.x + q.x) * 3u;
             const float traced = uintBitsToFloat(kin_ssr[i + 2u]);
-            // (Its own surface: along a slope, as far off in depth as the ring is wide allows.)
+            // Allow the depth to change along a sloping receiver.
             if (abs(traced - depth) > (0.02 + 0.004 * radius) * depth + 0.05)
                 continue;
-            const float share = unpackHalf2x16(kin_ssr[i + 1u]).x;
+            const float weight = unpackHalf2x16(kin_ssr[i + 1u]).x;
             ring_weights += 1.0;
-            ring_shown += share;
-            ring_distance += share * uintBitsToFloat(kin_ssr[i]);
+            ring_shown += weight;
+            ring_distance += weight * uintBitsToFloat(kin_ssr[i]);
         }
-        if (shown <= 1e-4 && ring_shown > 1e-4) {
-            const vec4 clip = frame.ssr_previous * vec4(p + r * (ring_distance / ring_shown), 1.0);
-            if (clip.w > 1e-4) {
-                const vec2 ndc = clip.xy / clip.w;
-                const vec2 uv = vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-                const float width = 1.5 * alpha * (ring_distance / ring_shown) * frame.ssr_pyramid.y / clip.w * 0.5 *
-                                    float(kin_ssr_prior_grid().y);
-                colour = kin_ssr_picture(uv, clamp(log2(max(width, 1.0)), 0.0, frame.ssr_pyramid.x - 1.0));
-                shown = 1.0;
-                const vec2 edge = min(uv, 1.0 - uv);
-                ring_shown *= smoothstep(0.0, 0.08, min(edge.x, edge.y));
-            }
-        }
-        if (shown > 1e-4) {
-            // (The four's share as four taps, and the ring's.)
-            const float share = (own * 4.0 + ring_shown) / (4.0 + ring_weights);
-            return vec4(colour / shown, share);
-        }
-        return vec4(0.0);
+        if (share <= 0.0 && ring_shown > 1e-4)
+            distance = ring_distance / ring_shown;
+        share = (share * 4.0 + ring_shown) / (4.0 + ring_weights);
     }
-    if (weights <= 1e-4 || shown <= 1e-4)
+    if (share <= 1e-4)
         return vec4(0.0);
-    return vec4(colour / shown, shown / weights);
+
+    // Check the previous camera's view of the hit, including a hit borrowed from the rings.
+    // The projected w is that camera's linear depth (SSR only runs for perspective views).
+    const vec4 clip = frame.ssr_previous * vec4(p + r * distance, 1.0);
+    if (clip.w <= 1e-4)
+        return vec4(0.0);
+    const vec2 uv = clip.xy / clip.w * vec2(0.5, -0.5) + 0.5;
+    const vec2 edge = min(uv, 1.0 - uv);
+    share *= smoothstep(0.0, 0.13, min(edge.x, edge.y));
+    if (share <= 1e-4)
+        return vec4(0.0);
+    const ivec2 prior = kin_ssr_prior_grid();
+    share *= kin_ssr_visibility(uv, clip.w, prior);
+    if (share <= 1e-4)
+        return vec4(0.0);
+    const float width = 1.5 * alpha * distance * frame.ssr_pyramid.y / clip.w * 0.5 * float(prior.y);
+    const float level = clamp(log2(max(width, 1.0)), 0.0, frame.ssr_pyramid.x - 1.0);
+    return vec4(kin_ssr_picture(uv, level), share);
 }
 #endif
 
@@ -1255,6 +1209,9 @@ float kin_local_thickness(int layer, vec3 l) {
 }
 #endif
 
+#define KIN_LAMP_FRAME frame
+#include "kin_portal_lamp.inc.glsl"
+
 #ifdef KIN_LIGHTS
 // A light of `radius_squared` (its size, squared: colour.w) `d2` away is a sphere, not a point: its highlight is never
 // sharper than the angle it spans (as the sun's disc; a near-mirror's point-light peak is thinner than a pixel, so it
@@ -1275,7 +1232,7 @@ vec3 kin_point_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour
     const float r2 = d2 / (at.w * at.w);
     const float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
     const float k = window * window / max(d2, colour.w);
-    if (k <= 0.0) {
+    if (k <= 0.0 || kin_lamp_path(vWorld, to, 0) < 0.0) {
         return vec3(0.0);
     }
     const vec3 toward = to * inversesqrt(max(d2, 1e-8));
@@ -1313,17 +1270,132 @@ vec3 kin_point_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour
 #endif
 }
 
+// Fraction of a square pixel on one side of an edge. Along the edge normal the
+// two pixel axes project to intervals of lengths a >= b. Their sum has a linear
+// density ramp of length b at either end and a flat middle. Integrate the nearer
+// tail so an almost axis-aligned edge does not subtract two large squares.
+vec2 kin_edge_area(vec2 distance, vec2 a, vec2 b) {
+    const vec2 d = max(0.5 * (a + b) - abs(distance), vec2(0.0));
+    const vec2 ramp = min(d, b);
+    const vec2 tail = (d - ramp + 0.5 * ramp * ramp / max(b, vec2(1e-9))) / max(a, vec2(1e-9));
+    return mix(tail, 1.0 - tail, greaterThanEqual(distance, vec2(0.0)));
+}
+
+// Signed area swept by one side of the projected pixel inside a rectangle
+// from (0,0) to size. Clip to the row interval, then integrate the clamped
+// x coordinate along y. The part between the two vertical edges is linear.
+float kin_clipped_side(vec2 start, vec2 delta, vec2 size) {
+    if (abs(delta.y) < 1e-7) return 0.0;
+    const vec2 t = clamp((vec2(0.0, size.y) - start.y) / delta.y, 0.0, 1.0);
+    const vec2 x = start.x + delta.x * t;
+    const float left = min(x.x, x.y), right = max(x.x, x.y);
+    const float a = clamp(left, 0.0, size.x), b = clamp(right, 0.0, size.x);
+    const float beyond = max(right - size.x, 0.0);
+    const float average = a + (b - a) * (0.5 * (b - a) + beyond) / max(right - left, 1e-7);
+    return average * abs(t.y - t.x) * delta.y;
+}
+
+// Project a pixel onto the opening along rays to the lamp. When the edge filter
+// is subpixel, integrate the covered interval instead of testing only the centre.
+// Move the shadow lookup onto that interval too, or the map can miss a blocker.
+float kin_slit_coverage(int i, int layer, vec3 to, vec3 dx, vec3 dy, inout vec3 receiver,
+                        inout KinShadowFootprint shadow) {
+    const vec4 plane = frame.portal[i].plane;
+    const float along = dot(plane.xyz, to);
+    if (along >= -1e-6) return 0.0;
+    const float t = -dot(plane, vec4(receiver, 1.0)) / along;
+    if (t <= 0.0 || t >= 1.0) return 0.0;
+    const vec3 x = frame.portal[i].x.xyz, y = frame.portal[i].y.xyz;
+    const vec3 u = dx - to * (dot(plane.xyz, dx) / along);
+    const vec3 v = dy - to * (dot(plane.xyz, dy) / along);
+    const vec2 du = (1.0 - t) * vec2(dot(x, u), dot(y, u));
+    const vec2 dv = (1.0 - t) * vec2(dot(x, v), dot(y, v));
+    const vec2 pixel = abs(du) + abs(dv);
+    const vec2 half_size = vec2(frame.portal[i].direction.w, frame.portal[i].aperture.x);
+    const vec4 at = vec4(receiver + t * to, 1.0);
+    const vec2 centre = vec2(dot(frame.portal[i].x, at), dot(frame.portal[i].y, at));
+    const vec2 margin = half_size - abs(centre);
+    if (any(lessThanEqual(margin, -0.5 * pixel))) return 0.0;
+    vec2 blend = vec2(1.0);
+    vec2 scale = vec2(0.0);
+    if (layer >= 0) {
+        const vec2 texel = kin_lamp_texel(half_size, -along * (1.0 - t), layer);
+        const vec2 width = 3.0 * texel * locals.local_b[layer].z;
+        // The usual inward fade and shadow grid already resolve both axes.
+        if (all(greaterThanEqual(width, 0.5 * pixel))) return 1.0;
+        blend = 1.0 - smoothstep(vec2(0.25), vec2(0.5), width / max(pixel, vec2(1e-9)));
+        scale = 1.0 / max(texel, vec2(1e-9));
+    }
+    const vec2 a = max(abs(du), abs(dv)), b = min(abs(du), abs(dv));
+    const vec2 lo = max(-0.5 * pixel, -half_size - centre);
+    const vec2 hi = min(0.5 * pixel, half_size - centre);
+    const vec2 inside = step(vec2(0.0), margin);
+    vec2 shift = max(blend, 1.0 - inside) * (lo + hi) * 0.5;
+    if (layer >= 0) {
+        // A tiny overlap can be narrower than the fixed shadow kernel. Keep
+        // its outer taps and their bilinear neighbours inside the opening.
+        const vec2 inset = (1.0 + locals.local_b[layer].z) / scale;
+        const vec2 limit = max(half_size - inset, vec2(0.0));
+        shift = mix(shift, clamp(shift, -limit - centre, limit - centre), blend);
+        shadow.span = (hi - lo) * scale * blend;
+        shadow.offset = shift * scale;
+        shadow.radius = 0.5 * pixel * scale;
+        shadow.ramp = b * scale;
+        // The shifted lookup and its taps lie on the receiver plane. Reciprocal
+        // light depth is affine in the map, even on a steeply tilted surface.
+        const vec3 normal = cross(dx, dy);
+        const float facing = dot(normal, -to);
+        if (abs(facing) > 1e-5 * length(normal) * length(to))
+            shadow.gradient = vec2(dot(normal, x), dot(normal, y)) / (facing * (-along * (1.0 - t)) * scale);
+    }
+    if (all(greaterThanEqual(margin, 0.5 * pixel))) return 1.0;
+    const vec2 fraction = kin_edge_area(margin, a, b) - kin_edge_area(margin - 2.0 * half_size, a, b);
+    const vec2 coverage = mix(inside, fraction, blend);
+    float area = coverage.x * coverage.y;
+    // At a corner both cuts act on the same pixel. Integrate their intersection
+    // once, retaining the one-edge result for a degenerate projection.
+    if (all(lessThan(margin, 0.5 * pixel)) && all(greaterThan(blend, vec2(0.0)))) {
+        const vec2 uv = du / pixel, vv = dv / pixel;
+        const float determinant = abs(uv.x * vv.y - uv.y * vv.x);
+        if (determinant > 1e-5) {
+            const vec2 start = -0.5 * (uv + vv) - lo / pixel;
+            const vec2 size = (hi - lo) / pixel;
+            const float swept = kin_clipped_side(start, uv, size) + kin_clipped_side(start + uv, vv, size)
+                              - kin_clipped_side(start + vv, uv, size) - kin_clipped_side(start, vv, size);
+            const float joint = min(abs(swept) / determinant, 1.0);
+            area += blend.x * blend.y * (joint - fraction.x * fraction.y);
+        }
+    }
+    receiver += (x * shift.x + y * shift.y) / (1.0 - t);
+    return clamp(area, 0.0, 1.0);
+}
+
 // A spot light's: a point light's falloff inside a cone (glTF's punctual spot: the square of the linear step of the
 // cosine between the inner and the outer angle; axis.w the outer's, more.x 1 / (cos inner - cos outer)), its shadow
-// from its layer of the local array (more.y, -1: none).
-vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour, vec4 axis, vec4 more) {
+// from its layer of the local array (more.y, -1: none). A portal lamp stores the link in more.z.
+// Both kinds use one perspective map. A transported point has a constant cone and more.w = 1.
+vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour, vec4 axis, vec4 more, vec3 dx, vec3 dy) {
     const vec3 to = at.xyz - vWorld;
     const float d2 = dot(to, to);
     const float r2 = d2 / (at.w * at.w);
     const float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
     const vec3 toward = to * inversesqrt(max(d2, 1e-8));
     const float step_in_cone = clamp((dot(-toward, axis.xyz) - axis.w) * more.x, 0.0, 1.0);
-    const float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
+    float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
+    vec3 receiver = vWorld;
+    KinShadowFootprint shadow = kin_plain_shadow;
+    if (KIN_HAS_PORTALS) {
+        if (k > 0.0 && frame.portal_sun.x > 0.0) {
+            if (more.z > 0.0)
+                k *= kin_slit_coverage(int(more.z) - 1, int(more.y), to, dx, dy, receiver, shadow);
+            if (k > 0.0)
+                k *= kin_lamp_aperture(receiver, at.xyz - receiver, more);
+        }
+    } else if (frame.portal_sun.x > 0.0) {
+        // Never, but the compiler cannot tell: sure of a plain footprint, it would round the shadow's look-up another
+        // way than the whole shader does (a step of 255 in a pixel here and there).
+        shadow.span = at.xy;
+    }
     if (k <= 0.0) {
         return vec3(0.0);
     }
@@ -1335,11 +1407,12 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
         && (!behind || kin_backlit(s))
 #endif
     ) {
-        seen = local_shadow(int(more.y), through_offset, toward, sqrt(d2));
+        seen = local_shadow_at(int(more.y), through_offset, toward, sqrt(d2), receiver, shadow);
     }
     const Surface sphere = kin_sphere_light(s, colour.w, d2);
 #ifdef KIN_DIRECT_LIGHT
-    return kin_direct_light(sphere, toward, colour.rgb * k, seen, KIN_LIGHT_SPOT, at.xyz, sqrt(d2));
+    return kin_direct_light(sphere, toward, colour.rgb * k, seen, more.w > 0.5 ? KIN_LIGHT_POINT : KIN_LIGHT_SPOT,
+                            at.xyz, sqrt(d2));
 #else
     vec3 through = vec3(0.0);
 #ifdef KIN_SUBSURFACE
@@ -1354,88 +1427,7 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
 #endif
 
 #if defined(KIN_GI) && defined(KIN_LIGHT_GRID)
-// An area light's reflection (Heitz et al.'s linearly transformed cosines, three.js's horizon-clipped form): the
-// tables' bilinear fetch, an edge's integral, and a polygon's form from its corners' unit directions (in the
-// surface's frame through LTC's inverse for the GGX lobe; in world space for the diffuse form factor). Wound
-// counter-clockwise as seen from the fragment.
-vec4 kin_ltc_fetch(int table, float roughness, float n_v) {
-    const vec2 at = vec2(clamp(roughness, 0.0, 1.0), sqrt(1.0 - clamp(n_v, 0.0, 1.0))) * 63.0;
-    const ivec2 i = ivec2(floor(at)), j = min(i + 1, ivec2(63));
-    const vec2 f = at - vec2(i);
-    const int base = table * 4096;
-    const vec4 a = kin_area_ltc[base + i.y * 64 + i.x], b = kin_area_ltc[base + i.y * 64 + j.x];
-    const vec4 c = kin_area_ltc[base + j.y * 64 + i.x], d = kin_area_ltc[base + j.y * 64 + j.x];
-    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-}
-vec3 kin_ltc_edge(vec3 v1, vec3 v2) {
-    const float x = dot(v1, v2), y = abs(x);
-    const float a = 0.8543985 + (0.4965155 + 0.0145206 * y) * y, b = 3.4175940 + (4.1616724 + y) * y;
-    const float v = a / b;
-    const float theta_sintheta = x > 0.0 ? v : 0.5 * inversesqrt(max(1.0 - x * x, 1e-7)) - v;
-    return cross(v1, v2) * theta_sintheta;
-}
-// The horizon-clipped form of the polygon whose corners are seen from the fragment along the unit directions c0..c3
-// (c3 unused for a triangle), `up` the horizon's normal in their space.
-float kin_ltc_form(vec3 c0, vec3 c1, vec3 c2, vec3 c3, bool triangle, vec3 up) {
-    vec3 f = kin_ltc_edge(c0, c1) + kin_ltc_edge(c1, c2);
-    if (triangle) {
-        f += kin_ltc_edge(c2, c0);
-    } else {
-        f += kin_ltc_edge(c2, c3) + kin_ltc_edge(c3, c0);
-    }
-    const float l = length(f);
-    return max((l * l + dot(f, up)) / (l + 1.0), 0.0);
-}
-// The area lights' reflection at the fragment: each emitter's GGX by its LTC, unshadowed, times the share of the
-// diffuse light the exact pass found unshadowed (`shadowed`, gi_area.comp's, over the same lights' unshadowed form
-// factors): one visibility for every emitter, exact where one light dominates.
-vec3 kin_area_specular(Surface s, vec3 n, float roughness, vec3 shadowed) {
-    const vec3 p = vWorld;
-    vec3 t1 = s.v - n * dot(s.v, n);
-    t1 = dot(t1, t1) > 1e-12 ? normalize(t1) : normalize(abs(n.y) < 0.9 ? cross(n, vec3(0, 1, 0)) : cross(n, vec3(1, 0, 0)));
-    const vec3 t2 = -cross(n, t1);
-    const mat3 frame_to = transpose(mat3(t1, t2, n));
-    const vec4 m1 = kin_ltc_fetch(0, roughness, s.n_v), m2 = kin_ltc_fetch(1, roughness, s.n_v);
-    // LTC's inverse transform in the surface's frame, with that frame's turn: one matrix for the corners.
-    const mat3 to_ltc = mat3(vec3(m1.x, 0, m1.y), vec3(0, 1, 0), vec3(m1.z, 0, m1.w)) * frame_to;
-    const vec3 fresnel = s.f0 * m2.x + (vec3(1.0) - s.f0) * m2.y;
-    vec3 diffuse = vec3(0.0), specular = vec3(0.0);
-    const uint emitters = uint(frame.gi.z + 0.5);
-    for (uint e = 0u; e < emitters; ++e) {
-        const vec4 E0 = kin_area_shading[e * 5u], E1 = kin_area_shading[e * 5u + 1u], E2 = kin_area_shading[e * 5u + 2u];
-        const vec4 EN = kin_area_shading[e * 5u + 3u], ER = kin_area_shading[e * 5u + 4u];
-        const bool triangle = E0.w > 0.5;
-        if (EN.w < 0.5 && dot(p - E0.xyz, EN.xyz) <= 0.0) {
-            continue; // behind a one-sided emitter
-        }
-        vec3 q0 = E0.xyz, q1 = E0.xyz + E1.xyz, q2 = E0.xyz + E1.xyz + E2.xyz, q3 = E0.xyz + E2.xyz;
-        if (dot(cross(E1.xyz, E2.xyz), p - q0) < 0.0) {
-            // Counter-clockwise from p: turn it round.
-            const vec3 t = q1;
-            q1 = triangle ? q2 : q3;
-            if (triangle) {
-                q2 = t;
-            } else {
-                q3 = t;
-            }
-        }
-        if (triangle) {
-            q3 = q2; // (a triangle has three corners)
-        }
-        // Wholly below the horizon: neither form sees any of it.
-        if (max(max(dot(q0 - p, n), dot(q1 - p, n)), max(dot(q2 - p, n), dot(q3 - p, n))) <= 0.0) {
-            continue;
-        }
-        const vec3 d0 = normalize(q0 - p), d1 = normalize(q1 - p), d2 = normalize(q2 - p), d3 = normalize(q3 - p);
-        // The form factor, in world space: the surface's frame (t1, t2, n) is left-handed, so its z is -n here.
-        diffuse += ER.rgb * kin_ltc_form(d0, d1, d2, d3, triangle, -n);
-        specular += ER.rgb * kin_ltc_form(normalize(to_ltc * d0), normalize(to_ltc * d1), normalize(to_ltc * d2),
-                                          normalize(to_ltc * d3), triangle, vec3(0.0, 0.0, 1.0));
-    }
-    const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-    const float seen = clamp(dot(shadowed, luma) / max(dot(diffuse * frame.gi.w, luma), 1e-6), 0.0, 1.0);
-    return specular * fresnel * s.boost * (frame.gi.w * seen);
-}
+#include "kin_area_specular.inc.glsl"
 #endif
 
 // The light of the scene on a surface (kin_lit's), with its backlight and clear coat.
@@ -1508,7 +1500,11 @@ vec3 kin_lit_surface(KinSurface surface) {
     // Compute derivatives before the varying sun-facing branch as well as
     // cascade selection/blending and map-edge exits.
     vec3 world_dx = vec3(0.0), world_dy = vec3(0.0);
-    if (frame.shadow.y > 0.5) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
+    bool need_derivatives = sun_derivatives();
+#ifdef KIN_LIGHTS
+    need_derivatives = need_derivatives || locals.local.y > 0.0;
+#endif
+    if (need_derivatives) { world_dx = dFdx(vWorld); world_dy = dFdy(vWorld); }
 #ifdef KIN_LIGHTS
     const vec3 offset_normal = shadow_offset_normal(n); // the moon's and the local lights' shadows, as the sun's
 #endif
@@ -1555,12 +1551,11 @@ vec3 kin_lit_surface(KinSurface surface) {
     }
 #endif
     // (A baked sun's light through them too: it is drawn nowhere, and has no shadow map.)
-    for (int i = 0; i < (frame.sun_color.w < 0.5 ? int(frame.portal_sun.x) : 0); ++i) {
+    for (int i = 0; i < (KIN_HAS_PORTALS && frame.sun_color.w < 0.5 ? int(frame.portal_sun.x + frame.portal_sun.w) : 0); ++i) {
         const KinPortalSun p = frame.portal[i];
         const vec3 portal_offset = shadow_offset_normal(n);
         const vec3 offset = dot(n, p.direction.xyz) <= 0.0 && kin_backlit(s) ? -portal_offset : portal_offset;
-        const float seen = kin_portal_sunlight(p, vWorld, offset, uShadow, frame.portal_sun.y,
-                                              frame.portal_sun.z, material.params.z > 0.5);
+        const float seen = kin_sun_beam(i, vWorld, offset, uShadow, material.params.z > 0.5);
         Surface sun_surface = s;
         sun_surface.alpha = max(s.alpha, frame.sun_direction.w);
         sun_surface.coat_alpha = max(s.coat_alpha, frame.sun_direction.w);
@@ -1571,7 +1566,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         light += shade(sun_surface, p.direction.xyz, frame.sun_color.rgb * seen);
 #endif
     }
-    if (dot(frame.fill_color.rgb, vec3(1.0)) > 0.0) {
+    if (KIN_HAS_FILL && dot(frame.fill_color.rgb, vec3(1.0)) > 0.0) {
 #ifdef KIN_DIRECT_LIGHT
         light += kin_direct_light(s, frame.fill_direction.xyz, frame.fill_color.rgb, moonlight(offset_normal), KIN_LIGHT_FILL, vec3(0.0), 0.0);
 #elif defined(KIN_LIGHTS)
@@ -1580,6 +1575,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         light += shade(s, frame.fill_direction.xyz, frame.fill_color.rgb);
 #endif
     }
+    if (KIN_HAS_LAMPS) {
 #ifdef KIN_LIGHT_GRID
     if (frame.grid.x > 0.5) {
         // The cell: the fragment's tile, and its slice of the view depth (as the cascades measure it).
@@ -1593,9 +1589,9 @@ vec3 kin_lit_surface(KinSurface surface) {
         for (uint j = 0u; j < count; ++j) {
             const KinGridLight g = grid_lights[grid_cells[first + j]];
             light += g.axis.w < -1.5 ? kin_point_light(s, n, offset_normal, g.at, g.colour, g.cone.y)
-                                     : kin_spot_light(s, n, offset_normal, g.at, g.colour, g.axis, g.cone);
+                                     : kin_spot_light(s, n, offset_normal, g.at, g.colour, g.axis, g.cone, world_dx, world_dy);
         }
-    } else {
+    } else if (KIN_HAS_LIGHT_LISTS) {
 #endif
     const int count = int(frame.flags.w);
     for (int i = 0; i < count; ++i) {
@@ -1614,7 +1610,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         const float window = clamp(1.0 - r2 * r2, 0.0, 1.0);
         const float k = window * window / max(d2, frame.lights[2 * i + 1].w);
         // Zero attenuation contributes nothing, including to the specular BRDF.
-        if (k <= 0.0) {
+        if (k <= 0.0 || kin_lamp_path(vWorld, to, 0) < 0.0) {
             continue;
         }
         light += shade(s, to * inversesqrt(max(d2, 1e-8)), frame.lights[2 * i + 1].rgb * k);
@@ -1622,15 +1618,16 @@ vec3 kin_lit_surface(KinSurface surface) {
     }
 #ifdef KIN_LIGHTS
     // Spot lights (the fixed block's): kin_spot_light.
-    const int spot_count = int(locals.counts.x);
+    const int spot_count = int(locals.counts.x + locals.local.y);
     for (int i = 0; i < spot_count; ++i) {
         light += kin_spot_light(s, n, offset_normal, locals.spots[4 * i], locals.spots[4 * i + 1],
-                                locals.spots[4 * i + 2], locals.spots[4 * i + 3]);
+                                locals.spots[4 * i + 2], locals.spots[4 * i + 3], world_dx, world_dy);
     }
 #endif
 #ifdef KIN_LIGHT_GRID
     }
 #endif
+    }
 
     // Ambient, from the sky above to the ground below by which way a
     // direction looks: the diffuse by the normal, the specular by the
@@ -1666,7 +1663,7 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_LIGHT_GRID
     // The reflection probes' diffuse light, in place of the environment's or the hemisphere's where their boxes reach
     // (global illumination's probes, after, still win where they have light).
-    if (frame.probes.x > 0.5) {
+    if (KIN_HAS_REFLECTION_PROBES && frame.probes.x > 0.5) {
         const vec4 lit = kin_probe_irradiance(vWorld, n);
         around = lit.rgb + around * (1.0 - lit.a);
         if (backlit || wrap > 0.5) {
@@ -1696,12 +1693,15 @@ vec3 kin_lit_surface(KinSurface surface) {
             const vec3 open = frame.environment.w > 0.5
                                   ? textureLod(uEnvIrradiance, environment_uv(r), 0.0).rgb * frame.environment.x
                                   : mix(frame.ground_ambient.rgb, frame.ambient.rgb, r.y * 0.5 + 0.5);
-            const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-            const float seen = clamp(dot(traced, luma) / max(dot(open, luma), 1e-6), 0.0, 1.0);
+            // (Colour by colour: a brown wall in front of a blue sky reflects brown, not a dim blue.)
+            const vec3 seen = clamp(traced / max(open, vec3(1e-6)), 0.0, 1.0);
             const float smooth_share = (1.0 - roughness) * (1.0 - roughness);
-            above = mix(above, mix(traced, above * seen, smooth_share), coverage);
+            // What the probes see brighter than that sky is surfaces' light, which the sharp sky would leave out (a
+            // metal under a night sky, over a lit floor).
+            const vec3 surfaces = max(traced - open, vec3(0.0));
+            above = mix(above, mix(traced, above * seen + surfaces, smooth_share), coverage);
             const float coat_smooth = (1.0 - coat_roughness) * (1.0 - coat_roughness);
-            coat_above = mix(coat_above, mix(traced, coat_above * seen, coat_smooth), coverage);
+            coat_above = mix(coat_above, mix(traced, coat_above * seen + surfaces, coat_smooth), coverage);
         }
     }
 #endif
@@ -1732,7 +1732,7 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_LIGHT_GRID
     // The reflection probes', in place of the environment's (and the GI's) where their boxes reach.
     float own_probe = 0.0; // the share a thing's own probe took (the screen-space reflections leave it)
-    if (frame.probes.x > 0.5) {
+    if (KIN_HAS_REFLECTION_PROBES && frame.probes.x > 0.5) {
         const vec3 r = reflect(-v, n);
         const float footprint = kin_reflection_footprint(n);
         const vec4 probed = kin_probe_reflection(vWorld, r, max(roughness, footprint) * frame.probes.y, own_probe);
@@ -1753,10 +1753,11 @@ vec3 kin_lit_surface(KinSurface surface) {
     // follows them). (Measured outside the branch: derivatives need every pixel of the quad.)
     const float bend = length(fwidth(dot(vNormal, vNormal) > 1e-20 ? normalize(vNormal) : vec3(0.0)));
     const vec3 flat_normal = kin_geometric_normal();
-    if (frame.ssr.x > 0.5 && roughness < frame.ssr.w) {
+    if (KIN_HAS_SCREEN_REFLECTIONS && frame.ssr.x > 0.5 && roughness < frame.ssr.w) {
         const float depth = dot(vWorld - frame.eye.xyz, frame.cascade_forward.xyz);
         const vec3 r = reflect(-v, n);
-        const vec4 screen = kin_ssr_reflection(depth, vWorld, r, roughness);
+        const vec4 screen = frame.ssr.x > 1.5 ? kin_ray_reflection(depth, roughness)
+                                              : kin_ssr_reflection(depth, vWorld, r, roughness);
         // The hit's distance was found along the face's own reflection: followed along one the normal map turned much
         // further (past about 20 degrees) it is no guide, and those keep the probes'.
         const float follows = smoothstep(0.8, 0.95, dot(r, reflect(-v, flat_normal)));
@@ -1781,8 +1782,8 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_GI
     light += s.diffuse * (vec3(1.0) - dielectric) * area_light * keep.x;
 #ifdef KIN_LIGHT_GRID
-    if (frame.gi.y > 0.5 && frame.gi.z > 0.5) {
-        light += kin_area_specular(s, n, roughness, area_light) * keep.y;
+    if (KIN_HAS_AREA_LIGHTS && frame.gi.y > 0.5 && frame.gi.z > 0.5) {
+        light += kin_area_specular(s, n, roughness, area_light, vWorld, uint(frame.gi.z + 0.5), frame.gi.w) * keep.y;
     }
 #endif
 #endif
@@ -1804,7 +1805,8 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_GI
         // GI already estimates bounced light. A pale receiver alone is not evidence of pale neighbours: use the
         // depth visibility for that share rather than inventing additional local bounce light from its albedo.
-        diffuse_visibility = mix(diffuse_visibility, vec3(ao), gi_share);
+        // Traced near light (frame.gi.x: 2) already holds what the short-range horizon estimates.
+        diffuse_visibility = mix(diffuse_visibility, vec3(frame.gi.x > 1.5 ? 1.0 : ao), gi_share);
 #endif
         const vec3 diffuse_light = s.diffuse * (vec3(1.0) - dielectric) * around * diffuse_visibility;
         const vec3 specular_light = reflectance * above * clamp(pow(s.n_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);

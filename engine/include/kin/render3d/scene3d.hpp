@@ -168,7 +168,8 @@ public:
 // What the GI scene takes in of a surface material (SurfaceTraits3D::gi): a stand-in drawn from the surface (its
 // colour and emission over a square); the material without the surface (its colour and emission fields, not its maps,
 // as kin's stock material makes them); nothing (it neither shades nor lights the GI: see-through water).
-enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain };
+// WorldXZ samples the same stand-in as StandIn, tiled every four world units on XZ instead of using mesh UVs.
+enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain, WorldXZ };
 
 struct SurfaceTraits3D {
     // It makes its own emission: the GI scene takes in the stand-in's, whatever the material's emission fields say.
@@ -346,6 +347,12 @@ struct Material3D {
     // Unity's tiling and offset). A transform the model's glTF gives (KHR_texture_transform) is in its UVs already.
     Vec2f uv_scale{1.0f, 1.0f};
     Vec2f uv_offset{0.0f, 0.0f};
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // With native_adaptive_history, keep a separate indirect-light estimate for each switchable
+    // group. Leave the tag in place while setting emissive to zero and restoring it.
+    enum class EmissionGroup : u8 { None, A, B };
+    EmissionGroup native_emission_group = EmissionGroup::None;
+#endif
     bool uv_identity() const { return uv_scale.x == 1 && uv_scale.y == 1 && uv_offset.x == 0 && uv_offset.y == 0; }
 
     void set_emission(LinearRgb color, f32 strength = 1.0f) {
@@ -484,7 +491,20 @@ struct GroundAmbient3D {
     LinearRgb color{0.25f, 0.25f, 0.28f};
 };
 
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+// Experimental stock sun replacement. Unsupported scenes use their ordinary raster shadows.
+// Device creation must also request native ray queries. Distances/offsets are world units.
+struct RayQueryShadow3D {
+    bool enabled = false;
+    bool blas_fast_build = false; // experimental build/trace tradeoff; changing it recreates the native pool
+    f32 max_distance = 100, normal_offset = .002f, min_distance = .001f;
+    u64 max_native_bytes = 32ull * 1024 * 1024;
+};
+#endif
 struct Lights3D {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    RayQueryShadow3D ray_query_shadow;
+#endif
     DirectionalLight3D sun{};
     // A second sun that casts no shadow, to lift the far side (black: none).
     DirectionalLight3D fill{.direction = {0.6f, 0.4f, -0.5f}, .color = {0.0f, 0.0f, 0.0f}};
@@ -561,6 +581,9 @@ struct Lights3D {
     f32 shadow_bias = 1.0f;
     f32 shadow_normal_offset = 1.5f;
     bool shadow_receiver_plane_bias = false;
+    // Full angular diameter of the sun for native shadow filtering, in degrees (0..5).
+    // Zero keeps the fixed 3x3 filter. A positive angle widens shadows away from contact.
+    f32 sun_shadow_angle = 0.0f;
 };
 
 // Ambient occlusion (GTAO) of the scene's own surfaces: how much of the
@@ -627,6 +650,13 @@ struct ScreenSpaceReflections3D {
     f32 max_distance = 40.0f; // how far (world units) a ray goes
     u32 steps = 48;           // marching steps a ray (8 to 128), then a refinement
     f32 intensity = 1.0f;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // With SSR enabled, prefer native mirror rays. Unsupported views keep SSR.
+    bool native_ray_query = false;
+    bool native_glossy = false;                 // GGX samples and reflection history with TAA, mirror rays otherwise
+    bool native_second_bounce = false;          // continue once at polished hits within the same distance budget
+    u64 max_native_bytes = 32ull * 1024 * 1024; // standalone scene only, native GI shares its own arena
+#endif
 };
 
 struct TemporalAA3D {
@@ -873,10 +903,32 @@ struct GiProbes3D {
     // Probes updated each render: those new to their window first, then the others in turn, the levels sharing them
     // 4 : 2 : 1 from the nearest (0: as many as a million rays allow).
     u32 per_render = 2048;
-    // How much of a probe's last answer an update keeps (0 to 0.99): more is steadier, slower. A young probe keeps
-    // less: the mean of its updates so far, until that weighs as much.
+    // Maximum share of the previous result to keep (0 to 0.99). Young probes limit this by age.
+    // When the grid takes multiple batches to fill, the first three lighting samples get weights 1, 2, 3
+    // before applying history limits. Distance moments use equal weights during startup.
+    // After the sun, the sky or a lamp changed, or a door or a wall moved and came to rest, a probe whose light differs
+    // by more than its noise starts again: a long history need not be shortened to keep up with them.
     f32 hysteresis = 0.97f;
     f32 intensity = 1.0f; // their light's strength
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // Experimental triangle-hit gather; unsupported scenes retain voxel gathering.
+    bool native_ray_query = false;
+    // Opt-in stable 16-ray classification plus conservative GPU convergence/periodic refresh.
+    // `rays` remains the lighting budget; classification rays are additional and share the total ray cap.
+    bool native_adaptive_updates = false;
+    // Shorten irradiance history after a large step in sun colour or intensity. Independent of update skipping.
+    bool native_adaptive_history = false;
+    // Fixed per-view arena for geometry, hit attributes and acceleration structures.
+    u64 max_native_bytes = 32ull * 1024 * 1024;
+    // How far (world units, off at 0) short rays look for what the probes are too coarse to see near each receiver: a
+    // window's recess, a kerb's foot, folds. Its light replaces the probes' from there, and ambient occlusion on it.
+    // About a metre at human scale. Needs temporal anti-aliasing. Lights its hits, and holds its scene, as
+    // Scene3D::ssr's rays do (its max_distance and max_native_bytes), which need not be enabled.
+    f32 native_near_reach = 0.0f;
+#endif
+    // Smooth diffuse probe noise across a continuous receiver in the view. Radius in finest probe spacings
+    // (0 to 2, off at 0). Larger footprints trade indirect shadow detail for steadier lighting.
+    f32 filter_radius = 0.0f;
 };
 
 // Global illumination (docs/rendering_3d.md, "Global illumination"; docs/3d_plan.md, G5): light that reaches a surface
@@ -1240,6 +1292,9 @@ public:
         // not change with it.
         u8 material_edits = 0;
         bool material_live() const { return material_edits > 8; }
+        // Within draw_identity(), the draw_revision() at submission, extension or material replacement.
+        // Poses, edits through exposed instance spans, batch contents and texture updates are independent.
+        u64 revision = 0;
     };
     using InstanceGroup = InstanceGroup3D;
     // A batch of particles (draw_particles): its look and sprites [first, first + count) of particle_sprites().
