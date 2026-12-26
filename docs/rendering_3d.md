@@ -562,6 +562,20 @@ surfaces retain the general shader. The four optional base/fog/light variants
 preserve shading arithmetic and fall back when unavailable. No early-fragment-test
 mode is forced, and no new quality setting or render target is introduced.
 
+The lit shaders carry every feature a frame may have: light through portals, soft
+sun shadows, screen-space and traced reflections, reflection probes, lamps, the
+fill light, area lights. Code that a frame never runs still costs each pixel, so
+a few renders into a scene the main pass moves to pipelines made without what the
+scene lacks. They are compiled in the background, one at a time; until one is
+ready its draws keep the whole shader, and a feature that is turned on is drawn by
+the whole shaders at once. The picture is the same. Material graphs, surface
+shaders and custom materials built with the current shader includes take part (up
+to 32 MB of their code is kept for it); older ones keep the whole shader. GLSL
+specialization constants 900 to 911 are reserved for this
+(`kin_features.inc.glsl`). `debug.shaders_without_unused = false` turns it off,
+and `shader_features_off` and `pipelines_pending` in the debug stats show its
+state. Builds without threads always use the whole shaders.
+
 `debug.cache_draw_commands = false` selects ordinary main draw preparation and
 submission; `debug.draw_command_budget` reduces the CPU and GPU-material caps,
 each clamped to 4 MiB (the material cap covers the records; surface-shader
@@ -1198,7 +1212,9 @@ the plan's G5b results.
 - **The GI scene:** voxels of `cell` units over `area`, in `levels` levels (3, up to `max_gi_levels`, 4), each a
   window of `side` x `height` x `side` voxels (128 x 64 x 128, rounded up to whole blocks of 8; at most `max_gi_side`,
   256, a side and `max_gi_voxels`, 4,194,304, in all) and each level's voxels twice the last's: windows round the
-  camera, near it fine and further out coarse, moved a block at a time as it moves. The first level whose window holds
+  camera, near it fine and further out coarse, moved a block at a time as it moves. A window stays over `area`, outside
+  which it would hold nothing: near the ground it starts at the area's bottom instead of half under it, and one larger
+  than the area along an axis stays round its middle there. The first level whose window holds
   the whole area stays over it, and is the last (the first level: a window just big enough). Every voxel holds its
   distance to the nearest voxel a surface is in (up to 8 voxels); each voxel a surface touches holds that surface's
   colour (the base colour, a metal's too: the material's, the copy's tint, the vertices' and the texture's at the
@@ -1212,9 +1228,11 @@ the plan's G5b results.
   draws. Beyond the last window there is nothing (rays that leave it see the sky).
 - **Surface materials** (a surface shader's or a material graph's: `Material3D::surface`) are seen through a stand-in:
   what the surface makes of the material over its UV square (64 texels a side, a square 4 units across seen from
-  above), its base colour and alpha in the base map's place and, for a material that emits, its emission in the
-  emissive map's, made before the first render that needs it (the material drawn unlit, and again lit by nothing,
-  which leaves its emission alone) and again when the material changes (its surface, parameters, maps or colour).
+  above). For opaque surfaces without emission the two draws capture base colour and the occlusion,
+  roughness and metallic channels. The stand-in stores the base colour and a directional metal fraction in
+  alpha. For cutouts or emitters the draws capture the unlit material and its emission in darkness, keeping
+  coverage in alpha and emission in a separate map when present. Kin makes these maps before the first
+  render that needs them and again when the material changes (its surface, parameters, maps or colour).
   Its maps themselves are not read: a graph's base map may hold a mask or a normal map. What the stand-in can't see
   in the surface's SPIR-V is in its `SurfaceTraits3D` (`SurfaceShader3D::traits`), which a material graph's compiler
   fills in: `emission`, the surface makes its own (a graph with an emission output), so the stand-in's emission is
@@ -1232,6 +1250,12 @@ the plan's G5b results.
   at the time of its stand-in; its emission is the voxels' (an emissive map's, not an area light); a World Position
   Offset does not move its voxels. Hardware reflections can add roughness, metallic and tangent-space normal
   detail to the same stand-in. GI alone skips those extra draws and uses the triangle normal for voxel lighting.
+- **World-aligned floors.** A material graph can set `"gi_projection": "world_xz"` at the top level, or a surface
+  shader can use `SurfaceGi3D::WorldXZ`. The voxelizer then looks up the stand-in at `0.5 + position.xz / 4` after
+  transforming the mesh to world space. This preserves the scale and alignment of a one-unit checkerboard across
+  stretched or adjacent meshes. The baked square still repeats every four units and represents flat ground at
+  Y = 0. Use it when the dominant pattern repeats over that square. Nonperiodic noise will repeat too. This
+  affects voxel colour, metal fraction, cutouts and emission. Visible shading and hardware reflection hits are unchanged.
 - **How it is built:** in compute, before the passes that draw. Every voxel a triangle touches (Schwarz and Seidel's
   conservative surface voxelization), so a wall of no thickness has no gap a ray can pass. A voxel's owner, which
   writes its colour, normal and emission, is the touching triangle drawn first, an emissive one before any other (a
@@ -1240,7 +1264,13 @@ the plan's G5b results.
   for occupancy and step length. Each surface voxel also keeps a byte of conservative triangle coverage in
   2 x 2 x 2 subcells, the union of every touching triangle that passes the voxelizer's cutout test. A probe
   ray checks the subcells it crosses before accepting either side of the voxel's owner. A ray through empty
-  subcells continues. Covered and unknown cells keep the coarse entry distance for probe visibility. The owner
+  subcells continues. In partially covered voxels, the voxelizer also bounds the depth of all contributing
+  triangles along a shared axis or face diagonal. A ray whose entire segment misses that interval
+  continues even through a covered subcell. The diagonal handles neighbouring facets that straddle two
+  dominant axes. This refinement requires a single-sided owner with zero encoded metal response, a shared
+  projection that survives normal quantization and a narrow interval after rounding outwards. Mixed
+  projections and broad intervals keep the subcell test alone.
+  Accepted hits keep the coarse entry distance for probe visibility. The owner
   still supplies one normal and material for the whole voxel. Probe placement, direct lighting and voxel debug
   views still use whole voxels. Made again only where
   something changed, by blocks of 8 x 8 x 8 voxels: those a
@@ -1319,12 +1349,30 @@ the plan's G5b results.
   lights the blocks it made and an eighth of all the others in turn (a light that changes is in all of it within eight
   renders). This pass accepts up to 256 local lights, including point and spot images through
   [linked portals](#mirrors-and-portals-on-entities). Ordinary lamps take the first slots.
+- **Sunlight reflected by metal.** At a single-sided metal voxel, probe rays and the radiance debug view
+  redirect a fraction `metallic × (1 − roughness²)` of the ordinary sun's contribution around its reflected
+  direction. The lobe is deliberately broad for sparse probe rays. Its cosine-weighted mean is one, so this
+  redistributes the voxel's reflected power. It is an approximation to glossy bounce lighting.
+  The fraction comes from scalar material fields or from an opaque, non-emitting surface stand-in.
+  Plain materials with metallic-roughness textures, cutout or emitting stand-ins and voxels with faces
+  in both directions retain diffuse transport. Portal beams, lamps, sky, emission, probe feedback and
+  short-range surface lookups keep their existing treatment.
+  The normal alpha byte stores the fraction in codes 128–191. Codes 1–126 also mean zero response
+  and encode a depth range. Codes 1–96 cover up to six of sixteen axial slices. Codes 97–126 cover up
+  to three of ten diagonal slices. Each range uses `base + first_slice + slices * (slice_count - 1)`
+  with zero-based slices and a base of 1 or 97 respectively.
+  Zero means empty and 255 means two-sided. `read_gi_scene` reports 128 for all single-sided voxels.
+  The unused back radiance slot stores the redirected RGB and the direction at
+  the last lighting update, so partial relighting keeps the two in sync. Two-sided voxels keep both slots.
 - **The GI's sun map:** the sun's light reaches a voxel through the sun's own view of the meshes, as the main pass's
   shadows, not through the voxels: an orthographic map (`gi_sun_map_side`, 4096, a side) along the sun over the whole
   of `area` (whatever the camera sees), drawn as the local lights' maps are, before the GI, and kept while nothing in
-  it changes (always, whatever `Lights3D::cache_shadows` says: what is kept is what would be drawn). A voxel's side
-  reads it at four points a third of a voxel from its middle, a voxel out along its normal, so a voxel half in the sun
-  is half lit. The voxels' own march, whose cover is conservative (every voxel a surface touches full) and coarser in
+  it changes (always, whatever `Lights3D::cache_shadows` says: what is kept is what would be drawn). Kin projects the
+  voxel centre onto the owning triangle's plane and samples four points around it, offset by a third of a voxel
+  along each tangent. Each side biases the samples outward by one shadow texel plus one step of plane quantization,
+  capped at one voxel. This keeps a surface in a narrow shadow from picking up sunlight just outside it.
+  The GPU stores the plane offset in the albedo alpha byte. Zero still means empty, and `read_gi_scene` returns
+  alpha 255 for every occupied voxel. The voxels' own march, whose cover is conservative and coarser in
   each window further out, closes the narrow gaps the sun comes through: in Bistro's afternoon the sunlit voxels gave
   a median 0.49 of the light the main pass shows there (a quarter of them near none), and the shade got 0.54 of the
   sun's bounce Cycles gives it; with the map 0.76 and 0.68. The march stays for the fill light, the point and spot
@@ -1340,20 +1388,63 @@ the plan's G5b results.
   while that still has room, and one its rays found inside something stays
   so till they say otherwise: moved or woken, a probe would light with what it saw from elsewhere till its next
   update), and a probe new to its window starts empty. Each render a batch of them (`per_render`, 2,048; 0, all;
-  at most a million rays) each casts `rays` rays (128, a spherical Fibonacci set turned each render) through the
-  voxels, from the finest window that holds it on to the coarser ones: a hit reads the lit scene, a miss the sky (the
-  environment's specular chain, or the ambient and ground ambient). The probes new to their windows go first, the
-  others in turn, each level its share of the rest: 4 of 7 to the first (round the camera, most of the picture), 2 to
-  the next and 1 to the third. Each keeps its irradiance (octahedral, 6 x 6 texels) and the mean and mean square of its
-  rays' distances (14 x 14), keeping `hysteresis` (0.97) of what it had, or less while the probe is young: the mean of
-  its updates so far (none at its first, half at its second...) until that weighs as much (the irradiance's alpha
-  counts them). With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
+  at most a million rays) each casts `rays` rays (128) through the voxels, from the finest window that holds it
+  on to the coarser ones. A hit reads the lit scene, a miss the sky (the environment's specular chain, or the
+  ambient and ground ambient). The lighting rays form a spherical Fibonacci set. Each successive stored probe
+  starts one golden angle farther around the sphere before the common rotation changes each render.
+  This gives neighbouring probes different samples even when they update together. Native ray queries use
+  the same directions for lighting. The 16 classification rays in adaptive mode stay fixed.
+  Probes new to their windows go first.
+  If one level takes several batches to initialize, Kin first visits probes nearest the meshes, then the other
+  corners of their lookup cells, then the remaining probes. It estimates the first two groups from mesh bounds
+  expanded by half and one probe spacing respectively, plus the normal bias. Within each group it visits one
+  corner of every 2 × 2 × 2 cell at a time, in opposite pairs. If too many bounds overlap, it uses that spatial
+  order alone to bound CPU work.
+  On a fixed, single-level grid, Kin can revisit the first two groups during the initial fill. They must
+  span at least one batch and fit twice in the grid. The second pass uses slots outside the initial mesh
+  bounds and their lookup range, so light can bounce again before the first full rotation. If a mesh moves
+  within reach of a queued slot, the original probe keeps its turn. Increasing the budget
+  cannot dispatch the same probe twice in a batch. All slots take part in the regular rotation, which starts
+  at the usual time. Scrolling still prioritizes new probes.
+  The others take turns. With three levels, 4 of 7 updates go to the first (round the camera, most of the picture),
+  2 to the next and 1 to the third. Each probe keeps its irradiance (octahedral, 6 x 6 texels) and the mean and
+  mean square of its rays' distances (14 x 14). It keeps up to `hysteresis` (0.97) of its previous light.
+  The irradiance's alpha counts updates. The usual history limit after `n` previous updates is
+  `n / (n + 1)`. When a batch covers only part of the grid, the first visits see incomplete bounce
+  feedback. The second and third lighting updates then retain at most one third and one half of
+  the old light respectively. From the fourth visit they use the usual limit. Distance moments
+  always use the usual limit. The configured hysteresis and shorter light-specific limits still apply.
+  When the lights change, the probes check that history (voxel rays only). It takes a sun, fill or ambient light, or an
+  environment's intensity, that changed by a tenth, a sun or fill turned three degrees, a lamp that came or went, moved
+  half a probe spacing, turned, or changed by more than half, or an emitter's strength that did (a flicker is less).
+  Then, for two sweeps of each level, a probe whose new light differs from its history by more than 5% plus one and a
+  half times its usual noise starts its lighting history again. Its distances average afresh from its next visit. Each
+  probe keeps that noise in its data's `w`, past 1. During those sweeps each column of the grid takes its turn apart
+  from its neighbours, so that the new light comes in evenly. The same check follows once something that spans two
+  probe spacings or more in two directions (a door, a wall) moved, came or went and has then been at rest for 8
+  renders. It does not run while that moves, and smaller things never start it: they wait for the usual history, as
+  does whatever changes behind something wide that never stops. A scene where none of this happens gives the same
+  picture as before.
+  With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
   Bistro, the shade 5 to 7% short for ten seconds after a walk, now settled within one). Local hits on one-sided
   backs contribute to the distance moments and the inside test only. If more than a quarter of the rays hit
   such backs, the probe gives no light. Each irradiance texel averages the remaining rays by cosine weight, including
   genuine black surfaces. With no usable weight it keeps its previous light and update count.
+
+  A probe moved away from a wall sees a larger nearby blocker or emitter than the wall does. For each irradiance
+  direction, Kin estimates how far the probe sits in front of the receiver from the normal bias plus the projection
+  of the probe's relocation, clamped to zero behind the receiver. These offsets can add up to more than the
+  distance to a wall behind the probe. For hits within one probe spacing, the mean distance in the opposite
+  direction limits the offset. This limit fades out smoothly by the maximum distance stored in the visibility
+  moments. Kin reads the nearest texel of the updated distance tile without tracing extra rays.
+  It scales each ray's cosine weight by the change in solid angle of a small patch facing the probe.
+  For hit distance `d` (at least one probe spacing), relative
+  offset `a = offset / d` and positive cosine `c`, the scale is `(1 + a*c) / (1 + 2*a*c + a*a)^(3/2)`.
+  Normalizing by the adjusted weight sum preserves constant incident light. The approximation keeps ray directions,
+  distance moments and probe classification unchanged. It cannot recover hidden surfaces or account for the actual
+  tilt of a hit. Both voxel and native gathers use this update.
   See the [indirect light measurements](rendering_quality.md#q2-indirect-light).
   With `KIN_EXPERIMENTAL_VULKAN_ACCESS`, `probes.native_ray_query` optionally replaces
   only the gather with triangle-hit radiance/distance for a restricted opaque diffuse
@@ -1398,8 +1489,14 @@ the plan's G5b results.
   level that already contains the whole requested area retains its lighting; voxel bounce feedback also retains its
   outer light rather than treating the display fallback as lost energy. A scrolling window's
   blend follows the camera continuously, inset by half a voxel block so storage snapping cannot jump the ramp.
-  Small windows shorten the ramp to retain an interior. Untraced probes contribute missing support rather than
-  making the first ready neighbour supply full GI. Sleeping/inside probes are still deliberately excluded.
+  Small windows shorten the ramp to retain an interior. On screen, untraced probes contribute missing
+  support. Sleeping and inside probes are excluded.
+  For bounce feedback the last level has no coarser estimate to fill that gap. It uses the greater of
+  the usual ready fraction and eight times the sum of the ready probes' weights, capped at one.
+  Those weights include interpolation, facing and visibility. A combined weight of one eighth, the
+  share of one equally weighted corner, carries the full estimate into the next bounce. A corner
+  with very little weight contributes proportionally less. This speeds up
+  [indirect light at startup](rendering_quality.md#atrium-bounce-convergence).
   Keep important surfaces inside the fully covered part of the outer window; include the floors and roofs in
   the requested GI area.
   Outside that coverage, the ambient/environment replacement is unoccluded. An enclosed surface can therefore
@@ -1413,8 +1510,9 @@ the plan's G5b results.
   held the render before (found where the last view put it, if it held the same surface, give or take its own pixels'
   spread), so that the jitter, which moves what a texel's pixels show at the edges of things, does not make the light
   flicker; a change of light shows within a few renders. The main pass takes the four texels round each pixel,
-  with the current GI coverage in a separate half-resolution R16F target (0.44 MiB at 1280 x 720, 1.76 MiB at
-  2560 x 1440; no coverage history), filtered with the same surface/depth choices as the light. Coverage follows the
+  with current GI coverage in the red channel of a half-resolution RGBA16F target. The remaining channels
+  carry a directional shadow estimate for GTAO. Neither uses history. The main pass filters coverage
+  with the same surface and depth choices as the light. Coverage follows the
   current window immediately; old lighting history cannot keep GI alive outside it. The light and slope are
   filtered: those on its own surface (their depth on the fragment's depth plane: a rim's side, as deep as its top at
   their edge, is not its top's), else the nearest to it (a thin thing between texels); for what the pre-pass did not
@@ -1429,28 +1527,76 @@ the plan's G5b results.
   never admits unoccluded sky: when no valid neighbour exists, the receiver keeps its conservative probe estimate.
   This also applies to partial repairs; only the domain/readiness share permits ambient replacement. Raw light/slope
   histories stay raw; the repaired outputs are separate, so parallel invocations never read a neighbour they are
-  writing. Extra half-size storage is 20 bytes
-  a texel (raw coverage plus repaired light/slope): about 4.4 MiB at 1280 x 720, 17.6 MiB at 2560 x 1440. A
+  writing.
+  Set `GiProbes3D::filter_radius` to smooth noisy indirect light on continuous surfaces. The radius is in
+  finest probe spacings from 0 (off, the default) to 2. At reliable receivers the same pass samples two rings
+  in eight directions, bounded by the world radius and 64 half-size texels. It checks the receiver plane and
+  normal along each direction and reduces the weight of partially traced neighbours and strong brightness
+  differences. The outer ring gets 1.5 times the inner ring's base weight to retain smoothing across the disk.
+  When a silhouette cuts off part of the disk, the remaining samples can pull a shadow toward the edge.
+  The filter measures their weighted offset from the receiver and gives the overrepresented side less
+  influence. The centre keeps its full weight. A neighbour can drop out or receive up to twice its
+  original weight. The [shift limit](rendering_quality.md#preserving-a-gradient-at-the-edge-of-a-gi-receiver)
+  keeps the weights nonnegative so the light stays within the sampled range.
+  Irradiance and its directional gradient use the same weights before material shading. Coverage, probe
+  feedback, history and direct shadows stay unchanged. Wider radii can still soften real indirect shadow
+  detail, and thin gaps between depth samples can go undetected.
+
+  With the filter enabled and voxel probes active, the same pass also corrects the light at short ledges
+  that a probe displaced from the receiver can see past. After smoothing, the shader looks for front faces
+  ending within the first two voxel layers in front of the receiver. It samples a 6 × 6 footprint on up to
+  two slices of the finest window, interpolating between them. A face that continues into the next voxel
+  along the dominant normal axis is treated as part of a larger surface already visible to the probes.
+  For each candidate, the shader estimates the solid angle from the face plane. It treats the ledge as a
+  strip one cell wide, extending half a cell beyond the sample centre to the outer edge of the last voxel.
+  Within one cell of a nearly perpendicular ledge, it integrates the projected area of that rectangle.
+  From one to 1.5 cells it blends back to the equal-area disk estimate used for distant and oblique faces.
+  It compares the outgoing radiance with the directional lighting it would replace. A dark ledge can cast
+  a local shadow and a bright one can return light. The base correction fades in between brightness ratios
+  of 2 and 4. For nearly perpendicular ledges farther than one cell away, the shader also checks the
+  minimum fitted diffuse light over all directions tangent to the receiver. A ledge 12.5% to 25% darker
+  than this minimum gradually gets the full geometric weight when it blocks brighter light. This extra
+  correction fades in from one to 1.5 cells. It leaves the directional shadow used by GTAO unchanged.
+  See the [directional ledge comparison](rendering_quality.md#directional-light-at-a-partially-lit-ledge).
+  Each channel can change by at most 20% for the disk and one third for the rectangle, with a
+  weighted limit in between. The correction fades out for ambiguous axes and near the edge of the finest window.
+  This estimate cannot resolve multiple overlapping blockers or details smaller than a voxel. It uses
+  the existing voxel textures without tracing rays or writing back into history. Native triangle gathers,
+  receivers needing visibility repair and the default zero filter radius skip the correction.
+  See the [Atrium ledge measurements](rendering_quality.md#atrium-short-range-light-at-ledges) and
+  [north wall comparison](rendering_quality.md#ledge-geometry-and-screen-space-occlusion).
+
+  Raw coverage, repaired light and slope, and final coverage with contact directions use 28 bytes per
+  half-size texel, about 6.2 MiB at 1280 x 720 and 24.6 MiB at 2560 x 1440. The contact directions
+  account for 1.32 and 5.27 MiB respectively, even when the filter is off. A
   room the size of the atrium does best in one window (`side` x `height` x `side` cells over the whole area: it stays,
   and walking or a portal that carries the camera across does not start the probes over). It turns that light to the
   normal map's
   normal for the diffuse and to the reflection: a rough surface reflects
-  that, a smooth one the environment dimmed by the share of the sky's light that is. (Read by each fragment instead,
+  that, a smooth one the environment dimmed by the share of the sky's light that is, plus whatever the probes see that
+  is brighter than the sky (a metal at night over a lit floor). (Read by each fragment instead,
   the probes cost the Bistro 13 ms at 2844 x 1600, the overdraw's fragments too; read so, about 1.4.) Material occlusion
   maps still multiply both. GTAO keeps two visibility estimates from the same depth taps: the authored radius and
   the detail beneath the GI lookup's normal offset. Detail AO retains full weight out to that offset (0.3 finest
   probe spacings, at least one finest voxel), followed by the existing outer 61.5% falloff, with its radius capped
-  by the authored radius. Where the authored AO's full-weight reach is already inside the unresolved region, both channels retain the
-  authored AO. Resolved GI coverage blends toward the detail estimate; outside GI coverage the authored radius
+  by the authored radius. When both radii coincide the channels agree unless GI has resolved a nearby shadow.
+  Resolved GI coverage blends toward the detail estimate. Outside GI coverage the authored radius
   still applies. This reduces broad occlusion applied again over the probe field,
   while sub-grid contacts retain local depth visibility. The short-range value is normalized against the same slices without occluders, so the horizon
   approximation does not shade an open plane again; it is never darker than the full value.
+  Before GTAO, the GI surface pass accumulates the directions toward nearby darkening faces, weighted by
+  the fraction replaced. Opposite directions cancel. The pass converts the remaining fraction `f` to the
+  horizon rise of an equivalent long strip, `2 sqrt(f (1 − f))`. The reduction in AO fades in as the
+  total corrected footprint grows from 20% to one third of the cosine-weighted hemisphere.
+  GTAO reads this vector once per sample when GI filtering is enabled. It relaxes the detail horizon
+  on the matching side of each slice, leaving the full-radius
+  estimate unchanged. The direction is an approximation. Distinct occluders in the same direction can overlap.
   Both channels share the existing blur and reconstruction passes (RG8 instead of R8: 1.76 MiB extra for two full-size
   AO targets at 1280 x 720; 1.32 MiB extra with half-size AO and full-size reconstruction). Contact-shadow targets
   remain R8. No extra depth taps or compute dispatches are introduced. For diffuse shading, GI coverage also blends
   GTAO's albedo-based multi-bounce compensation toward raw visibility: the probe field already carries bounced
   light, and a pale receiver alone does not establish pale surroundings. This does not refine the voxel field or
-  change the lookup bias. Like GTAO itself, it only knows geometry in the current depth buffer.
+  change the lookup bias. The horizons still use only geometry in the current depth buffer.
   Only the stock shaders' light variants read them: with them on, those draw (`debug_stats().lights_variant`); a
   custom material shader keeps the sky's light, and the overlay its own.
 - **Where:** compute that writes 3D textures of half floats, 8-bit and four-half-float texels and reads and writes
@@ -1465,7 +1611,7 @@ the plan's G5b results.
   renders without it, as the other features'.
 - **Authored:** `SceneEnvironment3D`'s `gi_enabled`, `gi_min`, `gi_max`, `gi_cell`, `gi_levels`, `gi_side`,
   `gi_height`, `gi_skinned`, `gi_probes`, `gi_probe_spacing`, `gi_probe_rays`, `gi_probes_per_render`,
-  `gi_hysteresis`, `gi_intensity`, `gi_emitters` (`"exact"` or `"probes"`), `gi_area_max_emitters`,
+  `gi_hysteresis`, `gi_intensity`, `gi_filter_radius`, `gi_emitters` (`"exact"` or `"probes"`), `gi_area_max_emitters`,
   `gi_area_max_triangles` and `gi_area_interleave`.
 - **Seeing it:** `scene.debug.gi_view` (`GiView3D::Albedo`, `Normal`, `Emission`, `Steps`, `Radiance`, `Irradiance`)
   shows the GI scene traced from the camera instead of the picture: each pixel walks the voxels its ray passes, in
@@ -2421,6 +2567,8 @@ shadowed, fogged and GI-lit as kin's own materials are.
  "outputs": {"base_color": "color", "roughness": "rough"}}
 ```
 
+- **GI projection** (`gi_projection`, optional) defaults to `"uv"` for mesh UVs. Choose `"world_xz"` for
+  periodic floors built from world position. See [Global illumination](#global-illumination) for the tile size and limits.
 - **Inputs** are references or values. A reference names a node (`"map"`), a component of one (`"map.rgb"`,
   `"map.a"`: swizzles of xyzw or rgba), a parameter, or a built-in input: `uv` (with the material's UV transform),
   `position` (world), `normal` (the mesh's, before maps), `view` (toward the camera), `vertex_color`, `time`
@@ -3587,12 +3735,18 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   entry. This works with GI disabled. An analytic aperture test bounds the beam; with shadows enabled, each active
   link adds one depth layer to the sun's array. Two clipped caster passes combine source-side and receiving-side
   blockers in the transported light's space. Keep both segments covered by `lights.shadow_area`; geometry behind
-  either opening cannot cast into the beam. Portal openings stop the ordinary straight sunlight path, and another
-  portal stops a transported beam: direct sun currently crosses one link. Turning shadows off also disables the
-  transported beam's geometry occlusion. The frame's material block stays below 4 KiB and uses the existing sun
+  either opening cannot cast into the beam. Portal openings stop ordinary straight sunlight.
+  Direct sun can cross two distinct links. The first eight physical openings take priority.
+  Each two-link beam needs two spare records in that same eight-entry block, in scene order.
+  With shadows enabled, one extra layer covers the receiver side. The second opening's layer
+  covers both remaining segments. Include all three segments in the shadow area.
+  Turning shadows off disables geometry occlusion. The frame's material block stays below 4 KiB and uses the existing sun
   sampler. The combined map is reused only when both caster passes and all openings are unchanged.
   Rebuild cooked material graphs and custom surface shaders to include the new direct-light term.
   Transported sunlight also enters the GI voxel lighting, so it can bounce from the receiving surfaces.
+  For both straight and transported sunlight, the voxel pass tests the opening at the voxel centre
+  projected onto its triangle's plane. Only the shadow lookup applies the beam's normal and depth bias.
+  This keeps the edge of a slanted beam in place on the receiving surface.
   Point and spot lights can also light a mesh through one link, even when the sun and GI are off.
   A lamp in front of the exit appears behind the entry. The direction of a spot rotates with the link.
   Range, falloff and the apparent size of the light use the entire path. The first opening between a
@@ -3680,15 +3834,25 @@ view_size, view_options)` draws the surfaces into the collected scene and render
   opening before the lamp stops this contribution. Probe rays that sample the lit wall still have
   their own four-crossing limit. Voxel rays still test a sharp opening. When changed geometry
   intersects either segment of a projected lamp's beam, probes near the receiving opening
-  temporarily retain less irradiance history in the affected lamps' colour channels.
-  Blocking a red beam leaves a nearby blue beam's history weight alone. Beams that share
-  a channel still share its history. Slower GI levels give more weight to each new sample.
-  This leaves probe distance history and the ray budget unchanged. Detection uses
-  bounding spheres and the opening edges, so large objects near a beam can still trigger it.
+  temporarily give less weight to past point and spot lighting in the affected colour channels.
+  Blocking a red beam leaves both blue lamp light and red sunlight on their ordinary history.
+  Local and projected lamps that share a channel still share its history. Slower GI levels give
+  more weight to each new sample. The history cap applies in full within one probe spacing of
+  the receiving opening's centre, then eases back to 1 over the lamp's reach. The usual probe
+  age and hysteresis limits still apply. Probe distance history and the ray budget stay unchanged.
+  Detection uses bounding spheres and the opening edges, so large objects near a beam can still
+  trigger it.
   Changes to a linked lamp or either opening shorten history in all channels around the old and
   new entry positions. Each region uses the longest lamp range on that link. The view tracks
-  up to 16 recent regions, replacing the oldest first. Nearby unrelated bounce can respond
-  faster too.
+  up to 16 recent regions, replacing the oldest first.
+
+  A voxel view with both a portal link and a point or spot light stores a second irradiance
+  tile per probe for lamp light. The first such frame starts a fresh grid. The view keeps
+  the tile when a link or lamp disappears so the old light can fade without another reset.
+  Each voxel face keeps its full RGB radiance. Its alpha packs the lamp fraction of each
+  channel in four bits. Later bounces read both tiles with the same visibility weights.
+  The extra storage is 512 bytes per probe and 16 bytes per lighting ray in the batch.
+  See the [Atrium measurements](rendering_quality.md#atrium-lamp-history).
   See the [two-door measurements](rendering_quality.md#q54-narrow-openings-and-two-doors),
   [moving lights](rendering_quality.md#q55-moving-portals-and-subpixel-lighting),
   [diagonal beams and colour changes](rendering_quality.md#q56-diagonal-beams-and-colour-changes)
@@ -3875,26 +4039,21 @@ the ray colours as screen-space hit distances.
 By default the renderer traces one mirror bounce from the prepass normal. It shades hits
 using the current material and emission, the sun, the fill and up to 32
 point and spot lights. The first eligible lights in scene order participate,
-points first, even behind the camera. Spare entries carry point and
-spot lights through one portal, ranked by the same importance as in
-the main view. The nearest opening blocks the straight path to a lamp.
-The linked path must pass through the front of the matching opening.
-Falloff, cone angle and shadow range use the lamp as seen through
-that opening.
+points first, even behind the camera. Spare entries carry one-link
+images ranked by importance, then two-link images. The total path
+length controls falloff and shadow range. Each crossing rotates the
+spot cone.
 
-Enable a lamp's shadow to test visibility within its shadow range.
-A linked light tests both segments, from the hit to the opening and
-from the exit to the lamp. A second opening on that path stops the
-shadowed light. Ray tests use rigid geometry with hard edges, so a
-thin beam can differ from the main view's filtered shadow.
-
-Direct sunlight also crosses one link at a reflected surface. The
-openings block straight sunlight and bound the redirected beam even
-when GI is off. A second opening stops that beam. The two segments
-share the shadow distance set by `ssr.max_distance`. A portal beyond
-that distance still redirects light, but distant geometry cannot
-shadow it. Set `lights.sun_shadow_strength` to zero to skip geometry
-tests. A sun marked `LightBake3D::Baked` contributes no direct light
+Direct sunlight, point and spot lights can cross two distinct links
+at a reflected surface. The nearest opening intercepts a straight
+path. Each linked segment must reach the front of the intended opening
+first, even with shadows disabled. A third opening stops the beam.
+A shadowed lamp tests all segments within its shadow range. Ray tests
+have hard edges, so a thin beam can differ from a filtered shadow map.
+Sunlight shares the distance set by `ssr.max_distance` across the
+segments. A portal beyond that distance still redirects light, but
+distant geometry cannot shadow it. Set `lights.sun_shadow_strength`
+to zero to skip geometry tests. A sun marked `LightBake3D::Baked` contributes no direct light
 while a bake is active. The fill light stays in the room of the hit.
 
 When a view resolves `GiEmitters3D::Exact` area lights, reflected
@@ -3963,18 +4122,26 @@ current reflections. The approximation works best on smooth surfaces.
 With MSAA, fog, local lights or a mix of stock and surface materials,
 the renderer first looks for a reliable screen-space hit. This keeps
 the visible character, material detail and lighting in the reflection.
-Hardware rays fill gaps using rigid meshes. Opaque graphs and surface
+Hardware rays fill gaps using rigid meshes and skinned meshes, even
+behind the camera. Kin poses the retained triangles and smooth normals
+on the CPU using the raster joint weights. Copies with the same pose
+share geometry. A changed pose rebuilds that mesh's acceleration
+structure. The native memory budget still applies. Morph targets and
+vertex offsets cannot supply deformed geometry to this path.
+
+Opaque graphs and surface
 shaders with a GI stand-in and no vertex offsets supply baked base
 colour, emission, roughness, metallic, tangent-space normal, occlusion,
-clear coat and coat roughness. Recompile previously cooked surface
-shaders and graphs to see clear coat in hardware reflections.
-The 64×64 bake captures one UV square at the time the stand-in was
+clear coat, coat roughness and dielectric specular. Recompile cooked
+surface shaders and graphs to include these channels.
+GI alone uses a 64×64 bake. Reflections use a 128×128 bake,
+capturing one UV square at the time the stand-in was
 first needed, even if GI ran before reflections. Fine features can
 soften. World-space and view-dependent effects see the bake's flat
-square from above. When the texture table fills, occlusion and clear
-coat drop out first. If the normal and roughness map also cannot be
+square from above. When the texture table fills, occlusion, clear
+coat and dielectric specular drop out first. If the normal and roughness map also cannot be
 baked or bound, the hit uses the material's scalar factors and mesh normal.
-Skinned meshes and planar pictures remain screen-space contributions.
+Planar pictures and blended geometry remain screen-space contributions.
 The first frame after a cut has only the hardware contribution.
 
 Hardware reflections follow the links in `Scene3D::portals`, including
@@ -3989,7 +4156,7 @@ the room than the portal camera. Keep both openings clear of solid
 geometry. A fifth crossing counts as a miss.
 
 Check `debug_stats().ray_reflections_hybrid` for this path.
-`ray_reflection_instances` counts the rigid instances available to rays.
+`ray_reflection_instances` counts all instances available to rays, including posed copies.
 `ray_reflection_proxies` counts those using a material stand-in.
 
 Portal, mirror and water cameras can borrow the main view's diffuse GI
@@ -3999,9 +4166,9 @@ Compatible cameras can share reflection geometry. Borrowing GI alone
 does not grant access to the main view's native GI arena. Screen history
 belongs to each camera and follows changes in `view.render_size()`.
 
-Hybrid views always use filtered mirror rays. For a single-sample stock
-scene, request stochastic glossy reflections with their own temporal
-filter. Keep the two reflection switches above enabled.
+Stock and hybrid views can request stochastic glossy reflections with
+a separate temporal filter. Enable screen-space reflections and native
+ray queries as above, then enable both settings below.
 
 ```cpp
 scene.taa.enabled = true;
@@ -4009,7 +4176,13 @@ scene.ssr.native_glossy = true;
 ```
 
 In this mode, the material's roughness and its metallic-roughness map
-control the distribution of ray directions. Surfaces at or below 0.06
+control the distribution of ray directions. A baked graph can supply
+roughness too. Fog, local lights and skinned receivers work with this
+mode. TAA runs the prepass at one sample even on an MSAA view.
+The screen contribution fades between 0.06 and 0.18 roughness as
+the stochastic ray takes over. An overlay, a partial view,
+morph targets or custom vertex and cutout programs
+keep the deterministic path where available. Surfaces at or below 0.06
 roughness keep a single sharp mirror hit. The glossy filter uses the
 velocity prepass, so without TAA the renderer keeps the deterministic
 mirror path. With history, the renderer traces fewer rays on rough
@@ -4017,6 +4190,11 @@ surfaces. In a uniform 2×2 block, roughness below 0.18 keeps four
 samples, 0.18 to below 0.32 uses two and 0.32 or above uses one.
 The positions rotate each frame. Thin details and surface boundaries
 can require extra rays. The first frame after a reset uses full sampling.
+While a pixel and its surface stay still it averages up to 64 frames. In
+motion it averages 20 or fewer, so that the reflection keeps up.
+A ray that is averaged reads the light of two of the eight GI probes round
+its hit, drawn by their weights from those that are awake.
+Mirrors, and reflections without this history, always read all eight.
 Call `view.reset_history()` when teleporting the camera,
 including on a portal crossing. Keep a separate view per portal camera.
 Check `debug_stats().ray_glossy_active` for the mode and
@@ -4025,12 +4203,41 @@ Individual pixels may reject it. Changing portal links, switching a
 material's emission on or off, or editing the reflected finish resets
 the glossy history for that view. This includes changes to normal and
 metallic-roughness maps on objects behind the camera.
+Updating a planar picture or scrolling normals on a pool leaves hybrid
+history available elsewhere in the view. A live probe that publishes
+a few faces at a time retains glossy history. Replacing the probe or
+recapturing all six faces at once resets it.
 At 1080p the guide and both history buffers add about 71 MiB per active view.
+
+Probes are too far apart to see a window's recess, a kerb's foot or a fold in
+cloth. In a native build, short rays can look for these around each receiver:
+
+```cpp
+scene.taa.enabled = true;
+scene.global_illumination.probes.native_near_reach = 1.2f; // world units, 0 is off
+```
+
+One ray per 2×2 pixels replaces the part of the probes' light that comes from
+within that reach with the light of the surface it hits. The result is filtered
+over the receiver's surface and averaged over time, up to 96 frames at rest and
+32 or fewer in motion. Where nothing is near, the probes' light is unchanged.
+Ambient occlusion no longer darkens this light, since the rays find the
+occluders themselves. Light from exact area emitters is not counted again.
+It needs GI, TAA, a perspective camera at the view's full size and a device
+with ray queries. Decals and scenes that native reflections cannot hold keep the
+probes' light and ambient occlusion. Reflections need not be enabled, but
+`ssr.max_native_bytes` and `ssr.max_distance` still set the scene's memory and
+how far its sun shadows reach. Check `debug_stats().ray_near_active`,
+`ray_near_history` and `ray_near_fallback`.
 
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
 shares geometry with native GI when active. Otherwise cameras rendering the
 same scene can share a native arena when their ordered reflection meshes
 and `scene.ssr.max_native_bytes` match (32 MiB per arena by default).
+An arena holds 2,048 copies and doubles as a scene needs more, up to 16,384;
+past that, or past its bytes, the view keeps screen-space reflections. A scene
+of thousands of copies needs a larger budget than the default (8,337 took
+121 MiB).
 Each camera keeps its own depth, material inputs and reflection history.
 Moving an instance updates the acceleration structure for its transform
 without rebuilding unchanged meshes. Unsupported scenes and devices retain
@@ -4515,6 +4722,12 @@ that the first frame with a feature is a steady one (`stats().pipelines_made` is
 the features on, or when a game turns one on. Nothing is warmed at start-up by itself. It does not make cluster cut buffers or occlusion culling's
 history: the first frame with levels or clusters on still takes about 2 ms, and with occlusion culling about 6 ms, for those buffers.
 Sponza Walk warms everything up once when it starts and again when a switch that needs it is turned.
+
+On threaded Vulkan builds, warm-up creates up to four missing mesh pipelines concurrently.
+The render thread publishes the results before returning. A cooperative job system keeps
+creation serial. Warm-up includes variants that first become necessary when the previous
+picture becomes available for SSR or a projected light or reflection probe comes into view.
+Native ray scene construction can still cost time on first use.
 
 ## Cost
 
@@ -6510,8 +6723,15 @@ python3 tools/cycles/compare.py out/runs/cycles/view --samples 512 --denoise
 ```
 
 `compare.py` writes `cycles/compare.png` (kin, Cycles, the difference times four) and `cycles/report.json`, and prints
-the mean difference, PSNR and SSIM over the compared pixels. Lights are mapped as `tools/reference/blender_truth.py`
-maps them (a point light's power 4π² times its colour; Cycles has no fade at the radius).
+the mean difference, PSNR and SSIM over the compared pixels. By default point and spot lamps have power 4π²
+times their colour and unlimited range, as in `tools/reference/blender_truth.py`.
+
+For a scene with lamps near the edge of their reach, add `--kin-light-range` to `compare.py`. Cycles then
+multiplies each point and spot lamp's emission by `max(1 − (distance / radius)⁴, 0)²` using the distance
+from the receiver to the lamp centre, for direct light and bounces. It still traces visibility and samples
+the finite emitter. Use a snapshot from the current scene so the radii in `scene.json` are up to date.
+The comparison goes to `cycles-kin-range/`. With `--reuse`, each mode reads its own directory. See the
+[Atrium north wall comparison](rendering_quality.md#lamp-range-and-north-wall-brightness).
 
 ## API names, colour inputs and 2D builds
 

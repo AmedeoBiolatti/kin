@@ -152,6 +152,7 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::copy_mesh(const IMeshBackend3D& b
         mesh->levels = {{0, from->index_count, 0.0f}};
         mesh->skin_bounds = from->skin_bounds;
         mesh->gi_runs = from->gi_runs;
+        mesh->gi_run_edges = from->gi_run_edges;
         mesh->gi_triangles = from->gi_triangles;
         mesh->morph = from->morph; // shared: the targets on the GPU once
         const SDL_GPUBufferUsageFlags gi_read =
@@ -530,40 +531,52 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                 },
                 static_cast<std::size_t>(table_first) * sizeof(GpuCluster));
         }
-        // For global illumination: the box of each run of level 0's triangles.
+        // For global illumination: the box of each run of level 0's triangles, and their longest edge.
         if (_capabilities.global_illumination) {
             const std::size_t triangles = level0_count / 3;
             mesh->gi_runs.resize((triangles + gi_run_triangles - 1) / gi_run_triangles);
+            mesh->gi_run_edges.resize(mesh->gi_runs.size());
             for (std::size_t r = 0; r < mesh->gi_runs.size(); ++r) {
                 constexpr f32 far = std::numeric_limits<f32>::max();
                 Bounds3D box{{far, far, far}, {-far, -far, -far}};
                 const std::size_t end = std::min<std::size_t>(level0_count, (r + 1) * gi_run_triangles * 3);
+                std::array<Vec3f, 3> corners{};
+                f32 longest = 0.0f; // squared
                 for (std::size_t i = r * gi_run_triangles * 3; i < end; ++i) {
                     const std::size_t v = data.indices.empty() ? i : data.indices[i];
                     if (v < vertex_count) {
                         const Vec3f q = data.vertices[v].position;
                         box.min = {std::min(box.min.x, q.x), std::min(box.min.y, q.y), std::min(box.min.z, q.z)};
                         box.max = {std::max(box.max.x, q.x), std::max(box.max.y, q.y), std::max(box.max.z, q.z)};
+                        corners[i % 3] = q;
+                    }
+                    if (i % 3 == 2) {
+                        longest = std::max({longest, length_squared(corners[1] - corners[0]),
+                                            length_squared(corners[2] - corners[1]),
+                                            length_squared(corners[0] - corners[2])});
                     }
                 }
                 mesh->gi_runs[r] = box;
+                mesh->gi_run_edges[r] = std::sqrt(longest);
             }
         }
         bool retain_triangles = _capabilities.global_illumination;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         mesh->native_uniform_colour = std::all_of(data.vertices.begin(), data.vertices.end(),
                                                   [](const auto& vertex) { return vertex.color == colors::white; });
-        retain_triangles = retain_triangles || (!source.skinned() && !source.morphed() &&
-                                                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()),
-                                                                       "kin.vulkan.rt.enabled", false));
+        const bool rays =
+            !mesh->dynamic && !source.morphed() &&
+            SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false);
+        retain_triangles = retain_triangles || rays;
 #endif
         if (retain_triangles) {
             const std::size_t triangles = level0_count / 3;
             mesh->gi_triangles.reserve(triangles * 3);
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-            const bool mapped =
-                !mesh->dynamic && !source.skinned() && !source.morphed() &&
-                SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.maps", false);
+            const bool mapped = rays && SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()),
+                                                               "kin.vulkan.rt.maps", false);
+            if (rays && mesh->skin)
+                mesh->native_skin.reserve(triangles * 3);
             if (mapped)
                 mesh->native_vertices.reserve(triangles * 3);
 #endif
@@ -571,6 +584,10 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                 const std::size_t v = data.indices.empty() ? i : data.indices[i];
                 mesh->gi_triangles.push_back(v < vertex_count ? data.vertices[v].position : Vec3f{});
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                if (rays && mesh->skin && v < vertex_count) {
+                    const auto& skin = source.skin[v];
+                    mesh->native_skin.push_back({skin.joints, quantise_skin_weights(skin.weights)});
+                }
                 if (mapped && v < vertex_count)
                     mesh->native_vertices.push_back({data.vertices[v].uv, data.vertices[v].normal});
 #endif

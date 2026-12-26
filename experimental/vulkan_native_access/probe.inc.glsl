@@ -25,6 +25,7 @@ layout(set = 0, binding = 8) uniform sampler3D uGiMoments;
 #define KIN_GI_PROBES
 #define KIN_GI_SPLIT_FEEDBACK
 #include "kin_gi.inc.glsl"
+#include "kin_gi_rays.inc.glsl"
 layout(std430, set = 0, binding = 6) readonly buffer Params {
     KinGiProbes probes;
     uvec4 batch;
@@ -53,12 +54,6 @@ q;
 #define PROBE_COUNT(field)
 #endif
 
-vec3 fibonacci(uint i, uint n) {
-    float phi = 2.399963229728653 * float(i);
-    float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
-    float r = sqrt(max(0.0, 1.0 - z * z));
-    return vec3(cos(phi) * r, sin(phi) * r, z);
-}
 #include "ray_hit.inc.glsl"
 
 void store_light(uint slot, vec3 value) {
@@ -116,7 +111,7 @@ void main() {
     ivec3 first = ivec3(p.probes.level[k].xyz);
     ivec3 world = first + kin_gi_wrap(st - first, counts);
     vec3 origin = vec3(world) * p.probes.level[k].w + data.xyz;
-    vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
+    vec3 way = normalize(mat3(p.rotation) * kin_gi_fibonacci(r, p.batch.z, uint(index)));
     Indirect indirect;
     rays[id] = trace_ray(origin, way, false, indirect);
     store_indirect(id, indirect);
@@ -177,7 +172,7 @@ void main() {
     }
     if (local < 16u) {
         Indirect unused;
-        vec4 answer = trace_ray(probe_origin, fibonacci(local, 16u), true, unused);
+        vec4 answer = trace_ray(probe_origin, kin_gi_fibonacci(local, 16u, 0u), true, unused);
         rays[base + local] = floatBitsToUint(answer);
         if (answer.w < 0.0) atomicAdd(diagnostic_backs, 1u);
     }
@@ -188,7 +183,7 @@ void main() {
     }
     if (local == 0u) { COUNT(lighting_probes); }
     for (uint r = local; r < n; r += 64u) {
-        vec3 way = normalize(mat3(p.rotation) * fibonacci(r, n));
+        vec3 way = normalize(mat3(p.rotation) * kin_gi_fibonacci(r, n, index));
         Indirect indirect;
         rays[base + 16u + r] = floatBitsToUint(trace_ray(probe_origin, way, false, indirect));
         store_indirect(b * n + r, indirect);

@@ -79,7 +79,8 @@ def run(root, env, engine, case, frames, label, screenshot=False):
             common += ['--' + key, str(value)]
     report = root / (label + '.json')
     if engine == 'kin':
-        command = [REPO / 'build/bin/industrial_yard', *common, '--report=' + str(report), '--profile-cpu']
+        command = [REPO / 'build/bin/industrial_yard', *common, '--report=' + str(report), '--profile-cpu',
+                   '--cache-shadows', '0']
         if screenshot:
             command.append('--screenshot=' + str(root / (label + '.png')))
     else:

@@ -47,6 +47,8 @@ struct RenderDebugStats3D : RenderStats3D {
     bool ray_glossy_active = false, ray_glossy_history = false;
     std::string ray_reflections_fallback;
     u64 ray_reflections_blas_builds = 0, ray_reflections_tlas_builds = 0, ray_reflections_native_bytes = 0;
+    bool ray_near_active = false, ray_near_history = false; // GiProbes3D::native_near_reach
+    std::string ray_near_fallback;
     bool ray_shadow_active = false;
     bool ray_gi_active = false;
     std::string ray_gi_fallback;
@@ -144,6 +146,9 @@ struct RenderDebugStats3D : RenderStats3D {
     // Main draw decisions/order retained on the CPU; static direct draws can
     // share a GPU material table and merge consecutive compatible commands.
     u32 draw_plan_hits = 0, draw_plan_builds = 0, draw_pipeline_hits = 0, draw_pipeline_misses = 0;
+    // Lit shader features the main pass did without (bits, 0: the whole shaders), and pipelines still being made
+    // in the background: those draws use the whole ones meanwhile (RenderDebugOptions3D::shaders_without_unused).
+    u32 shader_features_off = 0, pipelines_pending = 0;
     u32 main_batched_draws = 0, main_merged_draws = 0;
     u64 draw_plan_bytes = 0, draw_material_gpu_bytes = 0, draw_material_upload_bytes = 0;
     u64 draw_index_gpu_bytes = 0, draw_index_upload_bytes = 0;

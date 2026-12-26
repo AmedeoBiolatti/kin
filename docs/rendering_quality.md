@@ -1922,7 +1922,7 @@ arena per view, included in the allocation total above. Kin tracks buffers,
 textures and transfers. Driver overhead and actual residency can differ.
 The default stays at 32 MiB for small scenes. CPU copies of UVs
 and normals add 60 bytes per retained static triangle on mapped-capable devices.
-The hardware path shares the existing texture images and allows 128 distinct
+The hardware path shares the existing texture images and allows 255 distinct
 texture/sampler pairs. Unsupported scenes fall back to voxel GI.
 
 The prototype still approximates metals as diffuse for bounce lighting.
@@ -4962,6 +4962,1824 @@ This variation makes the small change in the Atrium inconclusive.
 The viewer, raw images, timing data, scripts and test logs are in
 `out/runs/renderer-q643/measurements.zip`.
 
+## Q7 Hybrid reflections and linked sunlight
+
+In the RTX 4080 Laptop Vulkan tests, the mirror sees an emissive
+skinned plane behind the camera. Two instances share one source mesh.
+Swapping their joint palettes switches the reflected colour without
+building either mesh again. Changing one pose moves its silhouette
+out of the mirror and builds one new BLAS. The CPU poses retained
+level-zero triangles, so this check establishes correctness and reuse.
+It does not measure crowd throughput.
+
+The mixed-scene test uses a skinned receiver at roughness 0.19, fog,
+a local light, reflection intensity 0.45 and TAA on a view configured
+for four samples. The glossy filter retains history for four frames.
+A camera cut after moving the lamp clears both histories. Switching on
+the sky starts a new glossy history. Separate graph tests compare the
+dielectric highlight, coat and normal against a direct view.
+
+A temporary build of gallery Atrium enabled TAA and
+`scene.ssr.native_glossy` on camera 3 in hybrid mode. The first run
+never reused glossy history. A changing planar picture and scrolling
+pool normals caused view-wide resets. After excluding those updates,
+the live probe still reset history every third frame as it published
+a new panorama. Filtering the new panorama while keeping history
+between partial updates brought reuse to all 22 frames following
+the two initial camera resets. The renderer reported 56 ray instances
+and 52 material stand-ins on those frames. One pipeline was created
+on the first frame and none on the next 23. Individual pixels can
+still reject available history. A separate GPU test
+confirms that a full recapture or a change to the probe's intensity
+still clears history.
+
+The planar test sends sunlight through two links. The receiver reads
+RGB (196, 184, 172) for both the one-link and two-link cases. Placing
+a blocker on any of the three segments gives black. The second opening's
+existing map covers the middle and far segments. The first segment
+needs one more map. Each pair uses two spare entries after the physical
+openings in the eight-entry frame block.
+
+At a hardware hit, two-link sunlight agrees with the direct raster view.
+Point and spot lights use the complete unfolded distance and cone. The
+tests compare against the equivalent physical lamp and put blockers on
+both sides of the second opening. Main-view point and spot lighting
+still crosses one link.
+
+### Atrium startup
+
+The Vulkan warm-up batches missing mesh pipelines across at most four
+threads. The render thread deduplicates requests and publishes the
+results. Across 13 warm-up configurations the first render created
+2–29 graphics pipelines without warm-up and zero with warm-up. The SSR
+case also checked the second picture, when screen history first became
+available.
+
+For the startup comparison, each build ran gallery Atrium twice under
+Xvfb with `--camera 3 --frames 10 --reflections hybrid --shot` and an
+output path. The first launch used an empty NVIDIA driver cache. The
+second reused that cache. Wall time includes loading, ten frames,
+saving a screenshot and exit. Update and render are first-frame CPU
+times from `KIN_EVAL_FRAME_LOG`. The shipped camera uses MSAA here.
+The separate glossy check enables TAA.
+
+| Build | Cold wall | Cold update | Cold render | Warm wall |
+| --- | ---: | ---: | ---: | ---: |
+| Q6.43 (`8bb15e78`) | 70.30 s | 52.26 s | 9.97 s | 2.67 s |
+| Q7 (`8a5976e5`) | 36.42 s | 17.83 s | 10.36 s | 2.92 s |
+
+Cold startup fell by 33.88 seconds (48%). The saving came from the
+update that performs warm-up. The cold first render still took about
+ten seconds. Both builds reported active hybrid reflections. The Q7
+cold and warm screenshots matched exactly. Mean absolute RGB change
+between builds was 0.049 levels out of 255. This is one launch per
+condition on a laptop under variable load. The warm launch was
+0.25 seconds slower in this sample.
+
+### Atrium indirect light at startup
+
+The old queue filled consecutive slices. The north wall still had almost
+uniform ambient light at frame 18. Visiting probes near geometry across the
+room first brings out the darker left side and the brighter right side.
+A full sweep still takes 55 frames (28,160 probes, 512 updates and 65,536
+scheduled rays per frame). Direct shadow maps and the refresh policy are unchanged.
+
+Each capture started gallery Atrium (`3c3e270`, terracotta walls) at
+1280 × 720 with `--camera 0 --reflections hybrid`, one `--shot` at
+`--frames N` and the following `--at` positions. The baseline uses Kin
+`61716176`. Both versions reported hybrid reflections throughout.
+
+| Wall | Camera, then yaw and pitch | Pixel columns | Pixel rows |
+| --- | --- | --- | --- |
+| East | `450 300 150 90 0` | 168–539 and 836–1234 | 145–597 |
+| West | `-450 300 150 -90 0` | 66–440 and 743–1104 | 145–597 |
+| North | `0 300 -260 180 0` | 187–394 and 885–1094 | 150–587 |
+
+The table averages the three walls equally. Each value is the mean absolute
+difference in display luma (0–255, Rec. 709 weights on encoded RGB) over
+the two rectangles, with inclusive pixel coordinates. The first pair uses
+the original frame 180 as a common late reference. The second uses Blender
+Cycles 5.2.2 at frame 18 with 128 samples and denoising. Cycles omits fog
+and portal views. The rectangles exclude the portal and mirror interiors.
+
+| Frame | Original vs late | Updated vs late | Original vs Cycles | Updated vs Cycles |
+| ---: | ---: | ---: | ---: | ---: |
+| 6 | 10.47 | 7.92 | 15.88 | 13.45 |
+| 12 | 10.49 | 4.48 | 15.60 | 10.13 |
+| 18 | 10.13 | 3.97 | 14.29 | 8.64 |
+| 30 | 10.14 | 4.20 | 14.28 | 8.59 |
+| 180 | 0.00 | 0.81 | 10.00 | 10.32 |
+
+At frame 18 the north wall's error against the late reference dropped
+from 18.31 to 4.21. Using each build's own frame 180 also gives a similar
+overall improvement (10.13 to 4.00). The first visit uses a different ray
+rotation and sees different bounce feedback. The two versions still differ
+slightly at frame 180, when the updated result is a little farther from Cycles.
+
+Separate Vulkan timestamp runs on an RTX 4080 Laptop GPU used the north
+camera for 122 frames with only a final readback. Each set ran twice per
+build in opposite orders. GPU times changed substantially between sets so
+they are reported separately. These are medians in milliseconds for the
+main view, including the GI ray pass. They exclude CPU queue construction.
+
+| Run set | Frames | Original view | Updated view | Original GI rays | Updated GI rays |
+| --- | --- | ---: | ---: | ---: | ---: |
+| First | 2–55 | 2.601 | 2.826 | 0.120 | 0.087 |
+| First | 56–119 | 2.644 | 2.615 | 0.118 | 0.114 |
+| Second | 2–55 | 22.131 | 22.285 | 1.001 | 0.793 |
+| Second | 56–119 | 22.488 | 22.558 | 0.979 | 0.985 |
+
+The view cost rose by 0.15–0.23 ms during the first sweep. The later
+measurements show no consistent change.
+
+### Atrium wall lighting against matched Cycles frames
+
+The marble floor uses one-metre checks in world XZ. Reading the four-metre GI stand-in with the box UVs
+stretched it across 24 × 22 m and swapped the axes. The floor graph now opts into `"gi_projection": "world_xz"`.
+The same bake repeats at world scale. Its nonperiodic marble noise still repeats every four metres.
+
+Atrium also uses 0.125 m voxels and 0.50 m probe spacing, up from 28,160 to 44,928 probes. That increases
+grid storage. Updating 817 probes at 80 rays each keeps a sweep at 55 frames with 65,360 scheduled rays per
+frame, previously 65,536. The scene keeps at most 60% of the previous probe result to follow moving light.
+These settings belong to Atrium. The engine's default spacing, interpolation and visibility tests are unchanged.
+
+The baseline uses Kin `6afb0da5` and gallery `3c3e270`. The update uses gallery `7f52e50`. Both use the west and north cameras,
+rectangles and display luma metric above. Each row uses its own animation frame in Cycles 5.2.2 at 128 samples
+with denoising. Both Kin captures omit fog and bloom, as the Cycles renderer does. Atrium's
+`--cycles-snapshot` now does this automatically. Regular captures and play retain both effects. The west
+snapshot at frame 180 matched the separate fog-free, bloom-free capture byte for byte.
+
+| Wall | Frame | Original mean absolute error | Updated mean absolute error |
+| --- | ---: | ---: | ---: |
+| West | 18 | 7.02 | 5.65 |
+| West | 180 | 6.32 | 6.06 |
+| West | 360 | 6.15 | 4.38 |
+| North | 18 | 7.68 | 7.02 |
+| North | 180 | 5.56 | 3.59 |
+| North | 360 | 4.87 | 3.81 |
+
+For 44 × 44 pixel patches at frame 180, the signed north errors at (364, 565) and (968, 565)
+went from −11.67 and +16.87 to −3.09 and +7.08. The west patch at (1028, 236) went from −19.20 to
+−8.95. Removing column 4 including its base and capital brightened that patch by 21.48 levels originally,
+14.16 after the changes and 5.00 in Cycles. The column still costs too much indirect light. At frame 360
+the same patch regressed from −9.28 to −11.19 even as the wall average improved.
+
+Across the 250 frame transitions from 110 to 360, the largest single-frame mean absolute change in that west
+patch fell from 9.62 to 5.62. The north patch at (364, 565) rose from 1.02 to 2.35. The corresponding
+wall-wide changes averaged 0.082 to 0.109 west and 0.020 to 0.035 north. These measurements include the
+moving lights and changes in indirect light as probes refresh.
+
+Four 180-frame runs per configuration used Vulkan timestamps on the RTX 4080 Laptop GPU with the north
+camera, hybrid reflections, normal fog and bloom, and only the final image read back. Both configurations ran
+on the updated binary with the corresponding scene and cooked floor. Across completed samples from frame 2,
+the GI ray pass median was 0.219 ms originally and 0.218 ms with the denser grid. The main view median went
+from 5.29 to 5.88 ms and its 95th percentile from 9.73 to 21.86 ms. One updated run had a slow first sweep
+that did not repeat in the other three. Treat the size of the timing change as uncertain.
+
+### Atrium wall uniformity
+
+The previous setup (Kin `b49bfdbb`, gallery `7f52e50`) left dark patches across the bricks.
+Gallery `f62a5af` enables the optional surface filter at 1.8 probe spacings (0.90 m) and extends both
+portal lamp radii from 7 to 12 m. Cycles has no corresponding lamp cutoff, so the comparisons reuse
+the same references, cameras, masks and frames above. The probe and ray budgets are unchanged.
+
+To separate patchiness from overall brightness, subtract Cycles luma from Kin luma. Within each wall
+rectangle, subtract a 117 × 117 box average of that error from a 29 × 29 average, reflecting at the edges.
+Report the RMS over both rectangles. This reduces the influence of fine mortar lines and broad gradients.
+All measurements below are in display luma levels (0–255). Lower is better for both measures.
+
+| Wall | Frame | Mean absolute error before → after | Patch RMS before → after |
+| --- | ---: | ---: | ---: |
+| West | 18 | 5.65 → 4.00 | 2.75 → 1.67 |
+| West | 180 | 6.06 → 3.44 | 1.60 → 0.75 |
+| West | 360 | 4.38 → 3.64 | 2.55 → 0.81 |
+| North | 18 | 7.02 → 6.52 | 2.40 → 1.44 |
+| North | 180 | 3.59 → 2.71 | 1.89 → 1.15 |
+| North | 360 | 3.81 → 3.61 | 1.65 → 1.15 |
+
+At frame 180 the filter alone brought patch RMS to 0.77 west and 1.15 north. Fine detail (RMS of luma
+minus its 5 × 5 average) held at 4.12 west and 5.11 north. Extending the lamps alone raised west patch
+RMS to 2.41 but reduced the error at (1028, 236) from −8.95 to −1.09. Both changes brought it to −0.73.
+Removing column 4 still brightened the patch by 8.18 levels against 5.00 in Cycles. The north patch
+at (968, 565) remains 9.96 levels too bright at frame 360.
+
+Over the same 250 transitions, the largest changes in the west and north (364, 565) patches fell from
+5.62 to 2.83 and 2.35 to 1.42. Wall-wide changes averaged 0.109 → 0.116 west and 0.035 → 0.024 north.
+These include scene motion. The west patch's 95th percentile change rose from 0.09 to 0.57.
+
+Separate runs varied too much to isolate cost. With 12 m lamps, two 420-frame north runs alternated
+the filter every ten frames in opposite orders. Vulkan timestamps covered the main view with fog,
+bloom and hybrid reflections at 1280 × 720 on the RTX 4080 Laptop GPU. Using the middle six samples
+per block after 60 frames, the median paired difference across 34 block pairs was +0.15 ms
+(interquartile range +0.11 to +0.28 ms).
+
+### Atrium column occlusion
+
+The baseline is Kin `70e8157c` with gallery `f62a5af`. The update changes only the solid angle used in
+probe irradiance weights. Both captures keep the same lamps, surface filter, probe spacing and ray budget.
+The cameras, frames, Cycles settings and metrics are as above. The new Cycles frame 360 without column 4
+uses the same scene snapshot with the shaft, base and capital removed.
+
+Removing that column isolates its effect on the 44 × 44 pixel west patch at (1028, 236). The numbers
+below are increases in luma with the column removed. Disabling probe visibility for both lookup and
+feedback changed the original frame 180 result from 8.18 to 8.20, so the visibility tests stayed in place.
+
+| Frame | Cycles | Before | Updated | Excess before → after |
+| --- | ---: | ---: | ---: | ---: |
+| 180 | 5.00 | 8.18 | 7.34 | 3.19 → 2.35 |
+| 360 | 5.50 | 6.81 | 6.42 | 1.31 → 0.92 |
+
+Differences use unrounded values. Over the surrounding 200 × 200 pixels (columns 905–1104, rows 145–344),
+mean absolute error in the column's effect fell from 2.16 to 1.62 at frame 180 and from 1.43 to 1.27 at
+frame 360. Over the whole west mask the same error fell from 0.90 to 0.74 at frame 180 but rose from 0.84 to 0.91 at
+frame 360. The remaining bias extends beyond the column.
+
+| Wall | Frame | Mean absolute error before → after | Patch RMS before → after |
+| --- | ---: | ---: | ---: |
+| West | 18 | 4.00 → 3.17 | 1.67 → 1.53 |
+| West | 180 | 3.44 → 2.73 | 0.75 → 0.72 |
+| West | 360 | 3.64 → 4.11 | 0.81 → 0.81 |
+| North | 18 | 6.52 → 6.56 | 1.44 → 1.42 |
+| North | 180 | 2.71 → 2.42 | 1.15 → 1.14 |
+| North | 360 | 3.61 → 3.41 | 1.15 → 1.14 |
+
+At frame 360 the signed west mean rose from +2.49 to +3.43. Across 250 transitions (frames 110–360),
+wall-wide changes still averaged 0.116 west and 0.024 north. The peak change at the west spot rose from
+2.83 to 3.01 and at (364, 565) on the north wall from 1.42 to 1.45. The two rebuilt Atrium frame 180
+captures matched the diagnostic renders byte for byte. The GPU update test also checks an analytic disk
+shadow, the complementary emitter, constant lighting and unchanged visibility distances.
+
+### Atrium lighting through a portal crossing
+
+The baseline is Kin `1cb75c44` with gallery `f62a5af`. From frame 180 to 360, the north wall
+brightened by 2.82 display luma levels. Holding the orb at its frame 180 position for the whole
+run still gave a 2.75 increase. Other animation continued. On the west wall, the orb's 5 m light
+cutoff missed much of the approach to the portal. Cycles uses unbounded point lights.
+
+Gallery `ecb0053` extends the orb light to 16 m and sets GI intensity to 0.97. With these settings,
+the moving lamp refreshed both portal regions every frame. At a 55-frame sweep, each affected
+probe kept at most 0.6⁴ (about 13%) of its irradiance on each visit, even far from the opening.
+Kin now keeps the fast response within one spacing and fades the restriction over the lamp reach.
+The scene still schedules 65,360 rays per frame. Neither the ray count nor the exposure changed.
+
+These are the same fixed cameras, wall masks and Cycles settings as above. Frames 300 and 360
+straddle the crossing at frame 350. Positive signed error means Kin was brighter than Cycles.
+
+| Frame | West signed mean before → after | North signed mean before → after | West mean absolute error before → after | North mean absolute error before → after |
+| ---: | ---: | ---: | ---: | ---: |
+| 18 | −2.32 → −3.30 | −6.16 → −7.22 | 3.17 → 3.83 | 6.56 → 7.49 |
+| 180 | −0.22 → −0.47 | −0.70 → −2.27 | 2.73 → 2.88 | 2.42 → 3.18 |
+| 300 | −3.38 → −0.62 | +2.09 → +0.18 | 3.81 → 2.29 | 2.95 → 2.67 |
+| 360 | +3.43 → +1.87 | +2.93 → +0.91 | 4.11 → 3.29 | 3.41 → 2.48 |
+| 540 | +2.75 → +1.17 | +3.94 → +2.06 | 3.70 → 3.02 | 4.22 → 2.75 |
+
+Across the four samples from frame 180, mean absolute error fell from 3.59 to 2.87 west and
+3.25 to 2.77 north. Average patch RMS fell from 0.78 to 0.73 west and 1.15 to 1.14 north.
+Startup is darker, and the north wall still brightens as the probes settle.
+
+To separate the shader's effect, we also ran the new gallery settings on the original shader.
+The table gives the largest mean absolute change between adjacent frames in each 44 × 44 patch
+from frame 110 through 540, including scene motion. The rebuilt game matched both diagnostic
+captures at frame 360 byte for byte.
+
+| Patch | Baseline | Gallery changes alone | Gallery and shader |
+| --- | ---: | ---: | ---: |
+| West (1028, 236) | 3.01 | 3.00 | 2.54 |
+| North (364, 565) | 1.74 | 4.38 | 1.73 |
+
+The orb returns to the same position every 458 frames. At frames 180, 638 and 1096 the north
+wall's mean luma was 71.15, 76.85 and 76.62 before the changes and 69.58, 75.01 and 74.82 after.
+These are Kin readings with the other animation still running. Most of the first lap's drift
+remains. Over frames 541–1096 the mean absolute frame change on that wall rose slightly from
+0.021 to 0.023, and the peak at the north patch was 1.90 in both runs.
+
+### Atrium bounce convergence
+
+Kin `45ea4cfd` and the update both use gallery `ecb0053`. The two wall cameras, scene settings,
+Cycles references and masks are unchanged. Each frame still schedules 817 probes at 80 rays each.
+The last probe level can now use a partially sampled cell for bounce feedback once enough visible
+weight is available. The first three lighting samples in a grid that takes multiple batches to fill
+also give more weight to the later visits. Distance history and the display's coverage are unchanged.
+The rebuilt game matched both diagnostic wall captures byte for byte at frame 180.
+
+The north wall measurements below are mean display luma at the same orb position on consecutive
+laps. The last column averages the increase across 99 matching frame pairs, 180–278 and 638–736.
+Other animation continued throughout.
+
+| Version | Frame 180 | Frame 638 | Frame 1096 | First lap increase | Mean increase over 99 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Baseline | 69.58 | 75.01 | 74.82 | 5.43 | 4.09 |
+| Updated feedback alone | 71.00 | 75.09 | 74.82 | 4.08 | 3.14 |
+| Updated feedback and history | 71.76 | 75.13 | 74.83 | 3.37 | 2.62 |
+
+The wall brightens sooner. At frame 180 the mean signed error fell from −2.27 to −0.09 levels
+north and from −0.47 to −0.08 west. The north wall runs slightly brighter than Cycles later.
+
+| Frame | West mean absolute error before → after | North mean absolute error before → after |
+| ---: | ---: | ---: |
+| 18 | 3.83 → 2.66 | 7.49 → 5.33 |
+| 180 | 2.88 → 2.74 | 3.18 → 2.31 |
+| 300 | 2.29 → 2.27 | 2.67 → 2.79 |
+| 360 | 3.29 → 3.33 | 2.48 → 2.71 |
+| 540 | 3.02 → 3.02 | 2.75 → 2.88 |
+
+At frame 18 patch RMS fell from 1.62 to 1.43 west and 1.43 to 1.41 north. Across the four
+later samples it averaged 0.73 west in both runs and 1.14 → 1.15 north. Over frames 110–540
+the largest mean absolute frame change fell from 2.54 to 2.51 at the west patch and 1.73 to
+1.64 at the north patch. From frame 541 through 1096 the north wall's mean absolute frame
+change was 0.023 in both runs.
+
+In the GPU startup test, one half of a floor emits light. At frame 16 of a 50-frame sweep,
+changing the ceiling from black to white brightened the other half by 30.2 green channel levels
+before and 38.5 after. A separate check used the thin partition in `test_gpu_gi_rooms` with
+128 updates per frame. Across eight samples from frame 4 to 64 the dark room's mean over 16
+floor patches peaked at 2.40 before and 2.57 after. The nearest patches were 0.4 m from the wall.
+
+### Atrium second visits during startup
+
+The same scene and cameras compare Kin `51700093` with a second visit to probes near meshes.
+Of 44,928 probes, 17,064 fall within the initial lookup range of a mesh. That leaves enough
+empty slots to revisit all of them during the first sweep. Each render still schedules 817
+probes with 80 rays each. The regular rotation starts on the same frame. Both frame 180
+captures from the rebuilt game matched the diagnostic run byte for byte.
+
+| North wall mean luma | Frame 55 | Frame 180 | Frame 638 | Frame 1096 | First lap increase | Mean increase over 99 pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Previous | 67.75 | 71.76 | 75.13 | 74.83 | 3.37 | 2.62 |
+| Second visits | 71.31 | 72.67 | 75.17 | 74.83 | 2.51 | 2.02 |
+
+Across frames 541–1096 the north wall's mean absolute frame change stayed at 0.023.
+The earlier convergence brings out the north wall's positive bias against Cycles sooner.
+The table averages the same four frames as above (180, 300, 360 and 540). The spatial
+variation in the error changed very little.
+
+| Wall | Frame 180 mean absolute error | Four-frame mean absolute error | Four-frame mean patch RMS |
+| --- | ---: | ---: | ---: |
+| West | 2.74 → 2.62 | 2.84 → 2.81 | 0.728 → 0.727 |
+| North | 2.31 → 2.27 | 2.67 → 2.76 | 1.147 → 1.144 |
+
+Revisiting surfaces can take more GPU time than visiting empty space. On an RTX 4080
+Laptop GPU, two alternating runs per version of the north camera gave a median ray
+pass of 0.092 → 0.181 ms during frames 21–42, then 0.093 ms in both versions during
+frames 43–55. These are Vulkan timestamps with per-frame image readback disabled.
+
+In the split-floor test the receiving side rose from 40.8 to 63.7 green levels between
+frames 16 and 32 with a white ceiling. It stayed below 3 with a black ceiling. A second
+test raised the entire room after two frames. Reassigning empty slots unconditionally
+left the floor black at frame 32 after a 3.2 m move. Restoring slots within lookup range
+of the moved meshes recovered the previous 101.2 levels. All 33 sampled means matched
+the previous schedule across raises of 2.8, 3.2 and 3.4 m.
+
+### Atrium spatial errors on the north and west walls
+
+Kin `c421eefb` and gallery `ecb0053` use the same two views, masks and Cycles settings
+as above. The table gives Kin minus Cycles in display luma, averaged in 44 × 44 pixel
+patches centred at the indicated coordinates. A positive value means Kin is brighter.
+These differences include material shading and indirect lighting as well as direct shadows.
+The positions sample extremes of the four-frame mean within the wall masks.
+
+| Patch | 180 | 300 | 360 | 540 |
+| --- | ---: | ---: | ---: | ---: |
+| North, lower left (209, 524) | +7.31 | +8.69 | +7.89 | +7.37 |
+| North, lower right (968, 565) | +4.95 | +6.11 | +6.88 | +5.57 |
+| West, upper left (95, 208) | −5.36 | −8.33 | −3.06 | −4.16 |
+| West, right of portal (765, 436) | +8.60 | +1.72 | +5.19 | +10.12 |
+
+**North.** The broad asymmetry is present in Cycles. At frame 180 the left and right
+rectangles averaged 55.23 and 88.32 in Cycles, 56.49 and 88.69 in Kin. The lower-left
+patch is behind `column1` at x = −4.5, z = −8.4 m. Changing just its shaft, base and
+capital in both renderers gave the following results at frame 180.
+
+| Column | Kin | Cycles | Signed error |
+| --- | ---: | ---: | ---: |
+| Removed | 53.05 | 53.07 | −0.02 |
+| Black, metallic 1, roughness 1 | 43.74 | 38.99 | +4.76 |
+| Original materials | 52.10 | 44.79 | +7.31 |
+
+Inserting the black column darkens the patch less in Kin. Restoring the original
+materials also brightens it more. This separates two observable effects in the final
+image. It does not isolate a particular probe or give a linear radiance decomposition.
+Removing the original column brightens Kin by 0.95 levels versus 8.28 in Cycles.
+Disabling the surface filter raises Kin's response to 2.32 but increases north patch
+RMS from 1.14 to 1.68 and west patch RMS from 0.68 to 2.12. With the filter enabled,
+raising rays per probe from 80 to 256 keeps the north error at +7.41. Replacing the
+terracotta walls in both renderers with solid sRGB (178, 98, 63), roughness 0.8,
+still leaves +6.42. The probe and voxel measurements below follow up on this patch.
+
+**West.** Kin transports light through portals. The Cycles snapshot uses a holdout
+at the visible opening. At frame 180, removing both links in Kin and the holdout in
+Cycles, keeping trim and lamps, changes the portal-edge error from +8.60 to +2.33.
+The upper-left error goes from −5.36 to −7.25. Neither patch is inside the opening.
+
+In separate Kin runs with the links present, disabling portal sunlight in voxel
+lighting changed the portal-edge patch by −4.16, omitting linked lamp images from
+GI by −1.95 and stopping probe rays from crossing by +0.01. The other paths stayed
+enabled in each run. These controls use the voxel backend. Linked portals do not
+support native GI. Keep the closed pair as a control when judging the wall near the
+opening. The open comparison alone cannot establish that the transported light is wrong.
+
+### Sunlight leaking onto the north column
+
+The baseline is Kin `07506ace` with gallery `ecb0053`. At frame 180 the centre of
+the lower-left patch is near (−4.61, 1.24, −10) m. All eight probes saw the wall
+with full weight in the visibility test. Bypassing the test at resolve changed
+the patch by +0.02 levels. A diagnostic that returned one for hits on the column
+assembly and zero elsewhere gave a 29.1% share of the reconstructed irradiance
+before surface filtering. Tracing 131,072 cosine-weighted directions from the
+wall against the exported triangles gave 28.5%. This comparison measures angular
+coverage. It gives no information about how bright those directions should be.
+
+On the side of `column1` facing the wall, the GI sun map sampled a voxel out
+along the normal. This moved the samples beyond the shadow of `column0`.
+In world voxel coordinates x = −38 to −37, y = 12 to 18, z = −71, rays from
+all 14 projected centres toward the sun hit `column0` in the exported meshes.
+Sampling around the triangle plane with a small normal bias reduced the mean
+outgoing linear luminance of those voxels from 0.707 to 0.048. The probe budget,
+visibility test, surface filter and materials stayed the same.
+
+| North patch (209, 524), frame 180 | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| Original column | 52.10 | 48.10 | 44.79 |
+| Black column | 43.74 | 43.27 | 38.99 |
+| Removed column | 53.05 | 52.55 | 53.07 |
+
+Over frames 180, 300, 360 and 540 the mean signed error here fell from +7.81 to
++3.73. The lower-right patch at (968, 565) changed from +5.88 to +5.97.
+The black column still darkens the lower-left patch by only 9.28 levels at
+frame 180 versus 14.08 in Cycles. The sunlight fix explains part of the excess
+light reflected by the original column. It leaves the missing contrast with
+the black column unresolved. With the fix in place, turning off the surface
+filter increases the black column's effect to 11.09. Most of the change comes
+from brightening the patch with the column removed (52.55 → 54.33). The black
+patch changes only from 43.27 to 43.23. North patch RMS rises from 1.13 to
+1.63 at that frame, so the filter remains enabled.
+
+| Wall | Four-frame mean absolute error | Four-frame patch RMS | Frame 18 mean absolute error |
+| --- | ---: | ---: | ---: |
+| North | 2.758 → 2.275 | 1.144 → 1.127 | 5.331 → 5.810 |
+| West | 2.813 → 2.814 | 0.727 → 0.725 | 2.659 → 2.700 |
+
+Both walls were darker than Cycles during the initial fill and darkened further
+at frame 18. Across transitions ending at frames 111–540, mean absolute
+frame-to-frame changes over the wall masks held at 0.023 north and 0.134 west.
+These measurements include the orb's motion.
+
+### Preserving contrast where the surface filter meets an edge
+
+Kin `385f577c` and gallery `ecb0053` are the baseline. The wall masks, cameras,
+Cycles references, 1.8-spacing radius and probe budget are unchanged. Where a
+column hides part of the wall, the depth test correctly rejects samples on the
+column. The remaining samples can be concentrated on the brighter side of the
+receiver. The updated filter measures this imbalance and adjusts the weights
+of both irradiance and directional lighting in one pass.
+
+An unconstrained plane fit brought the north lower-left error down to +1.51
+at frame 180 but increased west patch RMS from 0.685 to 0.744. Requiring
+opposite samples in pairs raised it to 0.787. The chosen correction retains
+at least a third of each accepted weight and gives the outer ring more weight
+to preserve smoothing. In the GPU test, clipping a colour ramp at one edge
+shifted the original average by 1.5 half-resolution texels. The updated
+average shifted by 0.67 texels.
+
+| North patch (209, 524), frame 180 | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| Original column | 48.10 | 47.15 | 44.79 |
+| Black column | 43.27 | 42.33 | 38.99 |
+| Removed column | 52.55 | 52.29 | 53.07 |
+
+The original column now darkens the patch by 5.15 levels versus 8.28 in
+Cycles. The black column darkens it by 9.96 versus 14.08. Across the whole
+left rectangle, mean absolute error in the black column's effect fell from
+1.51 to 1.41. The same metric for the original column went from 2.13 to 2.12.
+Differences use unrounded values.
+
+| Wall, frames 180, 300, 360 and 540 | Mean absolute error | Patch RMS | Mean absolute change per frame, 111–540 |
+| --- | ---: | ---: | ---: |
+| North | 2.275 → 2.243 | 1.127 → 1.111 | 0.023 → 0.023 |
+| West | 2.814 → 2.785 | 0.725 → 0.729 | 0.134 → 0.133 |
+
+Mean signed error on the north wall went from +3.73 to +2.85 at (209, 524)
+and +5.97 to +5.39 at (968, 565), but rose from +4.66 to +5.29 at (234, 172).
+On the west wall it went from −5.46 to −5.15 at (95, 208) and +6.33 to +6.51
+at the portal edge (765, 436). At frame 18 during the initial fill, north
+mean absolute error rose from 5.810 to 5.872 and west fell from 2.700 to 2.675.
+
+### Limiting the probe offset near a wall
+
+The baseline is Kin `6c7e9438` with gallery `ecb0053`. At the north patch
+(209, 524), the closest four probes are 20 cm from the wall. Their relocation
+and the lookup bias together imply a receiver about 34 cm behind them in the
+four irradiance directions used by the wall. That shrinks the apparent size
+of the nearby column and gives distant light too much weight.
+
+At frame 180, a diagnostic traced 32,768 directions from each of the eight
+probes and from a point 7 cm in front of the wall at (−4.61, 1.244, −9.93).
+The original, black and removed column captures each matched the corresponding
+uninstrumented image byte for byte. With the black column, the interpolated
+probe estimate gave 0.1528 linear luma for irradiance divided by π, versus
+0.1427 at the wall sample. The excess came from sky (0.0048), floor (0.0015)
+and other surfaces (0.0038). Both estimates use the same voxel lighting.
+The Cycles comparison below also includes material and shading differences.
+
+The updated gather uses the opposite distance texel to limit the offset for
+nearby hits. Applying the limit at all distances, even with one voxel of
+allowance, raised west mean absolute error from 2.570 to 2.696 at frame 180.
+Fading it out over the visibility range gave 2.580. The GPU disk test places
+a plane 0.2 units behind the probe with the disk one spacing in front and
+checks the analytic shadow, complementary emitter and constant field.
+
+| North patch (209, 524), frame 180 | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| Original column | 47.15 | 46.56 | 44.79 |
+| Black column | 42.33 | 41.70 | 38.99 |
+| Removed column | 52.29 | 52.01 | 53.07 |
+
+The original column darkens the patch by 5.44 levels versus 8.28 in Cycles.
+The black column darkens it by 10.30 versus 14.08. Across the left rectangle,
+mean absolute error in the original column's effect fell from 2.12 to 2.06,
+and in the black column's effect from 1.41 to 1.27. Differences use unrounded
+values. Both versions use 65,360 rays per frame and the same surface filter.
+
+| Wall, frames 180, 300, 360 and 540 | Mean absolute error | Patch RMS | Mean absolute change per frame, 111–540 |
+| --- | ---: | ---: | ---: |
+| North | 2.243 → 2.179 | 1.111 → 1.106 | 0.023 → 0.022 |
+| West | 2.785 → 2.783 | 0.729 → 0.730 | 0.133 → 0.133 |
+
+North mean signed error fell from +2.85 to +2.29 at (209, 524), +5.39 to
++5.27 at (968, 565) and +5.29 to +4.91 at (234, 172). West portal edge
+error stayed at +6.51. At frame 18 during the initial fill, mean absolute
+error rose from 5.872 to 6.050 north and from 2.675 to 2.688 west.
+
+### Separating probe interpolation, ray sampling and history
+
+Kin `472111ed` and gallery `ecb0053` are the baseline. At frame 180 all
+eight probes saw the north receiver near (209, 524). The layer 20 cm from the
+wall had 64% of the normalized weight. Removing the column increased that
+layer's estimate by 0.0343 in linear luma, versus 0.0485 for the layer 50 cm
+from the wall. The blend gave 0.0394.
+
+The following comparisons change only the display lookup. The first two
+controls select a layer by shifting the interpolation point along the normal
+by zero or one spacing, keeping the visibility query unchanged. Shadow depth
+is the increase in display luma when the column is removed from the scene.
+The Cycles references give 8.28 for the original column and 14.08 for black.
+
+| Frame 180 | Original shadow | Black shadow | North MAE | West MAE |
+| --- | ---: | ---: | ---: | ---: |
+| Usual blend | 5.44 | 10.30 | 2.21 | 2.58 |
+| Near layer | 4.61 | 8.73 | 2.79 | 2.47 |
+| Far layer | 7.08 | 13.42 | 2.54 | 3.09 |
+| Nearest along the wall, usual depth blend | 5.48 | 10.28 | 2.27 | 2.66 |
+| Usual blend without the surface filter | 6.98 | 11.52 | 2.58 | 3.77 |
+
+Using nominal positions for the facing term improved north MAE to 2.09
+at frame 180. Across frames 180, 300, 360 and 540 it went from 2.179 to
+2.180 north and 2.783 to 2.834 west. Interpolating square roots of RGB
+gave 2.171 north and 2.762 west, but raised frame 18 MAE from 6.050 to
+6.245 north and 2.688 to 2.790 west. The production blend stays unchanged.
+
+To isolate the probe estimate, a diagnostic sampled a 12 × 16 grid of tile
+centres in each of the four wall rectangles. At each point it traced 4,096
+Fibonacci directions starting 7 cm off the wall and integrated the incoming
+light against the wall normal. This reference uses Kin's frame 180 voxel
+lighting. It measures the error before the surface filter and material
+shading. It cannot measure errors shared by the probes and the voxel field.
+
+All three estimates use the same eight-probe weights. The replay retraces
+each visit's 80 directions against frame 180, retaining the original visit
+order, age weights and history limits near portals. Running this calculation
+with the recorded ray answers instead reproduced the stored estimate within
+0.0004 MAE in every rectangle. The dense estimate uses 4,096 fresh directions
+per probe and the same directional irradiance tiles and offset correction.
+The diagnostic captures matched the normal renders byte for byte.
+
+| Frame 180, mean absolute linear luma error in irradiance / π | North left | North right | West left | West right |
+| --- | ---: | ---: | ---: | ---: |
+| Stored probe lighting | 0.01307 | 0.02843 | 0.01733 | 0.02086 |
+| Original directions retraced at frame 180 | 0.01228 | 0.02234 | 0.01747 | 0.02139 |
+| Dense probe lighting | 0.00783 | 0.01577 | 0.00456 | 0.00568 |
+
+Refreshing the same directions scarcely helped west. Dense sampling reduced
+error relative to the stored estimate by 73% west and 43% north. Rotating
+the dense direction set changed the two wall averages from 0.00512 to
+0.00516 west and 0.01180 to 0.01209 north. Individual wall traces differed
+by about 0.0049 on average. The north right rectangle retained the largest
+discrepancy with dense sampling. The remaining error includes directional
+discretization and receiver offsets as well as spatial interpolation.
+
+### Atrium probe directions and moving lamp history
+
+The baseline is Kin `cf2cf41b` with gallery `ecb0053`. Both versions update
+817 probes with 80 lighting rays each, or 65,360 rays per frame. The grid,
+revisit schedule, visibility history and surface filter are unchanged.
+Previously all probes in the batch traced parallel sets of directions.
+The updated gather staggers the starting azimuth by stored probe index.
+The voxel tracer, native ray queries and the irradiance and distance
+updates use the same direction calculation.
+
+A moving portal lamp can shorten lighting history every frame. For long
+beams the new fade distance is the geometric mean of two probe spacings
+and lamp reach, measured beyond the first spacing. An inverse-distance
+limit left too much old light in the shutter test. The closed panel still
+read 33 green levels after 24 frames, above the limit of 20. With the new
+fade it read 14, from 179 open, and returned to 179 after reopening.
+
+| Wall, frames 180, 300, 360 and 540 | Mean absolute error vs Cycles | Patch RMS | Mean absolute change per frame, 111–540 |
+| --- | ---: | ---: | ---: |
+| North | 2.179 → 2.091 | 1.106 → 1.113 | 0.022 → 0.020 |
+| West | 2.783 → 2.391 | 0.730 → 0.637 | 0.133 → 0.093 |
+
+These are display luma levels. The last column includes real lighting
+changes. At frame 18 during the initial fill, mean absolute error fell
+from 6.050 to 4.515 north and rose from 2.688 to 3.340 west.
+On the north wall the four-frame signed error fell from +4.91 to +3.59
+at (234, 172) but rose from +2.29 to +2.59 behind the column at (209, 524).
+On the west wall it went from −5.14 to −4.85 at (95, 208) and from
++6.51 to +6.86 at the portal edge (765, 436).
+
+Removing the left column at frame 180 brightened (209, 524) by 6.31
+levels, up from 5.44 towards 8.28 in Cycles. The column shadow gained
+contrast even as the patch itself became too bright. Across the north
+left rectangle, mean absolute error in the column's effect fell from
+2.06 to 1.93, and from 1.27 to 1.07 with a black column.
+
+Between frames 300 and 360 the mean absolute error in the change in
+display luma rose from 1.051 to 1.072 north and from 2.790 to 3.071 west.
+Cycles masks the portal, so the west comparison includes different
+light paths near the opening.
+
+At frame 180 the 4,096-ray diagnostic above gave mean absolute errors of
+0.02075 → 0.01782 north and 0.01909 → 0.01186 west in linear luma of
+irradiance / π. Each version was compared with traces through its own
+voxel lighting, including transport through the portals.
+To check dependence on the rotation, four runs added 0, 1, 2 or 3 to
+the batch rotation seed. Against a single fixed reference (the original
+voxel field at frame 180), mean absolute error across these runs fell
+from 0.02139 to 0.02020 north and from 0.02050 to 0.01269 west. West
+signed bias went from +0.00272 to −0.00519, so the smoother result was
+also a little darker.
+
+For the crossing, each of the four runs had its own dense traces at
+frames 300 and 360. Subtracting the frames at each receiver before
+measuring absolute error gave 0.01066 → 0.01033 north and 0.02257 →
+0.01074 west. The west wall's mean response still needs work. Before,
+its mean change was −0.00427 against a dense −0.00499. After, it was
++0.00043 against −0.00469. Local fluctuations shrank, but the probes
+missed most of the net darkening over those 60 frames. A full grid
+rotation takes 55 frames.
+
+### Atrium lamp history
+
+Compared with Kin `a75f492f` and the same gallery scene (`ecb0053`),
+voxel probes in linked rooms now retain a separate estimate for point
+and spot lamps. A beam change can reduce the history of the affected
+lamp channels while keeping sunlight, sky, fill and emission at their
+ordinary weights. A voxel face records each channel's lamp share in
+steps of 1/15. Only this attribution is quantized. The combined radiance
+keeps its original precision.
+
+The shutter test exposed why this also matters after the first bounce.
+With just direct lamp lighting separated at each voxel, old light in
+later bounces kept the panel at 34 green levels after 24 frames closed.
+Passing the lamp estimate through each bounce reduced that to 7, from
+179 open. The panel returned to 180 after 24 frames open again. The
+previous combined estimate measured 179, 14 and 179 respectively.
+
+The Atrium used the same 817 probes per frame and 80 lighting rays per
+probe. The second tile for 44,928 probes and the additional ray answers
+cost 22.93 MiB per view. Feeding light back into voxels requires one
+extra irradiance sample per contributing probe, with the same visibility
+and interpolation weights.
+
+Using the same four rotation seeds, 768 receivers and 4,096-ray
+references as above, the mean absolute error in the change from frame
+300 to 360 went from 0.01074 to 0.01048 west and stayed at 0.01033
+north. The west error fell in all four runs. In linear luma of
+irradiance / π, the west lamp tile dimmed by 0.00035 while the rest
+brightened by 0.00053. This still gives a small net increase of
+0.00018 against a dense decrease of 0.00475. The two sides of the
+opening both missed this darkening. The grid still takes 55 frames
+to revisit all probes.
+
+| Wall vs Cycles | Mean absolute error | Patch RMS | Mean absolute error in the change from 300 to 360 |
+| --- | ---: | ---: | ---: |
+| North | 2.091 → 2.091 | 1.113 → 1.113 | 1.072 → 1.071 |
+| West | 2.391 → 2.364 | 0.637 → 0.632 | 3.071 → 3.007 |
+
+These are display luma levels. The first two columns average frames
+180, 300, 360 and 540. The signed error at the west portal edge
+(765, 436) went from +6.86 to +6.71. Cycles masks the opening, so
+this comparison also measures different light paths. The dark patch
+at (95, 208) barely changed, from −4.85 to −4.84. Separating lamp
+history helps the shutter respond but does little for the persistent
+wall patches.
+
+### Atrium probe layers and the north wall ledge
+
+With Kin `ec198a91` and gallery `ecb0053`, replaying the eight probe
+contributions at all 768 wall samples reproduced the previous lookup
+within 0.000001 at frames 180, 300 and 360. Visibility was 1 for every
+contributing probe. At frame 180 the two layers typically sat 20 and
+50 cm from the wall. On the north right panel their mean signed errors
+against the 4,096 wall rays were −0.0300 and +0.0186 in linear luma of
+irradiance / π. The near layer carried 65% of the weight on average.
+
+The four ray rotations above give a way to distinguish sampling variation
+from a persistent spatial error. At each point and frame, subtract the
+four-run mean error from each run's error. Summing the squared deviations
+and dividing by the original sum of squared errors gives 54% on the north
+left, 27% on the north right, 60% on the west left and 64% on the west
+right. These fractions describe the four runs only.
+
+The largest change with height was near the terrazzo ledge on the north
+right. Its top is 50 cm above the floor and it projects 22.5 cm from the
+wall. At frame 180, tracing the same 4,096 directions at four distances
+from the wall gave the following means across the 12 horizontal samples.
+
+| Height above floor | 7 cm | 13.5 cm | 20 cm | 50 cm | Stored blend |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 70.7 cm | 0.4285 | 0.4586 | 0.5048 | 0.5335 | 0.4764 |
+| 85.0 cm | 0.4827 | 0.5039 | 0.5186 | 0.5439 | 0.4768 |
+| 100.0 cm | 0.5009 | 0.5178 | 0.5238 | 0.5509 | 0.4763 |
+
+At 70.7 cm, hits within 50 cm carried 15.85% of the valid cosine weight
+at the 7 cm origin, but only 2.75% at 20 cm. Removing just `band_north`
+increased the 7 cm result by 0.0572 and changed the 20 cm result by
+−0.0002. The stored blend fell by 0.0097. The probes miss the steep
+change in light close to the ledge. By 1.29 m the blend and the 7 cm
+sample agreed on the effect of removal within 0.001.
+
+The same removal in Cycles confirmed a local shadow deficit. In the
+bottom 28 rows of the right mask (x = 885–1094, y = 560–587), removing
+the ledge brightened Kin by 1.49 display levels and Cycles by 6.01.
+The signed error fell from +5.94 to +1.42. In the corresponding left
+strip *both* images darkened, by 1.36 and 0.54 respectively. A uniform
+darkening near the floor would miss this difference in reflected light.
+
+Two resolve shader trials kept visibility, coverage and the ray budget
+unchanged. One replaced each trilinear share `s` by `s / (1 + 6s)`.
+The other took square roots of only the two interpolation factors along
+the wall. Raw MAE uses the three frames above and the 7 cm reference.
+Display MAE and patch RMS use Cycles and include frame 540 as before.
+
+| Lookup | Raw MAE north / west | Display MAE north / west | Patch RMS north / west |
+| --- | ---: | ---: | ---: |
+| Current | 0.01688 / 0.01183 | 2.091 / 2.364 | 1.113 / 0.632 |
+| Reduced large shares | 0.01426 / 0.01054 | 2.138 / 2.357 | 1.108 / 0.634 |
+| Square roots along wall | 0.01604 / 0.01058 | 2.090 / 2.351 | 1.107 / 0.631 |
+
+Reducing large shares increased the north error at (968, 565) from
++5.52 to +6.01. The second trial barely changed that patch (+5.54) or
+the original column shadow at (209, 524) at frame 180 (6.31 → 6.30,
+versus 8.28 in Cycles). The production weights remain unchanged.
+
+### Atrium short-range light at ledges
+
+The baseline is Kin `7d16d49c` with gallery `ecb0053`. The two north
+panels provide a useful control. The terrazzo ledge blocks light on
+the right and reflects some onto the shaded left panel. The table shows
+the change in display luma when removing just the ledge at frame 180.
+Each strip covers the bottom 28 rows of its original wall mask.
+
+| Area | Before | Updated | Cycles |
+| --- | ---: | ---: | ---: |
+| North right strip | +1.49 | +5.21 | +6.01 |
+| North left strip | −1.36 | −0.43 | −0.54 |
+| North patch (968, 565) | +0.14 | +2.43 | +2.08 |
+
+The first trial gathered all nearby facing voxels. It darkened some
+continuous surfaces twice and increased west patch RMS from 0.651 to
+0.679 at frame 180. The [surface filter](rendering_3d.md#global-illumination)
+now checks where a face ends, estimates the light that it replaces from
+the probe's directional fit and limits the adjustment to strong contrasts.
+This keeps the left strip's mean signed error near zero at frame 180
+(+0.90 → −0.02), though its mean absolute error rose from 1.83 to 1.86.
+
+| Wall | Mean absolute error | Patch RMS | MAE in the change from frame 300 to 360 | Mean absolute frame change |
+| --- | ---: | ---: | ---: | ---: |
+| North | 2.091 → 1.965 | 1.113 → 0.901 | 1.071 → 1.067 | 0.020 → 0.020 |
+| West | 2.364 → 2.364 | 0.632 → 0.632 | 3.007 → 3.007 | 0.093 → 0.093 |
+
+The first two columns average frames 180, 300, 360 and 540 against Cycles.
+The last covers transitions ending at frames 111–540, including the moving
+light. Mean absolute error in the north right strip fell from 7.02 to 3.73
+and in the left strip from 2.34 to 2.25. The north patch at (209, 524)
+and the dark west patch at (95, 208) remain at +2.59 and −4.84 respectively.
+The rebuilt game's frame 180 captures matched the diagnostic renders
+byte for byte on both walls.
+
+The probe budget stayed at 65,360 rays per frame. In two runs per version
+at 1280 × 720 on an RTX 4080 Laptop GPU, the median GPU time for the
+half-resolution surface pass went from 0.183–0.185 ms to 0.372–0.399 ms.
+Vulkan timestamps bracketed the surface pass only, with 35 samples per
+run after warm-up. GPU clocks varied under load, so these numbers give
+an approximate cost.
+
+### Atrium west wall after surface filtering
+
+Kin `62f227f4` and gallery `ecb0053` use the same 65,360 rays per frame.
+The [probe layer comparison](#atrium-probe-layers-and-the-north-wall-ledge)
+found that changing the ray rotation accounted for 60–64% of squared
+error on the west wall. That comparison used linear irradiance at sparse
+receivers and dense voxel traces. How much variation reaches the screen?
+
+Replay frames 180, 300 and 360 with batch rotation offsets 0, 1, 2 and 3.
+Subtract the matching Cycles image in display luma. Within each wall
+rectangle, subtract the 117 × 117 box average of this error from the
+29 × 29 average. At each pixel and frame, split the result into its
+four-run mean and the deviation of each run from that mean. Pool the
+squares over both rectangles and all three frames before taking roots.
+The last column gives the deviations' share of the total squared patch
+error. These are measurements of four runs, including their common bias.
+
+| West wall, display luma | Patch RMS | RMS of the four-run mean | RMS between runs | Share |
+| --- | ---: | ---: | ---: | ---: |
+| Surface filter off | 1.390 | 0.837 | 1.110 | 63.7% |
+| Surface filter on | 0.629 | 0.606 | 0.170 | 7.3% |
+
+Each pair uses the same Cycles reference. Only the Kin surface filter
+radius changes, from zero to 1.8 probe spacings.
+Filtering reduced the RMS variation across rotations by 85%. Averaging
+all four filtered results only reduced patch RMS by another 0.023 levels
+relative to the pooled single runs. For the light change from frame 300
+to 360, the variation accounted for 19.3% of squared error with filtering
+off and 5.2% with it on, using the full difference images in both masks.
+
+At frame 180 the upper-left patch (95, 208) averaged −5.74 levels with
+a spread of 0.23 across rotations. With filtering off the mean was −6.64
+and the spread was 1.79. All twelve filtered measurements of this patch
+were negative, from −6.08 to −3.22. The portal-edge patch (765, 436)
+was brighter than Cycles in all twelve, from +3.40 to +8.76.
+
+Two same-budget shader trials changed the direction sets in both the
+trace and the update. The first hashed the probe index before choosing
+the azimuth. The second cycled the axes of the staggered directions by
+index modulo three. This screening run used the default rotation offset
+and included frame 540 in the four-frame averages.
+
+| West wall | Mean absolute error | Patch RMS | MAE in the change from frame 300 to 360 |
+| --- | ---: | ---: | ---: |
+| Current | 2.364 | 0.632 | 3.007 |
+| Hashed azimuth | 2.429 | 0.641 | 2.911 |
+| Cycled axes | 2.368 | 0.635 | 2.950 |
+
+Both alternatives reduced the error in the light change slightly. Both
+increased the four-frame patch error, so the production directions stay
+unchanged.
+
+For the upper-left patch, edit both scenes at frame 180 and keep the
+default rotation. These are averages in the same 44 × 44 pixel square
+with filtering on. Differences use the unrounded values.
+
+| West patch (95, 208) | Kin | Cycles | Kin − Cycles |
+| --- | ---: | ---: | ---: |
+| Original | 62.35 | 68.22 | −5.87 |
+| Remove `column5` | 66.61 | 72.01 | −5.40 |
+| Black `column5` | 55.44 | 58.70 | −3.26 |
+| Remove columns 1, 2, 4 and 5 | 66.28 | 71.75 | −5.47 |
+| Solid terracotta | 57.67 | 62.88 | −5.21 |
+| Point lights off | 58.50 | 64.46 | −5.96 |
+| Portals closed | 61.58 | 68.24 | −6.66 |
+| Sun off | 49.47 | 53.12 | −3.65 |
+| Sky lighting off | 23.97 | 27.92 | −3.96 |
+
+The shaft, base and capital of `column5` stand at x = −9.6, z = 6.5 m.
+Inserting the black assembly (metallic 1, roughness 1) darkens the patch
+by 11.17 levels in Kin and 13.31 in Cycles. Restoring the materials
+brightens it by 6.91 and 9.52. These differences largely cancel in the
+net shadow of the original column (4.25 versus 3.78). Removing the
+column still leaves most of the dark patch. Closing the portals reduces
+the portal-edge error from +6.57 to +2.64 but increases the upper-left
+deficit. Cycles masks the opening in the linked scene.
+
+To measure the unevenness independently of a uniform brightness shift,
+subtract the mean signed error of the surrounding panel from each patch's
+signed error. Use the full left rectangle for (95, 208) and the full
+right rectangle for (765, 436). The sun control sets the directional
+light's colour to zero and keeps the sky. The sky control sets the
+environment intensity to zero and keeps the sun.
+
+| Frame 180 | Left mean error | Upper left relative to panel | Right mean error | Portal edge relative to panel |
+| --- | ---: | ---: | ---: | ---: |
+| Original | −1.53 | −4.34 | −0.04 | +6.61 |
+| Sun off | −3.59 | −0.06 | −2.50 | +0.28 |
+| Sky lighting off | −0.11 | −3.85 | −0.01 | +7.26 |
+
+With the sun off both patches have nearly the right contrast relative
+to their panels, even though both panels are too dark. Turning off sky
+lighting brings both panel means close to Cycles but leaves the local
+contrast errors. That points to the distribution of sunlight, including
+its bounces and paths through portals, as the next place to investigate.
+The controls measure changes in the final image after tone mapping.
+They cannot separate the energy of individual light paths.
+
+### Atrium sunlight through the west portal
+
+The original Cycles snapshot masks the opening. To isolate the sunlight
+that it omits, use the same snapshot with a shadow-ray control. Atrium's
+portals face each other and the exit has a clear view of the sun. For
+the west wall and its three trim pieces, make the material transparent
+only to shadow rays in the solar disc whose line crosses x = −11.45 m
+at 0 < y < 3.2 and 1 < z < 3 m. The control uses a 0.415° angular
+tolerance for the 0.4° radius. Camera rays still see the holdout. This
+approximates one solar path for this scene. Cycles still lacks the linked
+lamps and secondary rays that Kin transports.
+
+At frame 180 the portal-edge error at (765, 436) falls from +6.57 to
++1.53 display levels by changing the reference alone. The table shows
+the increase in brightness when each path is enabled on Kin `48f76bf1`
+and gallery `ecb0053`. Each pair uses the same scene on both sides of
+the toggle. The floor and column runs include portal sunlight. In Cycles,
+light linking excludes the indicated objects from the sun. In Kin, omit
+their direct sunlight when computing outgoing voxel radiance.
+
+| Sunlight path | Upper left, Kin | Upper left, Cycles | Portal edge, Kin | Portal edge, Cycles |
+| --- | ---: | ---: | ---: | ---: |
+| Through the opening | 0.88 | 1.00 | 3.94 | 5.04 |
+| Onto the floor, all solar paths | 4.02 | 4.28 | 6.74 | 7.20 |
+| Onto the brass capital of `column5` | 3.65 | 5.89 | 0.04 | 0.01 |
+
+Omitting just the portal beam on the floor gave the same two patch
+changes in Kin as disabling it everywhere, within 0.01 levels. The
+capital alone accounted for the column's response at (95, 208). Changing
+only its Cycles shader to diffuse with the same base colour and normal
+reduced the response from 5.89 to 4.39. Kin at that revision treated
+metal reflections as diffuse in voxel lighting. The effects include later bounces
+and tone mapping, so the rows overlap and do not add linearly.
+
+The portal test used to start a voxel away from its centre along the
+normal. On the floor this raised the ray origin by 18.75 cm. The new
+test starts on the triangle plane, keeping the shadow map's own bias.
+At z = 2.0625 m the projected beam ends at x = −6.632 m. It now reaches
+the floor samples at x = −6.8125 and −6.6875 m. Across 41 × 16 centres
+spaced 12.5 cm apart from (−11.3125, 0, 1.0625) m, the old test missed
+30 lit samples and added one outside the beam. The updated test agreed
+with the geometric crossing at all 656 centres. In the planar GPU test,
+bounced light from a narrow strip just inside the beam rose from 3 to
+35 red levels. The strip just outside went from 0 to 1.
+
+| Wall and reference | Frames | Mean absolute error | Patch RMS |
+| --- | --- | ---: | ---: |
+| West, solar beam | 180 | 3.227 → 3.158 | 0.655 → 0.654 |
+| West, solar beam | 360 | 1.998 → 2.019 | 0.627 → 0.626 |
+| West, original mask | 180, 300, 360, 540 | 2.364 → 2.381 | 0.632 → 0.632 |
+| North, original snapshot | 180, 300, 360, 540 | 1.965 → 1.965 | 0.901 → 0.901 |
+
+The correction restores the beam footprint. Its effect on the wall is
+small and varies with the moving lamp. Against the original mask the
+west error in the change between frames 300 and 360 rose from 3.007 to
+3.021 levels. Only frames 180 and 360 have the solar beam control.
+At frame 180 the upper-left error against that control went from −6.88
+to −6.86 and the portal-edge error from +1.53 to +1.54. The directional
+reflection from the brass was still missing at that revision.
+
+### Atrium brass and directional sunlight
+
+Compare Kin `900e5f05` with the directional voxel bounce on gallery
+`ecb0053`. Repeat the west portal control above, toggling only direct
+sunlight on the brass capital of `column5` in each renderer. At frame
+180 its contribution to the 44 × 44 patch at (95, 208) went from 3.64
+to 5.61 display levels. Cycles gave 5.89. Across the left panel the
+mean absolute error in this contribution fell from 0.559 to 0.316
+and its patch RMS from 0.278 to 0.136.
+
+For a probe ray leaving the hit toward the probe, let `d` be the dot
+product of that outgoing direction with the reflected sun direction.
+Kin uses `(1 + d)^8` divided by its mean over the projected unit disk.
+The denominator in `kin_gi_radiance.inc.glsl` integrates that polynomial
+with the decoded reflection axis. With only this capital redirected at
+full strength, powers 4, 6, 8 and 12 gave 4.90, 5.37, 5.71 and 6.18
+levels at the patch. Powers 8 and 12 both gave 0.31 mean absolute
+error on the left panel. The broader of the two limits peak radiance.
+The renderer uses the material fraction on all eligible
+metals. The following errors include all lighting.
+
+| Wall and reference | Frames | Mean absolute error | Patch RMS |
+| --- | --- | ---: | ---: |
+| West, solar beam | 180 | 3.158 → 3.320 | 0.654 → 0.593 |
+| West, solar beam | 360 | 2.019 → 1.947 | 0.626 → 0.587 |
+| West, original mask | 180, 300, 360, 540 | 2.381 → 2.160 | 0.632 → 0.586 |
+| North, original snapshot | 180, 300, 360, 540 | 1.965 → 2.019 | 0.901 → 0.869 |
+
+Both panels of the west wall still average darker than the solar
+control at frame 180. The upper-left patch improved from −6.86 to
+−5.34 at 180 and from −5.44 to −3.87 at 360. On the north wall the
+right panel grew brighter, increasing the overall error despite the
+reduction in patch contrast. Using powers 4 and 6 across the scene
+gave north errors of 1.995 and 2.007 with patch RMS 0.880 and 0.873.
+
+Against the original snapshots the error in the change from frame
+300 to 360 fell from 3.021 to 2.961 on the west wall and from 1.066
+to 1.056 on the north wall. Across frames 111–540, mean absolute
+frame steps stayed at 0.093 west and went from 0.020 to 0.021 north.
+The largest step in the tracked 44 × 44 patches rose from 1.14 to
+1.87 at (1028, 236) west and 0.62 to 0.86 at (364, 565) north.
+These include motion of the lamp. The comparison does not isolate
+temporal noise.
+
+On the RTX 4080 Laptop GPU at 1280 × 720, alternate two 300-frame
+west runs per build in A/B/B/A order. Use the same timestamp range
+121–290 for all runs, with 817 probes × 80 rays per update. Median
+probe trace time was 0.1505 → 0.1513 ms over 340 samples per build.
+The inclusive view took 2.89 → 2.78 ms, within the variation between
+runs. Both builds briefly fell back from hybrid reflections to SSR
+before frame 18 in the timed runs. The quality runs used per-frame
+readback and stayed in hybrid mode. The directional calculation
+reuses the existing draws and textures.
+
+### Tracing Atrium wall light back to probes
+
+Kin `1cd67c5b`, gallery `ecb0053`. Use the same two 1280 × 720
+views, wall rectangles and Cycles snapshots as above. Track the
+incoming light at each half-resolution receiver before the wall
+material, direct lighting, reflections and tone mapping. Keep the
+display error separate. A large share of incoming light alone tells
+us little about which path is inaccurate.
+
+The diagnostic capture used these steps in a local build.
+
+1. Label each voxel with its owning instance at voxelization. Match
+   the static instances by their transforms. A draw's local copy
+   index can change when a block is rebuilt. Save the direct sun,
+   portal sun, local and portal lamp terms for each face on its own
+   lighting update. Include the directional adjustment at the ray hit.
+2. Record the actual 80 rays of each contributing probe update, from
+   startup through frame 360. Save the first hit or sky direction,
+   portal crossing, radiance, lamp answer and the angular weights
+   after the near-hit correction. Retain the distinct RGB lamp
+   history and ordinary history coefficients. For these flat panels,
+   the north normal samples four interior irradiance texels and the
+   west normal samples two plus their border copies.
+3. At resolve, record the eight corner weights after visibility and
+   the irradiance sampled at each corner. A probe's share is its
+   normalized weight times its sampled luma divided by the combined
+   luma. Within that probe, apportion the share over the retained
+   rays using their angular and history weights. Group by first hit
+   or by light at that hit. These are two views of the same energy.
+   The feedback term includes previously mixed light and small
+   packing residuals. It cannot identify every earlier bounce.
+4. Compare the reconstructed luma with the pre-history resolve,
+   then inspect history, spatial filtering and contact correction
+   separately. Across frames 180 and 360, 83,990 west and 46,209
+   north receiver samples per frame intersect the masks. The largest
+   relative replay error was 0.111%. All four instrumented screenshots
+   matched the ordinary captures byte for byte.
+
+Each row averages a 44 × 44 pixel patch at frame 180. First-hit
+shares use the total probe light in the patch. Error is signed Kin
+minus Cycles in display levels, using the solar beam control on the
+west wall and the original snapshot on the north wall.
+
+| Wall and centre | Error | Largest first hits | Probe luma → after filters |
+| --- | ---: | --- | ---: |
+| West (95, 208) | −5.34 | Sky 56.7%, brass capital of column 5 (16.0%), floor 12.9% | 0.258 → 0.261 |
+| West (765, 436) | +1.37 | Sky 39.3%, floor 30.8%, east wall 6.6% | 0.297 → 0.277 |
+| North (209, 524) | +3.15 | Sky 36.1%, floor 26.7%, column 1 (7.0%) | 0.169 → 0.175 |
+| North (968, 565) | +2.79 | Column 2 (27.4%), floor 25.9%, sky 23.8%, column 2 base 11.6% | 0.475 → 0.459 |
+
+At the west portal edge, direct sunlight reaching a hit through the
+opening accounts for 11.8% of incoming light. Probe rays that cross
+an opening themselves contribute less than 0.01% there. Filtering
+already darkens this patch and slightly brightens the upper left.
+On the lower right of the north wall, contact correction reduces
+luma from 0.477 to 0.459. Column 2 and its base together account for
+39.0% of the incoming light at frame 180 and 41.0% at frame 360.
+
+Probe 13601 supplies 43.0% of the upper-left west patch at frame
+180. It last updated at frame 127. Substituting only its next
+estimate from frame 182, with the other probes and weights fixed,
+would lower incoming luma by 3.7%. The correlation between
+light-weighted age since the latest probe update and display error,
+applying the same 29 minus 117 pixel box filters to both fields,
+was −0.01 on that panel at frame 180 and +0.19 at frame 360.
+An earlier update alone does not explain the persistent deficit.
+
+For comparison with the earlier light controls, use the original
+masked west reference throughout this paragraph. At frame 180 the
+left panel mean error was −1.52. Disabling sky illumination in both
+renderers took it to −0.08. The upper-left patch relative to that
+panel changed from −2.82 to −1.64. Disabling the sun instead gave
+a panel mean of −3.59 and a relative patch error of −0.06. The
+remaining broad bias is sensitive to sky lighting, while the
+local contrast still depends on sunlight.
+
+### What column 2 contributes to the north wall
+
+The [probe trace](#tracing-atrium-wall-light-back-to-probes) attributed
+39–41% of the incoming light at (968, 565) to the shaft and base.
+To test the error, compare three scenes in Kin `1cd67c5b` and Cycles
+with gallery `ecb0053`. Keep the brass capital throughout. First remove
+the shaft and base. Then insert them as absorbers. Finally restore
+their materials. The absorber sets only the two instances’ GI voxel
+albedo to zero in Kin, preserving occupancy, normals and shadow maps.
+Cycles uses black diffuse surfaces. Both panels see the wall directly.
+
+These are mean display levels over the same 44 × 44 pixels, with fog
+and bloom off. Error is Kin minus Cycles. Each middle row measures
+the change from the previous scene, so the first three rows sum to
+the original error up to rounding.
+
+| Lower right (968, 565) | Kin 180 | Cycles 180 | Error 180 | Kin 360 | Cycles 360 | Error 360 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Shaft and base absent | 76.14 | 73.95 | +2.19 | 76.14 | 73.80 | +2.34 |
+| Change from adding absorbers | −15.48 | −18.45 | +2.97 | −15.79 | −19.87 | +4.08 |
+| Change from restoring materials | +24.35 | +26.72 | −2.37 | +25.67 | +27.18 | −1.51 |
+| Original scene | 85.01 | 82.23 | +2.79 | 86.02 | 81.11 | +4.91 |
+
+The shadow is too weak. The smaller increase from restoring the
+materials hides some of that error in the displayed image. This
+comparison includes later bounces, filtering and tone mapping. In
+scene-linear luma the original error was +0.00489 and +0.00902,
+while restoring the materials contributed −0.00161 and +0.00077.
+These estimates invert the unsaturated Kin channels through sRGB,
+ACES and exposure 0.95 and use the linear Cycles EXRs directly.
+
+Switching off the sun in both renderers left −2.79 and +0.25 display
+levels of error. Withholding direct sun only from the floor left
++1.30 and +3.96. For that pair, skip sunlight on upward floor voxels
+in Kin and exclude the floor from the sun’s receiver collection in
+Cycles. The floor accounts for part of the excess at both frames.
+Removing the north ledge instead left +2.99 and +4.71. These separate
+tests overlap with the column paths. Cycles still masks portals and
+its point lights lack Kin’s range cutoff.
+
+**Where the rays land.** At the lower patch, the shaft and base cover
+18.0% of a cosine-weighted hemisphere facing out from the wall. This
+uses four scrambled Sobol sets of 131,072 rays over the patch, testing
+the exported 40-sided shaft, base and intervening ledge. Summing the
+actual probe weights before multiplying by radiance gave 18.6% and
+18.5%. Similar total coverage can hide different individual hits.
+
+Reconstruct each stored ray from its probe index, update rotation
+and origin. The largest direction difference on recorded sky rays
+was 0.000025 in vector length. Intersect each ray credited with
+direct sun from the shaft against its convex mesh, expanding every
+face plane by 1 mm. The last two columns give the fraction of that
+shaft sunlight carried by rays that still miss the mesh. Use the
+original angular, history and receiver weights before filtering.
+
+| Patch | Shaft response error 180 | Shaft response error 360 | Miss share 180 | Miss share 360 |
+| --- | ---: | ---: | ---: | ---: |
+| Lower (968, 565) | −1.68 | −0.20 | 13.5% | 5.1% |
+| Upper (1072, 206) | +3.88 | +3.99 | 32.6% | 29.4% |
+
+Here the absorber replaces just the shaft. Expanding the mesh by
+3 mm gave the same rounded shares. A miss can expose a different
+lit surface, so its share does not predict the change in wall luma.
+The upper patch is a useful test of whether continuing past a
+conservative voxel hit recovers the right surface. Check the lower
+patch at the same time because the shaft response there already
+runs low in display levels.
+
+### Checking Atrium probe hits against triangle depth
+
+The [column test](#what-column-2-contributes-to-the-north-wall) found
+probe rays collecting sunlight from a shaft they pass beside. Keep
+the same cameras, 44 × 44 samples, gallery `ecb0053` and 1 mm hull
+expansion. Compare Kin `3346eecb` with the depth test. The percentages
+are shares of the direct sunlight attributed to the shaft before
+spatial filtering. Display errors include every light and bounce.
+
+| North sample | Frame | Miss share before | After | Kin − Cycles before | After |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Lower (968, 565) | 180 | 13.49% | 4.23% | +2.79 | +1.61 |
+| Lower (968, 565) | 360 | 5.12% | 1.40% | +4.91 | +4.38 |
+| Upper (1072, 206) | 180 | 32.61% | 13.15% | +0.75 | +0.32 |
+| Upper (1072, 206) | 360 | 29.43% | 22.83% | −0.34 | −0.44 |
+
+**Why the diagonal matters.** A first attempt bounded depth along
+the dominant axis of each face. This left the upper miss share at
+31.18% and 27.17%. The original false hits carrying 93% and 91% of
+that patch’s misattributed shaft light still stopped at the same
+distance in a vertical strip centred on (x, z) = (4.1875, −8.6875).
+These voxels have six occupied subcells and faces pointing mostly
+toward −X or −Z. Both groups can use the same XZ diagonal.
+
+The voxelizer now bounds every contributing triangle along a shared
+axis or diagonal. Testing only the winning triangle’s plane could
+discard another triangle in the same voxel. The probe ray advances
+only if its entire segment misses the combined interval or its path
+crosses only empty subcells. An accepted hit still uses the voxel
+owner and coarse distance. This leaves false hits on curved surfaces.
+
+Match the original rays by update, probe and ray index, checking
+that the origins agree. Of the original false shaft light at the
+upper sample in frame 180, 39% now leads to a backface of the shaft,
+28% still to its front, 16% to the floor and 9% to the ring. These
+are weights from the original capture. The backface contributes no
+light and the other surfaces can have different radiance.
+
+**Wall comparisons.** Use mean absolute display error and the RMS of
+the difference between 29- and 117-pixel averages of signed error.
+North and masked west use frames 180, 300, 360 and 540. The west
+control with sunlight through the portal uses frames 180 and 360.
+
+| Cycles reference | MAE before | After | Patch RMS before | After |
+| --- | ---: | ---: | ---: | ---: |
+| North, portals masked | 2.019 | 1.937 | 0.869 | 0.866 |
+| West, portal sun | 2.634 | 2.332 | 0.590 | 0.592 |
+| West, portals masked | 2.160 | 2.181 | 0.586 | 0.597 |
+
+The north lower sample’s four-frame mean error fell from +4.02 to
++2.99. The west portal edge (765, 436) became too bright by +3.00
+levels on average, up from +2.00 with portal sun. Unevenness barely
+changed. Over 430 consecutive frame differences, mean absolute wall
+change went from 0.0215 to 0.0216 north and 0.0934 to 0.0924 west.
+Error in the change from frame 300 to 360 against the masked controls
+rose from 1.056 to 1.105 north and 2.961 to 2.985 west.
+
+**GPU time.** On the RTX 4080 Laptop GPU, the north view at
+1280 × 720 kept 65,360 rays per frame. The bounds reuse the existing
+voxelization word and normal texture. There are no new passes.
+Run both versions in ABBA and BAAB order and take frames 121–350
+of each run. Across 920 samples per version, median probe trace
+time went from 0.251 to 0.252 ms and p95 from 0.300 to 0.314 ms.
+Whole-view median went from 4.42 to 4.45 ms. One new run had large
+spikes, raising pooled whole-view p95 from 6.39 to 14.51 ms. The
+second series alone gave 6.43 and 6.32 ms respectively. The cause
+of those spikes is unresolved. These steady-view measurements do
+not isolate the cost of rebuilding dirty voxels.
+
+### Do probe weights cause the dark patches in Atrium?
+
+With Kin `ec0189bf` and gallery `ecb0053`, record the eight candidates
+at every half-resolution receiver touching either wall panel. Keep the
+[same views and masks](#checking-atrium-probe-hits-against-triangle-depth).
+The diagnostic PNGs matched the ordinary captures byte for byte at
+frames 180, 300, 360 and 540. Replaying the weights, probe values and
+gain of 0.97 reproduced the pre-filter luma within 0.000001 everywhere.
+
+Visibility reduced at least one active weight by more than 0.001% at
+77–91 of 46,209 north receivers per frame and 23–30 of 83,990 west
+receivers. These lie in the bottom four display rows north and the
+bottom two west. Inactive probes are a separate issue. Some of the
+eight were unavailable at 3,366 north and 3,864 west receivers near
+the openings. At least six were available everywhere.
+
+**Change one factor at a time.** Keep the probe updates and surface
+filter fixed. In the display lookup, omit visibility, replace facing
+by one, or replace each trilinear share by 1/8. The first four rows
+below show these comparisons against the original Cycles images with
+portal openings masked north and portal sunlight enabled west. Use
+frames 180 and 360 on both walls. Average the two frame metrics.
+Patch RMS measures the 29 px mean of signed error minus its 117 px
+mean within each panel. All values are in 8-bit display levels.
+
+| Display lookup | North MAE | North patch RMS | West MAE | West patch RMS |
+| --- | ---: | ---: | ---: | ---: |
+| Kin | 1.904 | 0.838 | 2.332 | 0.592 |
+| Ignore visibility | 1.905 | 0.839 | 2.331 | 0.592 |
+| Ignore facing | 1.895 | 0.838 | 2.338 | 0.592 |
+| Equal distance weights | 2.151 | 0.821 | 2.297 | 0.584 |
+| Replace filtered indirect RGB with Cycles | 2.466 | 0.755 | 2.009 | 0.544 |
+
+Equal distance weights reduce unevenness slightly but increase north
+MAE by 13% on these two frames, or 11% across all four. Keep the
+production weights. Removing visibility also risks admitting light
+through occluders elsewhere.
+
+**Isolate the incoming light.** In Cycles, put a camera-only white
+Lambertian copy 0.2 mm in front of the wall. Keep the original material
+for secondary rays. Link the sun and three point lights only to the
+original objects so the white copy sees sky, emission and bounces.
+At 640 × 360 average two undenoised 256-sample renders with seeds 0
+and 37. Smooth the linear RGB with a Gaussian of σ = 2 texels,
+normalizing within the panel. In Kin replace only the diffuse light
+after smoothing and ledge correction. Keep Kin’s directional fit,
+direct lights, material, reflections and tone mapping. Uploading the
+same data with the replacement disabled reproduced the original image.
+This tests sensitivity to the diffuse estimate. The two renderers
+still differ in lamp range and portal transport.
+
+The following samples average the signed local contrast error over
+44 × 44 pixels. Negative means darker than Cycles relative to the
+surrounding panel. All eight probes were active at both dark spots.
+
+| Sample | Kin 180 | Replacement 180 | Kin 360 | Replacement 360 |
+| --- | ---: | ---: | ---: | ---: |
+| North (1031, 533) | −1.69 | +0.06 | −1.68 | 0.00 |
+| North (968, 565) | +0.98 | −0.06 | +1.33 | +0.12 |
+| West (1082, 275) | −1.18 | −1.18 | −1.25 | −1.07 |
+| West (765, 436) | +1.21 | +1.16 | +1.08 | +1.27 |
+
+At north (1031, 533), the white receiver’s local increase in linear
+luma of irradiance / π was 0.0238 in frame 180. The probe blend gave
+0.0020, smoothing gave 0.0011 and ledge correction recovered 0.0090.
+The replacement largely restored the local contrast. The patch still
+averaged 2.14 display levels too dark, consistent with the broader
+north bias of −2.18 that frame. At west (1082, 275), the indirect
+contrast already agreed within 0.0007 in both frames. The remaining
+display error warrants a separate test of direct and material shading.
+Repeating the full Cycles controls with seed 83 gave correlations of
+0.95–0.97 between the two resulting local error maps after replacement.
+
+### Bounced sunlight on the Atrium north wall
+
+The dark patch at (1031, 533) sits about 65 cm above the terrazzo
+ledge. Removing the ledge in both renderers left most of the local
+contrast error. In frames 180 and 360 the signed error went from
+−1.69 and −1.68 to −1.37 and −1.31 display levels. The bright strip
+below the patch contributes to the contrast.
+
+**Trace the incoming light.** Repeat the [white receiver test](#do-probe-weights-cause-the-dark-patches-in-atrium)
+on Kin `d66dfad7` and gallery `ecb0053`. Use the same 256-sample Cycles
+seed 0 on both sides of each subtraction. Withhold sunlight from
+all GI surfaces, just the floor, or just column 2's shaft and base.
+In Kin, skip sunlight on upward floor voxels or in the bounds of
+the shaft and base, excluding the floor. In Cycles select the meshes
+by light linking. Keep the sky and lamps. Each row gives the original
+minus the corresponding control, including later bounces. Filtering
+and the ledge correction are nonlinear, so the rows need not add up.
+
+At (1031, 533), average the 29 px minus 117 px contrast over the same
+44 × 44 pixels. Values are linear luma of irradiance / π × 1,000,
+with frames 180 and 360 paired in each cell.
+
+| Sunlight contribution | Cycles | Probe blend | After smoothing | Original ledge correction | Revised correction |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| All bounces | 24.59 / 24.77 | 4.32 / 19.79 | 1.81 / 3.20 | 9.67 / 11.08 | 11.98 / 13.40 |
+| Sun on floor | 12.43 / 12.48 | −2.34 / 3.13 | −1.05 / −0.30 | 6.12 / 6.95 | 8.23 / 9.09 |
+| Sun on column 2 | 10.70 / 10.68 | 10.20 / 20.53 | 3.95 / 4.37 | 6.80 / 6.51 | 7.63 / 7.14 |
+
+With bounced sunlight disabled, the original indirect contrast error
+was only +0.22 and +0.24 in these units. The blend already misses
+the floor gradient. Smoothing also weakens the column signal, whose
+raw estimate varies by a factor of two between frames.
+
+**Correct the ledge area.** The lookup along the receiver normal
+ends at the centre of the last voxel. Include the outer half-cell in
+the strip's area when estimating its solid angle. The sample positions,
+ray budget, history and 20% limit stay fixed. In the bottom 28 rows
+of the right panel, removing the ledge increased indirect light by
+43.08 / 43.17 in Cycles (mean of seeds 0 and 37). Kin recovered
+35.69 / 30.39, up from 27.26 / 22.01.
+
+Compare the rendered wall to Cycles in frames 180, 300, 360 and 540.
+Average each frame's metric in display levels. The lower right region
+uses x = 885–1094 and y = 476–587. Compute local contrast over the
+full panel before cropping.
+
+| North wall measurement | Before | After |
+| --- | ---: | ---: |
+| Mean absolute error across both panels | 1.937 | 1.927 |
+| Local contrast RMS across both panels | 0.866 | 0.860 |
+| Local contrast RMS in the lower right | 1.113 | 0.957 |
+| Mean absolute error in the bottom 28 rows on the right | 3.389 | 2.838 |
+| Signed local error at (1031, 533) | −1.723 | −1.436 |
+
+The dark patch itself changed by less than 0.001 display levels on
+average in each frame. Darkening the nearby strip reduced the contrast
+error. The last six rows on the right still receive substantial
+screen-space occlusion. Their mean signed error went from +0.68 to
+−0.77 and their mean absolute error from 2.09 to 2.08. Frame 180
+worsened there from 1.80 to 2.37. Widening the radial falloff as well
+raised whole-wall contrast RMS to 0.874, so the falloff stays unchanged.
+
+A second probe rotation sequence (offset 7,313) reduced lower-right
+contrast RMS from 1.17 to 1.02 and 1.19 to 1.01 in frames 180 and
+360. Across both panels it increased RMS by less than 0.003 in each.
+West MAE and contrast RMS changed by less than 0.00001 on average
+over those two frames with the original sequence.
+
+### Preserving a gradient at the edge of a GI receiver
+
+Compare Kin `306494f8` with the revised [surface filter](rendering_3d.md#global-illumination)
+in gallery `ecb0053`. Keep the two rings, 0.9 m radius, 65,360 rays
+per frame and [ledge correction](#bounced-sunlight-on-the-atrium-north-wall)
+fixed. Reducing the outer ring's base weight from 1.5 to 0.5 improved
+local contrast at (1031, 533), but increased north MAE from 1.892 to
+1.897 across frames 180 and 360. Increasing the centre weight where
+samples were missing raised north contrast RMS from 0.827 to 0.832.
+
+The original filter kept at least a third of each accepted weight.
+Near a boundary this can keep the average too far from the receiver.
+Allow the farthest sample in the overrepresented direction to reach
+zero. Bounding the shift by the reciprocal of the farthest accepted
+distance keeps every multiplier between zero and two. The centre
+retains weight one. The [GPU ramp test](../tests/render3d_gi_tests.cpp)
+measures a shift of 0.38 half-resolution texels, down from 0.67.
+
+Mean of frames 180, 300 and 360 in display levels, using the same north
+masks, Cycles references and 29 px minus 117 px contrast measure.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| North MAE | 1.965 | 1.936 |
+| North contrast RMS | 0.863 | 0.847 |
+| Left panel contrast RMS | 0.769 | 0.778 |
+| Right panel contrast RMS | 0.945 | 0.909 |
+| Lower right contrast RMS | 0.943 | 0.877 |
+| Signed local error at (1031, 533) | −1.424 | −1.238 |
+| Bottom 28 rows on the right, MAE | 2.628 | 2.497 |
+| Bottom six rows on the right, MAE | 2.080 | 2.245 |
+
+With probe rotation offset 7,313, the lower right contrast RMS also
+fell, from 1.018 to 0.954 across frames 180 and 360. The tradeoff
+is slightly more variation between sequences. Over both panels,
+the RMS difference of the two contrast maps increased from 0.293
+to 0.309 display levels. This measures sensitivity to ray directions
+at matching frames. Averaging the two images per frame before computing
+contrast RMS reduced the lower right error from 0.955 to 0.888 with
+the change. West MAE went from 2.332 to 2.328 and contrast RMS from
+0.592 to 0.591 on the same two frames with the original sequence.
+
+**Separate the floor from the rest of the light.** Repeat the floor
+sunlight subtraction on the right panel with Cycles seed 0. The table
+averages frames 180 and 360. Use linear luma of irradiance / π × 1,000.
+The rightmost two columns include the ledge correction. Heights are
+means above the ledge over the indicated rows.
+
+| Rows | Height | Cycles | Raw blend | Revised filter alone | Before | After |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 552–559 | 41 cm | 113.55 | 115.45 | 119.40 | 117.94 | 118.00 |
+| 560–567 | 32 cm | 99.85 | 114.87 | 118.93 | 104.41 | 104.78 |
+| 568–575 | 24 cm | 79.08 | 114.20 | 118.98 | 84.94 | 86.22 |
+| 576–581 | 16 cm | 54.44 | 113.70 | 118.49 | 69.59 | 70.73 |
+| 582–587 | 10 cm | 43.93 | 113.55 | 118.18 | 72.63 | 72.96 |
+
+The filter improves the combined image but cannot recover the missing
+floor gradient. Floor-only MAE in the bottom 28 rows rose slightly,
+from 21.33 to 21.50. The ledge correction accounts for almost the
+entire falloff there. Its estimate reverses in the last six rows.
+
+**Check the geometry independently.** The disk approximation evaluates
+the cosine at each voxel centre. As the receiver approaches the ledge
+plane, that cosine approaches zero. The measured total weight fell
+from 0.191 to 0.186 in the last two bands. For a long perpendicular
+strip of depth `d`, its fraction of the cosine-weighted hemisphere
+at height `h` is `(1 − h / sqrt(h² + d²)) / 2`. At the actual
+depth of 22.5 cm, the average fraction instead rises from 0.209 to
+0.302. Only 10% of samples hit the shader's 0.20 limit in the last
+six rows. Raising the limit alone would leave the rest unchanged.
+
+In an offline replay, scale the recorded correction by the ratio of
+this strip fraction to the capped weight, holding the directional
+fit and reflected light fixed. The last six rows' mean absolute
+floor error fell from 29.84 to 11.44. This uses known geometry and
+exceeds the runtime correction limit. The final image is already
+2.31 and 0.52 display levels too dark there. The previous ledge
+area comparison suggests another four levels of darkening, while
+disabling screen-space occlusion in the earlier control added about
+seven.
+
+**Isolate screen-space ambient occlusion (AO).** Repeat the earlier
+[white receiver substitution](#do-probe-weights-cause-the-dark-patches-in-atrium)
+with AO off. All four controls use the GI shaders from before the
+ledge area adjustment. Only frames 180 and 360 receive the substituted diffuse
+light. Frame 300 matched the original AO-off capture byte for byte.
+Kin still shades the material, direct lights and reflections. The
+AO switch also affects specular occlusion.
+
+Mean display error against Cycles in the right panel's bottom six
+rows (x = 885–1094, y = 582–587), averaged over frames 180 and 360.
+
+| Indirect diffuse input | AO | Signed error | MAE |
+| --- | --- | ---: | ---: |
+| Original Kin | On | +0.47 | 2.04 |
+| Original Kin | Off | +7.44 | 7.51 |
+| Cycles | On | −6.68 | 6.70 |
+| Cycles | Off | −0.09 | 1.19 |
+
+With the Cycles input, AO darkened the last six rows by 6.59 levels
+and rows 560–567 by only 0.01. Excess bounce light in Kin partly
+masks this darkening. Removing AO everywhere would expose the
+excess. Keep the disk model for now. Test a more accurate ledge
+estimate together with a reduction of AO where the indirect light
+already accounts for the nearby surface.
+
+### Ledge geometry and screen-space occlusion
+
+Compare Kin `9f8184d5` with the revised [GI surface pass](rendering_3d.md#global-illumination)
+in gallery `ecb0053`. Keep the same north wall masks, Cycles references,
+0.9 m filter and 65,360 rays per frame. Integrate each nearby perpendicular
+strip over its finite width and depth. The geometry-only control keeps
+GTAO unchanged. The combined version also reduces short-range occlusion
+on the side facing a dark ledge as its footprint grows from 20% to one third
+of the cosine-weighted hemisphere. Full-radius AO stays unchanged.
+
+**Light before AO.** Repeat the floor sunlight subtraction on the right
+panel at frames 180 and 360 with Cycles seed 0. In rows 582–587 the mean
+floor contribution fell from 72.96 to 43.02 against 43.93 in Cycles.
+Floor MAE fell from 29.84 to 11.24 in those six rows and from 21.50 to
+17.14 over the bottom 28 rows. With all indirect sources and the two-seed
+white receiver reference, MAE in the last six rows fell from 49.06 to
+22.22. These values use linear luma of irradiance / π × 1,000.
+
+**Final image.** Mean of frames 180, 300 and 360 in display levels.
+The more accurate floor bounce exposed a second shadow from GTAO.
+Reducing this overlap brings both panels below their original error in
+the last six rows, with the largest improvement on the left.
+
+| Measurement | Before | Geometry only | Geometry and GTAO |
+| --- | ---: | ---: | ---: |
+| North MAE | 1.936 | 1.967 | 1.924 |
+| North contrast RMS | 0.847 | 0.874 | 0.832 |
+| Lower right contrast RMS | 0.877 | 0.977 | 0.887 |
+| Bottom 28 rows, MAE | 2.413 | 2.911 | 2.227 |
+| Bottom six rows, MAE | 2.706 | 5.060 | 1.844 |
+| Bottom six rows on the left, MAE | 3.172 | 4.034 | 1.675 |
+| Bottom six rows on the right, MAE | 2.245 | 6.076 | 2.010 |
+
+With probe rotation offset 7,313 at frames 180 and 360, bottom-six-row
+MAE fell from 2.415 to 1.838 across both panels. The left improved from
+2.502 to 1.203 while the right worsened from 2.329 to 2.467. Lower right
+contrast RMS rose from 0.954 to 0.972. On the west wall the original
+sequence gave the same MAE (2.3279) and contrast RMS (0.5910) to four
+decimals across those two frames.
+
+The dark patch around (1031, 533) persists. Its mean signed brightness
+error stayed at −2.005 levels with the original sequence. Changes to
+the surrounding wall shifted its local contrast error from −1.238 to
+−1.247. The ledge explains the error at the base of the wall, but the
+patch higher up needs a separate explanation.
+
+### Why the north wall looks dark above the ledge
+
+The appearance of the 44 × 44 patch centred at (1031, 533) depends
+on the brightness of its surroundings. On Kin `e3238574` and gallery
+`ecb0053`, replace just the bounced sunlight with the Cycles estimate.
+The signed local contrast error falls by 80% in magnitude. The patch
+still averages 1.52 display levels too dark.
+
+Use the [white receiver](#do-probe-weights-cause-the-dark-patches-in-atrium)
+at frames 180 and 360. Withhold sunlight from the floor, column 2's
+shaft and base, both together, or every GI surface. Subtract each
+control from the lit scene in each renderer. For the other sunlit
+surfaces, subtract the no-sun control from the run with both surfaces
+excluded. Include subsequent bounces. Use Cycles seed 0 for each pair
+and average seeds 0 and 37 for total indirect light.
+
+Smooth each Cycles input as in the white receiver test. Add the
+Cycles minus Kin RGB difference for the selected contribution after
+the GI surface pass, preserving directional shading, AO, material,
+direct lights and reflections. Reinjecting Kin's own RGB matched both
+original frames byte for byte. The unmodified frame 300 also matched
+in every substitution. All errors below use display levels. Contrast
+is the 29 px mean minus the 117 px mean, averaged over the patch.
+
+| Contribution replaced | Mean brightness error | Contrast error 180 | Contrast error 360 |
+| --- | ---: | ---: | ---: |
+| None | −1.844 | −1.256 | −1.185 |
+| Sun on the floor | −1.535 | −1.007 | −1.026 |
+| Sun on column 2 | −1.892 | −1.150 | −1.029 |
+| Sun on both | −1.579 | −0.525 | −0.606 |
+| Sun on the remaining surfaces | −1.776 | −0.924 | −0.861 |
+| All bounced sunlight | −1.517 | −0.203 | −0.284 |
+| Indirect light with the sun off | −2.399 | −1.296 | −1.216 |
+| All indirect diffuse light | −2.024 | −0.225 | −0.285 |
+
+With the sunlight substitution the 29 px mean brightened by 0.253
+levels while the 117 px mean darkened by 0.724. Both changes reduced
+the contrast error. Replacing all indirect diffuse light darkened
+both means, by 0.254 and 1.219 levels respectively. The residual
+brightness error also appears across the right panel (−1.838 levels).
+
+**Why separate tests understate the effect.** In linear luma of
+irradiance / π × 1,000, subtract the two individual sunlight responses
+from their joint response. This difference in local contrast averages
+0.000 in Cycles, +0.018 in Kin's probe blend and +0.004 after filtering.
+It stays within 0.001 of zero after applying the ledge area, directional
+fit and per-channel limits. The brightness-dependent fade then shifts
+it to −2.530. The fade compares each ledge face with the combined
+illumination it replaces. Removing either source can change that
+decision. Rows 555–587 below the patch contribute −2.514 to the final
+difference. This explains why the separate measurements understate
+the joint response error.
+
+**Test the fade.** The first shader experiment removes the fade from
+the GI correction. The second keeps the current fade within one voxel
+of the ledge plane. Between one and 1.5 voxels it gradually removes
+the fade for darkening, nearly perpendicular faces only. Both keep
+the original GTAO input. Compare frames 180, 300 and 360 in display
+levels, using the original ray directions.
+
+| North wall measurement | Current | No fade | Keep fade near ledge |
+| --- | ---: | ---: | ---: |
+| Signed contrast error at (1031, 533) | −1.247 | −0.945 | −1.080 |
+| Lower right contrast RMS | 0.887 | 0.793 | 0.767 |
+| Left panel contrast RMS | 0.741 | 0.893 | 0.771 |
+| Whole wall contrast RMS | 0.832 | 0.896 | 0.834 |
+| Bottom 28 rows, MAE | 2.227 | 2.307 | 1.796 |
+| Bottom six rows, MAE | 1.844 | 3.931 | 1.845 |
+| Whole wall MAE | 1.924 | 1.944 | 1.910 |
+
+Both experiments changed the patch's mean brightness by less than
+0.001 levels. Keeping the fade near the ledge improved the surrounding
+strip with little change to the last six rows. With probe rotation
+offset 7,313 on frames 180 and 360, bottom-28-row MAE also fell from
+2.818 to 2.116. Lower right contrast RMS fell from 0.972 to 0.833,
+but left contrast RMS rose from 0.753 to 0.792. West MAE and contrast
+RMS changed by less than 0.0001 with the original sequence on those
+two frames. Keep both changes experimental given the repeatable loss
+of uniformity on the left.
+
+### Directional light at a partially lit ledge
+
+The [distance experiment](#why-the-north-wall-looks-dark-above-the-ledge)
+reduced the contrast error above the north ledge, but made the left
+panel less uniform. Test whether the four-direction irradiance fit can
+distinguish a shadowed ledge from a strongly side-lit wall. Use Kin
+`49c4b922`, gallery `ecb0053` and the same Cycles references.
+
+For receiver normal `n` and relative irradiance fit `w + dot(g, d)`,
+the minimum over unit directions `d` tangent to the wall is
+`w − length(cross(g, n))`. In rows 560–581 the median minimum was
+24% of wall irradiance on the left and 47% on the right, pooling
+frames 180, 300 and 360. Using just the gradient toward the ledge
+also darkened the wall beside the mirror frame. The minimum checks
+whether the ledge is dark even compared with the dimmest side.
+
+Keep the original contrast fade within one voxel. For darker,
+perpendicular ledges, increase the weight toward the geometric
+estimate as the distance grows from one to 1.5 voxels. Allow this
+increase when reflected luma falls 12.5% below the fitted minimum,
+reaching full weight at 25% below. This margin limits the effect of
+small differences in the fit. A nonpositive minimum allows no extra
+weight. The [surface pass](rendering_3d.md#global-illumination)
+computes the minimum once per receiver. No extra rays, texture
+samples or buffers are needed.
+
+Mean display errors against Cycles over the three frames. The lower
+right uses rows 476–587. The last column uses the directional test
+with the margin.
+
+| North wall measurement | Original | Distance only | Directional |
+| --- | ---: | ---: | ---: |
+| Lower right contrast RMS | 0.887 | 0.767 | 0.772 |
+| Signed contrast error at (1031, 533) | −1.247 | −1.080 | −1.088 |
+| Left panel contrast RMS | 0.741 | 0.771 | 0.741 |
+| Bottom 28 rows on the right, MAE | 2.444 | 2.029 | 2.122 |
+| Bottom six rows, MAE | 1.844 | 1.845 | 1.843 |
+| Whole wall contrast RMS | 0.832 | 0.834 | 0.817 |
+| Whole wall MAE | 1.924 | 1.910 | 1.913 |
+
+The patch's mean signed brightness error stayed near −2.01 levels.
+The strip below it became darker. All three original-sequence frames
+matched the baseline pixel for pixel on the left panel. With rotation
+offset 7,313 on frames 180 and 360, lower right contrast RMS fell from
+0.972 to 0.857. One left-panel pixel changed by one level across those
+two frames. West MAE and contrast RMS stayed at 2.328 and 0.591 with
+the original sequence on the same two frames.
+
+Before shading the material, the two-seed white receiver comparison
+on frames 180 and 360 also improved. In linear luma of irradiance / π
+× 1,000, bottom-28-row MAE on the right fell from 30.79 to 26.69 and
+lower right contrast RMS fell from 5.48 to 4.55.
+
+### Lamp range and north wall brightness
+
+The patch at (1031, 533) still looks dark relative to its surroundings
+even when it is brighter than Cycles. The reference's unlimited point
+lights account for most of the brightness difference left after
+substituting indirect diffuse light. The local contrast error mainly
+comes from the spatial distribution of that indirect light.
+
+Use Kin `b7682830` and gallery `ecb0053`. Take fresh north snapshots
+with `--at 0 300 -260 180 0 --camera 0 --reflections hybrid`, setting
+`--frames` to 180, 300 and 360 and `--cycles-snapshot` to a separate
+directory for each. All three Kin images matched the directional
+captures byte for byte. Older snapshots stored an orb radius of 5 m
+and portal lamp radii of 7 m. The current radii are 16 m and 12 m.
+Run `tools/cycles/compare.py` with `--samples 128 --denoise`, then
+again with `--kin-light-range` on the same snapshots. The option
+applies Kin's distance window to both direct and bounced light in
+Cycles. The sun and the Kin image stay fixed.
+
+Values are signed Kin minus Cycles in display luma levels. The patch
+uses the same 44 × 44 pixels, with contrast given by the 29 px mean
+minus the 117 px mean. The last three columns use matched lamp ranges.
+
+| Frame | Patch, unlimited | Patch, matched | Patch contrast | Right panel mean |
+| ---: | ---: | ---: | ---: | ---: |
+| 180 | −2.711 | −0.974 | −1.249 | +1.660 |
+| 300 | −2.354 | −0.873 | −1.267 | +1.653 |
+| 360 | −0.964 | +0.640 | −1.099 | +2.545 |
+
+**Direct light.** In Cycles, use a camera-only copy of the actual
+terracotta 0.2 mm in front of the north wall. Withhold each lamp from
+that copy alone by light linking. Keep all original objects lit for
+secondary rays. Measure the loss after tone mapping with 512 samples
+per pixel, seed 0, without denoising. In Kin, suppress point lights in
+the north wall's surface shader with the original white receiver
+control active. The first three columns after the frame give separate
+losses for unlimited Cycles lamps. The totals use all lamps together.
+
+| Frame | Orb | West portal | East portal | Unlimited total | Matched total | Kin total |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 180 | 0.607 | 0.308 | 0.626 | 1.553 | 0.051 | 0.064 |
+| 360 | 0.511 | 0.308 | 0.631 | 1.456 | 0.055 | 0.091 |
+
+**Diffuse GI.** Repeat the [white receiver substitution](#why-the-north-wall-looks-dark-above-the-ledge)
+at 180 and 360, measuring the incident light separately for each
+lamp model. The mean patch bias after substitution goes from −2.001
+with unlimited lights to −0.564 with matched ranges. That accounts
+for 72% of the residual brightness bias.
+
+With matched ranges, replacing Kin's diffuse GI reduces mean signed
+contrast error from −1.174 to −0.347. At frame 360, Kin's diffuse GI
+adds 1.20 levels over the measured GI in the 29 px average and 1.96
+in the 117 px average. The broader region brightens more. A uniform
+increase would worsen the right panel's positive bias. Across the two
+frames, whole north wall MAE against the matched reference is 2.595
+with Kin's GI and 1.490 with the substitution. The latter is a
+diagnostic, with material, reflections, AO and directional shading
+still evaluated by Kin.
+
+### Sources of the north wall brightness error
+
+The right edge receives too much bounced sunlight from the shaft of
+column 2. Most of that excess is already present in the raw probe
+blend. The dark-looking patch at (1031, 533) has a different pattern.
+Its indirect light is slightly brighter than Cycles, but the wider
+neighborhood brightens even more. The shaft alone contributes little
+to that contrast error.
+
+Use frames 180 and 360 from the [lamp range comparison](#lamp-range-and-north-wall-brightness).
+Keep the original white receiver's meshes, material pages and sky,
+with the current camera and matched lamp settings. Measure indirect
+diffuse light on a white camera-only surface 0.2 mm in front of the
+wall. Exclude direct light on the receiver. In Cycles, render at
+640 × 360 with 256 samples per pixel, seed 0, without denoising.
+Apply a Gaussian with σ = 2 samples within each panel, then expand
+both renderers' measurements to the original pixel grid.
+
+For each group, subtract a run with direct sunlight withheld from
+those surfaces from the fully lit run. Keep geometry, lamps, sky,
+emission and subsequent bounces active. Use light linking in Cycles
+and mask sunlight at voxel lighting in Kin. Around (4.5, −8.4) in
+the horizontal plane, include the wider base footprint through
+0.48 m to catch cells occupied by its vertical sides. This can
+assign some low shaft fragments to the base. Measure groups together
+as well as separately because filtering and ledge correction make
+the response nonlinear. Rows overlap and need not sum to the total.
+
+Values are mean signed Kin minus Cycles in linear luminance of
+irradiance divided by π, scaled by 1,000, before wall material and AO.
+The edge covers x = 1047–1094 and y = 150–587. Patch contrast uses
+the same 44 × 44 region and 29 px minus 117 px means as above.
+
+| Indirect source | Right panel | Rightmost 48 px | Patch | Patch contrast |
+| --- | ---: | ---: | ---: | ---: |
+| All indirect light | +21.13 | +21.20 | +4.41 | −6.10 |
+| Bounced sunlight | +16.01 | +17.13 | −2.84 | −6.84 |
+| Sky, lamps and emission | +5.12 | +4.07 | +7.24 | +0.74 |
+| Floor | +0.52 | −2.64 | −2.75 | −0.70 |
+| Column 2 shaft | +6.41 | +18.93 | +5.69 | −0.10 |
+| Column 2 base | −2.02 | −1.77 | −2.27 | −0.10 |
+| Floor, shaft and base together | +5.63 | +15.39 | +0.68 | −3.93 |
+| Remaining sunlit surfaces | +10.38 | +1.74 | −3.51 | −2.91 |
+
+At the edge, the shaft error goes from +19.96 in the probe blend
+to +19.28 after temporal and surface filtering and +18.93 after ledge
+correction. Repeating Cycles with seed 37 gives +19.30 at the last
+stage. The combined floor, shaft and base patch contrast error goes
+from −3.93 to −4.75 with the second seed. Its sign is more reliable
+than its exact magnitude.
+
+**Filter trial.** Reducing weights for brighter neighbors and tapering
+the outer ring improved patch contrast error from −1.205 to −1.058
+display levels across frames 180, 300 and 360. North wall MAE went
+from 2.592 to 2.577, but with a second probe sequence it went from
+3.000 to 3.002. West wall MAE rose from 2.328 to 2.358 at 180 and
+360 against the older unlimited-lamp reference. Keep the existing
+filter. Inspect the hits on the shaft that feed the outermost probes
+before adjusting spatial weights further.
+
+The [surface final gather proposal](gi_final_gather_plan.md) compares
+tracing directly from the receiver with reconstructing the difference
+between a sparse measurement and the current GI estimate. It includes
+the cost and movement checks required before changing the renderer.
+
+### Bistro moving camera
+
+The afternoon `start_walk` sequence uses frames 661–672 of a
+120 Hz camera track after a 600-frame hold. Kin ran 674 frames with
+the Bistro GI preset, quality 1, fixed exposure 0.00013330047750542234,
+fog and bloom off. The comparison uses the archived Godot and Unreal
+default captures on that same track. It measures the end-to-end
+presets. The hardware reflection checks above use separate scenes.
+
+Blender Cycles 5.2.2 rendered each camera twice at 1136×710, 128 samples
+per seed. The reference averages both seeds in linear light before
+applying the Bistro camera at ISO 450, ACES and sRGB. Each real-time
+capture was box filtered from 3408×2130. All images use saturation
+1.17. Metrics use the original captures. The viewer uses JPEG previews.
+
+| Renderer | Mean FLIP ↓ | RGB MAE ↓ | PSNR (dB) ↑ | Motion error ↓ |
+| --- | ---: | ---: | ---: | ---: |
+| Kin | 0.138 | 8.33 | 24.81 | 7.88 |
+| Godot | 0.283 | 17.07 | 20.49 | 10.86 |
+| Unreal default | 0.177 | 10.18 | 24.15 | 6.85 |
+| Cycles seed 0 against seed 1 | 0.045 | 4.78 | 31.13 | 6.23 |
+
+Motion error is the mean absolute difference between the renderer's
+and the reference's frame-to-frame luminance changes, over eleven
+transitions. Both errors use levels out of 255. Kin has the lowest
+image error among the real-time captures on this short turn. Unreal
+tracks luminance changes more closely. The reference seeds themselves
+differ appreciably, so the motion gap needs a longer, cleaner reference
+before drawing conclusions about other scenes.
+
 ## What to improve and how to check it
 
 1. **Sun shadows.** Follow up on thin foliage, moving blockers and oblique receivers. Check
@@ -4976,12 +6794,13 @@ The viewer, raw images, timing data, scripts and test logs are in
    Check sharpening 0.5 on the other three views and a walk before changing that game's preset.
 5. **Linked portals.** The [one-link tests](#q516-rolling-slits-and-turning-lamps)
    cover rolling slits and slow reversals. Keep the thin moving strip as a check
-   on future sampling changes. Direct sunlight and local lamps cross one link.
-   GI probe rays can cross up to four.
+   on future sampling changes. Test the two-link sun with narrow, moving
+   openings. Main-view local lamps still cross one link. GI probe rays can
+   cross up to four.
 
 For each change, keep a fixed camera and a moving sequence, compare against the same reference seeds, and
 check the cost with paired runs without readbacks. Keep sample settings and shader changes in separate
-comparisons. The archived moving reference timed out before both seeds completed.
+comparisons. The Q7 walk has both reference seeds for all twelve cameras.
 
 ## Independent GPU checks
 

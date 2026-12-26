@@ -312,7 +312,7 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
         _local_records.reserve(std::min(_refs.size(), _local_entries.size()));
     }
     // 0: original complete map; 1: bake unchanged opaque geometry; 2: live remainder.
-    const auto record = [&](SDL_GPURenderPass* pass, const LocalView& view, u32 subset, bool saved) {
+    const auto record = [&](SDL_GPURenderPass* pass, const LocalView& view, u32 subset) {
         bool recorded = true;
         ShadowUniforms uniforms{commands, view.view_projection, view.clip, ctx.portal_shadow_pass};
         DrawBinder binder{pass};
@@ -321,15 +321,8 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
             const bool fixed = subset != 0 && _local_static_refs[entry.ref];
             if (subset == 1 && !fixed)
                 continue;
-            if (subset == 2 && fixed) {
-                if (saved) {
-                    ++stats.local_shadow_static_skipped_draws;
-                    stats.local_shadow_static_skipped_casters += entry.count;
-                    stats.local_shadow_static_skipped_triangles +=
-                        u64(_refs[entry.ref].mesh->levels.front().index_count / 3) * entry.count;
-                }
+            if (subset == 2 && fixed)
                 continue;
-            }
             if (shared && !entry.clustered && entry.level == 0) {
                 // The selection compiler already proves this group's mesh,
                 // instance table and stock depth state identical. Its source
@@ -431,12 +424,7 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
     SDL_GPUGraphicsPipeline* restore = nullptr;
     if (_local_static_map && std::any_of(_local_views.begin(), _local_views.end(),
                                          [](const LocalView& view) { return view.static_cached || view.static_build; }))
-        restore = _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
-                                                        .fragment = _shadow_restore_shader.handle(),
-                                                        .layout = GpuVertexLayout::None,
-                                                        .depth_stencil = _shadow_format,
-                                                        .depth = GpuDepthTest::Overwrite,
-                                                        .depth_only = true});
+        restore = shadow_restore_pipeline();
     for (LocalView& view : _local_views) {
         if (!view.drawn)
             continue;
@@ -480,9 +468,15 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
                     view.x < cache.x + cache.size && cache.y < view.y + view.size && view.y < cache.y + cache.size)
                     cache.valid = false;
             if (auto* pass = begin(_local_static_map.handle(), false)) {
-                static_ready = record(pass, view, 1, false);
+                const u32 draws = stats.local_shadow_draws, casters = stats.local_shadow_casters;
+                const u64 triangles = stats.local_shadow_triangles;
+                static_ready = record(pass, view, 1);
                 SDL_EndGPURenderPass(pass);
-                _local_static_cache[view.cache].valid = static_ready;
+                LocalStaticCache& cache = _local_static_cache[view.cache];
+                cache.valid = static_ready;
+                cache.draws = stats.local_shadow_draws - draws;
+                cache.casters = stats.local_shadow_casters - casters;
+                cache.triangles = stats.local_shadow_triangles - triangles;
                 if (static_ready)
                     ++stats.local_shadow_static_builds;
             }
@@ -501,10 +495,16 @@ bool GpuRenderer3D::local_shadow_pass(FrameCtx& ctx) {
             const std::array<i32, 4> layer{static_cast<i32>(view.layer), 0, 0, 0};
             SDL_PushGPUFragmentUniformData(commands, 0, layer.data(), sizeof(layer));
             SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
-            if (view.static_cached)
+            if (view.static_cached) {
+                const LocalStaticCache& cache = _local_static_cache[view.cache];
                 ++stats.local_shadow_static_cached;
+                stats.local_shadow_static_skipped_draws += cache.draws;
+                stats.local_shadow_static_skipped_casters += cache.casters;
+                stats.local_shadow_static_skipped_triangles += cache.triangles;
+            }
         }
-        complete = record(pass, view, static_ready ? 2u : 0u, view.static_cached && static_ready) && complete;
+        // (A view without its unchanged copies listed is whole only over their saved depth.)
+        complete = record(pass, view, static_ready ? 2u : 0u) && (static_ready || !view.static_skipped) && complete;
         if (ctx.portal_shadow_pass) {
             auto* boundary = _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
                                                                    .fragment = _portal_shadow_shader.handle(),
@@ -544,13 +544,15 @@ bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
         return true;
     auto original = std::move(_local_views);
     _local_views = std::move(ctx.portal_lamp_views);
-    for (u32 i = 0; i < ctx.portal_sun.count; ++i) {
+    for (u32 i = 0; i < ctx.portal_sun.count + ctx.portal_sun.chains; ++i) {
         const auto& light = ctx.portal_sun.lights[i];
         if (light.aperture[3] < 0)
             continue;
         Mat4f receiver;
         std::memcpy(receiver.m, light.shadow_matrix, sizeof(receiver.m));
-        for (u32 source = 0; source < 2; ++source) {
+        // The extra beams borrow the second opening's two phases and need only the near phase.
+        const u32 phases = i < ctx.portal_sun.count ? 2 : 1;
+        for (u32 source = 0; source < phases; ++source) {
             LocalView view;
             view.view_projection = source ? ctx.portal_sun.source_projection[i] : receiver;
             view.frustum = frustum_of(view.view_projection);
@@ -582,14 +584,16 @@ bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
     build_local_shadows(ctx);
     ctx.stats.local_shadow_maps += maps;
     ctx.stats.local_shadow_drawn += drawn;
-    for (u32 i = 0; i + 1 < _local_views.size(); i += 2) {
-        auto& receiver = _local_views[i];
-        auto& source = _local_views[i + 1];
-        if (receiver.cached && source.cached) {
-            receiver.drawn = source.drawn = false;
-            ctx.stats.local_shadow_drawn -= 2;
-            ctx.stats.local_shadow_cached += 2;
+    for (u32 i = 0; i < _local_views.size();) {
+        const bool pair = i + 1 < _local_views.size() && _local_views[i + 1].append_depth;
+        const u32 phases = pair ? 2 : 1;
+        if (_local_views[i].cached && (!pair || _local_views[i + 1].cached)) {
+            for (u32 j = 0; j < phases; ++j)
+                _local_views[i + j].drawn = false;
+            ctx.stats.local_shadow_drawn -= phases;
+            ctx.stats.local_shadow_cached += phases;
         }
+        i += phases;
     }
     upload_particle_casts(ctx);
     _owner->flush_to_frame();

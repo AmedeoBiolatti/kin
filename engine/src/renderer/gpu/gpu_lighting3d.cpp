@@ -70,7 +70,7 @@ struct OcclusionUniforms {
     f32 unproject_zw[4]; // e, f, g, h
     f32 sizes[4];        // the result's size, the depth's
     f32 shape[4];        // radius, power, pixels a unit spans at depth 1, 1 if orthographic
-    f32 detail[4];       // full-weight detail reach beneath the GI lookup offset
+    f32 detail[4];       // full-weight detail reach beneath the GI lookup offset, contact input available
 };
 static_assert(sizeof(OcclusionUniforms) == 144);
 // ao_blur.comp's.
@@ -274,7 +274,7 @@ bool GpuRenderer3D::build_ao_chain(SDL_GPUCommandBuffer* commands, GpuView3D& vi
 
 void GpuRenderer3D::compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Camera3D& camera,
                                       const Mat4f& projection, const AmbientOcclusion3D& ao, f32 detail_reach,
-                                      RenderDebugStats3D& stats, bool blur_too) {
+                                      bool gi_contacts, RenderDebugStats3D& stats, bool blur_too) {
     const PassMarker marker{commands, _gpu_markers, "kin3d.ao"};
     view._ao_upsampled_ready = false;
     const Unprojection unproject = unproject_coefficients(projection);
@@ -307,26 +307,33 @@ void GpuRenderer3D::compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D&
                           camera.projection == Projection3D::Orthographic ? 1.0f : 0.0f};
     std::memcpy(u.shape, shape, sizeof(shape));
     u.detail[0] = std::clamp(detail_reach, 0.001f, u.shape[0]);
+    u.detail[1] = gi_contacts ? 1.0f : 0.0f;
+    const auto horizons = [&](SDL_GPUComputePipeline* pipeline, const GpuTexture& input) {
+        const std::array<SDL_GPUTextureSamplerBinding, 3> inputs{
+            SDL_GPUTextureSamplerBinding{input.handle(), _point_sampler},
+            SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _point_sampler},
+            SDL_GPUTextureSamplerBinding{gi_contacts ? view._gi.coverage.handle() : _owner->_white.handle(),
+                                         _point_sampler}};
+        return compute_pass(commands, pipeline, view._ao_raw, inputs, &u, sizeof(u), part);
+    };
     const bool use_chain = static_cast<u64>(depth_w) * static_cast<u64>(depth_h) >= ao_chain_min_pixels;
     if (use_chain && build_ao_chain(commands, view, projection, u.shape[0])) {
         const PassMarker gtao_marker{commands, _gpu_markers, "kin3d.ao_horizons"};
         // The chain stands in for the depth as the first input.
-        const std::array<SDL_GPUTextureSamplerBinding, 2> inputs{
-            SDL_GPUTextureSamplerBinding{view._ao_chain.handle(), _point_sampler},
-            SDL_GPUTextureSamplerBinding{view._ao_normals.handle(), _point_sampler}};
-        if (compute_pass(commands, _gtao_chain_pipeline, view._ao_raw, inputs, &u, sizeof(u), part)) {
+        if (horizons(_gtao_chain_pipeline, view._ao_chain)) {
             ++stats.ao_dispatches;
             stats.ao_chain_built = 1;
             // The blurs (this one's, the contact shadows', the merged) read the chain's first level instead of the
             // depth.
             _chain_ready = _ao_blur_chain_pipeline && _ao_blur_both_chain_pipeline && _contact_blur_chain_pipeline;
             if (_chain_ready) {
-                depth = inputs[0];
+                depth.texture = view._ao_chain.handle();
             }
         }
     } else {
         const PassMarker gtao_marker{commands, _gpu_markers, "kin3d.ao_horizons"};
-        dispatch(_gtao_pipeline, view._ao_raw, view._ao_normals, &u, sizeof(u));
+        if (horizons(_gtao_pipeline, view._ao_depth))
+            ++stats.ao_dispatches;
     }
     if (!blur_too) {
         return;
@@ -1339,7 +1346,9 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
         f.portal_sun[0] = f32(ctx.portal_sun.count);
         f.portal_sun[1] = ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0;
         f.portal_sun[2] = std::clamp(lights.sun_shadow_strength, 0.0f, 1.0f);
-        std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.count, f.portal);
+        f.portal_sun[3] = f32(ctx.portal_sun.chains);
+        std::copy_n(ctx.portal_sun.lights.data(), ctx.portal_sun.chains ? max_portal_sun_maps : ctx.portal_sun.count,
+                    f.portal);
     }
     const Mat4f to_space = s == 0 ? Mat4f{} : ctx.scenes[1]->camera.view().inverse() * scene.camera.view();
     // The sun's disc: the sky's where it draws one, else the real sun's (0.53 degrees across).
@@ -1382,7 +1391,9 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     f.time[2] = static_cast<f32>(static_cast<u32>(ctx.scene.debug.surface_channel)); // (a bake's: kin_mesh_main)
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // Only the private stand-in draws have spare alpha. Snapshot and debug channels retain coverage.
-    if (ctx.surface_only && _gi_proxy_depth && ctx.surface_depth == &gpu_texture(_gi_proxy_depth)->texture())
+    if (ctx.surface_only && std::ranges::any_of(_gi_proxy_targets, [&](const ProxyTargets& targets) {
+            return targets.depth && ctx.surface_depth == &gpu_texture(targets.depth)->texture();
+        }))
         f.time[3] = 1.f;
 #endif
     if (ctx.environment) {
@@ -1481,6 +1492,10 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     // The probes are in the scene's world: the overlay keeps the sky's light.
     if (ctx.gi_resolved && s == 0) {
         f.gi[0] = 1.0f;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.view->_gi.near_lit)
+            f.gi[0] = 2.0f;
+#endif
         f.gi[1] = ctx.view->_gi.area_resolved ? 1.0f : 0.0f;
         f.gi[2] = ctx.view->_gi.area_resolved ? static_cast<f32>(ctx.view->_gi.area_emitter_count) : 0.0f;
         f.gi[3] = ctx.scene.global_illumination.probes.intensity;
@@ -1500,6 +1515,9 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     const auto& contact = scene.contact_shadows;
     const auto& lights = scene.lights;
     const bool want_contact = ctx.contact_wanted;
+    // The short-range AO horizons can now account for directions already shaded by the GI surface pass.
+    ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
+                                               ctx.temporal && !ctx.taa_reset, stats);
     // Both of them, at one size (the occlusion not at half): one blur serves both.
     const bool merge = ao.enabled && want_contact && _ao_blur_both_pipeline &&
                        view->_ao_raw.width() == view->_contact_raw.width() &&
@@ -1513,7 +1531,9 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
             // offset (at least a finest voxel); select it per surface using resolved GI coverage.
             detail_reach = std::max(gi.cell, gi_normal_bias * gi.cell * static_cast<f32>(gi.spacing));
         }
-        compute_occlusion(commands, *view, scene.camera, ctx.main_projection, ao, detail_reach, stats, !merge);
+        const bool gi_contacts = ctx.gi_resolved && scene.global_illumination.probes.filter_radius > 0;
+        compute_occlusion(commands, *view, scene.camera, ctx.main_projection, ao, detail_reach, gi_contacts, stats,
+                          !merge);
     }
     if (want_contact) {
         const PassMarker contact_marker{commands, _gpu_markers, "kin3d.contact_shadows"};
@@ -1542,8 +1562,6 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     }
 #endif
     ctx.cloud_shadowed = ctx.cloud_map && cloud_shadow_screen(ctx);
-    ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
-                                               ctx.temporal && !ctx.taa_reset, stats);
     // (A view borrowing another's GI has no area lights' light: theirs is that view's, on its own pixels.)
     view->_gi.area_resolved =
         !_gi_borrowed && ctx.gi_resolved && gi_area(commands, *view, scene, ctx.main_projection, stats);
@@ -1551,6 +1569,9 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     ctx.fog_sun = ctx.fog_sun_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_sun(commands, *view, ctx, stats);
     ctx.fog_volume =
         ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    near_light(ctx);
+#endif
     stats.ssr_traces = 0;
     ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
     if (ctx.ssr)

@@ -1,6 +1,7 @@
 """kin's picture of a scene against Cycles' (the truth), from a snapshot (write_scene_snapshot).
 
     python3 tools/cycles/compare.py <snapshot dir> [--samples 256] [--denoise] [--blender path] [--reuse]
+        [--kin-light-range]
 
 The snapshot comes from a kin program that writes one (the kin gallery's atrium --cycles-snapshot DIR, with --at and --survivor
 to place the camera and the character): DIR/scene.json, its meshes and baked pages, and kin.png, kin's own picture.
@@ -9,6 +10,7 @@ and writes DIR/cycles/: cycles.png (through the view's exposure and tonemap), co
 difference x4, portals and other uncompared parts grey) and report.json; and prints the measures (mean difference a
 channel in levels, PSNR, SSIM, p99, the share of pixels more than 8 levels apart), over the compared pixels.
 
+--kin-light-range writes DIR/cycles-kin-range/ with point and spot lights fading at their snapshot radii.
 Blender: --blender, else $KIN_BLENDER, else the bench's (gamedev/bench/tools/blender-*/blender). Needs numpy and
 Pillow. What the truth leaves out (scene.json "notes", bloom) is listed with the measures.
 """
@@ -47,13 +49,16 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--denoise", action="store_true")
     ap.add_argument("--blender")
-    ap.add_argument("--reuse", action="store_true", help="keep an existing cycles.exr")
+    ap.add_argument("--reuse", action="store_true", help="keep the existing render for the selected light range")
+    ap.add_argument("--kin-light-range", action="store_true", help="fade point and spot lights at their snapshot radii")
     a = ap.parse_args()
-    out = os.path.join(a.snapshot, "cycles")
+    out = os.path.join(a.snapshot, "cycles-kin-range" if a.kin_light_range else "cycles")
     if not (a.reuse and os.path.exists(os.path.join(out, "cycles.png"))):
-        cmd = [find_blender(a.blender), "-b", "--factory-startup", "--python",
+        cmd = [find_blender(a.blender), "-b", "--factory-startup", "--python-exit-code", "1", "--python",
                os.path.join(HERE, "render_snapshot.py"), "--", a.snapshot, "--out", out, "--samples", str(a.samples),
                "--seed", str(a.seed)] + (["--denoise"] if a.denoise else [])
+        if a.kin_light_range:
+            cmd.append("--kin-light-range")
         run = subprocess.run(cmd, capture_output=True, text=True)
         if run.returncode != 0 or not os.path.exists(os.path.join(out, "cycles.png")):
             sys.stdout.write(run.stdout[-4000:])

@@ -115,82 +115,72 @@ bool light_segment_clear(vec3 start, vec3 segment) {
     return len <= 2.0 * p.tuning.z || visibility(start, vec3(0), segment / len, len - p.tuning.z) > 0.0;
 }
 
-bool lamp_visible(vec3 hit, vec3 n, vec3 light, int link, float crossing) {
+// Trace the prescribed path, including the final segment. The aperture test uses the
+// true receiver, independently of shadow bias and whether geometry shadows are enabled.
+// For finite lights the target is unfolded into the receiver's room, for the sun it is a direction.
+float direct_path(vec3 hit, vec3 n, vec3 target, int first, int second, bool sun, float strength) {
     vec3 start = hit + n * p.tuning.y;
-    if (link != 0) {
-        // Test the aperture at the actual hit, but split the biased shadow ray on the entry plane.
+    float remaining = p.tuning.x;
+    float seen = 1.0;
+    for (int step = 0; step < 3; ++step) {
+        int link = step == 0 ? first : (step == 1 ? second : 0);
+        vec3 ray = sun ? target : target - hit;
+        float crossing = kin_light_path(hit, ray, link, sun ? 1e30 : 1.0);
+        if (crossing < 0.0)
+            return 0.0;
+        if (link == 0) {
+            if (strength > 0.0 && seen == 1.0) {
+                if (sun) {
+                    if (remaining > p.tuning.z && visibility(start, vec3(0), target, remaining) == 0.0)
+                        return 1.0 - strength;
+                } else if (!light_segment_clear(start, target - start))
+                    return 0.0;
+            }
+            return seen;
+        }
         KinRayPortal portal = p.portals[link - 1];
         vec4 plane = transpose(portal.to_entry)[2];
+        vec3 entry = hit + crossing * ray;
         float side = dot(plane, vec4(start, 1));
-        vec3 entry = mix(hit, light, crossing);
-        if (side > 0.0) {
-            vec3 ray = light - start;
-            vec3 segment = ray * (-side / dot(plane.xyz, ray));
+        vec3 biased_ray = sun ? target : target - start;
+        vec3 segment = side > 0.0 ? biased_ray * (-side / dot(plane.xyz, biased_ray)) : vec3(0);
+        float len = length(segment);
+        if (strength > 0.0 && seen == 1.0 && (!sun || remaining > p.tuning.z)) {
+            if (sun && len > remaining)
+                segment = target * remaining;
             if (!light_segment_clear(start, segment))
-                return false;
-            entry = start + segment;
+                seen = 1.0 - strength;
         }
-        start = (portal.through * vec4(entry, 1)).xyz;
-        light = (portal.through * vec4(light, 1)).xyz;
-        // Step past a reciprocal opening before looking for a second link on the source side.
-        vec3 to = light - start;
-        if (length(to) <= 2.0 * p.tuning.z)
-            return true;
-        vec3 beyond = start + normalize(to) * p.tuning.z;
-        if (kin_lamp_path(beyond, light - beyond, 0) < 0.0)
-            return false;
+        remaining -= len;
+        vec3 biased_entry = side > 0.0 ? start + biased_ray * (-side / dot(plane.xyz, biased_ray)) : entry;
+        start = (portal.through * vec4(biased_entry, 1)).xyz;
+        hit = (portal.through * vec4(entry, 1)).xyz;
+        target = (portal.through * vec4(target, sun ? 0.0 : 1.0)).xyz;
+        vec3 outgoing = sun ? target : target - hit;
+        if (!sun && length(outgoing) <= 2.0 * p.tuning.z)
+            return step == 0 && second != 0 ? 0.0 : seen;
+        hit += normalize(outgoing) * p.tuning.z; // beyond the reciprocal opening
     }
-    return light_segment_clear(start, light - start);
-}
-
-// Apertures bound the directional beam even beyond the geometry query range.
-// Both shadow segments share that range. The source direction is the original world sun.
-float portal_sun_visibility(vec3 hit, vec3 n, vec3 toward, int i) {
-    KinRayPortal portal = p.portals[i];
-    vec4 plane = transpose(portal.to_entry)[2];
-    float slope = -dot(plane.xyz, toward);
-    float crossing;
-    if (slope <= 1e-4 || !kin_portal_crossing(portal, hit, toward, 1e30, crossing))
-        return 0.0;
-    if (kin_light_path(hit, toward, i + 1, 1e30) < 0.0)
-        return 0.0;
-
-    // The biased ray stays parallel to the beam. Use the true crossing if the bias passed the entry.
-    vec3 start = hit + n * p.tuning.y;
-    float split = max(dot(plane, vec4(start, 1)) / slope, 0.0);
-    vec3 entry = split > 0.0 ? start + split * toward : hit + crossing * toward;
-    vec3 exit_point = (portal.through * vec4(entry, 1)).xyz;
-    vec3 sun = p.sun_direction.xyz;
-    if (kin_light_path(exit_point + sun * p.tuning.z, sun, 0, 1e30) < 0.0)
-        return 0.0;
-
-    float strength = p.sun_direction.w;
-    if (strength <= 0.0)
-        return 1.0;
-    if (!light_segment_clear(start, toward * min(split, p.tuning.x)))
-        return 1.0 - strength;
-    float remaining = p.tuning.x - split;
-    if (remaining > p.tuning.z && visibility(exit_point, vec3(0), sun, remaining) == 0.0)
-        return 1.0 - strength;
-    return 1.0;
+    return 0.0;
 }
 
 // Use the incident ray in the final room as the view.
 vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye, float footprint,
-                        vec3 layers, bool can_continue, out SpecularBounce next) {
+                        vec4 layers, bool can_continue, out SpecularBounce next) {
     float occlusion = clamp(layers.x, 0.0, 1.0);
     float coat = layers.y;
     float coat_roughness = clamp(layers.z, 0.045, 1.0);
     vec3 base = m.albedo_side.rgb;
     float metallic = clamp(m.mask.w, 0.0, 1.0);
     float roughness = clamp(m.emission.w, 0.045, 1.0);
-    vec3 f0 = mix(vec3(0.04), base, metallic);
+    float dielectric_f0 = 0.08 * layers.w;
+    vec3 f0 = mix(vec3(dielectric_f0), base, metallic);
     float nv = clamp(dot(shading, to_eye), 0.0, 1.0);
     vec2 ab = environment_brdf(roughness, nv);
     bool multi = p.fill_colour.w > 0.5;
     vec3 boost = multi ? vec3(1) + f0 * (1.0 / max(ab.x + ab.y, 1e-3) - 1.0) : vec3(1);
     Surface s = Surface(shading, to_eye, nv, roughness * roughness, base * (1.0 - metallic), f0, boost,
-                        vec3(0), coat, coat_roughness * coat_roughness, 0.04, 0.0, vec2(1));
+                        vec3(0), coat, coat_roughness * coat_roughness, dielectric_f0, 0.0, vec2(1));
 
     // The GGX mip already accounts for roughness. Only the broader probe lookup bends toward the normal.
     vec3 mirror = reflect(-to_eye, shading);
@@ -217,15 +207,17 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         if (kin_gi_light(p.probes, hit, shading, to_eye, vec3[4](shading, r, shading, shading),
                          2, irradiance, coverage)) {
             around = mix(around, irradiance[0] * p.probes.bias.z, coverage);
-            // Match the raster GI resolve. Keep sharp reflections only where the probes see the sky.
+            // Match the raster GI resolve. Keep sharp reflections only where the probes see the sky,
+            // plus what they see brighter than it.
             vec3 traced = irradiance[1] * p.probes.bias.z;
-            const vec3 luma = vec3(.2126, .7152, .0722);
-            float seen = clamp(dot(traced, luma) / max(dot(ambient_light(r), luma), 1e-6), 0.0, 1.0);
+            vec3 open = ambient_light(r);
+            vec3 seen = clamp(traced / max(open, vec3(1e-6)), 0.0, 1.0);
+            vec3 surfaces = max(traced - open, vec3(0));
             float smooth_share = (1.0 - roughness) * (1.0 - roughness);
-            above = mix(above, mix(traced, above * seen, smooth_share), coverage);
+            above = mix(above, mix(traced, above * seen + surfaces, smooth_share), coverage);
             if (coat > 0.0) {
                 float coat_smooth = (1.0 - coat_roughness) * (1.0 - coat_roughness);
-                coat_above = mix(coat_above, mix(traced, coat_above * seen, coat_smooth), coverage);
+                coat_above = mix(coat_above, mix(traced, coat_above * seen + surfaces, coat_smooth), coverage);
             }
         }
     }
@@ -238,7 +230,7 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
             coat_above = coated.rgb + coat_above * (1.0 - coated.a);
         }
     }
-    vec3 dielectric = multi ? sky_reflectance(vec3(0.04), ab) : vec3(0.04 * ab.x + ab.y);
+    vec3 dielectric = multi ? sky_reflectance(vec3(dielectric_f0), ab) : vec3(dielectric_f0 * ab.x + ab.y);
     vec3 metal = multi ? sky_reflectance(base, ab) : base * ab.x + ab.y * fresnel_edge(base);
     // Match kin_coated. Occlusion applies only to indirect light, including a continuing ray.
     float under = 1.0 - coat * fresnel(vec3(0.04), nv).x;
@@ -269,20 +261,27 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         Surface disc = s;
         disc.alpha = max(s.alpha, p.sun_colour.w);
         disc.coat_alpha = max(s.coat_alpha, p.sun_colour.w);
-        if (dot(shading, sun) > 0.0 && kin_light_path(hit, sun, 0, 1e30) > 0.0) {
-            float seen = 1.0;
-            if (p.sun_direction.w > 0.0)
-                seen = mix(1.0, visibility(hit, n, sun, p.tuning.x), p.sun_direction.w);
-            light += shade(disc, sun, p.sun_colour.rgb * seen);
-        }
-        for (int i = 0; i < int(p.portal_count); ++i) {
-            // Invert the rigid entry-to-exit rotation. A backlit hit can still see this image.
-            vec3 toward = transpose(mat3(p.portals[i].through)) * sun;
-            if (dot(shading, toward) <= 0.0)
-                continue;
-            float seen = portal_sun_visibility(hit, n, toward, i);
-            if (seen > 0.0)
-                light += shade(disc, toward, p.sun_colour.rgb * seen);
+        // A zero index denotes the straight path. Only unfold second openings
+        // whose fronts can face the first exit, as precomputed for this view.
+        for (int i = 0; i <= int(p.portal_count); ++i) {
+            uint candidates = i == 0 ? 0u : uint(p.portals[i - 1].opening.z);
+            int second = 0;
+            for (;;) {
+                vec3 toward = sun;
+                if (second != 0)
+                    toward = transpose(mat3(p.portals[second - 1].through)) * toward;
+                if (i != 0)
+                    toward = transpose(mat3(p.portals[i - 1].through)) * toward;
+                if (dot(shading, toward) > 0.0) {
+                    float seen = direct_path(hit, n, toward, i, second, true, p.sun_direction.w);
+                    if (seen > 0.0)
+                        light += shade(disc, toward, p.sun_colour.rgb * seen);
+                }
+                if (candidates == 0u)
+                    break;
+                second = findLSB(candidates) + 1;
+                candidates &= candidates - 1u;
+            }
         }
     }
     vec3 fill = p.fill_direction.xyz;
@@ -306,12 +305,8 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         if (window <= 0.0)
             continue;
         // The virtual position already accounts for the complete distance and rotated cone.
-        int link = int(lamp.cone.z);
-        float crossing = kin_lamp_path(hit, to, link);
-        if (crossing < 0.0)
-            continue;
-        if (lamp.cone.y > 0.0 && d2 < lamp.cone.y * lamp.cone.y &&
-            !lamp_visible(hit, n, lamp.at.xyz, link, crossing))
+        float strength = lamp.cone.y > 0.0 && d2 < lamp.cone.y * lamp.cone.y ? 1.0 : 0.0;
+        if (direct_path(hit, n, lamp.at.xyz, int(lamp.cone.z), int(lamp.cone.w), false, strength) <= 0.0)
             continue;
         Surface local = s;
         float span = sqrt(clamp(lamp.colour.w / max(d2, 1e-8), 0.0, 1.0));
@@ -319,5 +314,10 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         local.coat_alpha = max(s.coat_alpha, span);
         light += shade(local, toward, lamp.colour.rgb * (window * window / max(d2, lamp.colour.w)));
     }
+#ifdef KIN_NEAR_LIGHT
+    // The receiver already gets an exact emitter's light from the area lights. Those have no maps.
+    if (p.local.probes.z > 0.0 && (m.maps.x | m.maps.y) == 0u)
+        return light;
+#endif
     return m.emission.rgb + light;
 }

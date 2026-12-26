@@ -23,7 +23,8 @@ struct PortalSunPlan {
     std::array<Mat4f, max_portal_sun_maps> source_projection{};
     std::array<Vec4f, max_portal_sun_maps> source_clip{};
     std::array<f32, max_portal_sun_maps> texel_world{};
-    u32 count = 0;
+    u32 count = 0;  // physical openings, always first
+    u32 chains = 0; // extra sun beams after the openings, corresponding transforms from the end of lights
     u32 shadow_count = 0;
 };
 

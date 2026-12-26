@@ -39,8 +39,11 @@ struct RenderDebugOptions3D {
     u32 draw_command_budget = 4 * 1024 * 1024; // CPU plan and GPU material record caps, each clamped to 4 MiB
                                                // (surface-shader parameters come beside the records)
     bool freeze_jitter = false;                // hold the first TAA jitter sample
-    bool light_grid = true;    // false: every fragment loops over the 16 strongest point and spot lights, as
-                               // before the light grid (to compare with it)
+    bool shaders_without_unused = true; // false: the main pass keeps the whole lit shaders. Else, a few frames into a
+                                        // scene, pipelines without what it does not use (portals, reflection probes,
+                                        // lamps...) are made in the background and take over: the same picture, faster
+    bool light_grid = true;             // false: every fragment loops over the 16 strongest point and spot lights, as
+                                        // before the light grid (to compare with it)
     bool prepass_depth = true; // false: the main pass clears its depth and draws it all again, instead of starting
                                // from the pre-pass's (to compare with it)
     bool gi_sun_map = true;    // false: the GI's voxels take the sun's light by their own march, not its sun map

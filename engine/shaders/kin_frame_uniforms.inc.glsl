@@ -25,7 +25,8 @@ layout(set = 3, binding = KIN_FRAME_BINDING) uniform Frame {
     vec4 cascade_forward; // xyz: the camera's forward, to measure view depth along
     vec4 occlusion;     // x: 1 with ambient occlusion, y: 1 with contact shadows, zw: 1 / the view's size
     vec4 lights[MAX_LIGHTS * 2]; // position.xyz and radius; colour.rgb (linear)
-    vec4 gi;            // x: 1 when global illumination's probes light the scene (their light on the view, uGiLight);
+    vec4 gi;            // x: 1 when global illumination's probes light the scene (their light on the view, uGiLight),
+                        // 2 with traced near light in it (near_light_resolve.comp), which replaces occlusion on it;
                         // y: 1 with area lights (uGiCoverage holds their light, gi_area.comp), z: their emitters
                         // (KinAreaShading), w: the probes' strength (the area lights' too)
     vec4 grid;          // x: 1 when the light grid lights this pass (KIN_LIGHT_GRID), y: a tile's side (pixels), z: the

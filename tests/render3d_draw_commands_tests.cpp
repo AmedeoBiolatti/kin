@@ -1,12 +1,17 @@
+#include "gpu_shader_features.hpp"
+
 #include <array>
 #include <cassert>
+#include <chrono>
 #include <cstdlib>
+#include <functional>
 #include <iostream>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/renderer2d.hpp>
 #include <stdexcept>
+#include <thread>
 
 using namespace kin;
 
@@ -55,6 +60,7 @@ void check(Renderer2D& renderer) {
     }
     Scene3D scene;
     scene.camera = Camera3D::look_at({0, 1, 14}, {});
+    scene.debug.shaders_without_unused = false; // (their pipelines land when they are made: check_features)
     scene.lights.ambient = {.3f, .3f, .3f};
     scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
     scene.lights.cache_shadows = false;
@@ -235,6 +241,7 @@ void check(Renderer2D& renderer) {
     // Rebuilding an interleaved stream each frame leaves the two meshes' visible rows noncontiguous.
     // A material change within a mesh must split its run. Compare with individual draws through motion.
     scene = Scene3D{};
+    scene.debug.shaders_without_unused = false;
     scene.camera = Camera3D::look_at({0, 0, 8}, {});
     scene.lights.ambient = {.6f, .6f, .6f};
     const auto small = r.create_mesh(meshes::box({.4f, .4f, .4f})).value_or({});
@@ -269,6 +276,7 @@ void check(Renderer2D& renderer) {
     // exposes those rows without changing the compiled source schedule; world
     // decal rounds and overlay transparency must preserve equal-depth winners.
     scene = Scene3D{};
+    scene.debug.shaders_without_unused = false;
     scene.camera = Camera3D::look_at({0, 0, 13}, {});
     scene.lights.ambient = {.4f, .4f, .4f};
     auto& layers = scene.overlay();
@@ -308,6 +316,7 @@ void check(Renderer2D& renderer) {
     assert(constant_alpha && varying_alpha && floating);
     const auto alpha_case = [&](const Mesh3D& geometry, const Texture& base, bool variants = false) {
         scene = Scene3D{};
+        scene.debug.shaders_without_unused = false;
         scene.camera = Camera3D::look_at({0, 0, 13}, {});
         scene.lights.ambient = {.4f, .4f, .4f};
         for (u32 i = 0; i < 384; ++i)
@@ -342,6 +351,7 @@ void check(Renderer2D& renderer) {
     // Instance retention can fit while the independent material budget cannot.
     // That source must still draw completely with per-draw uniforms.
     scene = Scene3D{};
+    scene.debug.shaders_without_unused = false;
     scene.camera = Camera3D::look_at({0, 0, 13}, {});
     std::vector<MeshInstance3D> outside(4097, {Mat4f::translation({1000, 0, 0})});
     outside[0] = {Mat4f::identity(), colors::white, 1234};
@@ -355,6 +365,7 @@ void check(Renderer2D& renderer) {
     // Metadata can fit while its camera-index scratch would cross a reduced
     // CPU cap. Many distinct bindings put the plan near that boundary.
     scene = Scene3D{};
+    scene.debug.shaders_without_unused = false;
     scene.cull = false;
     scene.camera = Camera3D::look_at({0, 0, 13}, {});
     const std::array<MeshInstance3D, 3> copies{{{Mat4f::identity(), colors::white, 7},
@@ -383,6 +394,7 @@ void check(Renderer2D& renderer) {
     // A stable plan with many small draws can fit the byte budget past 8192
     // refs. Shared storage/bindings must not change pixels or equal-depth order.
     scene = Scene3D{};
+    scene.debug.shaders_without_unused = false;
     scene.camera = Camera3D::look_at({0, 0, 13}, {});
     for (u32 i = 0; i < 16000; ++i)
         assert(scene.draw(box, Mat4f::translation({f32(i % 128) * .6f - 38, f32(i / 128) * .6f - 37, 0}),
@@ -408,6 +420,155 @@ void check(Renderer2D& renderer) {
                  "fog/lights/MSAA/AO, constant/varying/signed alpha, poses, overlays, source moves, raw spans, budgets "
                  "and same-frame views passed\n";
 }
+
+// A module's feature constants, found by their ids and turned off in place.
+void check_feature_constants() {
+    using namespace kin::gpu;
+    constexpr u32 decorate = 71 | 4u << 16, on = 48 | 3u << 16, off = 49 | 3u << 16;
+    std::vector<u32> words{0x07230203u, 0x10000, 0, 20, 0};
+    const auto add = [&](std::initializer_list<u32> w) { words.insert(words.end(), w); };
+    add({decorate, 7, 1, first_shader_feature_id + 1}); // the soft sun's
+    add({decorate, 8, 1, 5});                           // another's constant
+    add({decorate, 9, 1, first_shader_feature_id});     // the portals'
+    const std::size_t constants = words.size();
+    add({on, 2, 7});
+    add({on, 2, 8});
+    add({on, 2, 9});
+    const auto bytes = [](const std::vector<u32>& w) {
+        return std::span<const u8>{reinterpret_cast<const u8*>(w.data()), 4 * w.size()};
+    };
+    assert(shader_features(bytes(words)) == (ShaderSoftSun | ShaderPortals));
+    auto expected = words;
+    expected[constants + 6] = off;
+    const auto want = bytes(expected);
+    assert(shader_without(bytes(words), ShaderPortals | ShaderFill) == std::vector<u8>(want.begin(), want.end()));
+    assert(shader_features(want) == ShaderSoftSun);
+    words.back() = 0xFFFF0000u; // cut short: read no further
+    assert(shader_features(bytes({words.begin(), words.end() - 1})) == ShaderSoftSun);
+    const std::array<u8, 6> text{'n', 'o', 't', ' ', 'i', 't'};
+    assert(shader_features(text) == 0 && shader_without(text, ~0u).size() == text.size());
+}
+
+// RenderDebugOptions3D::shaders_without_unused: pipelines without what the scene lacks draw what the whole shaders do,
+// and a feature turned on is in the very next picture, before any pipeline of its own is made.
+void check_features(Renderer2D& renderer) {
+    Renderer3D r{renderer};
+    const auto box = r.create_mesh(meshes::box({.6f, .6f, .6f})).value_or({});
+    auto view = r.create_view(extent, {.samples = 1, .background = colors::black}).value_or({});
+    assert(box && view);
+    Scene3D scene;
+    scene.camera = Camera3D::look_at({0, 3, 12}, {});
+    scene.lights.ambient = {.1f, .12f, .15f};
+    scene.lights.sun.direction = normalize(Vec3f{.5f, 1, .4f});
+    scene.lights.shadow_area = {{-12, -8, -12}, {12, 8, 12}};
+    for (u32 i = 0; i < 384; ++i)
+        assert(scene.draw(box,
+                          Mat4f::translation({f32(i % 24) * .65f - 7.5f, f32(i / 24) * .65f - 5.f, f32(i % 5) * .3f}),
+                          {.color = Color::rgb(u8(60 + i % 7 * 25), 150, u8(220 - i % 5 * 30)),
+                           .metallic = i % 3 ? 0.f : 1.f,
+                           .roughness = .15f + .2f * f32(i % 4)}));
+    assert(scene.draw(box, Mat4f::translation({0, 0, 3}),
+                      {.color = Color::rgba(30, 90, 220, 90), .blend = Blend3D::Alpha}));
+    const auto shoot = [&](bool without) {
+        scene.debug.shaders_without_unused = without;
+        renderer.clear(colors::black);
+        assert(r.render(view, scene));
+        Capture result{{}, r.debug_stats()};
+        renderer.clear(colors::black);
+        renderer.draw_texture(view.texture(), rect);
+        Vec2i size;
+        assert(renderer.read_rgba(rect, result.pixels, size) && size == extent);
+        renderer.present();
+        return result;
+    };
+    // (Compilers may round what is left of a shader another way: a step at most.)
+    const auto same = [](const Capture& a, const Capture& b) {
+        for (std::size_t i = 0; i < a.pixels.size(); ++i)
+            if (std::abs(i32(a.pixels[i]) - i32(b.pixels[i])) > 1)
+                return false;
+        return a.pixels.size() == b.pixels.size();
+    };
+    const auto settled = [&] {
+        for (u32 i = 0; i < 4000; ++i) {
+            const auto shot = shoot(true);
+            if (shot.stats.shader_features_off && !shot.stats.pipelines_pending)
+                return shot;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        throw std::runtime_error("pipelines without unused features were never made");
+    };
+    auto capture = r.create_reflection_capture().value_or({});
+    assert(r.capture_reflection(capture, scene, {0, 0, 6}));
+    struct Feature {
+        const char* name;
+        u32 bits; // no longer done without
+        std::function<void()> on, off;
+    };
+    using namespace kin::gpu;
+    auto& lights = scene.lights;
+    const auto no_fill = lights.fill;
+    const std::vector<Feature> features{
+        {"lamps", ShaderLamps,
+         [&] {
+             lights.points.push_back({.position = {-3, 1, 4}, .color = {9, 3, 1}, .radius = 9});
+             lights.spots.push_back({.position = {4, 5, 6},
+                                     .direction = normalize(Vec3f{-.5f, -.7f, -.6f}),
+                                     .color = {2, 9, 20},
+                                     .radius = 16,
+                                     .outer_angle = 60});
+         },
+         [&] { lights.points.clear(), lights.spots.clear(); }},
+        {"soft sun", ShaderSoftSun, [&] { lights.sun_shadow_angle = 3; }, [&] { lights.sun_shadow_angle = 0; }},
+        {"fill", ShaderFill, [&] { lights.fill = {.direction = {-1, .3f, 1}, .color = {.4f, .1f, .5f}}; },
+         [&] { lights.fill = no_fill; }},
+        {"portal", ShaderPortals,
+         [&] { scene.portals.push_back({{{0, 0, 1.8f}, {}, {16, 16}}, {{40, 0, 0}, {}, {16, 16}}}); },
+         [&] { scene.portals.clear(); }},
+        {"reflection probe", ShaderReflectionProbes,
+         [&] { lights.reflection_probes.push_back({.position = {0, 0, 6}, .extent = {9, 9, 9}, .capture = capture}); },
+         [&] { lights.reflection_probes.clear(); }},
+        {"screen reflections", ShaderScreenReflections, [&] { scene.ssr.enabled = true; },
+         [&] { scene.ssr.enabled = false; }},
+        {"overlay lamps", ShaderLightLists | ShaderLamps,
+         [&] {
+             lights.points.push_back({.position = {-1, 1, 6}, .color = {9, 3, 1}, .radius = 9});
+             scene.overlay().camera = scene.camera;
+             assert(scene.overlay().draw(box, Mat4f::translation({-1, 0, 5}), {.color = colors::white}));
+         },
+         [&] { lights.points.clear(), scene.overlay().clear(); }}};
+    const auto whole = shoot(false);
+    assert(whole.stats.shader_features_off == 0);
+    const auto plain = settled();
+    assert(same(whole, plain));
+    const u32 all_off = plain.stats.shader_features_off;
+    assert(all_off & ShaderLamps && all_off & ShaderLightLists && all_off & ShaderPortals);
+    for (const auto& feature : features) {
+        feature.on();
+        const auto first = shoot(true);
+        assert(first.stats.shader_features_off == 0); // the whole shaders, at once
+        const auto reference = shoot(false);
+        const bool history = scene.ssr.enabled; // (the trace reads the picture before)
+        if (!history && !same(first, reference))
+            throw std::runtime_error(std::string(feature.name) + ": not in the first picture");
+        if (same(whole, reference))
+            throw std::runtime_error(std::string(feature.name) + ": changes nothing here, so checks nothing");
+        const auto made = settled();
+        assert(!(made.stats.shader_features_off & feature.bits));
+        for (u32 i = 0; history && i < 8; ++i)
+            shoot(true);
+        const auto without = shoot(true);
+        for (u32 i = 0; history && i < 8; ++i)
+            shoot(false);
+        if (!same(without, shoot(false)))
+            throw std::runtime_error(std::string(feature.name) + ": another picture without the other features");
+        feature.off();
+        shoot(true); // (the overlay's and the reflections' last)
+        const auto back = shoot(true);
+        if (!same(back, whole))
+            throw std::runtime_error(std::string(feature.name) + ": still in the picture once off");
+    }
+    std::cout << "draw commands: shaders without unused features, seven turned on and off\n";
+}
 } // namespace
 
 int main() {
@@ -422,7 +583,9 @@ int main() {
             throw std::runtime_error("SDL_GPU unavailable");
         Renderer2D renderer{std::move(backend)};
         ready = true;
+        check_feature_constants();
         check(renderer);
+        check_features(renderer);
         return 0;
     } catch (const std::exception& error) {
         const bool failed = ready || (required && required[0] && required[0] != '0');

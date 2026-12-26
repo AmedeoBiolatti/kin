@@ -10,7 +10,7 @@ extern "C" {
 #endif
 #define KIN_VK_BRIDGE_ABI 12
 #define KIN_VK_REFLECTION_TEXTURES 5
-#define KIN_VK_PROBE_MAPS 128
+#define KIN_VK_PROBE_MAPS 255
 typedef struct KinVkContext {
     Uint32 abi;
     VkInstance instance;

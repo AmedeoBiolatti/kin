@@ -31,13 +31,14 @@ layout(std430, set = 1, binding = 0) writeonly buffer Rays {
 #define KIN_GI_SCENE
 #define KIN_GI_SUBCELLS
 #include "kin_gi.inc.glsl"
-
+#include "kin_gi_radiance.inc.glsl"
+#include "kin_gi_rays.inc.glsl"
 #include "kin_portal_ray.inc.glsl"
 
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiScene scene;
     KinGiProbes probes;
-    uvec4 batch; // x: the most steps a ray takes, y: the batch's probes, z: rays a probe
+    uvec4 batch; // x: step limit, y: probes, z: rays per probe, w: optional lamp answer offset
     mat4 rotation;
     vec4 sky;    // x: the environment's strength, y: the level of its chain to read, z: 1 with an environment
     mat4 environment_matrix;
@@ -48,13 +49,6 @@ layout(std140, set = 2, binding = 0) uniform Params {
 } p;
 
 const float PI = 3.14159265358979;
-
-vec3 fibonacci(uint i, uint n) {
-    const float phi = 2.399963229728653 * float(i);
-    const float z = 1.0 - (2.0 * float(i) + 1.0) / float(n);
-    const float r = sqrt(max(0.0, 1.0 - z * z));
-    return vec3(cos(phi) * r, sin(phi) * r, z);
-}
 
 vec3 sky(vec3 d) {
     if (p.sky.z > 0.5) {
@@ -93,12 +87,13 @@ void main() {
     const vec4 data = texelFetch(uGiProbes, ivec3(st.xy, st.z + k * counts.z), 0);
     if (data.w == 0.0) {
         rays[id] = vec4(0.0); // asleep
+        if (p.batch.w != 0u) rays[p.batch.w + id] = vec4(0.0);
         return;
     }
     const ivec3 first = ivec3(p.probes.level[k].xyz);
     const ivec3 world = first + kin_gi_wrap(st - first, counts);
     vec3 at = vec3(world) * p.probes.level[k].w + data.xyz;
-    vec3 way = normalize(mat3(p.rotation) * fibonacci(r, p.batch.z));
+    vec3 way = normalize(mat3(p.rotation) * kin_gi_fibonacci(r, p.batch.z, uint(index)));
     ivec3 hit;
     int level;
     float t;
@@ -138,21 +133,26 @@ void main() {
             }
         }
     }
+    vec3 lamps = vec3(0);
     if (surface) {
         const vec4 normal = texelFetch(uNormal, hit, 0);
         const vec3 n = normal.xyz * 2.0 - 1.0;
         const float d = t;
-        if (dot(way, n) <= 0.0) {
-            found = vec4(texelFetch(uRadiance, hit, 0).rgb, d);
-        } else if (normal.a > 0.75) {
-            found = vec4(texelFetch(uRadianceBack, hit, 0).rgb, d);
+        const bool front = dot(way, n) <= 0.0;
+        if (front || normal.a > 0.75) {
+            const vec4 face = front ? texelFetch(uRadiance, hit, 0) : texelFetch(uRadianceBack, hit, 0);
+            found = vec4(kin_gi_outgoing(face.rgb, normal, hit, way), d);
+            if (p.batch.w != 0u) {
+                const uint shares = uint(face.a + 2048.0);
+                lamps = face.rgb * (vec3((uvec3(shares) >> uvec3(0, 4, 8)) & 15u) / 15.0);
+            }
         } else {
             // A remote back face can block a path, but does not mean this local probe is inside a solid.
             found = vec4(0.0, 0.0, 0.0, travelled > 0.0 ? d : -d);
         }
         // Exact area lights remove their own glow from ordinary probe rays (their direct path is lit separately).
         // After a portal this is a different path, not covered by that world-space integral: restore its emission.
-        if (travelled > 0.0 && (dot(way, n) <= 0.0 || normal.a > 0.75)) {
+        if (travelled > 0.0 && (front || normal.a > 0.75)) {
             const vec4 glow = texelFetch(uEmission, hit, 0);
             const uint emitter = uint(glow.a + 0.5);
             if (emitter > 0u && emitter <= p.portal_count.y && explicit_emitters[emitter - 1u] != 0u) {
@@ -165,4 +165,5 @@ void main() {
         found = vec4(sky(way), 1e4);
     }
     rays[id] = found;
+    if (p.batch.w != 0u) rays[p.batch.w + id] = vec4(lamps, 0.0);
 }

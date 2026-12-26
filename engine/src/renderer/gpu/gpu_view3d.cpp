@@ -60,6 +60,10 @@ std::optional<f32> GpuRenderer3D::read_exposure(IViewBackend3D& base) {
 }
 
 void GpuRenderer3D::on_frame_submitted() {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    // A readback and presentation can submit separate command buffers between two pictures.
+    std::erase_if(_reflection_poses, [&](const auto& pose) { return pose.frame + 3 < _owner->_frame_serial; });
+#endif
     // Auto exposure's copies recorded in the frame just submitted: one fence after it says when they can be read.
     if (!_post._exposure_unfenced.empty()) {
         std::erase_if(_post._exposure_unfenced, [](const auto& weak) { return weak.expired(); });
@@ -452,13 +456,18 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
     }
     bytes += gi.light ? static_cast<u64>(gi.light.width()) * gi.light.height() * 16 : 0u;
     bytes += gi.last_light ? static_cast<u64>(gi.last_light.width()) * gi.last_light.height() * 16 : 0u;
-    bytes += gi.coverage ? static_cast<u64>(gi.coverage.width()) * gi.coverage.height() * 2 : 0u;
+    bytes += gi.coverage ? static_cast<u64>(gi.coverage.width()) * gi.coverage.height() * 8 : 0u;
     bytes += gi.raw_coverage ? static_cast<u64>(gi.raw_coverage.width()) * gi.raw_coverage.height() * 4 : 0u;
     bytes += gi.surface_light ? static_cast<u64>(gi.surface_light.width()) * gi.surface_light.height() * 16 : 0u;
     for (const std::shared_ptr<GpuBuffer>& b :
          {gi.owners, gi.seeds, gi.rays, gi.place_list, gi.batch_list, gi.light_list}) {
         bytes += b ? b->size() : 0u;
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bytes += gi.near_light ? static_cast<u64>(gi.near_light.width()) * gi.near_light.height() * 8 : 0u;
+    for (const auto* b : {&gi.near_rays, &gi.near_current, &gi.near_previous})
+        bytes += *b ? (*b)->size() : 0u;
+#endif
     // The area lights': each voxel's light from them, their light on the view and the render before's, and their
     // hierarchies, emitters and lists.
     bytes += gi.area_cache ? voxels * 8 : 0u;

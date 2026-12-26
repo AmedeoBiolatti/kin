@@ -583,6 +583,8 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     kin_compile_glsl(_gi_test_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/gi_tests/shaders"
         SOURCES "${PROJECT_SOURCE_DIR}/engine/shaders/gi_resolve.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_surface.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gtao.comp.glsl"
+                "${PROJECT_SOURCE_DIR}/engine/shaders/gtao_chain.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_trace.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update.comp.glsl"
                 "${PROJECT_SOURCE_DIR}/engine/shaders/gi_probe_update_adaptive.comp.glsl"
@@ -629,6 +631,7 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
                  SOURCES render3d_baked_lighting_gpu_tests.cpp)
     set_tests_properties(kin-render3d-baked-lighting-gpu PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     kin_add_test(kin_render3d_draw_commands_tests kin-render3d-draw-commands SOURCES render3d_draw_commands_tests.cpp)
+    target_include_directories(kin_render3d_draw_commands_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu)
     set_tests_properties(kin-render3d-draw-commands PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     set_tests_properties(kin-render3d-direct-cache PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     kin_add_test(kin_render3d_attachment_graph_tests kin-render3d-attachment-graph SOURCES render3d_attachment_graph_tests.cpp)

@@ -6,6 +6,7 @@
 #include "gpu_pass3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
+#include "gpu_shader_features.hpp"
 #include "gpu_visibility3d.hpp"
 
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -244,7 +245,7 @@ GpuRenderer3D::DrawCommand* GpuRenderer3D::main_command(FrameCtx& ctx, u32 r, bo
     const BakedVariant baked = baked_variant(ctx, ref);
     const u64 key = u64(format) | (u64(samples) << 32) | (u64(ctx.taa) << 40) | (u64(ctx.main_velocity) << 41) |
                     (u64(ctx.fog) << 42) | (u64(ctx.lights_variant) << 43) | (u64(ref.retained != ~0u) << 44) |
-                    (u64(materials) << 45) | (u64(baked) << 46);
+                    (u64(materials) << 45) | (u64(baked) << 46) | (u64(_shader_without) << 48);
     const u64 revision = _owner->_pipelines.revision();
     if (command.pipeline_key != key || command.pipeline_revision != revision) {
         command.selection =
@@ -792,23 +793,13 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         const bool morph = !retained && ref.mesh->morph && ref.mesh->previous && !(surface && surface->offsets()) &&
                            (ref.skinned ? bool(_prepass_velocity_morph_skinned_vertex_shader)
                                         : bool(_prepass_velocity_morph_vertex_shader));
-        SDL_GPUGraphicsPipeline* p;
+        SDL_GPUShader* guide = nullptr;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-        if (ctx.glossy && which == 0) {
-            p = _owner->_pipelines.get(GpuPipelineKey{
-                .vertex = (retained ? _prepass_velocity_indexed_vertex : _prepass_velocity_vertex_shader).handle(),
-                .fragment = _glossy_shader.handle(),
-                .blend = GpuBlendMode::Replace,
-                .format = hdr_format,
-                .layout = GpuVertexLayout::MeshVertices,
-                .depth_stencil = depth_format,
-                .depth = GpuDepthTest::TestWrite,
-                .cull = occluder.double_sided ? GpuCull::None : GpuCull::Back,
-                .extra_format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-                .extra_write = true});
-        } else
+        if (ctx.glossy && which == 0)
+            guide = _glossy_shader.handle();
 #endif
-            p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph, retained);
+        auto* p = velocity_pipeline(depth_format, !occluder.double_sided, cutout, ref.skinned, surface, morph, retained,
+                                    guide);
         if (!p) {
             continue;
         }
@@ -837,13 +828,16 @@ void GpuRenderer3D::draw_velocity(FrameCtx& ctx, SDL_GPURenderPass* target_pass,
         }
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (ctx.glossy && which == 0) {
+            const auto* proxy = occluder.surface && !cutout ? gi_proxy(occluder) : nullptr;
+            const bool baked = proxy && proxy->finish;
             const std::array<SDL_GPUTextureSamplerBinding, 2> maps{
                 texture_binding(occluder.texture, occluder.wrap_u, occluder.wrap_v, occluder.texture_samplers[0]),
-                texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
-                                occluder.texture_samplers[1])};
+                baked ? texture_binding(proxy->finish, Wrap3D::Repeat, Wrap3D::Repeat)
+                      : texture_binding(occluder.metallic_roughness, occluder.wrap_u, occluder.wrap_v,
+                                        occluder.texture_samplers[1])};
             SDL_BindGPUFragmentSamplers(target_pass, 0, maps.data(), u32(maps.size()));
             const Vec4f guide[2]{
-                {cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, 0, 0},
+                {cutout ? occluder.alpha_cutoff : -1.f, occluder.roughness, baked ? 1.f : 0.f, 0},
                 {occluder.uv_scale.x, occluder.uv_scale.y, occluder.uv_offset.x, occluder.uv_offset.y}};
             SDL_PushGPUFragmentUniformData(commands, 0, guide, sizeof(guide));
         }
@@ -1473,6 +1467,57 @@ void GpuRenderer3D::cover_scattered(FrameCtx& ctx) {
     SDL_EndGPURenderPass(pass);
 }
 
+// The lit shaders' features nothing in this frame turns on (push_frame_uniforms and the lights' block then hold the
+// value each one's own test refuses). What a scene has decides where it can, not what this view sees of it, and a view
+// waits until its answer holds still: each new set is every material's pipelines again.
+u32 GpuRenderer3D::unused_shader_features(const FrameCtx& ctx) {
+    const Scene3D& scene = ctx.scene;
+    const Lights3D& lights = scene.lights;
+    if (!scene.debug.shaders_without_unused)
+        return 0;
+    const auto drawn = [&](const auto& light) { return !(ctx.baked && light.bake == LightBake3D::Baked); };
+    const bool lamps = std::ranges::any_of(lights.points, drawn) || std::ranges::any_of(lights.spots, drawn);
+    const bool listed = !ctx.chosen.empty() || !ctx.spots.empty() || ctx.lu.local[1] > 0.0f;
+    const LinearRgb& fill = lights.fill.color;
+    const auto& gi = ctx.view->_gi;
+    u32 off = 0;
+    if (ctx.portal_sun.count == 0 && ctx.portal_sun.chains == 0)
+        off |= ShaderPortals;
+    if (!(lights.sun_shadow_angle > 0.0f))
+        off |= ShaderSoftSun;
+    if (!ctx.ssr_wanted)
+        off |= ShaderScreenReflections;
+    if (lights.reflection_probes.empty())
+        off |= ShaderReflectionProbes;
+    if (!lamps && !listed)
+        off |= ShaderLamps;
+    if (!ctx.scenes[1] && (ctx.grid_cells > 0 || !listed)) // (the overlay's lights are in the lists)
+        off |= ShaderLightLists;
+    if (!(length_squared(lights.fill.direction) > 0.0f) || !drawn(lights.fill) ||
+        (fill.r <= 0.0f && fill.g <= 0.0f && fill.b <= 0.0f))
+        off |= ShaderFill;
+    if (!gi.area_resolved || gi.area_emitter_count == 0)
+        off |= ShaderAreaLights;
+    if (!ctx.surface_only && static_cast<u32>(scene.debug.surface_channel) == 0)
+        off |= ShaderChannels;
+
+    constexpr u32 steady = 8;
+    constexpr std::size_t most = 8; // (sets in a renderer's life: past them the whole shaders)
+    GpuView3D& view = *ctx.view;
+    if (view._features_off != off) {
+        view._features_off = off;
+        view._features_off_for = 0;
+    }
+    if (++view._features_off_for <= steady)
+        return 0;
+    if (std::ranges::find(_features_off_seen, off) == _features_off_seen.end()) {
+        if (_features_off_seen.size() >= most)
+            return 0;
+        _features_off_seen.push_back(off);
+    }
+    return off;
+}
+
 bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
     KIN_PROFILE_SCOPE("render3d.main");
     GpuView3D* view = ctx.view;
@@ -1483,6 +1528,13 @@ bool GpuRenderer3D::main_pass(FrameCtx& ctx) {
     const bool sss = ctx.subsurface_pass;
     SDL_GPUCommandBuffer* commands = ctx.commands;
     SDL_GPUBuffer* storage = ctx.storage;
+    _owner->_pipelines.collect();
+    const struct Without { // for this pass's pipelines only
+        u32& bits;
+        ~Without() { bits = 0; }
+    } without{_shader_without = unused_shader_features(ctx)};
+    stats.shader_features_off = _shader_without;
+    stats.pipelines_pending = static_cast<u32>(_owner->_pipelines.pending());
     // The scene (and its overlay): into the multisampled colour, resolved into
     // what 2D draws, or into the float scene when HDR. With temporal
     // anti-aliasing: one sample, into the float picture the resolve reads.

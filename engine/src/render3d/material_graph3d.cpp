@@ -481,6 +481,12 @@ public:
             return;
         }
         out.name = g.find("name") ? g.find("name")->as_string() : "";
+        if (const auto* projection = g.find("gi_projection")) {
+            if (projection->as_string() == "world_xz")
+                out.traits.gi = SurfaceGi3D::WorldXZ;
+            else if (projection->as_string() != "uv")
+                error("", "'gi_projection' must be 'uv' or 'world_xz'");
+        }
         parameters(g.find("parameters"));
         if (const auto* nodes = g.find("nodes"); nodes && nodes->is_array()) {
             for (const auto& n : nodes->items()) {
@@ -1233,8 +1239,10 @@ std::string write_material_graph_layout3d(const CompiledMaterialGraph3D& graph) 
         .field("vertex_color", graph.traits.vertex_color)
         .field("vertex_alpha", graph.traits.vertex_alpha)
         .field("subsurface", graph.traits.subsurface)
-        .field("time", graph.traits.time)
-        .end_object();
+        .field("time", graph.traits.time);
+    if (graph.traits.gi == SurfaceGi3D::WorldXZ)
+        json.field("world_xz", true);
+    json.end_object();
     json.end_object();
     return out.str();
 }
@@ -1300,6 +1308,8 @@ std::optional<CompiledMaterialGraph3D> read_material_graph_layout3d(std::string_
         g.traits.vertex_alpha = traits->bool_at("vertex_alpha", true);
         g.traits.subsurface = traits->bool_at("subsurface", false);
         g.traits.time = traits->bool_at("time", true);
+        if (traits->bool_at("world_xz", false))
+            g.traits.gi = SurfaceGi3D::WorldXZ;
     }
     return g;
 }
