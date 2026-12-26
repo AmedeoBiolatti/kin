@@ -103,6 +103,13 @@ readback errors instead of converting them into successful misses.
   from the start. It used to drop to the locomotion pose and fade in from there.
 - `collect(alpha)` and `render(alpha)` also draw animated poses between the last two
   steps, for characters whose placement is (or that stand still). `alpha=1` is as before.
+- A blend of an `Animator3D` follows its parameters over 0.1 s, where it did at once:
+  `BlendSpace::ease_seconds` 0 is as before.
+- [Feet placed on the ground](rendering_3d.md#inverse-kinematics) look ahead to where they come down, and stay
+  where they are put (`FootPlacementOptions3D::lock_feet`, off before). A foot that the body leaves behind takes a
+  step, where it slid back; `lock_replant_seconds` is now only for clips that do not walk. The pelvis may go up by
+  0.3 m (`max_pelvis_raise`, 0 before). `FootPlacementState3D::feet` replaces `foot_offset` and `locks`, and
+  `Animator3D::ik_dt` is gone.
 - Lua `scene3d.handle(ecs_entity)` converts a reflected `KinEntity` to a checked
   session handle; `scene3d.resolve(handle)` returns a reflected entity or nil if
   stale. Use these around physics hits, prefab roots and ordinary ECS queries.

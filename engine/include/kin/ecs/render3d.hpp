@@ -45,6 +45,7 @@
 #include <kin/render3d/spring3d.hpp>
 #include <kin/render3d/timeofday3d.hpp>
 #include <kin/scene/joint_attachment3d.hpp>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -427,8 +428,8 @@ struct IKConstraint3D {
     // clips' bend). `foot.up`, `ground_level` and the heights are in the model's space. Foot locking (`foot.lock_feet`)
     // holds a planted foot in the world while the entity moves. `toe_joints` names a toe for each leg (an empty name:
     // none; the list may be shorter) and `toe_heights` the ball's height above the sole (0.03 when missing); each toe
-    // costs the game's query one more call a frame. The query is called once a frame for each leg (and toe), however
-    // many times the constraints are solved.
+    // costs the game's query one more call a frame. The same line is asked for once a frame, however many times the
+    // constraints are solved; a foot that its clips lift asks for a few more, to see where it comes down.
     std::vector<f32> foot_heights;
     std::vector<std::string> toe_joints;
     std::vector<f32> toe_heights;
@@ -486,7 +487,7 @@ struct IKConstraint3D {
         Vec3f from{}, to{};
         std::optional<GroundHit3D> hit;
     };
-    std::vector<GroundCache> ground_cache; // the query's answers of this frame, by the order it was asked in
+    std::vector<GroundCache> ground_cache; // the query's answers of this frame
     std::vector<i32> resolved;             // joint indices of `joints`
     std::vector<i32> resolved_toes;        // joint indices of `toe_joints` (-1: none)
     // The skeleton `resolved` was looked up in. An address is not an identity (a skeleton freed and replaced can come
@@ -554,6 +555,8 @@ struct Animator3D {
         // play at the pace that keeps their feet from sliding, whatever the entity's scale (BlendPlayback3D). When not
         // set: if no entry has a position.
         std::optional<bool> match_speed{};
+        // How far the picture is behind the parameters, for it not to jump when they do (BlendPlayback3D).
+        f32 ease_seconds = 0.1f;
         bool matches_speed() const;
     };
     // A layer over the base: `clip` on the joints of `mask_joint` and below (all, when empty), by `weight`; additive
@@ -660,8 +663,6 @@ struct Animator3D {
     // without.
     Pose3D ik_pose;
     std::vector<Mat4f> ik_world;
-    f32 ik_dt = 0.0f; // the time animate() has stepped since the constraints were last solved (smoothing uses it). Not
-                      // for setting.
 
     // Optional shared marker table; no per-entity string copies. Read after
     // animate(), before the next step. Dispatch drains; unhandled channels expire.
@@ -693,7 +694,8 @@ struct Animator3D {
         Vec3f before{}, now{}, rate{}, pace{};
         i32 head = -2;
     } leaning;
-    f64 sprung = -1e9; // the time its springs were last swung at
+    // The time its constraints and springs were last worked out for (none yet).
+    f64 solved = std::numeric_limits<f64>::infinity();
 };
 
 // The clip an animated entity plays for `name`: its model's own, else its animator's library's. Null: neither has it.
@@ -813,9 +815,10 @@ private:
     // (see collect()); and the clips' pose there.
     f32 drawn_alpha(const Animator3D& animator, const Mat4f& world, const Mat4f& placement) const;
     const Pose3D& drawn_pose(const Animator3D& animator, f32 alpha);
-    // One animator's constraints over `base` (the clips' pose); `world` is its entity's matrix.
+    // One animator's constraints over `base` (the clips' pose), `dt` after the last time and `ago` before the player's;
+    // `world` is its entity's matrix.
     void solve_ik(Animator3D& animator, const Skeleton3D& skeleton, const Pose3D& base, const Mat4f& world,
-                  const flecs::world& ecs, u64 epoch);
+                  const flecs::world& ecs, u64 epoch, f32 dt, f32 ago);
     // The clips' pose, `alpha` between two steps, leaning, with the constraints solved, the override applied and the
     // springs swung: in animator.ik_pose / ik_world.
     void solve_pose(Animator3D& animator, const Skeleton3D& skeleton, const Pose3D& base, const Mat4f& world,

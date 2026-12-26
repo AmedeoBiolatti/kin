@@ -585,6 +585,7 @@ void WorldRenderState3D::animate(f32 dt) {
         BlendPlayback3D blend{.loop = loop};
         if (want.blend) {
             blend.match_speed = want.blend->matches_speed();
+            blend.ease_seconds = want.blend->ease_seconds;
             blend.parameter = a.params.get_float(want.blend->parameter);
             blend.across = want.blend->across.empty() ? 0.0f : a.params.get_float(want.blend->across);
             // The steps of a character drawn twice as large are twice as long.
@@ -693,7 +694,6 @@ void WorldRenderState3D::animate(f32 dt) {
         if (!a.ik_constraints.empty()) {
             // The weights ease toward their goals (a target that is gone has the goal 0); the solving itself waits for
             // collect(), when the entity's WorldTransform3D of this frame is known.
-            a.ik_dt += dt;
             const flecs::world ecs = it.world();
             for (IKConstraint3D& k : a.ik_constraints) {
                 k.target_valid = false;
@@ -738,11 +738,10 @@ void WorldRenderState3D::animate(f32 dt) {
 }
 
 void WorldRenderState3D::solve_ik(Animator3D& a, const Skeleton3D& sk, const Pose3D& base, const Mat4f& entity_matrix,
-                                  const flecs::world& ecs, u64 epoch) {
+                                  const flecs::world& ecs, u64 epoch, f32 dt, f32 ago) {
     a.ik_pose = base;
     compute_world_matrices(sk, a.ik_pose, a.ik_world);
     const Mat4f to_model = entity_matrix.inverse();
-    const f32 dt = a.ik_dt;
     for (IKConstraint3D& k : a.ik_constraints) {
         const f32 c = std::clamp(k.current, 0.0f, 1.0f);
         const f32 w = c * c * (3.0f - 2.0f * c);
@@ -904,31 +903,40 @@ void WorldRenderState3D::solve_ik(Animator3D& a, const Skeleton3D& sk, const Pos
                 feet[i].foot_height = i < k.foot_heights.size() ? k.foot_heights[i] : 0.1f;
                 feet[i].toe = i < k.resolved_toes.size() ? k.resolved_toes[i] : -1;
                 feet[i].toe_height = i < k.toe_heights.size() ? k.toe_heights[i] : 0.03f;
+                if (a.player.skeleton() == &sk)
+                    feet[i].step =
+                        a.player.foot_step(feet[i].leg.end, feet[i].toe >= 0 ? feet[i].toe : feet[i].leg.end, ago);
             }
             const std::span<const FootLeg3D> leg_span{feet.data(), n};
             // The game's query is in the world: the segment goes out, the hit comes back into the model's space. Its
-            // answers are kept for the frame (the epoch: animate() and propagate_transforms() advance it) by the order
-            // they were asked in, for the same segment: a second solve in the frame (collect() after apply_ik(), two
-            // views) does not ask again.
-            std::size_t asked = 0;
+            // answers are kept for the frame (the epoch: animate() and propagate_transforms() advance it): a second
+            // solve in the frame (collect() after apply_ik(), two views) does not ask for the same segment again.
+            std::erase_if(k.ground_cache, [&](const auto& kept) { return kept.epoch != epoch; });
+            const auto ask = [&](Vec3f from, Vec3f to) {
+                std::optional<GroundHit3D> hit = k.ground(from, to);
+                // Ground that moves is where the last step left it, and not there yet in a picture of before that.
+                if (const Vec3f on = hit ? hit->velocity * ago : Vec3f{}; length_squared(on) > 0.0f)
+                    if (hit = k.ground(from + on, to + on); hit)
+                        hit->position = hit->position - on;
+                return hit;
+            };
             const GroundQuery3D model_ground = [&](Vec3f from, Vec3f to) -> std::optional<GroundHit3D> {
                 const Vec3f world_from = entity_matrix.apply(from), world_to = entity_matrix.apply(to);
-                if (k.ground_cache.size() <= asked) {
-                    k.ground_cache.resize(asked + 1);
-                }
-                IKConstraint3D::GroundCache& cached = k.ground_cache[asked++];
-                if (cached.epoch != epoch || !(cached.from == world_from) || !(cached.to == world_to)) {
-                    cached.hit = k.ground(world_from, world_to);
-                    cached.epoch = epoch;
-                    cached.from = world_from;
-                    cached.to = world_to;
-                }
-                const std::optional<GroundHit3D>& hit = cached.hit;
+                const auto kept = std::ranges::find_if(k.ground_cache, [&](const auto& known) {
+                    return known.from == world_from && known.to == world_to;
+                });
+                const std::optional<GroundHit3D> hit =
+                    kept != k.ground_cache.end() ? kept->hit
+                                                 : k.ground_cache
+                                                       .emplace_back(IKConstraint3D::GroundCache{
+                                                           epoch, world_from, world_to, ask(world_from, world_to)})
+                                                       .hit;
                 if (!hit) {
                     return std::nullopt;
                 }
                 return GroundHit3D{to_model.apply(hit->position),
-                                   normalize(entity_matrix.transposed().apply_vector(hit->normal))};
+                                   normalize(entity_matrix.transposed().apply_vector(hit->normal)),
+                                   to_model.apply_vector(hit->velocity)};
             };
             FootPlan3D plan = plan_foot_placement(sk, a.ik_pose, a.ik_world, leg_span, model_ground, k.foot,
                                                   &k.foot_state, dt, &entity_matrix);
@@ -941,7 +949,6 @@ void WorldRenderState3D::solve_ik(Animator3D& a, const Skeleton3D& sk, const Pos
         }
         }
     }
-    a.ik_dt = 0.0f;
 }
 
 void WorldRenderState3D::solve_pose(Animator3D& a, const Skeleton3D& sk, const Pose3D& clips,
@@ -953,8 +960,15 @@ void WorldRenderState3D::solve_pose(Animator3D& a, const Skeleton3D& sk, const P
         lean_over(a, sk, entity_matrix, lean, _leaning_pose);
     }
     const Pose3D& base = length_squared(lean) > 1e-10f ? _leaning_pose : clips;
+    // By the time this picture is of. One of a time already drawn, a step back at most, has them as they were; further
+    // back is the first one, or the first by this clock.
+    const f32 ago = (1.0f - alpha) * _step_seconds;
+    const f64 now = _clock - f64(ago);
+    const bool first = now < a.solved - 1.5 * _step_seconds;
+    const f32 dt = first ? _step_seconds : std::max(f32(now - a.solved), 0.0f);
+    a.solved = first ? now : std::max(a.solved, now);
     if (!a.ik_constraints.empty()) {
-        solve_ik(a, sk, base, entity_matrix, ecs, epoch);
+        solve_ik(a, sk, base, entity_matrix, ecs, epoch, dt, ago);
     } else {
         a.ik_pose = base;
         compute_world_matrices(sk, a.ik_pose, a.ik_world);
@@ -964,15 +978,9 @@ void WorldRenderState3D::solve_pose(Animator3D& a, const Skeleton3D& sk, const P
     const bool overridden = o.weights.size() == n && o.position.size() == n && o.rotation.size() == n;
     if (overridden)
         apply_override(a, sk, o, entity_matrix.inverse());
-    if (!a.springs.empty()) {
-        // By the time this picture is of; one of a time already drawn has them as they were.
-        const f64 now = _clock - f64(1.0f - alpha) * _step_seconds;
-        const f32 dt = std::max(f32(now - a.sprung), 0.0f);
-        a.sprung = std::max(a.sprung, now);
-        for (SpringJoints3D& springs : a.springs)
-            swing_joints(springs, sk, entity_matrix, dt, a.ik_pose, a.ik_world,
-                         overridden ? std::span<const f32>{o.weights} : std::span<const f32>{});
-    }
+    for (SpringJoints3D& springs : a.springs)
+        swing_joints(springs, sk, entity_matrix, dt, a.ik_pose, a.ik_world,
+                     overridden ? std::span<const f32>{o.weights} : std::span<const f32>{});
 }
 
 void WorldRenderState3D::apply_override(Animator3D& a, const Skeleton3D& sk, const PoseOverride3D& o,

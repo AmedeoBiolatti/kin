@@ -159,7 +159,7 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
     if (const auto* spaces = json.find("blend_spaces")) {
         require(spaces->is_object() && spaces->members().size() <= 64, "invalid/oversized blend_spaces");
         for (const auto& [state, value] : spaces->members()) {
-            fields(value, {"parameter", "across", "match_speed", "entries"});
+            fields(value, {"parameter", "across", "match_speed", "ease_seconds", "entries"});
             require(!config->machine || config->machine->states.contains(state),
                     "blend space has undefined state '" + state + "'");
             Animator3D::BlendSpace space{.parameter = string(value, "parameter"), .across = string(value, "across")};
@@ -179,6 +179,7 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
             require(!space.entries.empty(), "blend space requires entries");
             if (value.find("match_speed"))
                 space.match_speed = boolean(value, "match_speed", false);
+            space.ease_seconds = number(value, "ease_seconds", space.ease_seconds, 0, 3600);
             std::ranges::stable_sort(space.entries, {}, &Animator3D::BlendEntry::position);
             const auto place = [](const Animator3D::BlendEntry& e) {
                 return std::pair{e.position.value_or(0), e.across.value_or(0)};
@@ -292,7 +293,8 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
                 "hinge_axis", "min_bend_degrees", "max_bend_degrees", "max_twist_degrees",
                 "bend_swing_degrees_per_second",
                 // foot_placer
-                "lock_feet", "lock_height", "lock_release_height", "lock_release_distance", "lock_replant_seconds",
+                "max_pelvis_drop", "max_pelvis_raise", "lock_feet", "lock_height", "lock_release_height",
+                "lock_release_distance", "lock_release_degrees", "lock_replant_seconds", "step_seconds", "step_height",
                 // look_at
                 "look_links", "aim_axis", "up_axis", "eye_offset", "look_smooth_seconds", "look_max_speed_degrees",
                 "look_release_degrees"});
@@ -359,14 +361,21 @@ std::shared_ptr<const AnimatorConfiguration3D> load(const std::filesystem::path&
         bones.bend_swing_degrees_per_second =
             number(value, "bend_swing_degrees_per_second", bones.bend_swing_degrees_per_second, 0, 1e6f);
         only_for(ik.kind == IKKind3D::FootPlacer,
-                 {"lock_feet", "lock_height", "lock_release_height", "lock_release_distance", "lock_replant_seconds"});
+                 {"max_pelvis_drop", "max_pelvis_raise", "lock_feet", "lock_height", "lock_release_height",
+                  "lock_release_distance", "lock_release_degrees", "lock_replant_seconds", "step_seconds",
+                  "step_height"});
         auto& foot = ik.foot;
+        foot.max_pelvis_drop = number(value, "max_pelvis_drop", foot.max_pelvis_drop, 0, 10);
+        foot.max_pelvis_raise = number(value, "max_pelvis_raise", foot.max_pelvis_raise, 0, 10);
         foot.lock_feet = boolean(value, "lock_feet", foot.lock_feet);
         foot.lock_height = number(value, "lock_height", foot.lock_height, 0, 10);
         foot.lock_release_height = number(value, "lock_release_height", foot.lock_release_height, 0, 10);
         require(foot.lock_height <= foot.lock_release_height, "'lock_height' exceeds 'lock_release_height'");
         foot.lock_release_distance = number(value, "lock_release_distance", foot.lock_release_distance, 0, 10);
+        foot.lock_release_degrees = number(value, "lock_release_degrees", foot.lock_release_degrees, 0, 180);
         foot.lock_replant_seconds = number(value, "lock_replant_seconds", foot.lock_replant_seconds, 0, 3600);
+        foot.step_seconds = number(value, "step_seconds", foot.step_seconds, 0, 3600);
+        foot.step_height = number(value, "step_height", foot.step_height, 0, 10);
         only_for(ik.kind == IKKind3D::LookAt, {"look_links", "aim_axis", "up_axis", "eye_offset", "look_smooth_seconds",
                                                "look_max_speed_degrees", "look_release_degrees"});
         auto& look = ik.look_at;
@@ -563,7 +572,6 @@ static std::vector<std::string> resolve_animator3d_assets_impl(EcsWorld& world,
             animator.applied_layers.clear();
             animator.ik_pose = {};
             animator.ik_world.clear();
-            animator.ik_dt = 0;
             animator.pose_override = {};
             animator.state.clear();
             entity.set(static_cast<const Animator3D&>(animator));

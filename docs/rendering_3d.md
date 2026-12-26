@@ -3060,6 +3060,9 @@ and looks another. Outside all the points it is the nearest ones in the same dir
 front left is still a walk to the front left. Up to about thirty points: which are blended with which is worked out when the blend
 starts.
 
+A character's speed jumps when it stops, turns or bumps into a stair, and its pose must not. `BlendPlayback3D::ease_seconds` is how
+far the picture stays behind the parameters, easing in and out: 0 for a player of your own, 0.1 in an `Animator3D::BlendSpace`.
+
 **Steps.** A clip of a human rig knows how it walks. `AnimClip3D::gait` holds which way and how fast its feet carry the body
 (`velocity`: the speed at which planted feet stay put) and when each foot comes down and leaves. It is measured from the movement
 of the feet when a file is read and when a clip is fitted to another rig; for a clip made in code, set it with
@@ -3070,8 +3073,10 @@ of the feet when a file is read and when a clip is fitted to another rig; for a 
 - `in_step(clip)` is where to start another clip for it to go on with the foot the base is on. `Animator3D` starts every state
   that repeats this way, so a walk becomes a crouch without a skip.
 - With `match_speed` (`BlendPlayback3D`), the parameters are the character's speed over the
-  ground and the clips play at the pace that keeps planted feet where they are. Between a clip that stands and one that walks,
-  steps are both shorter and slower, as people's are; past the last point they get quicker, up to three times the clip's own pace.
+  ground and the clips play at the pace that keeps planted feet where they are, at once when the speed changes. Between a clip that
+  stands and one that walks, steps are both shorter and slower, as people's are; past the last point they get quicker, up to three
+  times the clip's own pace. A blend that stands waits where its next step starts, so a character sets off with a whole step. A
+  physics capsule stops at every stair and catches up: such bumps are left out (`SteadySpeed3D`), and the clips play on evenly.
 
 ## Morph targets
 
@@ -3218,23 +3223,35 @@ fixed root); bone lengths are kept, each joint but the tip is turned the shortes
 turns the solved chain about the line from its first joint to the tip (so neither end nor any length moves) until its bulge
 faces the pole; a straight chain, or a pole along the line, fades the turn out rather than flip.
 
-**`plan_foot_placement` / `apply_foot_placement`**: for each leg it casts the game's `GroundQuery3D` (`std::function<optional<GroundHit3D>
-(Vec3f from, Vec3f to)>`; P2's physics raycast is one) from above the animated ankle, puts the ankle target on the hit lifted by
-the foot height (a foot in the air keeps its clearance over the ground it is above), tilts the foot to the normal clamped to
-`max_tilt_degrees` (not at all in the air), and finds how far the pelvis must go down for the lowest foot (`max_pelvis_drop`;
-`max_pelvis_raise`, 0 by default, for the pelvis to rise on a step). `FootPlacementState3D` eases the pelvis offset and a foot that
-the ground fell away from (it rises at once: no sinking into a step). The plan touches no pose; `apply_foot_placement` moves
-the pelvis joint and solves the legs.
+**`plan_foot_placement` / `apply_foot_placement`**: the feet of a character on ground that is not the flat floor its clips were
+made on. The game gives a `GroundQuery3D` (`std::function<optional<GroundHit3D>(Vec3f from, Vec3f to)>`; a physics raycast is one),
+which is asked for what is ahead of a foot as well as under it, and gets where each ankle goes, how the foot is turned and how far
+the pelvis moves. The plan touches no pose; `apply_foot_placement` moves the pelvis joint and solves the legs.
 
-*Foot locking* (`FootPlacementOptions3D::lock_feet`, off by default; needs a state and a `model_to_world`, which the ECS gives it): a foot
-whose animated sole is within `lock_height` of the ground is planted, and its ankle target is held at the place it was planted, in
-the world, while the body moves over it; it lets go when the animated foot rises past `lock_release_height` or the animated ankle is
-`lock_release_distance` from the held place (the clip has moved on), and eases back to the animated ankle over `lock_replant_seconds`
-(smoothstep), then plants again. The leg's reach and `max_stretch` are the limit: a held foot the leg cannot reach is as near as it
-can get. *Toes* (`FootLeg3D::toe`, a child of the ankle): a second ground query under the animated toe; the toe turns to that normal,
-clamped to the foot's slope and to `toe_max_tilt_degrees` from its animated turn, and not at all while the foot is in the air. The
-ground query is called once for each leg (and once more for each toe), however many times the constraints are solved in a frame
-(the ECS keeps the answers for the frame).
+- A foot *on the ground* stands on its ball (`FootLeg3D::toe`, a child of the ankle) and lies on both of its ends: the ground under
+  the heel and the ball tilts it, up to `max_tilt_degrees`; on a steeper slope only its higher end touches the ground. Over an edge
+  it stands level on the higher side. The toes turn to the ground under them, up to `toe_max_tilt_degrees` from the foot; and where
+  the leg does not reach, the heel comes up around the ball by as much, 35 degrees at most. A body that stands keeps its heels down,
+  and its hips go lower instead.
+- A foot *in the air* goes to where it comes down. `FootLeg3D::step` says when and where that is by the clips
+  (`AnimationPlayer3D::foot_step`; the ECS fills it in for clips that [walk](#skinned-meshes)). The plan looks for the ground there,
+  puts the foot on one stair rather than across its edge, and takes it over what is on the way, no higher than that needs. What
+  rises by more than `ray_up` (0.5 m) with no stairs up to it is a wall, and the foot comes down before it. Without a step, the foot
+  keeps the height it has in the clip over the ground that it is above.
+- The *pelvis* follows the line between the places that the feet stand on, come from and go to, so it climbs a staircase evenly:
+  at most `max_pelvis_raise` up and `max_pelvis_drop` down, and low enough for the legs to reach. While the body moves, that is no
+  lower than a sixth of a leg under the line. With strides so long that a leg does not reach then, its foot leaves the ground sooner
+  or lands later.
+- `FootPlacementState3D` is what the caller keeps from one frame to the next, with the frame's `dt` and the character's
+  `model_to_world`. Ground that rises or falls evenly is then followed, and what it jumps by is eased over `smooth_seconds`. Without
+  a state each call stands by itself.
+
+*Held feet* (`FootPlacementOptions3D::lock_feet`, on by default; needs a state and a `model_to_world`, which the ECS gives it): a
+foot that is put down stays there, in the world, until its clips lift it. A body that starts, stops or turns leaves its feet
+behind: one that is further than `lock_release_distance` or `lock_release_degrees` from where the clips have it takes a step of its
+own to there (`step_seconds`, `step_height`), one foot at a time; at twice the distance it is dragged along. On ground that moves
+(`GroundHit3D::velocity`, which `ground_query_from_world` fills in) the feet ride along, held or not: a walk on a lift, a ferry or a
+train looks as it does on a still floor.
 
 ### In the ECS animator
 
@@ -3532,7 +3549,7 @@ nothing for a constraint's kind is refused:
 | Kind | Options (the defaults are the C++ structures') |
 | --- | --- |
 | `two_bone`, `foot_placer` | `hinge_axis` (the middle joint's own axis: turns the hinge on), `min_bend_degrees`, `max_bend_degrees`, `max_twist_degrees`, `bend_swing_degrees_per_second` |
-| `foot_placer` | `lock_feet`, `lock_height`, `lock_release_height`, `lock_release_distance` (metres), `lock_replant_seconds` |
+| `foot_placer` | `max_pelvis_raise`, `max_pelvis_drop` (metres), `lock_feet`, `lock_release_distance` (metres), `lock_release_degrees`, `step_seconds`, `step_height` (metres); for clips that do not walk, `lock_height`, `lock_release_height` (metres), `lock_replant_seconds` |
 | `look_at` | `look_links` (one for each of `joints`: `weight`, `max_yaw_degrees`, `max_pitch_up_degrees`, `max_pitch_down_degrees`), `aim_axis`, `up_axis`, `eye_offset`, `look_smooth_seconds`, `look_max_speed_degrees`, `look_release_degrees` |
 
 Foot and toe heights, toe joints and foot smoothing/tilt are accepted as before.
@@ -3551,6 +3568,7 @@ sets), whatever the size the character is drawn at, and the clips play at the pa
 (`match_speed` under [Skinned meshes](#skinned-meshes)). From C++, leave out `BlendEntry::position`, or give
 `locomotion_animator` `.match_speed = true`.
 
+- The picture follows the speed over `"ease_seconds"` (0.1; beside `parameter`), so that a sudden stop is not a jump.
 - `"position"` puts an entry at a speed of your choice, and the clips then play at their own pace, whatever the parameter
   means. Add `"match_speed": true` beside `parameter` to have both: a position above the clip's own speed gives shorter and
   quicker steps, which suits a run with exaggerated strides.
@@ -6407,7 +6425,9 @@ Author markers alongside the existing machine, blends and IK in `.kinanimator`:
 ```
 
 `footsteps` needs no phases: the events come [as the feet do](#walking-at-the-right-speed), `left` and `right`. In C++ it is a
-`ClipEventTrack3D` with `footsteps` set and a marker for each foot.
+`ClipEventTrack3D` with `footsteps` set and a marker for each foot. For the sound, `CharacterController3D::state.ground_user_id`
+is the id of the entity that a character stands on, whose `SurfaceMaterial3D::tag` can say what it is made of. For a footprint, the
+`foot_state.feet` of its [foot placer](#inverse-kinematics) have the ground under each foot as last drawn (`at`, `normal`).
 
 `phase` is normalized clip time in `[0,1)`, independent of clip duration. Markers
 use the same `AnimationEvent` channel/name/value payload and `EventInterpreter`

@@ -2469,7 +2469,10 @@ Animator3D locomotion_animator(const LocomotionClips3D& clips) {
 
 void drive_character_animator(Animator3D& animator, const CharacterState3D& state, const World3D& world,
                               const CharacterAnimationLink3D& link, Quatf facing) {
-    const bool on_ground = state.ground == CharacterGround3D::OnGround;
+    // A step or two without ground, as on steep stairs, is no fall, unless it jumped or was falling already.
+    const bool slips = state.ground == CharacterGround3D::InAir && !state.jumped && state.air_time > 0.0f &&
+                       state.air_time < 0.05f && !animator.params.get_bool(link.airborne);
+    const bool on_ground = state.ground == CharacterGround3D::OnGround || slips;
     if (!link.speed.empty()) {
         animator.params.set_float(link.speed, on_ground ? state.ground_speed
                                                         : length(Vec3f{state.velocity.x, 0.0f, state.velocity.z}));
@@ -2526,7 +2529,12 @@ GroundQuery3D ground_query_from_world(const World3D& world, Layer3DMask mask, Bo
         if (!hit) {
             return std::nullopt;
         }
-        return GroundHit3D{hit->point, hit->normal};
+        GroundHit3D ground{hit->point, hit->normal};
+        if (world.motion(hit->body) != Body3DMotion::Static)
+            ground.velocity =
+                world.linear_velocity(hit->body) +
+                cross(world.angular_velocity(hit->body), hit->point - world.centre_of_mass_position(hit->body));
+        return ground;
     };
 }
 

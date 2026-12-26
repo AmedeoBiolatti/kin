@@ -13,6 +13,7 @@
 #include <cassert>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -2127,6 +2128,7 @@ void test_ecs_animator_state_machine() {
     animator.fade_seconds = 0.3f;
     animator.fades = {{"idle", "locomotion", 0.25f}, {"", "jump", 0.1f}};
     animator.blend_spaces["locomotion"] = {"speed", {{"walk", 1.5f}, {"run", 4.5f}}};
+    animator.blend_spaces["locomotion"].ease_seconds = 0.0f; // (to compare it with the clips at the speed itself)
     animator.params.set_bool("grounded", true);
     kin::EcsWorld world;
     WorldRenderState3D state{world};
@@ -3174,6 +3176,183 @@ void test_player_steps() {
     assert(heard(player, 3.0f).empty());
 }
 
+// What a foot is said to do next is what it then does: it leaves the ground, or comes down there, in that time.
+void test_player_foot_step() {
+    const Skeleton3D sk = skin_fixtures::make_biped_toes();
+    const AnimClip3D walk = walk_with_steps(sk, "walk", {.lead = 0.2f}),
+                     twice = walk_with_steps(sk, "twice", {.duration = 2.0f, .lead = 0.35f, .strides = 2}),
+                     run = walk_with_steps(sk, "run", {.speed = 4.0f, .duration = 0.6f, .lead = 0.7f, .down = 0.3f}),
+                     carried = walk_with_steps(sk, "carried", {.travels = true});
+    AnimClip3D idle;
+    idle.duration = 1.0f;
+    const BlendPoint3D points[] = {{&idle, 0.0f}, {&walk, walk.gait.speed()}, {&run, run.gait.speed()}};
+    const BlendPoint3D pair[] = {{&walk, 0.0f}, {&twice, 1.0f}};
+    const auto toe = [&](const AnimationPlayer3D& player, std::size_t foot) {
+        std::vector<Mat4f> world;
+        compute_world_matrices(sk, player.pose(), world);
+        return world[std::size_t(biped::toe_l) + foot].apply({});
+    };
+    const std::array<i32, 2> ankles{biped::ankle_l, biped::ankle_r};
+    constexpr float dt = 1.0f / 240.0f;
+    // At worst; and how high it is on the ground, and how low in the air, 0.1 s from where it leaves the one for the
+    // other.
+    float late = 0.0f, off = 0.0f, highest = 0.0f, lowest = 1.0f;
+    const auto follows = [&](AnimationPlayer3D& player) {
+        for (int i = 0; i < 40; ++i) {
+            for (int k = 0; k < 7; ++k)
+                player.update(1.0f / 60.0f);
+            for (std::size_t foot = 0; foot < 2; ++foot) {
+                const auto step = player.foot_step(ankles[foot], biped::toe_l + int(foot));
+                assert(step && step->seconds >= 0.0f);
+                AnimationPlayer3D then = player;
+                float seconds = 0.0f;
+                Vec3f place{};
+                for (bool down = step->down; down == step->down && seconds < 2.0f; seconds += dt) {
+                    then.update(dt);
+                    down = then.foot_step(ankles[foot], biped::toe_l + int(foot))->down;
+                    place = toe(then, foot);
+                    if (down == step->down && seconds > 0.1f && step->seconds - seconds > 0.1f)
+                        (down ? highest = std::max(highest, place.y) : lowest = std::min(lowest, place.y));
+                }
+                late = std::max(late, std::fabs(seconds - step->seconds));
+                if (!step->down)
+                    off = std::max(off, std::hypot(place.x - step->place.x, place.z - step->place.z));
+            }
+        }
+    };
+    AnimationPlayer3D player{&sk};
+    player.play(&walk);
+    follows(player);
+    player.play(&carried); // (as one that a game carries: its way is taken out)
+    player.set_root_motion(true);
+    follows(player);
+    player.set_root_motion(false);
+    player.play_blend(pair, 0.5f);
+    follows(player);
+    for (const float speed : {0.5f, 1.2f, 2.0f, 4.0f}) {
+        player.play_blend(points, {.parameter = speed, .match_speed = true});
+        follows(player);
+    }
+    std::cout << "steps foretold: at worst " << 1000.0f * late << " ms and " << 100.0f * off << " cm off; feet up to "
+              << 100.0f * highest << " cm high on the ground, and no lower than " << 100.0f * lowest << " in the air\n";
+    assert(late < 0.01f && off < 0.02f && highest < 0.01f && lowest > 0.01f);
+
+    // Some time ago it was as it was then.
+    const auto before = player.foot_step(biped::ankle_r, biped::toe_r);
+    player.update(0.02f);
+    const auto again = player.foot_step(biped::ankle_r, biped::toe_r, 0.02f);
+    assert(again->down == before->down && close(again->seconds, before->seconds, 1e-4f));
+
+    // Feet that stand stay; and a leg that no walk moves, or something else does, has nothing to tell.
+    player.set_blend_parameter(0.0f);
+    player.update(0.02f);
+    const auto stands = player.foot_step(biped::ankle_l, biped::toe_l);
+    assert(stands && stands->down && std::isinf(stands->seconds));
+    assert(!player.foot_step(biped::hand_l, biped::hand_l) && !player.foot_step(-1, -1));
+    player.set_blend_parameter(1.2f);
+    AnimationPlayer3D::Layer& legs = player.layer(0);
+    legs.clip = &idle;
+    legs.mask = PoseMask3D::subtree(sk, biped::hip_l);
+    assert(!player.foot_step(biped::ankle_l, biped::toe_l) && player.foot_step(biped::ankle_r, biped::toe_r));
+    player.clear_layers();
+    player.play(&idle);
+    assert(!player.foot_step(biped::ankle_l, biped::toe_l));
+    player.play(&walk, false);
+    assert(!player.foot_step(biped::ankle_l, biped::toe_l));
+}
+
+// A blend's picture goes after parameters that jump without a jerk, never past them, while its pace is theirs at once;
+// and one that stands waits where the next step starts.
+void test_player_blend_ease() {
+    const Skeleton3D sk = skin_fixtures::make_biped_toes();
+    const AnimClip3D walk = walk_with_steps(sk, "walk", {}),
+                     run = walk_with_steps(sk, "run", {.speed = 4.0f, .duration = 0.6f, .lead = 0.7f, .down = 0.3f});
+    AnimClip3D idle;
+    idle.duration = 1.0f;
+    const BlendPoint3D points[] = {{&idle, 0.0f}, {&walk, walk.gait.speed()}, {&run, run.gait.speed()}};
+    const std::span<const BlendPoint3D> moving = std::span{points}.subspan(1);
+
+    AnimationPlayer3D player{&sk};
+    player.play_blend(moving, {.parameter = walk.gait.speed(), .ease_seconds = 0.1f});
+    constexpr float dt = 1.0f / 240.0f;
+    player.update(dt);
+    player.set_blend_parameter(run.gait.speed());
+    float last = 0.0f, pace = 0.0f, behind = 0.0f;
+    const float push =
+        4.0f / (0.1f * 0.1f) * dt * dt; // (one that starts off at once would change it six times as much)
+    for (int i = 0; i < 300; ++i) {
+        player.update(dt);
+        const auto clips = player.base_clips();
+        const float now = clips.back().clip == &run ? clips.back().weight : 0.0f;
+        assert(now >= last && now <= 1.0f && std::fabs(now - last - pace) < 1.05f * push);
+        behind += (1.0f - now) * dt;
+        pace = now - last;
+        last = now;
+    }
+    assert(last == 1.0f && close(behind, 0.1f, 0.003f));
+
+    // Its feet stay where they are on the ground meanwhile.
+    player.play_blend(moving, {.parameter = 1.3f * walk.gait.speed(), .match_speed = true, .ease_seconds = 0.5f});
+    player.update(dt);
+    player.set_blend_parameter(2.0f * walk.gait.speed());
+    assert(feet_of(player, {0, 0, 2.0f * walk.gait.speed()}).slide < 0.08f);
+
+    // A speed that bumps along, as up stairs, leaves the pace even. One that changes for good does not, there either.
+    player.play_blend(moving.first(1), {.parameter = 1.5f, .match_speed = true});
+    const auto goes = [&](float speed) { // how far in its round, in a step
+        const float before = player.time();
+        player.set_blend_parameter(speed);
+        player.update(1.0f / 60.0f);
+        const float went = player.time() - before;
+        return went - std::floor(went);
+    };
+    const float evenly = goes(1.5f);
+    goes(0.0f); // (it caught on something, for a step)
+    assert(goes(1.5f) > 0.6f * evenly && goes(1.5f) > 0.6f * evenly);
+    float slowest = 1.0f, quickest = 0.0f, mean = 0.0f;
+    for (int i = 0; i < 300; ++i) {
+        const float went = goes(i % 8 < 2 ? 0.6f : 1.8f); // (1.5 on average)
+        if (i >= 60) {
+            slowest = std::min(slowest, went);
+            quickest = std::max(quickest, went);
+            mean += went / 240.0f;
+        }
+    }
+    std::cout << "blend ease: over bumps from 0.6 to 1.8 m/s the pace goes from " << slowest / evenly << " to "
+              << quickest / evenly << " times the even one, " << mean / evenly << " on average\n";
+    assert(slowest > 0.85f * evenly && quickest < 1.15f * evenly && close(mean, evenly, 0.03f * evenly));
+    for (const float speed : {3.5f, 0.0f}) {
+        for (int i = 0; i < 18; ++i)
+            goes(speed);
+        assert(close(goes(speed), speed / 1.5f * evenly, 0.02f * evenly));
+    }
+
+    const auto play = [&](float speed, int steps) {
+        player.set_blend_parameter(speed);
+        for (int i = 0; i < steps; ++i)
+            player.update(1.0f / 60.0f);
+    };
+    const auto lifted = [&](std::size_t foot) {
+        return !player.foot_step(foot ? biped::ankle_r : biped::ankle_l, foot ? biped::toe_r : biped::toe_l)->down;
+    };
+    std::array<int, 2> first{};
+    for (int round = 0; round < 20; ++round) {
+        player.play_blend(points, {.parameter = 1.2f, .match_speed = true, .ease_seconds = 0.1f});
+        play(1.2f, 30 + 3 * round);
+        const float stopped = player.time();
+        play(0.0f, 90);
+        const float waits = player.time();
+        play(0.0f, 50);
+        assert(!lifted(0) && !lifted(1) && player.time() == waits);
+        const float on = waits - stopped;
+        assert(on - std::floor(on) < 0.51f); // (the feet take turns)
+        play(1.2f, 1);
+        assert(lifted(0) != lifted(1));
+        ++first[lifted(1)];
+    }
+    assert(first[0] > 5 && first[1] > 5);
+}
+
 // The same in an animator: blend entries at the speeds of their own steps, for a character of any size, and states that
 // change in step.
 void test_animator_steps() {
@@ -3212,8 +3391,13 @@ void test_animator_steps() {
     }
     assert(close(animator().player.blend_parameter(), 1.2f) && (steps == 1 || steps == 2));
     assert(between_phases(animator().player.time(), 1.0f) < 0.05f);
+    // It follows the speed over a moment, without a jump.
+    const Pose3D walks = animator().player.pose();
     animator().params.set_float("speed", -1.8f);
     state.animate(0.0f);
+    assert(max_difference(animator().player.pose(), walks) < 1e-4f);
+    for (int i = 0; i < 60; ++i)
+        state.animate(0.01f);
     Pose3D expected;
     sample_clip(model->clips[3], sk, animator().player.time(), true, expected);
     assert(max_difference(animator().player.pose(), expected) < 0.05f);
@@ -4319,18 +4503,20 @@ void test_ik_foot_placement() {
         assert(close(r.bone(biped::hip_l, biped::knee_l), 0.5f, 1e-5f) &&
                close(r.bone(biped::knee_r, biped::ankle_r), 0.45f, 1e-5f));
     }
-    // A step up under the left foot: the pelvis stays (a raise is off by default), the foot is lifted onto it; with a
-    // raise allowed the pelvis takes the lowest rise.
+    // A step up under the left foot: the foot is lifted onto it, and the pelvis stays, for the other leg is straight.
+    // It goes up with both feet, unless it may not.
     {
         FakeGround ground{[](float x, float) { return x > 0.0f ? 0.15f : 0.0f; }};
         Rig r = base;
         FootPlan3D plan = plan_foot_placement(r.sk, r.pose, r.world, legs, ground.query(), options);
-        assert(plan.pelvis_offset == 0.0f && close(plan.feet[0].target.y, 0.2f, 1e-5f));
+        assert(close(plan.pelvis_offset, 0.0f, 1e-5f) && close(plan.feet[0].target.y, 0.2f, 1e-5f));
         FakeGround both{[](float, float) { return 0.1f; }};
-        FootPlacementOptions3D raise = options;
-        raise.max_pelvis_raise = 0.3f;
-        plan = plan_foot_placement(r.sk, r.pose, r.world, legs, both.query(), raise);
+        plan = plan_foot_placement(r.sk, r.pose, r.world, legs, both.query(), options);
         assert(close(plan.pelvis_offset, 0.1f, 1e-5f));
+        FootPlacementOptions3D level = options;
+        level.max_pelvis_raise = 0.0f;
+        plan = plan_foot_placement(r.sk, r.pose, r.world, legs, both.query(), level);
+        assert(plan.pelvis_offset == 0.0f && close(plan.feet[0].target.y, 0.15f, 1e-5f));
     }
     // A slope of 20 degrees (normal tilted toward +X): the foot's up follows the normal; a slope of 50 is clamped
     // to 30.
@@ -4390,6 +4576,292 @@ void test_ik_foot_placement() {
         const FootPlan3D plan = plan_foot_placement(r.sk, r.pose, r.world, legs, ground.query(), options);
         assert(!plan.feet[0].grounded && plan.feet[1].grounded && plan.pelvis_offset == 0.0f);
         assert(close(plan.feet[0].target, r.at(biped::ankle_l), 1e-6f));
+    }
+}
+
+// Ground by its profile, points of z and height, the same at every x; for rays from any side.
+struct Terrain {
+    std::vector<Vec2f> line;
+
+    std::optional<GroundHit3D> cast(Vec3f from, Vec3f to) const {
+        std::optional<GroundHit3D> hit;
+        float first = 1.0f;
+        const Vec2f way{to.z - from.z, to.y - from.y};
+        for (std::size_t i = 1; i < line.size(); ++i) {
+            const Vec2f a = line[i - 1], side{line[i].x - a.x, line[i].y - a.y}, w{a.x - from.z, a.y - from.y};
+            const float into = way.x * side.y - way.y * side.x; // (above 0: from outside)
+            if (!(into > 0.0f))
+                continue;
+            const float t = (w.x * side.y - w.y * side.x) / into, along = (w.x * way.y - w.y * way.x) / into;
+            if (t >= 0.0f && t <= first && along >= 0.0f && along <= 1.0f) {
+                first = t;
+                hit = GroundHit3D{from + (to - from) * t, normalize(Vec3f{0, side.x, -side.y})};
+            }
+        }
+        return hit;
+    }
+    float height(float z) const { return cast({0, 50, z}, {0, -50, z})->position.y; }
+};
+
+// A walk over ground that it was not made for: each foot stands on what is there and goes over what is in its way, and
+// the hips do not follow every stair. The body goes along as a character's capsule does: up a stair at once, and
+// slower before each, which is not to change where a foot comes down.
+void test_ik_feet_on_terrain() {
+    const Skeleton3D sk = skin_fixtures::make_biped_toes();
+    const AnimClip3D walk = walk_with_steps(sk, "walk", {});
+    const auto stairs = [](float rise) {
+        std::vector<Vec2f> line{{-4, 0}, {0, 0}};
+        for (int i = 0; i < 20; ++i) {
+            line.push_back({0.29f * static_cast<float>(i), rise * static_cast<float>(i + 1)});
+            line.push_back({0.29f * static_cast<float>(i + 1), rise * static_cast<float>(i + 1)});
+        }
+        line.push_back({10, rise * 20});
+        return line;
+    };
+    std::vector<Vec2f> rough;
+    for (int i = -80; i < 200; ++i) {
+        const float z = 0.05f * static_cast<float>(i);
+        rough.push_back({z, 0.03f * std::sin(5.0f * z) + 0.02f * std::sin(11.0f * z + 1.0f)});
+    }
+    const std::pair<const char*, Terrain> courses[] = {{"flat", {{{-4, 0}, {10, 0}}}},
+                                                       {"up 20 degrees", {{{-4, 0}, {0, 0}, {10, 3.64f}}}},
+                                                       {"down 20 degrees", {{{-4, 0}, {0, 0}, {10, -3.64f}}}},
+                                                       {"down 40 degrees", {{{-4, 0}, {0, 0}, {10, -8.39f}}}},
+                                                       {"stairs up", {stairs(0.17f)}},
+                                                       {"stairs down", {stairs(-0.17f)}},
+                                                       {"rough", {rough}},
+                                                       {"to a wall", {{{-4, 0}, {2, 0}, {2, 1.5f}, {10, 1.5f}}}}};
+    const std::array<std::array<i32, 4>, 2> joints{{{biped::hip_l, biped::knee_l, biped::ankle_l, biped::toe_l},
+                                                    {biped::hip_r, biped::knee_r, biped::ankle_r, biped::toe_r}}};
+    TwoBoneOptions3D knee;
+    knee.pole_mode = PoleMode3D::Direction;
+    knee.pole = {0, 0, 1};
+    constexpr float dt = 1.0f / 60.0f;
+    for (const bool lock : {false, true})
+        for (const auto& [name, ground] : courses) {
+            AnimationPlayer3D player{&sk};
+            player.play(&walk);
+            FootPlacementOptions3D o;
+            o.lock_feet = lock;
+            FootPlacementState3D state;
+            std::array<Vec3f, 2> was{};
+            const bool wall = std::string_view(name) == "to a wall"; // (where the body stops, and its clips walk on)
+            const bool bumps = lock && std::string_view(name) == "stairs up"; // (feet that are not held go along)
+            float gap = 0.0f, most_gap = 0.0f, deepest = 0.0f, slid = 0.0f, fastest = 0.0f, hips = 0.0f, pace = 0.0f,
+                  uneven = 0.0f, shoved = 0.0f, body = 0.0f, risen = 0.0f, reached = 0.0f, bent = 0.0f, moved = 0.0f;
+            int stood = 0, frames = 0;
+            std::array<std::pair<Vec3f, float>, 2> landing{}; // where each foot is off to, and how far that has moved
+            for (int i = 0; i < 360; ++i) {
+                const float even = -1.5f + walk.gait.speed() * dt * static_cast<float>(i), before = body;
+                const float walked = even + (bumps ? 0.016f * std::sin(even * 2.0f * 3.14159265f / 0.29f) : 0.0f);
+                const float z = wall ? std::min(walked, 1.7f) : walked;
+                body = std::max({ground.height(z - 0.15f), ground.height(z), ground.height(z + 0.15f)});
+                const Mat4f place = Mat4f::translation({0, body, z});
+                player.update(dt);
+                std::array<FootLeg3D, 2> legs;
+                for (std::size_t f = 0; f < 2; ++f)
+                    legs[f] = {{joints[f][0], joints[f][1], joints[f][2]},
+                               0.05f,
+                               joints[f][3],
+                               0.0f,
+                               player.foot_step(joints[f][2], joints[f][3])};
+                Rig r{sk};
+                r.pose = player.pose();
+                r.refresh();
+                const auto in_model = [&](Vec3f from, Vec3f to) {
+                    std::optional<GroundHit3D> hit = ground.cast(place.apply(from), place.apply(to));
+                    if (hit)
+                        hit->position = hit->position - Vec3f{0, body, z};
+                    return hit;
+                };
+                const FootPlan3D plan =
+                    plan_foot_placement(r.sk, r.pose, r.world, legs, in_model, o, &state, dt, &place);
+                const std::array<float, 2> by_clip{r.at(biped::ankle_l).y, r.at(biped::ankle_r).y};
+                apply_foot_placement(r.sk, r.pose, r.world, biped::pelvis, legs, plan, knee);
+                const float hip = place.apply(r.at(biped::pelvis)).y, rises = hip - hips;
+                if (i > 60) {
+                    ++frames;
+                    uneven += (rises - pace) * (rises - pace);
+                    shoved = std::max(shoved, std::fabs(body - before));
+                }
+                hips = hip;
+                pace = rises;
+                for (std::size_t f = 0; f < 2; ++f) {
+                    const Vec3f thigh = r.at(joints[f][1]) - r.at(joints[f][0]),
+                                shin = r.at(joints[f][2]) - r.at(joints[f][1]);
+                    bent = std::max(bent, std::acos(std::clamp(dot(normalize(thigh), normalize(shin)), -1.0f, 1.0f)));
+                    const FootPlacementState3D::Foot& foot = state.feet[f];
+                    auto& [aim, way] = landing[f];
+                    const bool flies = foot.is == FootPlacementState3D::Foot::Is::Lifted && foot.lands;
+                    way = flies && i > 60 && aim != Vec3f{} ? way + length(foot.to - aim) : 0.0f;
+                    aim = flies ? foot.to : Vec3f{};
+                    moved = std::max(moved, way);
+                    const Vec3f toe = place.apply(r.at(joints[f][3])), heel = place.apply(r.at(joints[f][2]));
+                    const float over = toe.y - ground.height(toe.z), step = length(toe - was[f]);
+                    if (i > 60) {
+                        fastest = std::max(fastest, step);
+                        risen = std::max(risen, heel.y - body - by_clip[f]);
+                        reached = std::max(reached, toe.z);
+                        if (!wall)
+                            deepest = std::max({deepest, -over, ground.height(heel.z) - heel.y});
+                        if (!wall && legs[f].step->down && legs[f].step->seconds > dt) {
+                            ++stood;
+                            gap += std::max(over, 0.0f);
+                            most_gap = std::max(most_gap, over);
+                            slid += std::hypot(toe.x - was[f].x, toe.z - was[f].z);
+                        }
+                    }
+                    was[f] = toe;
+                }
+            }
+            uneven = std::sqrt(uneven / static_cast<float>(frames)) / (dt * dt);
+            if (wall) { // it is not climbed, nor walked into
+                std::cout << "  feet" << (lock ? " held" : "") << ", at a wall     : up to " << 100.0f * risen
+                          << " cm higher than in the clip, toes " << 100.0f * (2.0f - reached)
+                          << " cm before it; at most " << 100.0f * fastest << " cm in a frame; hips " << uneven
+                          << " m/s2\n";
+                assert(risen < 0.08f && reached < 1.95f && fastest < 0.12f && uneven < 5.0f);
+                continue;
+            }
+            gap /= static_cast<float>(stood);
+            slid /= static_cast<float>(stood) * walk.gait.speed() * dt;
+            char text[320];
+            std::snprintf(
+                text, sizeof(text),
+                "  feet%s, %-15s: %.1f cm over the ground on average, %.1f at most, %.1f in it; slide %.0f%%; "
+                "at most %.1f cm in a frame; hips %.1f m/s2 (body %.0f cm in a frame); knees bent up to %.0f degrees; "
+                "landings moved up to %.0f cm\n",
+                lock ? " held" : "", name, 100.0f * gap, 100.0f * most_gap, 100.0f * deepest, 100.0f * slid,
+                100.0f * fastest, uneven, 100.0f * shoved, bent * 57.29578f, 100.0f * moved);
+            std::cout << text;
+            if (std::string_view(name) == "down 40 degrees") { // (steeper than a foot tilts: it stands on its heel)
+                assert(gap < 0.05f && deepest < 0.015f);
+                continue;
+            }
+            assert(gap < 0.005f && most_gap < 0.05f && deepest < 0.01f && slid < 0.05f);
+            assert(fastest < 0.12f && uneven < 20.0f); // (a flat floor's: 0.076, and the clip's hips stay level)
+            // (A flat floor's: 1.45.)
+            assert(bent < (std::string_view(name).starts_with("stairs") ? 2.2f : 1.66f) && moved < 0.3f);
+        }
+
+    // Who stands on a slope, one foot before the other, has both flat on it, heels too, whichever way it goes.
+    for (const float degrees : {20.0f, -20.0f}) {
+        const float slope = std::tan(degrees * 3.14159265f / 180.0f);
+        const Terrain ground{{{-10, -10 * slope}, {10, 10 * slope}}};
+        AnimationPlayer3D player{&sk};
+        player.play(&walk);
+        player.set_time(0.05f); // (both are down)
+        player.update(0.0f);
+        const std::array<FootLeg3D, 2> legs = {
+            FootLeg3D{{biped::hip_l, biped::knee_l, biped::ankle_l}, 0.05f, biped::toe_l, 0.0f},
+            FootLeg3D{{biped::hip_r, biped::knee_r, biped::ankle_r}, 0.05f, biped::toe_r, 0.0f}};
+        FootPlacementState3D state;
+        Rig r{sk};
+        for (int i = 0; i < 60; ++i) {
+            r.pose = player.pose();
+            r.refresh();
+            const Mat4f still{};
+            const FootPlan3D plan = plan_foot_placement(
+                r.sk, r.pose, r.world, legs, [&](Vec3f from, Vec3f to) { return ground.cast(from, to); }, {}, &state,
+                dt, &still);
+            apply_foot_placement(r.sk, r.pose, r.world, biped::pelvis, legs, plan, knee);
+        }
+        assert(std::fabs(r.at(biped::ankle_l).z - r.at(biped::ankle_r).z) > 0.4f);
+        for (const auto& leg : joints) {
+            const auto over = [&](i32 joint) {
+                const Vec3f p = r.at(joint);
+                return (p.y - ground.height(p.z)) * std::cos(degrees * 3.14159265f / 180.0f);
+            };
+            assert(close(over(leg[2]), 0.05f, 2e-3f) && close(over(leg[3]), 0.0f, 2e-3f));
+        }
+    }
+}
+
+// On a floor that moves, feet do as they do on one that stays: on a lift that starts and stops, on one that is shoved
+// sideways, on a train that goes a metre a frame, for who walks there and for who stands. They turn with one that
+// turns.
+void test_ik_feet_on_moving_ground() {
+    const Skeleton3D sk = skin_fixtures::make_biped_toes();
+    const AnimClip3D walk = walk_with_steps(sk, "walk", {});
+    constexpr float dt = 1.0f / 60.0f;
+    TwoBoneOptions3D knee;
+    knee.pole_mode = PoleMode3D::Direction;
+    knee.pole = {0, 0, 1};
+    struct Ride {
+        const char* name;
+        Vec3f (*speed)(float seconds);
+        float turns = 0.0f; // about up, 2 m from the body, which turns with it: radians a second
+    };
+    // Where the balls of the feet and the hips are on the floor under the body, frame by frame.
+    const auto run = [&](const Ride& ride, bool walks) {
+        AnimationPlayer3D player{&sk};
+        player.play(&walk);
+        player.set_time(0.05f); // (both are down)
+        player.update(0.0f);
+        FootPlacementState3D state;
+        std::vector<std::array<Vec3f, 3>> seen;
+        Vec3f floor{};
+        for (int i = 0; i < 300; ++i) {
+            const float t = dt * static_cast<float>(i);
+            const Vec3f speed = ride.speed(t);
+            floor = floor + speed * dt;
+            const Mat4f place =
+                Mat4f::trs(floor, Quatf::axis_angle({0, 1, 0}, ride.turns * t * 180.0f / 3.14159265f), {1, 1, 1}) *
+                Mat4f::translation({2, 0, walks ? walk.gait.speed() * t : 0.0f});
+            const Mat4f to_model = place.inverse();
+            if (walks)
+                player.update(dt);
+            const auto step = [&](i32 ankle, i32 toe) { return walks ? player.foot_step(ankle, toe) : std::nullopt; };
+            const std::array<FootLeg3D, 2> legs = {FootLeg3D{{biped::hip_l, biped::knee_l, biped::ankle_l},
+                                                             0.05f,
+                                                             biped::toe_l,
+                                                             0.0f,
+                                                             step(biped::ankle_l, biped::toe_l)},
+                                                   FootLeg3D{{biped::hip_r, biped::knee_r, biped::ankle_r},
+                                                             0.05f,
+                                                             biped::toe_r,
+                                                             0.0f,
+                                                             step(biped::ankle_r, biped::toe_r)}};
+            const auto ground = [&](Vec3f from, Vec3f to) -> std::optional<GroundHit3D> {
+                if (!(from.y > 0.0f) || !(to.y < 0.0f))
+                    return std::nullopt;
+                const Vec3f at = from + (to - from) * (from.y / (from.y - to.y)), off = place.apply(at) - floor;
+                const Vec3f velocity = speed + Vec3f{ride.turns * off.z, 0, -ride.turns * off.x};
+                return GroundHit3D{at, {0, 1, 0}, to_model.apply_vector(velocity)};
+            };
+            Rig r{sk};
+            r.pose = player.pose();
+            r.refresh();
+            const FootPlan3D plan = plan_foot_placement(r.sk, r.pose, r.world, legs, ground, {}, &state, dt, &place);
+            apply_foot_placement(r.sk, r.pose, r.world, biped::pelvis, legs, plan, knee);
+            seen.push_back({r.at(biped::toe_l), r.at(biped::toe_r), r.at(biped::pelvis)});
+        }
+        return seen;
+    };
+    const Ride still{"still", [](float) { return Vec3f{}; }};
+    const auto lift = [](float t) {
+        return Vec3f{0, std::clamp(4 * (t - 2), 0.0f, 2.0f) - std::clamp(4 * (t - 3.5f), 0.0f, 2.0f), 0};
+    };
+    const Ride rides[] = {{"a lift", lift},
+                          {"a shove sideways", [](float t) { return Vec3f{t > 2.0f && t < 3.5f ? 3.0f : 0.0f, 0, 0}; }},
+                          {"a train", [](float t) { return Vec3f{0, 0, 60 + 3 * t}; }},
+                          {"a turntable", [](float) { return Vec3f{}; }, 1.0f}};
+    for (const bool walks : {false, true}) {
+        const auto there = run(still, walks);
+        for (const Ride& ride : rides) {
+            if (walks && ride.turns != 0.0f)
+                continue; // (a walk on it goes along a curve, which is another walk)
+            const auto here = run(ride, walks);
+            float feet = 0.0f, hips = 0.0f;
+            for (std::size_t i = 90; i < here.size(); ++i) { // (settled: who has just come has no pace yet)
+                feet = std::max({feet, length(here[i][0] - there[i][0]), length(here[i][1] - there[i][1])});
+                hips = std::max(hips, length(here[i][2] - there[i][2]));
+            }
+            std::cout << "  feet that " << (walks ? "walk" : "stand") << " on " << ride.name << ": no further than "
+                      << 1000.0f * feet << " mm from where they are on a still floor, hips " << 1000.0f * hips
+                      << " mm\n";
+            assert(feet < 0.003f && hips < 0.003f);
+        }
     }
 }
 
@@ -5357,8 +5829,9 @@ void test_ik_fabrik_pole() {
     }
 }
 
-// Item 3: a foot planted in the world stays there while the body moves over it, lets go at the threshold and eases
-// back; the toe turns to its own ground; the ground query is called once for a leg (and once for a toe).
+// A foot planted in the world stays there while the body moves over it, and takes a step after it when it is left
+// behind, one foot at a time; the toe turns to its own ground; the ground query is called once for a leg (and once for
+// a toe).
 void test_ik_foot_locking_and_toes() {
     const Skeleton3D toes = skin_fixtures::make_biped_toes();
     const Rig base{toes};
@@ -5371,50 +5844,52 @@ void test_ik_foot_locking_and_toes() {
     knee.max_stretch = 1.3f;
     const float dt = 1.0f / 60.0f;
 
-    // Locking: the body (model_to_world) moves 1 cm a frame along +Z over feet that stand on the ground in the
-    // animation.
-    const auto run = [&](bool lock, std::vector<Vec3f>* ankle_world, std::vector<bool>* locked) {
+    // The body (model_to_world) is pushed along +Z at 0.3 m/s in a clip that stands.
+    const auto run = [&](bool lock) {
         FootPlacementOptions3D o;
         o.smooth_seconds = 0.0f;
         o.lock_feet = lock;
         FootPlacementState3D state;
         FakeGround ground{[](float, float) { return 0.0f; }};
-        for (int i = 0; i < 60; ++i) {
+        std::vector<std::array<Vec3f, 2>> balls; // (the heels may come up around them)
+        for (int i = 0; i < 200; ++i) {
             Rig r = base;
-            const Mat4f to_world = Mat4f::translation({0.0f, 0.0f, 0.01f * static_cast<float>(i)});
+            const Mat4f to_world = Mat4f::translation({0.0f, 0.0f, 0.005f * static_cast<float>(i)});
             const FootPlan3D plan =
                 plan_foot_placement(r.sk, r.pose, r.world, legs, ground.query(), o, &state, dt, &to_world);
             apply_foot_placement(r.sk, r.pose, r.world, biped::pelvis, legs, plan, knee);
-            ankle_world->push_back(to_world.apply(r.at(biped::ankle_l)));
-            locked->push_back(plan.feet[0].locked);
+            assert(plan.feet[0].locked == lock && plan.feet[1].locked == lock);
+            balls.push_back({to_world.apply(r.at(biped::toe_l)), to_world.apply(r.at(biped::toe_r))});
         }
+        return balls;
     };
-    std::vector<Vec3f> held, free_run;
-    std::vector<bool> held_flags, free_flags;
-    run(true, &held, &held_flags);
-    run(false, &free_run, &free_flags);
-    // Unlocked: the ankle goes with the body, 1 cm a frame.
-    assert(close(free_run[59].z - free_run[0].z, 0.59f, 1e-4f));
-    // Locked: the ankle stays at its place in the world until the animated foot is 15 cm from it (frame 15), then eases
-    // back over 0.15 s to the animated ankle (which has gone on), by steps no bigger than the smoothstep's (1.5 x 15 cm
-    // / 9 frames = 2.5 cm) and the body's own 1 cm.
-    for (int i = 1; i < 15; ++i) {
-        assert(held_flags[static_cast<std::size_t>(i)] && close(held[static_cast<std::size_t>(i)], held[0], 2e-4f));
+    // Not held, the feet go with the body.
+    const auto slid = run(false), held = run(true);
+    assert(close(slid[199][0].z - slid[0][0].z, 0.995f, 1e-4f));
+    // Held, they stay until the body is 15 cm further (at frame 30); and always one of them stands still, while the
+    // other goes ahead through the air.
+    std::array<int, 2> steps{};
+    std::array<bool, 2> went{};
+    float fastest = 0.0f, highest = 0.0f, furthest = 0.0f;
+    for (std::size_t i = 1; i < held.size(); ++i) {
+        std::array<float, 2> moved{};
+        for (std::size_t f = 0; f < 2; ++f) {
+            moved[f] = length(held[i][f] - held[i - 1][f]);
+            const bool goes = moved[f] > 2e-4f;
+            steps[f] += goes && !went[f];
+            went[f] = goes;
+            fastest = std::max(fastest, moved[f]);
+            highest = std::max(highest, held[i][f].y - held[0][f].y);
+            furthest = std::max(furthest, std::fabs(held[i][f].z - held[0][f].z - 0.005f * static_cast<float>(i)));
+        }
+        assert(i >= 30 || (!went[0] && !went[1]));
+        assert(!went[0] || !went[1]);
     }
-    float worst = 0.0f;
-    for (int i = 1; i < 60; ++i) {
-        worst = std::max(worst, length(held[static_cast<std::size_t>(i)] - held[static_cast<std::size_t>(i - 1)]));
-    }
-    std::cout << "  ik foot lock: held to " << length(held[14] - held[0])
-              << " m over 14 frames, worst step of the ankle in the world " << worst
-              << " m (the body moves 0.01 a frame)" << std::endl;
-    assert(worst < 0.04f);
-    // After the release the foot catches up and plants again: later frames hold still again.
-    int still = 0;
-    for (int i = 26; i < 39; ++i) {
-        still += length(held[static_cast<std::size_t>(i + 1)] - held[static_cast<std::size_t>(i)]) < 1e-4f ? 1 : 0;
-    }
-    assert(still >= 12);
+    std::cout << "  ik held feet pushed at 0.3 m/s for 3.3 s: " << steps[0] << " and " << steps[1] << " steps, up to "
+              << highest << " m high and " << fastest * 60.0f << " m/s; no further than " << furthest
+              << " m from the clip's" << std::endl;
+    assert(steps[0] >= 2 && steps[1] >= 2 && steps[0] + steps[1] <= 8);
+    assert(highest > 0.05f && highest < 0.08f && fastest * 60.0f < 3.0f && furthest < 0.24f);
     // The held foot is not a different foot: bones keep their lengths and the matrices are the pose's own.
     {
         FootPlacementOptions3D o;
@@ -5429,7 +5904,7 @@ void test_ik_foot_locking_and_toes() {
         const Mat4f later = Mat4f::translation({0, 0, 0.08f});
         plan = plan_foot_placement(r2.sk, r2.pose, r2.world, legs, ground.query(), o, &state, dt, &later);
         apply_foot_placement(r2.sk, r2.pose, r2.world, biped::pelvis, legs, plan, knee);
-        assert(close(later.apply(r2.at(biped::ankle_l)), {0.1f, 0.05f, 0.0f}, 3e-4f));
+        assert(close(later.apply(r2.at(biped::toe_l)), {0.1f, 0.0f, 0.15f}, 3e-4f));
         std::vector<Mat4f> again;
         compute_world_matrices(r2.sk, r2.pose, again);
         assert(max_difference(again, r2.world) < 1e-4f);
@@ -5445,12 +5920,12 @@ void test_ik_foot_locking_and_toes() {
         const Mat4f id{};
         Rig r = base;
         FootPlan3D plan = plan_foot_placement(r.sk, r.pose, r.world, legs, ground.query(), o, &state, dt, &id);
-        assert(plan.feet[0].locked && state.locks[0].planted);
+        assert(plan.feet[0].locked && state.feet[0].is == FootPlacementState3D::Foot::Is::Planted);
         Rig lifted = base;
         lifted.pose.joints[biped::hip_l].rotation = Quatf::axis_angle({1, 0, 0}, -40.0f);
         lifted.refresh();
         plan = plan_foot_placement(lifted.sk, lifted.pose, lifted.world, legs, ground.query(), o, &state, dt, &id);
-        assert(!state.locks[0].planted); // let go...
+        assert(state.feet[0].is == FootPlacementState3D::Foot::Is::Lifted); // let go...
         const FootTarget3D& first = plan.feet[0];
         assert(first.locked); // ...and easing, not snapped
         for (int i = 0; i < 12; ++i) {
@@ -5474,8 +5949,8 @@ void test_ik_foot_locking_and_toes() {
     }
 
     // Toes: ground rising at 20 degrees from z = 0.1 (under the toe, 0.15 forward of the ankle; the ankle's own ground
-    // is flat). The toe turns to the slope's normal; clamped by toe_max_tilt_degrees and by the foot's slope clamp;
-    // none while the foot is high.
+    // is flat). The foot lies on both of its ends, and the toe turns to the slope's normal; clamped by
+    // toe_max_tilt_degrees from the foot and by the foot's slope clamp; none while the foot is high.
     {
         const auto ground_with_slope = [](float degrees, int* casts) {
             return [degrees, casts](Vec3f from, Vec3f to) -> std::optional<GroundHit3D> {
@@ -5490,8 +5965,9 @@ void test_ik_foot_locking_and_toes() {
                 return GroundHit3D{{from.x, h, from.z}, n};
             };
         };
-        for (const auto& [slope, toe_max, expect] :
-             {std::tuple{20.0f, 40.0f, 20.0f}, std::tuple{50.0f, 40.0f, 30.0f}, std::tuple{20.0f, 8.0f, 8.0f}}) {
+        for (const auto& [slope, toe_max, foot_tilt, toe_tilt] :
+             {std::tuple{20.0f, 40.0f, 6.92f, 20.0f}, std::tuple{50.0f, 40.0f, 21.67f, 30.0f},
+              std::tuple{20.0f, 8.0f, 6.92f, 14.92f}}) {
             int casts = 0;
             Rig r = base;
             FootPlacementOptions3D o;
@@ -5503,9 +5979,9 @@ void test_ik_foot_locking_and_toes() {
             apply_foot_placement(r.sk, r.pose, r.world, biped::pelvis, legs, plan, knee);
             const Vec3f toe_up = normalize(r.world[biped::toe_l].apply_vector({0, 1, 0}));
             const float tilt = angle_degrees(toe_up, {0, 1, 0});
-            assert(close(tilt, expect, 0.2f));
-            // The ankle was on flat ground: the foot itself is level.
-            assert(angle_degrees(normalize(r.world[biped::ankle_l].apply_vector({0, 1, 0})), {0, 1, 0}) < 0.1f);
+            assert(close(tilt, toe_tilt, 0.2f));
+            const Vec3f foot_up = normalize(r.world[biped::ankle_l].apply_vector({0, 1, 0}));
+            assert(close(angle_degrees(foot_up, {0, 1, 0}), foot_tilt, 0.1f));
             // Which way: the toe's up leans back (toward -Z) on a slope that rises ahead.
             assert(toe_up.z < 0.0f);
         }
@@ -5520,7 +5996,7 @@ void test_ik_foot_locking_and_toes() {
             // A ramp that is under the lifted toe too (the ground rises everywhere ahead of z = -1): the toe would tilt
             // on it if it were on the ground.
             const auto tilted_everywhere = [&](Vec3f from, Vec3f to) -> std::optional<GroundHit3D> {
-                const float t = std::tan(25.0f * 3.14159265f / 180.0f);
+                const float t = std::tan(15.0f * 3.14159265f / 180.0f);
                 const float h = (from.z + 1.0f) * t;
                 if (from.y < h || to.y > h) {
                     return std::nullopt;
@@ -5749,6 +6225,44 @@ void test_ecs_ik_fabrik_locking_and_limits() {
         std::cout << "  ik foot lock in the ECS, " << (lock ? "locked" : "unlocked") << ": the ankle drifts " << drift
                   << " m in the world over 11 cm of walking" << std::endl;
         assert(lock ? drift < 1e-3f : drift > 0.1f);
+    }
+
+    // On a lift, in pictures between two steps: the ground is asked for as the last step left it, and the feet stand on
+    // it where it is drawn.
+    {
+        kin::EcsWorld world;
+        WorldRenderState3D state{world};
+        const flecs::entity e = world.raw()
+                                    .entity()
+                                    .set(Transform3D{})
+                                    .set(SkinnedMeshRenderer3D{.model = model})
+                                    .set(Animator3D{.clip = "idle"});
+        IKConstraint3D feet;
+        feet.name = "feet";
+        feet.kind = IKKind3D::FootPlacer;
+        feet.joints = {"pelvis", "hip_L", "knee_L", "ankle_L", "hip_R", "knee_R", "ankle_R"};
+        feet.foot_heights = {0.05f, 0.05f};
+        float floor = 0.0f;
+        feet.ground = [&](Vec3f from, Vec3f to) -> std::optional<GroundHit3D> {
+            if (from.y < floor || to.y > floor)
+                return std::nullopt;
+            return GroundHit3D{{from.x, floor, from.z}, {0, 1, 0}, {0, 2.0f, 0}};
+        };
+        e.get_mut<Animator3D>()->add_ik(feet);
+        for (int i = 0; i < 30; ++i) {
+            const float before = floor;
+            floor += 2.0f * dt;
+            e.get_mut<Transform3D>()->position.y = floor;
+            state.propagate_transforms();
+            state.animate(dt);
+            for (const float alpha : {0.2f, 0.6f, 1.0f}) {
+                const float drawn = before + (floor - before) * alpha;
+                Scene3D scene;
+                state.collect(scene, [&](flecs::entity) { return Mat4f::translation({0, drawn, 0}); }, {}, {}, alpha);
+                const Vec3f ankle = joint_at(*e.get<Animator3D>(), biped::ankle_l, Mat4f::translation({0, drawn, 0}));
+                assert(close(ankle.y - drawn, 0.05f, 1e-4f));
+            }
+        }
     }
 
     // Limits through the constraint: a maximum bend on an arm; a knee hinge and twist limit on the foot placer's legs
@@ -6029,8 +6543,8 @@ void test_sponza_walk_ik_panel() {
             const float pelvis_y = (base.inverse().apply(at(*a, "pelvis"))).y;
             const float left_y = (base.inverse().apply(at(*a, "ankle_L"))).y;
             if (on) {
-                // Standing on the floor with the left foot lifted onto the step: the pelvis stays (a raise is off), the
-                // left ankle is the step's height up.
+                // Standing on the floor with the left foot lifted onto the step: the pelvis stays (the other leg is
+                // straight), the left ankle is the step's height up.
                 assert(close(pelvis_y, 1.0f, 5e-3f) && close(left_y, 0.25f, 5e-3f));
             } else {
                 assert(close(pelvis_y, 1.0f, 1e-4f) && close(left_y, 0.05f, 1e-4f));
@@ -6094,16 +6608,17 @@ void test_sponza_walk_ik_panel() {
                 state->propagate_transforms();
                 state->apply_ik();
                 const Mat4f moved = e.get<Transform3D>()->matrix();
-                const Mat4f& m = e.get<Animator3D>()->ik_world[static_cast<std::size_t>(rig.skeleton.find("ankle_R"))];
-                const Vec3f ankle = moved.apply({m.m[12], m.m[13], m.m[14]});
+                // (The ball of its foot: the heel comes up around it.)
+                const Mat4f& m = e.get<Animator3D>()->ik_world[static_cast<std::size_t>(rig.skeleton.find("toe_R"))];
+                const Vec3f ball = moved.apply({m.m[12], m.m[13], m.m[14]});
                 if (i == 0) {
-                    first = ankle;
+                    first = ball;
                 }
-                drift = std::max(drift, length(ankle - first));
+                drift = std::max(drift, length(ball - first));
             }
             (lock ? drift_locked : drift_free) = drift;
         }
-        std::cout << "  sponza walk panel: right ankle drifts " << drift_locked << " m locked, " << drift_free
+        std::cout << "  sponza walk panel: right foot drifts " << drift_locked << " m locked, " << drift_free
                   << " m unlocked, over 11 cm of drift" << std::endl;
         assert(drift_locked < 2e-3f && drift_free > 0.08f);
     }
@@ -6596,6 +7111,8 @@ int main() {
     test_clip_library();
     test_gait();
     test_player_steps();
+    test_player_foot_step();
+    test_player_blend_ease();
     test_animator_steps();
     test_player_directions();
     test_animator_directions();
@@ -6613,6 +7130,8 @@ int main() {
     test_ik_look_at();
     test_ik_large_skeleton();
     test_ik_foot_placement();
+    test_ik_feet_on_terrain();
+    test_ik_feet_on_moving_ground();
     test_ik_fabrik();
     test_ik_order_and_bad_input();
     test_ecs_ik_reaches_world_target();

@@ -8,6 +8,7 @@
 #include <numbers>
 #include <numeric>
 #include <tuple>
+#include <utility>
 
 namespace kin {
 
@@ -400,13 +401,15 @@ void AnimationPlayer3D::set_skeleton(const Skeleton3D* skeleton) {
 
 namespace {
 
+f32 wrapped(f32 x) {
+    return x - std::floor(x);
+}
+
 // When in its stride a clip's left foot comes down, 0 up to 1.
 f32 lead_of(const ClipGait3D& gait) {
     for (const ClipGait3D::Step& step : gait.steps)
-        if (step.foot == 0) {
-            const f32 at = step.down * f32(gait.strides);
-            return at - std::floor(at);
-        }
+        if (step.foot == 0)
+            return wrapped(step.down * f32(gait.strides));
     return 0.0f;
 }
 
@@ -430,6 +433,10 @@ std::pair<u32, f32> steps_of(std::span<const BlendPoint3D> points) {
 
 // The fastest a blend that matches a speed plays, in times its clips' own pace.
 constexpr f32 most_pace = 3.0f;
+
+// Where in a step a blend that stands waits to walk, of the time that the foot is in the air: it is on its way up, and
+// the body over the other one.
+constexpr f32 first_step = 0.25f;
 
 // A leg in a pose: where its hip joint, knee and ankle are in the model's space, and how they are turned there.
 struct LegPose {
@@ -535,7 +542,7 @@ AnimationPlayer3D::Mix AnimationPlayer3D::mix_of(const Playing& p) {
     const auto between = [&](u32 from, u32 to) {
         return Vec2f{p.blend[to].across - p.blend[from].across, p.blend[to].position - p.blend[from].position};
     };
-    const Vec2f at{p.across, p.parameter};
+    const Vec2f at = p.shown;
     const auto from = [&](u32 point) { return Vec2f{at.x - p.blend[point].across, at.y - p.blend[point].position}; };
     for (const auto& [i, j, k] : p.triangles) {
         const Vec2f u = between(i, j), v = between(i, k), w = from(i);
@@ -578,6 +585,11 @@ AnimationPlayer3D::Mix AnimationPlayer3D::mix_of(const Playing& p) {
                     share = along;
                 }
             }
+        // (In the order of the points, whichever way round it was found.)
+        if (side[0] > side[1]) {
+            std::swap(side[0], side[1]);
+            share = 1.0f - share;
+        }
         if (!p.triangles.empty()) {
             add(side[0], 1.0f - share);
             add(side[1], share);
@@ -606,7 +618,7 @@ AnimationPlayer3D::Mix AnimationPlayer3D::mix_of(const Playing& p) {
         if (s.clip->gait)
             stride = stride + s.clip->gait.velocity * (s.weight * seconds(*s.clip));
     }
-    const f32 way = length(stride), speed = std::hypot(p.parameter, p.across);
+    const f32 way = length(stride), speed = length(p.pace.now);
     own /= walks;
     mix.cycle = !(way > 0.0f)  ? own
                 : speed > 0.0f ? std::max(way / speed, own / most_pace)
@@ -624,13 +636,20 @@ f64 AnimationPlayer3D::loops_into(const Playing& p, const AnimClip3D& clip, Cloc
 
 AnimationPlayer3D::Playing AnimationPlayer3D::blend_of(std::span<const BlendPoint3D> points,
                                                        const BlendPlayback3D& playback) const {
-    Playing p{nullptr, playback.phase, _base.speed, playback.loop, {}, playback.parameter, playback.across};
+    Playing p{.time = playback.phase,
+              .speed = _base.speed,
+              .loop = playback.loop,
+              .parameter = playback.parameter,
+              .across = playback.across,
+              .shown = {playback.across, playback.parameter},
+              .ease_seconds = playback.ease_seconds};
     for (const BlendPoint3D& point : points)
         if (point.clip)
             p.blend.push_back(point);
     std::ranges::stable_sort(p.blend, {}, &BlendPoint3D::position);
     p.triangles = triangles_of(p.blend);
     p.match_speed = playback.match_speed;
+    p.pace.now = p.pace.mean = p.pace.last = {p.across, 0.0f, p.parameter};
     if (playback.loop) // (Once through, each clip starts at its start.)
         std::tie(p.strides, p.lead) = steps_of(p.blend);
     return p;
@@ -672,6 +691,134 @@ f32 AnimationPlayer3D::in_step(std::span<const BlendPoint3D> points) const {
         return 0.0f;
     const f32 phase = (*now + lead) / f32(strides);
     return phase - std::floor(phase);
+}
+
+namespace {
+
+// Where a joint is in a clip, in the model's space.
+Vec3f place_in(const AnimClip3D& clip, const Skeleton3D& skeleton, i32 joint, f32 time) {
+    Vec3f at{};
+    for (i32 j = joint; j >= 0; j = skeleton.parents[static_cast<std::size_t>(j)]) {
+        const std::size_t i = static_cast<std::size_t>(j);
+        JointPose3D pose = skeleton.rest[i];
+        if (i < clip.channels.size()) {
+            const JointChannels3D& keys = clip.channels[i];
+            pose = {sample_track(keys.translation, time, pose.translation),
+                    sample_track(keys.rotation, time, pose.rotation), sample_track(keys.scale, time, pose.scale)};
+        }
+        at = pose.translation + pose.rotation.rotate({at.x * pose.scale.x, at.y * pose.scale.y, at.z * pose.scale.z});
+    }
+    return skeleton.root_transform.apply(at);
+}
+
+} // namespace
+
+std::optional<FootStep3D> AnimationPlayer3D::foot_step(i32 ankle, i32 ball, f32 ago) const {
+    const auto is_joint = [&](i32 joint) {
+        return joint >= 0 && _skeleton && joint < static_cast<i32>(_skeleton->joint_count());
+    };
+    if (!is_joint(ankle) || !is_joint(ball) || !_base.loop || !(_base.speed > 0.0f))
+        return std::nullopt;
+    // Whose foot it is, by the clips that walk.
+    std::optional<u32> foot;
+    const auto look = [&](const AnimClip3D* clip) {
+        for (u32 f = 0; f < 2 && clip && clip->gait; ++f)
+            if (clip->gait.legs[f][2] == ankle)
+                foot = f;
+    };
+    look(_base.clip);
+    for (const BlendPoint3D& point : _base.blend)
+        look(point.clip);
+    const auto covers = [&](const PoseMask3D& mask, f32 weight) {
+        return weight * mask_weight(mask, static_cast<std::size_t>(ankle)) > 0.5f;
+    };
+    if (!foot ||
+        std::ranges::any_of(_layers,
+                            [&](const Layer& l) { return l.clip && !l.additive && covers(l.mask, l.weight); }) ||
+        std::ranges::any_of(
+            _actions, [&](const Action& a) { return a.shown() && !a.options.additive && covers(a.mask, a.weight); }))
+        return std::nullopt;
+
+    // The clips in the picture and the seconds a stride takes.
+    const bool blends = !_base.blend.empty();
+    Mix mix;
+    if (blends)
+        mix = mix_of(_base);
+    else
+        mix.shares[mix.count++] = {_base.clip, 1.0f};
+    const ClipShare* most = nullptr;
+    for (const ClipShare& s : mix.shown())
+        if (s.clip->gait && s.weight > 0.0f && (!most || s.weight > most->weight))
+            most = &s;
+    const f32 stride =
+        (blends ? mix.cycle / f32(_base.strides) : _base.clip->duration / f32(_base.clip->gait.strides)) / _base.speed;
+    if (!most || !std::isfinite(stride))
+        return FootStep3D{}; // it stands, or waits in its step
+    Clock at = now(_base);
+    at.time -= blends ? ago / (stride * f32(_base.strides)) : ago * _base.speed;
+
+    // When the foot next leaves the ground in each of them and when it comes down before that, in strides from now:
+    // each clip by the step that goes with the strongest one's.
+    struct Step {
+        f32 down = 0.0f, up = std::numeric_limits<f32>::max(), weight = 0.0f;
+    };
+    const auto phase_in = [&](const AnimClip3D& clip) {
+        return blends ? f32(loops_into(_base, clip, at)) : at.time / clip.duration;
+    };
+    std::array<Step, std::tuple_size_v<decltype(mix.shares)>> steps;
+    std::size_t walks = 0;
+    const auto next = [&](const ClipShare& s) {
+        const ClipGait3D& gait = s.clip->gait;
+        const f32 phase = phase_in(*s.clip);
+        Step first;
+        for (const ClipGait3D::Step& step : gait.steps)
+            if (const f32 up = wrapped(step.up - phase) * f32(gait.strides); step.foot == *foot && up < first.up)
+                first = {up - wrapped(step.up - step.down) * f32(gait.strides), up, s.weight};
+        return first;
+    };
+    const Step lead = next(*most);
+    for (const ClipShare& s : mix.shown())
+        if (s.clip->gait && s.weight > 0.0f) {
+            Step step = next(s);
+            if (!(step.weight > 0.0f))
+                return std::nullopt; // its steps leave this foot out
+            const f32 off = std::round(step.up - lead.up);
+            step.down -= off, step.up -= off;
+            steps[walks++] = step;
+        }
+    // The picture has it in the air from soon after the first of them lifts it until just before the last puts it down,
+    // for less long the more of it stands: `barely` is how long one alone takes to have it as high as they do together
+    // then.
+    constexpr f32 barely = 0.015f;
+    const auto together = [&](f32 Step::*when, f32 sign) {
+        f32 soonest = std::numeric_limits<f32>::max();
+        for (std::size_t i = 0; i < walks; ++i) {
+            f32 sum = barely, weight = 0.0f;
+            for (std::size_t k = 0; k < walks; ++k)
+                if (steps[k].*when * sign <= steps[i].*when * sign) {
+                    sum += steps[k].*when * sign * steps[k].weight;
+                    weight += steps[k].weight;
+                }
+            soonest = std::min(soonest, sum / weight - barely);
+        }
+        return soonest * sign;
+    };
+    f32 up = together(&Step::up, 1.0f), down = together(&Step::down, -1.0f);
+    if (up >= down + 1.0f)
+        return FootStep3D{}; // it hardly leaves the ground
+    if (up > 1.0f)
+        up -= 1.0f, down -= 1.0f;
+    if (up <= 0.0f)
+        down += 1.0f;
+    FootStep3D out{.down = down <= 0.0f, .seconds = (down <= 0.0f ? up : down) * stride};
+    for (const ClipShare& s : mix.shown()) {
+        // (A clip that stands: where it is now.)
+        const ClipGait3D& gait = s.clip->gait;
+        const f32 lands = wrapped(phase_in(*s.clip) + (gait ? down / f32(gait.strides) : 0.0f));
+        out.place = out.place +
+                    (place_in(*s.clip, *_skeleton, ball, lands * s.clip->duration) - gait.travel * lands) * s.weight;
+    }
+    return out;
 }
 
 namespace {
@@ -933,6 +1080,48 @@ AnimationPlayer3D::Layer& AnimationPlayer3D::layer(u32 index) {
     return _layers[index];
 }
 
+void SteadySpeed3D::follow(Vec3f speed, f32 dt) {
+    const f32 fades = std::exp(-dt / 0.4f);
+    changed = changed * fades + (speed - last);
+    bumped = bumped * fades + length(speed - last);
+    last = speed;
+    // The more of its changes are undone again, the more it goes by its mean, and that by what was longer ago.
+    const f32 share = bumped > 1e-6f ? std::clamp(1.0f - length(changed) / bumped, 0.0f, 1.0f) : 0.0f;
+    const f32 undone = share * share * (3.0f - 2.0f * share);
+    mean = speed + (mean - speed) * std::exp(-dt / (0.05f + 0.25f * undone));
+    now = speed + (mean - speed) * undone;
+    ahead = ahead * fades + (now - speed) * dt;
+    if (length(ahead) > 0.2f) { // (no stair makes as much of a difference)
+        mean = speed;
+        ahead = {};
+    }
+    // (All of it when it is next to that: at a pace of next to nothing, a foot would hang in the air for good.)
+    if (length(mean - speed) * undone < 0.05f)
+        now = speed;
+}
+
+void AnimationPlayer3D::ease(Playing& p, f32 dt) {
+    // A spring that does not swing: what it shows is an average of what the parameters were, never beyond them.
+    const f32 pull = p.ease_seconds > 0.0f ? 2.0f / p.ease_seconds : 0.0f, left = std::exp(-pull * dt);
+    bool there = true;
+    const auto follow = [&](f32& shown, f32& pace, f32 to) {
+        const f32 off = shown - to, push = pace + off * pull;
+        shown = to + (off + push * dt) * left;
+        pace = (pace - push * pull * dt) * left;
+        there = there && std::fabs(shown - to) < 1e-5f && std::fabs(pace) < 1e-4f;
+    };
+    if (pull > 0.0f) {
+        follow(p.shown.x, p.easing.x, p.across);
+        follow(p.shown.y, p.easing.y, p.parameter);
+    }
+    if (there) {
+        p.shown = {p.across, p.parameter};
+        p.easing = {};
+    }
+    if (p.match_speed)
+        p.pace.follow({p.across, 0.0f, p.parameter}, dt);
+}
+
 AnimationPlayer3D::Clock AnimationPlayer3D::after(const Playing& p, f32 dt) {
     if (!p.blend.empty()) {
         // A blend's time is a phase: it advances by the time over the duration blended at the parameter now.
@@ -945,6 +1134,21 @@ AnimationPlayer3D::Clock AnimationPlayer3D::after(const Playing& p, f32 dt) {
             }
         if (!(mix.cycle > 0.0f)) {
             at.time = 0.0f;
+            return at;
+        }
+        if (p.match_speed && p.strides && p.loop &&
+            std::ranges::none_of(mix.shown(), [](const ClipShare& s) { return bool(s.clip->gait); })) {
+            // It stands, and the next to walk of its clips waits where it starts a step.
+            const AnimClip3D* walk = nullptr;
+            for (const BlendPoint3D& point : p.blend)
+                if (point.clip->gait && (!walk || point.clip->gait.speed() < walk->gait.speed()))
+                    walk = point.clip;
+            constexpr f32 hair = 1e-4f; // (of a loop of it, for it to stay there)
+            const f32 now = f32(loops_into(p, *walk, at)), loop = f32(walk->gait.strides) / f32(p.strides);
+            f32 wait = 1.0f;
+            for (const ClipGait3D::Step& s : walk->gait.steps)
+                wait = std::min(wait, wrapped(s.up + first_step * wrapped(s.down - s.up) - now + hair));
+            at.time = wrapped(p.time + (wait - hair) * loop);
             return at;
         }
         const f32 phase = p.time + dt * p.speed / mix.cycle;
@@ -1246,6 +1450,7 @@ void AnimationPlayer3D::update(f32 dt, std::span<const ClipEventTrack3D> tracks,
         return;
     }
     _delta = {};
+    ease(_base, dt);
     std::array<double, AnimationEventBatch3D::capacity> distances{};
     double total = 0;
     const auto gather = [&](const AnimClip3D* source, double before, double after, double span, bool loop,
