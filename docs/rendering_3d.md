@@ -677,10 +677,13 @@ writes. This limits startup cycle backings before the first observation window. 
 it (sent as several submissions), it grows to the next power of two of that batch's total, up to 64 MiB, so the next such
 batch is one submission.
 
-The renderer keeps the staging buffer warm across frames. At a loading boundary, call `Renderer2D::trim_upload_staging()`
-to retire it once sustained demand fits a buffer at most half its size. The next upload allocates the smaller buffer.
-Kin sizes it from the maximum aggregate occupancy of the last complete 120-batch window and any batches since then,
-rounded up to a power of two with a 1 MiB minimum. Quiet frames without uploads do not advance the window.
+The renderer keeps the staging buffer warm across frames. At a loading boundary, call `Renderer2D::trim_upload_staging()`.
+This submits pending uploads before deciding whether to shrink the buffer. Kin needs a complete window of 120 upload
+batches before it can shrink. Quiet frames without uploads do not advance the window.
+
+Kin uses the largest aggregate batch size in the last complete window and any batches since then, rounded up to a
+power of two with a 1 MiB minimum. If that size is at most half the current capacity, Kin retires the buffer.
+The next upload allocates the smaller buffer. A burst just before the trim can therefore prevent shrinking.
 SDL retires the old transfer buffer once its copies finish, and a subsequent submission can run the Vulkan cleanup.
 Without an explicit trim, the renderer keeps the buffer available for reuse and releases it at device teardown.
 

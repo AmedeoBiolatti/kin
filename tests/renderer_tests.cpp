@@ -1931,11 +1931,23 @@ void test_gpu_adaptive_upload_staging() {
         const auto warm_staging_bytes = renderer->backend_stats().upload_staging_bytes;
         const auto warm_staging_allocations = renderer->backend_stats().upload_staging_allocations;
         assert(warm_staging_bytes >= 4 * mib);
-        for (int f=0;f<260;++f) {
-            for (std::size_t i=0;i<tiny_pixels.size();i+=4) {tiny_pixels[i]=kin::u8(f);tiny_pixels[i+1]=81;tiny_pixels[i+2]=197;tiny_pixels[i+3]=255;}
-            assert(renderer->update_texture(tiny,{0,0},{2,2},tiny_pixels.data()));
-            renderer->clear(kin::colors::black);renderer->draw_texture(tiny,{0,0,64,64});renderer->present();
-        }
+        renderer->trim_upload_staging(); // No complete observation window yet.
+        assert(renderer->backend_stats().upload_staging_bytes == warm_staging_bytes);
+        const auto quiet_frames = [&] {
+            for (int f = 0; f < 260; ++f) {
+                for (std::size_t i = 0; i < tiny_pixels.size(); i += 4) {
+                    tiny_pixels[i] = kin::u8(f);
+                    tiny_pixels[i + 1] = 81;
+                    tiny_pixels[i + 2] = 197;
+                    tiny_pixels[i + 3] = 255;
+                }
+                assert(renderer->update_texture(tiny, {0, 0}, {2, 2}, tiny_pixels.data()));
+                renderer->clear(kin::colors::black);
+                renderer->draw_texture(tiny, {0, 0, 64, 64});
+                renderer->present();
+            }
+        };
+        quiet_frames();
         assert(renderer->backend_stats().upload_staging_bytes == warm_staging_bytes);
         assert(renderer->backend_stats().upload_staging_allocations == warm_staging_allocations);
         for (std::size_t i = 0; i < tiny_pixels.size(); i += 4) {
@@ -1969,6 +1981,16 @@ void test_gpu_adaptive_upload_staging() {
         assert(renderer->backend_stats().upload_staging_bytes==2*mib);
         for (const auto& texture:textures) check(texture,kin::Color::rgb(211,67,29));
         check(big,kin::Color::rgb(211,67,29));
+
+        // The last full window would allow 1 MiB, but a pending 1.5 MiB batch still needs 2 MiB.
+        const auto before_burst = renderer->backend_stats().upload_staging_allocations;
+        quiet_frames();
+        for (const auto& texture : textures) {
+            assert(renderer->update_texture(texture, {0, 0}, {512, 256}, pixels.data()));
+        }
+        renderer->trim_upload_staging();
+        assert(renderer->backend_stats().upload_staging_bytes == 2 * mib);
+        assert(renderer->backend_stats().upload_staging_allocations == before_burst);
     } catch (const std::exception& e) {
         if (gpu_ready || gpu_tests_required()) throw;
         skip_or_require_gpu_test(test_name,e.what());
