@@ -367,9 +367,25 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
 
             const bool opaque = pass_of(m) == Pass::Opaque;
             const bool cutout = m.blend == Blend3D::Mask;
-            if (guide && !index && opaque && !custom)
-                velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, draw.skinned, nullptr, false, false,
-                                  guide);
+            const auto* surface = m.surface.backend() ? pass_surface(m) : nullptr;
+            // ensure_ao_targets prepares the stock shaders. Match draw_geometry and draw_velocity for
+            // surfaces with vertex offsets or cut-outs, including batches that fall back to streaming.
+            const auto warm_prepass = [&](bool indexed) {
+                if (!_ao_available || !opaque || custom)
+                    return;
+                if (taa && !main_velocity) {
+                    if (guide && index == 0)
+                        velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, draw.skinned, surface, false,
+                                          indexed, guide);
+                    if (draw.skinned || surface)
+                        velocity_pipeline(index == 0 ? _ao_depth_format : _depth_format, !m.double_sided, cutout,
+                                          draw.skinned, surface, false, indexed);
+                } else if (!taa && index == 0 && (needs_prepass || dof_prepass) &&
+                           (indexed || draw.skinned || surface)) {
+                    geometry_pipeline(_ao_depth_format, !m.double_sided, cutout, draw.skinned, indexed, surface);
+                }
+            };
+            warm_prepass(false);
             if (taa && (!opaque || custom)) {
                 pipeline(hdr_format, 1, !m.double_sided, m.wireframe ? Pass::ReactiveWire : Pass::Reactive, false,
                          nullptr, false, draw.skinned);
@@ -382,9 +398,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                 source->debug.retain_scene_instances && source->draws().size() >= 32 &&
                                 source->instances().size() >= 256;
             // (Under TAA too, for the draws whose passes have indexed velocity variants: taa_retainable.)
-            const GpuSurfaceShader3D* moving = m.surface.backend() ? pass_surface(m) : nullptr;
             const bool taa_retains =
-                _taa_retained_available && !(mesh && mesh->dynamic) && !(moving && moving->offsets());
+                _taa_retained_available && !(mesh && mesh->dynamic) && !(surface && surface->offsets());
             if (_retained_enabled && (draw.batch || direct) && (!taa || taa_retains) && !draw.skinned && !custom &&
                 !scenes[0]->lod.occlusion.enabled && (m.blend == Blend3D::Opaque || m.blend == Blend3D::Mask)) {
                 auto retained = request;
@@ -399,16 +414,11 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                 if (index == 0 && view->_pick)
                     pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, false, false, false,
                              Unlit::Off, true);
-                if (guide && !index)
-                    velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, false, nullptr, false, true, guide);
-                if (index == 0 && _ao_available && !taa && (needs_prepass || dof_prepass))
-                    pipeline(ao_normal_format, 1, !m.double_sided, Pass::Prepass, cutout, nullptr, false, false, false,
-                             false, Unlit::Off, true);
+                warm_prepass(true);
             }
             if (index == 0 && (shadows || (lights_on && (spot_shadows || point_shadows || moon_shadow))) && opaque &&
                 m.casts_shadow) {
                 const bool local = lights_on && (spot_shadows || point_shadows || moon_shadow);
-                const auto* surface = m.surface.backend() ? pass_surface(m) : nullptr;
                 if (shadows)
                     pipeline(SDL_GPU_TEXTUREFORMAT_INVALID, 1, !m.double_sided,
                              surface ? Pass::Shadow : stock_sun_pass(draw.skinned, draw.clip), cutout, nullptr, false,
@@ -422,20 +432,6 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             }
             if (index == 0 && view->_pick && (opaque || m.blend == Blend3D::Alpha)) {
                 pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, draw.skinned);
-            }
-            if (draw.skinned && opaque && !custom && (needs_prepass || dof_prepass || taa) && _ao_available) {
-                // The pre-pass's skinned variants: with the velocity when temporal anti-aliasing has a pre-pass, plain
-                // else.
-                if (taa) {
-                    if (!main_velocity) {
-                        velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, true);
-                        if (index == 1) {
-                            velocity_pipeline(_depth_format, !m.double_sided, cutout, true);
-                        }
-                    }
-                } else if (index == 0) {
-                    pipeline(ao_normal_format, 1, !m.double_sided, Pass::Prepass, cutout, nullptr, false, true);
-                }
             }
         }
     }

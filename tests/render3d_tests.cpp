@@ -6010,6 +6010,20 @@ void test_gpu_material_graph_offset() {
             (void)scene.draw(sphere, Mat4f::translation({0.0f, 0.9f, 0.0f}), m);
             return scene;
         };
+        // A vertex offset supplies its own pre-pass shaders. Exercise the ordinary draw and a retained batch
+        // before any other render can populate the pipeline cache. Under TAA both stream their velocity.
+        const auto batch = kin::InstanceBatch3D::create(box, {{Mat4f::translation({1.5f, 0.6f, 0})}}).value_or({});
+        for (const bool taa : {false, true}) {
+            auto scene = scene_of(waving, taa, true, 0.0f);
+            assert(scene.draw_instanced(batch, {.surface = waving}));
+            auto view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            assert(r3d.warm_up(view, scene));
+            render_ok(r3d, view, scene);
+            assert(r3d.debug_stats().pipelines_made == 0 && "warm_up missed a moving surface pipeline");
+            if (!taa)
+                assert(r3d.debug_stats().retained_instances == 1);
+            renderer.present();
+        }
         const auto shoot = [&](const kin::SurfaceShader3D& s, bool taa, bool from_prepass) {
             kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
             Pixels last;
@@ -6240,7 +6254,11 @@ void test_gpu_material_graph_cutout() {
                              kin::colors::white, 7);
             kin::View3D fresh = r3d.create_view({160, 120}, {.samples = 1, .pick = true}).value_or({});
             kin::View3D& v = setup.taa ? fresh : view;
+            if (setup.ao)
+                assert(r3d.warm_up(v, scene));
             Pixels p = shoot_view(renderer, r3d, v, scene);
+            if (setup.ao)
+                assert(r3d.debug_stats().pipelines_made == 0 && "warm_up missed the cut-out pre-pass");
             renderer.present();
             std::vector<kin::u32> picks;
             for (int y = 10; y < 120; y += 6)
@@ -6260,7 +6278,8 @@ void test_gpu_material_graph_cutout() {
             return n;
         };
         for (const Setup& setup : {Setup{"plain", false, false}, Setup{"ambient occlusion", true, false},
-                                   Setup{"temporal anti-aliasing", false, true}}) {
+                                   Setup{"temporal anti-aliasing", false, true},
+                                   Setup{"temporal anti-aliasing with ambient occlusion", true, true}}) {
             const auto [a, a_picks] = shoot(stock, setup);
             const auto [b, b_picks] = shoot(graphed, setup);
             const auto [c, c_picks] = shoot(whole, setup);
