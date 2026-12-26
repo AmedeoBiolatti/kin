@@ -1,6 +1,9 @@
 #include <kin/pathfinding/pathfinding.hpp>
 
+#include <algorithm>
 #include <cassert>
+#include <random>
+#include <vector>
 
 namespace {
 
@@ -109,6 +112,48 @@ void test_tile_costs_affect_path_choice() {
     assert((path[4] == kin::Vec2i{2, 0}));
 }
 
+kin::i32 path_cost(const kin::GridNav& nav, const std::vector<kin::Vec2i>& path) {
+    kin::i32 total = 0;
+    for (std::size_t i = 1; i < path.size(); ++i) {
+        const bool diagonal = path[i].x != path[i - 1].x && path[i].y != path[i - 1].y;
+        total += std::max(1, (diagonal ? 14 : 10) * nav.movement_cost(path[i]) / 10);
+    }
+    return total;
+}
+
+// Tiles cheaper than the default step (issue #192): a cheap row beside a dear one,
+// then random costs against a search without a heuristic.
+void test_cheap_tiles_need_a_lower_min_step_cost() {
+    const kin::GridNav rows{.cols = 5, .rows = 2, .cost = [](kin::i32, kin::i32 row) { return row == 1 ? 1 : 10; }};
+    const auto cheapest = kin::find_path(rows, {0, 0}, {4, 0}, {.allow_diagonal = false, .min_step_cost = 1});
+    assert(path_cost(rows, cheapest) == 15);
+    assert(cheapest.size() == 7);
+
+    std::mt19937 random{192};
+    for (int round = 0; round < 200; ++round) {
+        constexpr kin::i32 size = 12;
+        const kin::i32 lowest = 1 + round % 10;
+        std::vector<kin::i32> costs(size * size);
+        std::vector<bool> walls(size * size);
+        for (std::size_t i = 0; i < costs.size(); ++i) {
+            costs[i] = lowest + static_cast<kin::i32>(random() % 20);
+            walls[i] = i != 0 && i + 1 != costs.size() && random() % 5 == 0;
+        }
+        const kin::GridNav nav{
+            .cols = size,
+            .rows = size,
+            .blocked = [&](kin::i32 col, kin::i32 row) { return walls[static_cast<std::size_t>(row * size + col)]; },
+            .cost = [&](kin::i32 col, kin::i32 row) { return costs[static_cast<std::size_t>(row * size + col)]; },
+        };
+        const bool diagonal = round % 4 < 2;
+        const kin::Vec2i goal{size - 1, size - 1};
+        const auto exact = kin::find_path(nav, {0, 0}, goal, {.allow_diagonal = diagonal, .min_step_cost = 0});
+        const auto guided = kin::find_path(nav, {0, 0}, goal, {.allow_diagonal = diagonal, .min_step_cost = lowest});
+        assert(exact.empty() == guided.empty());
+        assert(path_cost(nav, exact) == path_cost(nav, guided));
+    }
+}
+
 void test_world_helpers() {
     kin::TileMap map = make_map(4, 4);
     map.tile_w = 16;
@@ -128,6 +173,7 @@ int main() {
     test_corner_clipping_can_be_prevented();
     test_grid_nav_callback();
     test_tile_costs_affect_path_choice();
+    test_cheap_tiles_need_a_lower_min_step_cost();
     test_world_helpers();
     return 0;
 }

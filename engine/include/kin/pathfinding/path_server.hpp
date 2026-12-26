@@ -119,8 +119,8 @@ using PathPostProcess = std::function<std::vector<Vec2f>(
 
 // Per-tile cost hook, run ON A WORKER THREAD during the A* solve. MUST be a
 // pure function of its arguments (no live game state). Return values are
-// kin::find_path tile-cost multipliers: 10 = baseline; keep >= 10 so the
-// A* heuristic stays admissible. Only consulted when set AND the query's
+// kin::find_path tile-cost multipliers: 10 = baseline. If some are lower, lower
+// PathServerConfig::grid_options.min_step_cost to match. Only consulted when set AND the query's
 // cost_context is non-zero.
 struct PathQuery;
 using PathTileCost = std::function<i32(const NavGridSnapshot& nav, Vec2i tile, const PathQuery& query)>;

@@ -23,6 +23,10 @@ struct GridNav {
 struct GridPathOptions {
     bool allow_diagonal = true;
     bool prevent_corner_clipping = true;
+    // The A* heuristic assumes no tile costs less than this to enter. Lower it
+    // when some do, or the path may not be the cheapest: 1 suits every cost, but
+    // a value well below the usual cost makes the search visit more tiles.
+    i32 min_step_cost = 10;
 };
 
 // Returns tile coords from start to goal, inclusive.
