@@ -489,6 +489,10 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                                 "render a part (Renderer3D::can_render_part): the whole rendered");
         view->_extent = {};
     }
+    // Before anything asks whether there is global illumination, as making its pipelines may find that there is not.
+    if (scene.global_illumination.enabled && !_gi_off && !gi_unread(scene)) {
+        ensure_gi_pipelines();
+    }
     // The GI scene's stand-ins for surface materials it has none of yet, drawn before this render's passes (each a
     // render of its own into the frame's commands).
     bake_gi_proxies(scene);

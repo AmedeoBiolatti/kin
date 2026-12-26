@@ -84,6 +84,8 @@ releases may change APIs.
 
 ### Changed
 
+- A 3D game without global illumination no longer waits for its compute pipelines at start-up: they are made with the
+  first scene that has it, or by `Renderer3D::warm_up`.
 - [Frame rate](platform.md#frame-rate): shipping builds wait for the display unless the game sets
   `WindowedAppConfig::vsync` (they drew as many frames as the GPU could make). `Renderer2D::set_vsync` changes it while
   the game runs, and `vsync()` says what the display gave. A minimized or covered window draws at most 20 frames a second

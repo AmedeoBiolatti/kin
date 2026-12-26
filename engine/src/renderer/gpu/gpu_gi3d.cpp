@@ -726,26 +726,13 @@ void GpuRenderer3D::make_gi() {
                 throw std::runtime_error("no 3D storage texture of a format the probes need");
             }
         }
-        _gi_clear = make_gi_compute(handle, "gi_clear.comp.spv", 0, 1, 4, 2);
-        _gi_voxelize = make_gi_compute(handle, "gi_voxelize.comp.spv", 2, 6, 0, 2);
-        _gi_attributes = make_gi_compute(handle, "gi_voxelize_attributes.comp.spv", 2, 8, 4, 0);
-        _gi_flood = make_gi_compute(handle, "gi_flood.comp.spv", 1, 1, 1, 1);
-        _gi_light = make_gi_compute(handle, "gi_light.comp.spv", 9, 8, 3, 0);
-        _gi_place = make_gi_compute(handle, "gi_probe_place.comp.spv", 2, 1, 3, 0);
-        _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 9, 3, 0, 1);
-        _gi_update = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16);
-        _gi_resolve = make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8);
-        // (Most frames': what the whole ones could do besides costs them time even where it is not asked for.)
-        _gi_update_plain = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16,
-                                           ShaderGiHistories | ShaderGiChanges);
-        _gi_resolve_plain =
-            make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8, ShaderGiHistories | ShaderGiGroups);
-        _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 8, 0, 3, 0, 8, 8);
-        _gi_area = make_gi_compute(handle, "gi_area.comp.spv", 3, 6, 1, 0, 8, 8);
-        _gi_area_fill = make_gi_compute(handle, "gi_area_fill.comp.spv", 7, 0, 1, 2, 8, 8);
-        if (!_gi_clear || !_gi_voxelize || !_gi_attributes || !_gi_flood || !_gi_light || !_gi_place || !_gi_trace ||
-            !_gi_update || !_gi_resolve || !_gi_surface || !_gi_area || !_gi_area_fill) {
-            throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
+        for (const char* file : {"gi_clear.comp.spv", "gi_voxelize.comp.spv", "gi_voxelize_attributes.comp.spv",
+                                 "gi_flood.comp.spv", "gi_light.comp.spv", "gi_probe_place.comp.spv",
+                                 "gi_probe_trace.comp.spv", "gi_probe_update.comp.spv", "gi_resolve.comp.spv",
+                                 "gi_surface.comp.spv", "gi_area.comp.spv", "gi_area_fill.comp.spv"}) {
+            if (embedded_gpu_shader(file).empty()) {
+                throw std::runtime_error(std::string{"shader not built: "} + file);
+            }
         }
         _gi_view_shader = GpuShader::from_embedded(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, "gi_view.frag.spv",
                                                    /*uniform_buffers=*/1, /*samplers=*/9, /*storage_buffers=*/1);
@@ -781,6 +768,42 @@ void GpuRenderer3D::make_gi() {
         release_gi_pipelines();
     }
     _capabilities.global_illumination = _gi_available;
+}
+
+bool GpuRenderer3D::ensure_gi_pipelines() {
+    if (!_gi_available || _gi_clear) {
+        return _gi_available;
+    }
+    SDL_GPUDevice* handle = _device->handle();
+    try {
+        _gi_clear = make_gi_compute(handle, "gi_clear.comp.spv", 0, 1, 4, 2);
+        _gi_voxelize = make_gi_compute(handle, "gi_voxelize.comp.spv", 2, 6, 0, 2);
+        _gi_attributes = make_gi_compute(handle, "gi_voxelize_attributes.comp.spv", 2, 8, 4, 0);
+        _gi_flood = make_gi_compute(handle, "gi_flood.comp.spv", 1, 1, 1, 1);
+        _gi_light = make_gi_compute(handle, "gi_light.comp.spv", 9, 8, 3, 0);
+        _gi_place = make_gi_compute(handle, "gi_probe_place.comp.spv", 2, 1, 3, 0);
+        _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 9, 3, 0, 1);
+        _gi_update = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16);
+        _gi_resolve = make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8);
+        // (Most frames': what the whole ones could do besides costs them time even where it is not asked for.)
+        _gi_update_plain = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16,
+                                           ShaderGiHistories | ShaderGiChanges);
+        _gi_resolve_plain =
+            make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8, ShaderGiHistories | ShaderGiGroups);
+        _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 8, 0, 3, 0, 8, 8);
+        _gi_area = make_gi_compute(handle, "gi_area.comp.spv", 3, 6, 1, 0, 8, 8);
+        _gi_area_fill = make_gi_compute(handle, "gi_area_fill.comp.spv", 7, 0, 1, 2, 8, 8);
+        if (!_gi_clear || !_gi_voxelize || !_gi_attributes || !_gi_flood || !_gi_light || !_gi_place || !_gi_trace ||
+            !_gi_update || !_gi_resolve || !_gi_surface || !_gi_area || !_gi_area_fill) {
+            throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
+        }
+    } catch (const std::exception& e) {
+        KIN_LOG_WARN_F("render", "3D: global illumination not available",
+                       (LogFields{{.name = "reason", .value = e.what()}}));
+        release_gi_pipelines();
+        _capabilities.global_illumination = false;
+    }
+    return _gi_available;
 }
 
 void GpuRenderer3D::release_gi_pipelines() {
@@ -1182,7 +1205,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         return false;
     }
     view._idle_gi = 0;
-    if (!_gi_available) {
+    if (!ensure_gi_pipelines()) {
         if (!_gi_warned) {
             KIN_LOG_INFO("render", "3D: global illumination is not available on this device: it is off");
             _gi_warned = true;
