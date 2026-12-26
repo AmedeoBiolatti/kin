@@ -73,6 +73,8 @@ releases may change APIs.
   file. Driven servers finish loading assets before each tick even when drawing frames.
 - The caret in `ui2::TextEdit` can move across soft wraps with the arrow keys.
 - Terrain collision reports failed physics updates and retries them.
+- GPU: keep upload staging reusable across frames. `Renderer2D::trim_upload_staging()` moves optional shrinking to
+  app-selected loading boundaries, where a submission can reclaim the old Vulkan allocations.
 - [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
   crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
   moving lamps more closely where their beams overlap.
