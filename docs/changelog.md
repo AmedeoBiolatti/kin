@@ -102,6 +102,8 @@ releases may change APIs.
 - 3D: a state machine's `finished` condition fires for a state that does not repeat (it never did),
   and `.kinanimator` files accept it. A transition's `blend` time is used when the animator has no
   entry in `fades` for it, instead of being ignored.
+- GPU: keep upload staging reusable across frames. `Renderer2D::trim_upload_staging()` moves optional shrinking to
+  app-selected loading boundaries, where a submission can reclaim the old Vulkan allocations.
 - [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
   crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
   moving lamps more closely where their beams overlap.
