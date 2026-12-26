@@ -157,8 +157,7 @@ void interruption(Renderer3D& renderer,Assets3D& assets,int mode) {
     if(mode==7) {
         auto tracks=std::make_shared<AnimationEventTracks3D>();
         ClipEventTrack3D noisy{.clip="Idle"};
-        const auto phase=player.get<Animator3D>()->player.time()+.0001f;
-        for(int i=0;i<20;++i)noisy.markers.push_back({phase,{.channel="camp",.name="noise"}});
+        for(int at=0;at<100;++at)for(int i=0;i<20;++i)noisy.markers.push_back({.01f*float(at),{.channel="camp",.name="noise"}}); // wherever it is
         tracks->push_back(std::move(noisy));player.get_mut<Animator3D>()->event_tracks=std::move(tracks);
     }
     if(mode==5) {

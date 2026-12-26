@@ -741,6 +741,18 @@ void test_foot_placement_over_physics() {
     CHECK(clear && near(clear->position.y, -0.2f, 1e-3f) && near(clear->normal.y, 1.0f, 1e-3f));
     // A mask: query only layer 7 and nothing is there.
     CHECK(!ground_query_from_world(physics, layer_bit(7))({0, 2, 0}, {0, -1, 0}));
+
+    // How fast the ground goes where it was hit: not at all, or with a platform that goes along, up and round.
+    CHECK(clear && clear->velocity == Vec3f{});
+    const Body3D platform = physics.create_body(
+        {.shape = Shape3D::box({1, 0.1f, 1}), .motion = Body3DMotion::Kinematic, .position = {20, 1, 0}});
+    physics.move_kinematic(platform, {20 + 2 * dt, 1 + dt, 0}, Quatf::axis_angle({0, 1, 0}, 57.29578f * dt), dt);
+    (void)physics.step(dt);
+    const auto ride = physics_ground({20.5f, 3, 0}, {20.5f, 0, 0});
+    CHECK(ride && near(ride->position.y, 1.1f + dt, 1e-3f));
+    const float out = ride ? ride->position.x - (20 + 2 * dt) : 0.0f; // (from its axis)
+    CHECK(ride && near(ride->velocity.x, 2, 1e-2f) && near(ride->velocity.y, 1, 1e-2f) &&
+          near(ride->velocity.z, -out, 1e-2f));
 }
 
 // --- colliders from meshes ---
@@ -999,6 +1011,16 @@ void test_character_animation_link() {
         bodies.step(dt);
     }
     CHECK(near(params().get_float("speed"), 4.0f, 0.05f));
+    // The same as it sees it, which way it faces: +Z, then to its left, and away.
+    const Vec3f went = hero.get<CharacterController3D>()->state.velocity;
+    CHECK(near(params().get_float("forward"), went.z, 0.01f) && near(params().get_float("sideways"), -went.x, 0.01f));
+    for (const auto [turned, forward, sideways] : {std::array{90.0f, went.x, went.z}, std::array{180.0f, -went.z, went.x}}) {
+        hero.get_mut<CharacterController3D>()->facing = Quatf::axis_angle({0, 1, 0}, turned);
+        bodies.step(dt);
+        CHECK(near(params().get_float("forward"), forward, 0.05f));
+        CHECK(near(params().get_float("sideways"), sideways, 0.05f));
+    }
+    hero.get_mut<CharacterController3D>()->facing = {};
     press(hero, {0, 1}, {1, 0, 0}, true);
     bodies.step(dt);
     press(hero, {0, 1}, {1, 0, 0}, false);
@@ -1013,10 +1035,32 @@ void test_character_animation_link() {
     }
     CHECK(!params().get_bool("airborne"));
     CHECK(near(hero.get<Animator3D>()->ik_constraints[0].weight, 1.0f, 1e-6f));
+    // A step or two without ground is no fall; a jump is one at once, and one that has begun goes on to the ground.
+    {
+        Animator3D shown;
+        CharacterState3D state; // (in the air)
+        const auto falls = [&](f32 air_time, bool jumped = false) {
+            state.air_time = air_time;
+            state.jumped = jumped;
+            drive_character_animator(shown, state, physics);
+            return shown.params.get_bool("airborne");
+        };
+        CHECK(!falls(dt) && !falls(2 * dt) && falls(4 * dt) && falls(dt));
+        shown = {};
+        CHECK(falls(dt, true) && falls(2 * dt));
+        shown = {};
+        CHECK(falls(0.0f)); // (a state made by hand, which does not say since when)
+        state.ground = CharacterGround3D::Sliding;
+        shown = {};
+        CHECK(falls(dt));
+    }
     // The machine the helper makes: ground state with a blend over speed, an air state, transitions on `airborne`.
     const Animator3D made = locomotion_animator({.idle = "idle", .walk = "walk", .run = "run", .fall = "fall"});
     CHECK(made.machine && made.machine->initial == "ground" && made.machine->transitions.size() == 2);
     CHECK(made.blend_spaces.at("ground").entries.size() == 3 && made.blend_spaces.at("ground").parameter == "speed");
+    CHECK(made.blend_spaces.at("ground").entries[1].position == 1.6f);
+    const Animator3D paced = locomotion_animator({.match_speed = true});
+    CHECK(paced.blend_spaces.at("ground").matches_speed() && !paced.blend_spaces.at("ground").entries[1].position);
 }
 
 // The foot placer on a character's own capsule: the biped of the P1b fixture stands on a floor (y = 0) with a 10 cm

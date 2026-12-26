@@ -212,27 +212,12 @@ public:
     template<typename T>
     bool is_current_storage(std::string_view relative_path,
                             const std::shared_ptr<AssetStorage<T>>& storage) const {
-        const auto found = _assets.find(cache_key<T>(relative_path));
-        return found != _assets.end() && found->second.get() == storage.get();
+        return is_current_storage_key(cache_key<T>(relative_path), storage.get());
     }
 
     template<typename T>
     bool replace_loaded(std::string_view relative_path, T value) {
-        const std::string key = cache_key<T>(relative_path);
-        const auto found = _assets.find(key);
-        if (found == _assets.end()) {
-            return false;
-        }
-        auto storage = std::static_pointer_cast<AssetStorage<T>>(found->second);
-        storage->data = std::move(value);
-        storage->is_loaded = true;
-        describe_memory<T>(*storage);
-        _loaded_paths[key] = std::string(relative_path);
-        record_loaded_metadata(std::string(relative_path), storage->data);
-        if (over_memory_budget()) {
-            trim_memory();
-        }
-        return true;
+        return replace_loaded_key<T>(cache_key<T>(relative_path), relative_path, resolve(relative_path), std::move(value));
     }
 
     void clear();
@@ -270,6 +255,34 @@ public:
     const AssetMetadata* metadata(std::string_view relative_path) const;
 
 private:
+    friend class AssetServer;
+
+    // An async load must finish against its original key and file even if
+    // the active language has changed since the request.
+    bool is_current_storage_key(const std::string& key, const IAssetStorage* storage) const {
+        const auto found = _assets.find(key);
+        return found != _assets.end() && found->second.get() == storage;
+    }
+
+    template<typename T>
+    bool replace_loaded_key(const std::string& key, std::string_view relative_path,
+                            const std::filesystem::path& resolved, T&& value) {
+        const auto found = _assets.find(key);
+        if (found == _assets.end()) {
+            return false;
+        }
+        auto storage = std::static_pointer_cast<AssetStorage<T>>(found->second);
+        storage->data = std::move(value);
+        storage->is_loaded = true;
+        describe_memory<T>(*storage);
+        _loaded_paths[key] = std::string(relative_path);
+        record_loaded_metadata(std::string(relative_path), resolved, storage->data);
+        if (over_memory_budget()) {
+            trim_memory();
+        }
+        return true;
+    }
+
     template <typename T> void describe_memory(AssetStorage<T>& storage) {
         const auto found = _memory_sizers.find(typeid(T));
         storage.size_estimated = found == _memory_sizers.end();
@@ -304,7 +317,7 @@ private:
         describe_memory<T>(*storage);
         _assets[key] = storage;
         _loaded_paths[key] = std::string(relative_path);
-        record_loaded_metadata(std::string(relative_path), storage->data);
+        record_loaded_metadata(std::string(relative_path), resolved, storage->data);
         KIN_LOG_INFO_F("asset",
                        "asset loaded",
                        (LogFields{
@@ -334,8 +347,8 @@ private:
     }
 
     template<typename T>
-    void record_loaded_metadata(std::string relative_path, const T& asset) {
-        AssetMetadata metadata = make_metadata(relative_path);
+    void record_loaded_metadata(std::string relative_path, const std::filesystem::path& resolved, const T& asset) {
+        AssetMetadata metadata = make_metadata(relative_path, resolved);
         metadata.status = AssetStatus::Loaded;
         metadata.type = asset_type_for<T>();
         if constexpr (std::is_same_v<T, Image>) {
@@ -344,7 +357,7 @@ private:
         _metadata[metadata.path] = metadata;
     }
 
-    AssetMetadata make_metadata(std::string relative_path) const;
+    AssetMetadata make_metadata(std::string relative_path, const std::filesystem::path& resolved) const;
 
     // Every entry a live owner keeps resident (handles, shared() views, pending
     // loads, and what they depend on), mapped to the entry retaining it: empty

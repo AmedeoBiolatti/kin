@@ -893,9 +893,9 @@ ServerResponse handle_render_graph(ServerContext& ctx) {
     Renderer3D* renderer3d = ctx.renderer3d();
     if (renderer3d && renderer3d->available()) {
         ResourceGraphCompiler compiler;
-        const CompiledResourceGraph& plan = compiler.compile(stock_frame_graph3d(), ~u64{0});
         const RenderDebugStats3D& stats = renderer3d->debug_stats();
-        const bool rendered = stats.graph_passes > 0; // the last render ran the stock frame
+        const bool rendered = static_cast<bool>(stats.graph_plan);
+        const auto& plan = rendered ? *stats.graph_plan : compiler.compile(stock_frame_graph3d(), ~u64{0});
         json.field("available", true);
         json.field("rendered", rendered);
         json.field("record_ms", stats.graph_record_ms);
@@ -1422,7 +1422,8 @@ void ServerContext::step() {
     }
 
     SceneContext scene_ctx = make_context();
-    runtime_detail::pump_scene_assets(_asset_server, _render);
+    // Rendering a driven tick must not make asset readiness depend on worker timing.
+    runtime_detail::pump_scene_assets(_asset_server, _render && _automation_mode != AutomationMode::Driven);
     using clock = std::chrono::steady_clock;
     const auto update_start = clock::now();
     _scenes.update(scene_ctx);
@@ -2036,8 +2037,14 @@ int run_scene_server(const ServerConfig& config, SceneManager& scenes) {
         .borderless = config.window.borderless,
     });
 
-    // Software unless KIN_RENDER_BACKEND=gpu asks for the backend the game ships on.
-    Renderer2D renderer{make_render_backend(window, false, false)};
+    // Software by default; a renderer override or native feature request can opt into GPU.
+    Renderer2D renderer{make_render_backend(window, false,
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        config.window.native_ray_query, config.window.native_ray_query
+#else
+        false
+#endif
+    )};
     if (config.window.color_space != ColorSpace::Gamma || config.window.hdr) {
         renderer.set_color_space(config.window.color_space, config.window.hdr);
     }

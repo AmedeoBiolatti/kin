@@ -462,7 +462,20 @@ AreaLightEmitters build_area_light_emitters(std::span<const AreaLightEmitterTria
     return out;
 }
 
-AreaLightPieces area_light_pieces(std::span<const Vec3f> corners) {
+AreaLightPieces area_light_pieces(std::span<const Vec3f> corners, u32 max_pieces) {
+    // At most two triangles can make one light. Count only those the pairing pass
+    // would keep, before allocating or comparing a dense emitter's triangles.
+    const u64 limit = 2ull * max_pieces;
+    if (corners.size() / 3 > limit) {
+        u64 valid = 0;
+        for (std::size_t i = 0; i + 2 < corners.size(); i += 3) {
+            const Vec3f n = cross(corners[i + 1] - corners[i], corners[i + 2] - corners[i]);
+            if (length_squared(n) <= 1e-20f)
+                continue;
+            if (++valid > limit)
+                return {.count = max_pieces + 1, .lower_bound = true};
+        }
+    }
     std::vector<AreaLightEmitterTriangle> triangles;
     triangles.reserve(corners.size() / 3);
     for (std::size_t i = 0; i + 2 < corners.size(); i += 3) {

@@ -23,9 +23,11 @@
 // weight of zero returns it bit for bit. The two stateful helpers (look-at smoothing, foot placement's pelvis) take a
 // state object that the caller keeps between frames.
 
+#include <array>
 #include <functional>
 #include <kin/core/math3d.hpp>
 #include <kin/core/types.hpp>
+#include <kin/render3d/animation3d.hpp>
 #include <kin/render3d/skeleton3d.hpp>
 #include <optional>
 #include <span>
@@ -228,6 +230,7 @@ FabrikResult3D solve_chain_fabrik(const Skeleton3D& skeleton, Pose3D& pose, std:
 struct GroundHit3D {
     Vec3f position{};
     Vec3f normal{0.0f, 1.0f, 0.0f};
+    Vec3f velocity{}; // of the ground there, as its last step went: a lift, a train
 };
 // Where the ground is along the segment from `from` to `to` (the first hit), in whatever space the planner works in.
 // P2's physics raycast is one of these.
@@ -241,61 +244,92 @@ struct FootLeg3D {
     // FootPlacementOptions3D::toe_max_tilt_degrees).
     i32 toe = -1;
     f32 toe_height = 0.03f; // how far the toe joint (the ball) is above the sole
+    // What the foot does next by its clips (AnimationPlayer3D::foot_step). With it, one in the air is taken over what
+    // is on its way to the ground where it comes down. Without it, it keeps its height over the ground under it.
+    std::optional<FootStep3D> step{};
 };
 
 struct FootPlacementOptions3D {
     Vec3f up{0.0f, 1.0f, 0.0f};
     // The height (along `up`) of the floor the clips were made for; a hit above it lifts the foot by the difference.
     f32 ground_level = 0.0f;
-    // The ray runs from `ray_up` above the animated ankle to `ray_down` below the animated sole.
+    // The ground is looked for from `ray_up` above the ankle of a foot on the clips' floor to `ray_down` below that
+    // floor (further down where it comes down ahead). What rises higher at once is a wall: a foot comes down before it.
     f32 ray_up = 0.5f;
     f32 ray_down = 0.6f;
-    // How far the pelvis may go down (the lowest foot's drop) and up (all feet on higher ground; 0: never).
+    // How far the pelvis may go down and up. It goes along the middle of the ground that the feet stand on, come from
+    // and are off to, no higher than the legs reach down from.
     f32 max_pelvis_drop = 0.5f;
-    f32 max_pelvis_raise = 0.0f;
+    f32 max_pelvis_raise = 0.3f;
     // The slope the foot follows is clamped to this many degrees from `up`, and not followed at all by a foot in the
     // air (more than `tilt_blend_height` of sole above the ground), easing between.
     f32 max_tilt_degrees = 30.0f;
     f32 tilt_blend_height = 0.15f;
-    // The pelvis eases to its offset, and a foot eases down onto ground that fell away (it rises at once: no sinking
-    // into a step), with this time constant. 0: no smoothing.
+    // The pelvis and the feet go along with ground that rises or falls evenly; what it jumps by is eased with this time
+    // constant (but no foot is in the ground meanwhile). 0: no smoothing.
     f32 smooth_seconds = 0.1f;
 
     // --- toes (a FootLeg3D with a toe joint; off with none)
     // The toe turns to the normal of the ground under it (clamped to the same slope as the foot's, then to this many
     // degrees from its animated turn), only while the foot is on the ground, easing out over `tilt_blend_height` as the
-    // foot's tilt does.
+    // foot's tilt does. The heel comes up around it by as much, and by no more than 35, where a leg would not reach the
+    // foot of a body that goes; one that stands keeps its heels down.
     f32 toe_max_tilt_degrees = 40.0f;
 
-    // --- foot locking (needs a FootPlacementState3D; off by default: a foot is then planned from the animated ankle
-    // each frame) A foot whose animated sole is within `lock_height` of the ground is planted: its ankle target is held
-    // at the place it was when it planted (in the world: the caller's `model_to_world`), while the body moves over it.
-    // It lets go when the animated foot rises past `lock_release_height`, or the animated ankle is further than
-    // `lock_release_distance` from the held place (the animation has moved on: the leg would be pulled out of its
-    // reach). It then eases back to the animated ankle over `lock_replant_seconds` (a smoothstep), not at once.
-    bool lock_feet = false;
+    // --- foot locking (needs a FootPlacementState3D). A foot that is put down is held there, in the world (the
+    // caller's `model_to_world`), until its clips lift it; it is back in their place by the time it comes down again.
+    // Off: a foot on the ground is where its clips have it, and slides when they do. A body that starts, stops or turns
+    // leaves its feet behind: one further than `lock_release_distance` (metres) or `lock_release_degrees` from where
+    // its clips have it takes a step of its own to there, one foot at a time.
+    bool lock_feet = true;
+    f32 lock_release_distance = 0.15f;
+    f32 lock_release_degrees = 40.0f;
+    f32 step_seconds = 0.25f;
+    f32 step_height = 0.07f;
+    // For a leg whose clips do not tell its steps (FootLeg3D::step): its foot is down within `lock_height` of the
+    // ground and up past `lock_release_height`, and is back in its clips' place after `lock_replant_seconds`.
     f32 lock_height = 0.02f;
     f32 lock_release_height = 0.06f;
-    f32 lock_release_distance = 0.15f;
     f32 lock_replant_seconds = 0.15f;
 };
 
-// Kept between frames; the first call (valid false) starts from the plan itself.
+// Kept between frames; the first call (valid false) starts from the plan itself. Points and directions are in the space
+// `model_to_world` leads to, heights in the model's.
 struct FootPlacementState3D {
     f32 pelvis_offset = 0.0f;
-    std::vector<f32> foot_offset;
     bool valid = false;
-    // The foot locks, one a leg (see FootPlacementOptions3D::lock_feet). Positions are in the space `model_to_world`
-    // leads to.
-    struct Lock {
-        bool planted = false;
-        f32 blend = 0.0f; // 1 held at `point`, falling to 0 over the re-plant
-        Vec3f point{};    // the held ankle target (world)
-        Vec3f normal{0.0f, 1.0f, 0.0f};
-        Quatf rotation{}; // the held foot orientation (world)
-        f32 rise = 0.0f;  // the ground's height there above `ground_level`, for the pelvis
+    // A height that goes along with one that changes evenly: that one as it was last, its pace, and how far off it is.
+    struct Height {
+        f32 last = 0.0f, pace = 0.0f, off = 0.0f;
     };
-    std::vector<Lock> locks;
+    struct Foot {
+        // On the ground, lifted by its clips, or on a step of its own (FootPlacementOptions3D::lock_feet).
+        enum class Is : u8 { New, Planted, Lifted, Stepping } is = Is::New;
+        Vec3f at{};       // the ground under its ball
+        Vec3f velocity{}; // of the ground that it stands on, or left
+        f32 spin = 0.0f;  // how fast that turns about up, in radians a second
+        Vec3f normal{0.0f, 1.0f, 0.0f};
+        Quatf turn{};     // the ankle's, as it was put down
+        f32 since = 0.0f; // it was put down
+        f32 goes = 0.0f;  // how much the body went on over it, of late: 1 from half a metre a second
+        // How far it is from where its clips have it, along the ground and turned about up in radians; and the part of
+        // that which has it on a stair rather than over the edge.
+        Vec3f shift{}, fit{};
+        f32 twist = 0.0f;
+        // In the air: where it left, where it comes down (its clips aim at `aim`) and the edges it goes over between
+        // the two; how much of its way is behind it, and the seconds left of a step of its own.
+        bool lands = false;
+        Vec3f from{}, to{}, aim{}, to_normal{0.0f, 1.0f, 0.0f}, to_velocity{};
+        std::array<Vec3f, 4> edges{};
+        u32 edge_count = 0;
+        f32 progress = 0.0f, seconds = 0.0f;
+        Height rise;
+    };
+    std::vector<Foot> feet; // one a leg
+    Height pelvis;
+    f32 crouch = 0.0f;               // how much lower the legs had the pelvis, of late, to reach the ground
+    Vec3f body{}, ground_velocity{}; // where it was, and how fast the ground under it went
+    SteadySpeed3D pace;              // its own speed over that
 };
 
 struct FootTarget3D {
@@ -304,7 +338,7 @@ struct FootTarget3D {
     Quatf rotation{};      // the end orientation to give the two-bone solver (model space)
     f32 rotation_weight = 0.0f;
     Vec3f normal{0.0f, 1.0f, 0.0f}; // the (clamped) normal the foot follows
-    bool locked = false;            // the target is the held place of a planted foot (or easing back from it)
+    bool locked = false;            // held in its place, or on its way back to where its clips have it
     // The toe (a leg with a toe joint, the foot on the ground, and ground under the toe): the orientation to give it
     // (model space), and how much of the way (the foot's tilt blend).
     bool toe_grounded = false;
@@ -318,12 +352,13 @@ struct FootPlan3D {
     f32 pelvis_offset = 0.0f;       // along `up`: negative lowers
 };
 
-// For each leg: casts the ground query from the animated ankle, puts the ankle target on the hit lifted by the foot
-// height, tilts the foot to the (clamped) normal, and finds how far the pelvis must go down for the lowest foot
-// (smoothed in `state`). Touches no pose: the targets go to solve_two_bone (apply_foot_placement does it). `state` may
-// be null. `model_to_world` (optional): where the working space sits in a space that stays still while the character
-// moves; foot locks are kept in it (null: the working space stays still itself). The ground query is called once for
-// each leg, and once more for each leg that has a toe joint.
+// Where each foot goes on the ground that the query finds, and how the pelvis goes over it. A foot on the ground stands
+// on it with its ball, tilted to its slope and flat on the higher side of an edge. One in the air goes over what is
+// between the place it left and the place it comes down at (FootLeg3D::step), which is moved along the foot by up to
+// about 10 cm to have it on one stair. Touches no pose: the targets go to solve_two_bone (apply_foot_placement does
+// it). `state` may be null: nothing is then smoothed or held. `model_to_world` (optional): where the working space sits
+// in a space that stays still while the character moves (null: it stays still itself). The query is called for each
+// leg, and once more for each leg that has a toe joint; more often for a foot whose landing it has just found.
 FootPlan3D plan_foot_placement(const Skeleton3D& skeleton, const Pose3D& pose, std::span<const Mat4f> world,
                                std::span<const FootLeg3D> legs, const GroundQuery3D& ground,
                                const FootPlacementOptions3D& options = {}, FootPlacementState3D* state = nullptr,

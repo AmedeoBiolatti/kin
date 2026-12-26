@@ -94,6 +94,7 @@ struct RendererCapabilities3D {
     bool material_inputs = false;
     bool surface_pass = false, sun_shadow_pass = false, local_shadow_pass = false;
     bool bloom_pass = false, output_pass = false;
+    bool custom_bloom = false, camera_filter = false;
     bool surface_stages = false, surface_particles = false, surface_soft_particles = false;
 };
 
@@ -208,6 +209,17 @@ struct SurfaceTargets3D {
 struct BloomTargets3D {
     Texture result, scratch; // distinct sampled RGBA16F render attachments, matching extents
 };
+// Fullscreen SPIR-V fragments for a native HDR view. Consumed synchronously by set_view_effects().
+// Set 2 samples linear premultiplied colour (0), plus reverse-Z depth (1) and packed world normal
+// (2) for the camera filter. Set 3 binding 0 takes the corresponding four floats. Empty restores stock.
+struct ViewEffects3D {
+    std::span<const u8> bloom;
+    std::array<f32, 4> bloom_params{};
+    std::span<const u8> filter;
+    std::array<f32, 4> filter_params{};
+    bool before_temporal = false;
+};
+
 struct BloomOptions3D {
     f32 threshold = 1; // linear luminance, before exposure
 };
@@ -430,6 +442,9 @@ public:
     virtual bool render_surface(const SurfaceTargets3D&, IPreparedSceneBackend3D&, const SurfaceOptions3D&,
                                 RenderDebugStats3D&) {
         return false;
+    }
+    virtual const char* set_view_effects(IViewBackend3D&, const ViewEffects3D&) {
+        return "custom view effects unavailable on this backend";
     }
     virtual bool render_bloom(const BloomTargets3D&, const Texture&, const BloomOptions3D&, RenderDebugStats3D&) {
         return false;

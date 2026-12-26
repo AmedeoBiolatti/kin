@@ -227,6 +227,22 @@ void test_parallel_for() {
     assert(caught);
 }
 
+void test_worker_wait_with_one_background_slot() {
+    kin::JobSystem jobs{{.workers = 2, .max_background = 1}};
+    std::vector<int> applied;
+    auto parent = jobs.run([&] {
+        auto first = jobs.run([] { return 1; }, [&](int value) { applied.push_back(value); });
+        auto child = jobs.run([] { return 2; }, [&](int value) { applied.push_back(value); });
+        const int value = child.get();
+        assert(!first.ready());
+        return value;
+    });
+    assert(parent.get() == 2);
+    assert(applied.empty());
+    jobs.drain();
+    assert((applied == std::vector<int>{1, 2}));
+}
+
 void test_default_job_system() {
     kin::JobSystem& built_in = kin::default_job_system();
     assert(&kin::default_job_system() == &built_in);
@@ -270,6 +286,7 @@ int main() {
     test_cancel();
     test_background_limit();
     test_parallel_for();
+    test_worker_wait_with_one_background_slot();
     test_destructor_cancels_and_stops();
     test_default_job_system();
     return 0;

@@ -1,4 +1,5 @@
 #include "result3d_helpers.hpp"
+#include "skin_fixtures.hpp"
 
 #include <algorithm>
 #include <array>
@@ -789,6 +790,45 @@ void gpu_session(Renderer2D& renderer) {
         check(!session.reload_if_changed() && session.world() == running, "broken animator replaced scene");
         write(scratch.path / "animations/survivor.kinanimator", config);
         check(session.reload_if_changed().value == SceneSession3DReload::Activated, "animator failure did not recover");
+
+        // The clips of another file, for another skeleton: watched, and fitted again when that file changes.
+        auto lent = config;
+        lent.replace(
+            lent.find(R"("layers": [])"), 12,
+            R"("clips": ["animations/Wave.gltf"], "layers": [{"clip": "Wave", "mask_joint": "left_upper_arm"}])");
+        const auto wave = [&](f32 degrees) {
+            const auto person = skin_fixtures::make_biped();
+            AnimClip3D clip;
+            clip.name = "mixamo.com";
+            clip.duration = 1;
+            clip.channels.resize(person.joint_count());
+            clip.channels[skin_fixtures::biped::elbow_l].rotation.times = {0, 1};
+            clip.channels[skin_fixtures::biped::elbow_l].rotation.values = {Quatf{},
+                                                                            Quatf::axis_angle({0, 0, 1}, degrees)};
+            write(scratch.path / "animations/Wave.gltf", skin_fixtures::make_animation_gltf(person, {clip}));
+        };
+        wave(30);
+        write(scratch.path / "animations/survivor.kinanimator", lent);
+        ok(session.reload_if_changed().value == SceneSession3DReload::Activated, "clips of another file refused");
+        const auto last_turn = [&] {
+            const auto hero = session.entity("hero");
+            const auto* clip = find_clip3d(hero, "Wave");
+            check(clip && !clip->channels.empty(), "clip of another file lost");
+            const auto& skeleton = hero.get<SkinnedMeshRenderer3D>()->model->skeletons[0];
+            const auto& turns = clip->channels[std::size_t(find_joint(skeleton, "left_lower_arm"))].rotation.values;
+            check(turns.size() == 2, "clip of another file not fitted");
+            return turns[1];
+        };
+        const auto before = last_turn();
+        wave(70);
+        check(session.reload_if_changed().value == SceneSession3DReload::Activated && !(last_turn() == before),
+              "edited clips not reloaded");
+        running = session.world();
+        write(scratch.path / "animations/Wave.gltf", "broken");
+        check(!session.reload_if_changed() && session.world() == running, "broken clips replaced scene");
+        wave(30);
+        check(session.reload_if_changed().value == SceneSession3DReload::Activated && last_turn() == before,
+              "clips failure did not recover");
     }
 }
 
@@ -1293,6 +1333,21 @@ void gpu_terrain(Renderer2D& renderer) {
         for (const auto& e : loaded.diagnostics)
             std::cerr << "terrain scene: " << e << '\n';
     check(session.active(), "the terrain scene failed");
+    {
+        // Exhaust the body pool for the first update, then retry with the
+        // same terrain and physics world after freeing the slot.
+        World3D limited{World3DConfig{.max_bodies = 1}};
+        const auto blocker = limited.create_body({.shape = Shape3D::box({1, 1, 1})});
+        check(blocker.valid(), "could not fill the physics world");
+        Terrains3D terrains{r3d, scratch.path, *surface};
+        Scene3D scene;
+        const auto failed = terrains.update(*session.world(), scene, &limited);
+        check(!failed && !failed.diagnostics.empty(), "missing terrain collision went unreported");
+        check(limited.destroy_body(blocker), "could not free the physics slot");
+        scene.clear();
+        check(terrains.update(*session.world(), scene, &limited), "terrain collision retry failed");
+        check(limited.raycast({132, 30, 32}, {132, -10, 32}), "terrain collision was not retried");
+    }
     renderer.clear();
     if (!session.render())
         for (const auto& e : session.diagnostics())

@@ -245,11 +245,16 @@ void light_fields() {
     assert(fields.patch_field(environment, "SceneEnvironment3D", "lod_enabled", true));
     assert(fields.patch_field(environment, "SceneEnvironment3D", "lod_error_pixels", 2.5f));
     assert(fields.patch_field(environment, "SceneEnvironment3D", "sun_shadow_strength", .4f));
+    assert(fields.patch_field(environment, "SceneEnvironment3D", "sun_shadow_angle", .53f));
     assert(fields.patch_field(environment, "SceneEnvironment3D", "fill_shadow", true));
     for (int i = 0; i < 2; ++i) {
         assert(frame.collect(scene) && scene.lod.enabled && scene.lod.error_pixels == 2.5f);
         assert(scene.lights.sun_shadow_strength == .4f && scene.lights.fill_shadow.enabled);
+        assert(scene.lights.sun_shadow_angle == .53f);
     }
+    environment.get_mut<SceneEnvironment3D>()->lights.sun_shadow_angle = -1;
+    assert(!frame.collect(scene) && !frame.diagnostics().empty());
+    environment.get_mut<SceneEnvironment3D>()->lights.sun_shadow_angle = 0;
     environment.get_mut<SceneEnvironment3D>()->lod.bias = -1;
     assert(!frame.collect(scene) && !frame.diagnostics().empty());
 }

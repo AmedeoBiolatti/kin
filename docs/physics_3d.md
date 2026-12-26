@@ -457,7 +457,8 @@ for (const kin::ContactEvent3D& e : bodies.events()) { auto entity = bodies.enti
 * `collider_from_mesh(entity)`: the GPU `Mesh3D` keeps no triangles, so a mesh entity gives only a box about its bounds;
   `collider_hull_from_mesh_data` and `collider_triangles_from_mesh_data` make a hull or a static triangle mesh from the `MeshData3D` the
   mesh was made from.
-* `ground_query_from_world(world, mask, ignore)` is a `GroundQuery3D` for foot placement (`IKConstraint3D::ground`): a raycast.
+* `ground_query_from_world(world, mask, ignore)` is a `GroundQuery3D` for foot placement (`IKConstraint3D::ground`): a raycast, and
+  the velocity of the body that it hits, for feet to ride along.
 
 ## Character controller
 
@@ -550,10 +551,12 @@ the parent, as a body is.
 code carries a character standing on it (`follow_transform`). `rebuild(entity)` makes the character again from the descriptor.
 
 **Animation.** `locomotion_animator()` is an `Animator3D` with a `ground` state (a 1D blend over `speed`: idle, walk, run clips) and an
-`air` state (a fall pose), crossfading on `airborne`; add a `CharacterAnimationLink3D` to the entity and the system sets `speed` (the
-ground speed), `airborne`, `crouching` and `vertical` after each step, and hands the animator's foot placer constraint `feet` the
+`air` state (a fall pose), changing on `airborne`; add a `CharacterAnimationLink3D` to the entity and the system sets `speed` (the
+ground speed), `forward` and `sideways` (the same the way the character faces, and to its right:
+[Walking one way and looking another](rendering_3d.md#walking-one-way-and-looking-another)), `airborne` (at once when it jumps, after 0.05 s when it falls, so that steep stairs do not flicker), `crouching` and `vertical` after each step, and hands the animator's foot placer constraint `feet` the
 physics world as its ground (`ground_query_from_world`, the character's own capsule and sensors left out) with weight 1 on the ground
-and 0 in the air. `drive_character_animator(animator, state, world)` does the same by hand.
+and 0 in the air. `locomotion_animator({.match_speed = true})` puts the clips at the speeds of their own steps and keeps the feet from
+sliding ([Walking at the right speed](rendering_3d.md#walking-at-the-right-speed)). `drive_character_animator(animator, state, world)` does the same by hand.
 
 ### The test level and the harness
 

@@ -158,14 +158,6 @@ const char* action_status(ActionStatus3D value) {
     }
     return "none";
 }
-const AnimClip3D* clip(EcsEntity actor, std::string_view name) {
-    if (const auto* skin = actor.get<SkinnedMeshRenderer3D>();
-        skin && skin->model && !skin->model->skeletons.empty() && skin->model->node_skeleton != 0)
-        return skin->model->find_clip(name);
-    if (const auto* rigid = actor.get<ModelRenderer3D>(); rigid && rigid->model && rigid->model->node_skeleton >= 0)
-        return rigid->model->find_clip(name, static_cast<u32>(rigid->model->node_skeleton));
-    return nullptr;
-}
 const char* status(SceneRequestStatus3D value) {
     switch (value) {
     case SceneRequestStatus3D::Invalid:
@@ -381,7 +373,7 @@ void bind_lua_scene3d(sol::state& lua, LuaScene3DBindings bindings) {
         if (sol::object selection = options["clip"]; selection != sol::nil) {
             if (animator->machine)
                 throw std::runtime_error("select authored animation states through parameters, not a base clip");
-            if (!name.empty() && !clip(actor, name))
+            if (!name.empty() && !find_clip3d(actor, name))
                 return false;
         }
         auto* own = actor.get_mut<Animator3D>();

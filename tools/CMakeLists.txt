@@ -54,7 +54,7 @@ if(KIN_EXPERIMENTAL_3D)
     add_executable(kin_outline3d outline3d/main.cpp)
     target_link_libraries(kin_outline3d PRIVATE kin::engine)
     kin_compile_glsl(_outline_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/outline3d/shaders"
-        SOURCES outline3d/outline.frag.glsl)
+        SOURCES outline3d/outline.frag.glsl outline3d/ink.frag.glsl)
     kin_embed_files(kin_outline3d NAME outline3d_shader FILES ${_outline_spv})
     if(BUILD_TESTING AND KIN_BUILD_TESTS AND KIN_HAS_GPU_RENDERER AND _outline_spv)
         add_test(NAME kin-outline3d-graph COMMAND kin_outline3d --test)
@@ -63,7 +63,7 @@ if(KIN_EXPERIMENTAL_3D)
     add_executable(kin_surface3d surface3d/main.cpp)
     target_link_libraries(kin_surface3d PRIVATE kin::engine)
     kin_compile_glsl(_surface_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/surface3d/shaders"
-        SOURCES surface3d/toon.frag.glsl surface3d/field.comp.glsl)
+        SOURCES surface3d/toon.frag.glsl surface3d/field.comp.glsl surface3d/streak.frag.glsl)
     kin_embed_files(kin_surface3d NAME surface3d_shader FILES ${_surface_spv})
     if(BUILD_TESTING AND KIN_BUILD_TESTS AND KIN_HAS_GPU_RENDERER)
         add_test(NAME kin-surface3d-graph COMMAND kin_surface3d --test)
@@ -93,10 +93,14 @@ if(KIN_EXPERIMENTAL_3D)
     if(BUILD_TESTING AND KIN_BUILD_TESTS AND KIN_ENABLE_AGENT_SERVER AND _preview_spv AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         find_package(Python3 QUIET COMPONENTS Interpreter)
         if(Python3_Interpreter_FOUND)
+            if(KIN_ENABLE_PHYSICS3D)
+                set(_preview_character --character "${CMAKE_CURRENT_SOURCE_DIR}/../examples/camp_walk/content")
+            endif()
             add_test(NAME kin-asset-preview
                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/asset_preview/smoke.py"
                     --binary $<TARGET_FILE:kin_asset_preview>
                     --model "${CMAKE_CURRENT_SOURCE_DIR}/../examples/content/models/crate.glb"
+                    ${_preview_character}
                     --output "${CMAKE_CURRENT_BINARY_DIR}/asset-preview-smoke")
             set_tests_properties(kin-asset-preview PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77 RUN_SERIAL TRUE ENVIRONMENT "KIN_RENDER_BACKEND=gpu")
         endif()

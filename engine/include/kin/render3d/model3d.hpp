@@ -118,6 +118,7 @@ struct ModelData3D {
     // Parsing can retain unsupported content for inspection. Asset loaders reject
     // this whole model when nonempty; tools must check before calling it drawable.
     std::vector<std::string> asset_diagnostics;
+    std::vector<std::filesystem::path> source_files; // read_model_clips': the file, and those its buffers are in
 };
 
 class Model3D {
@@ -215,6 +216,10 @@ private:
 // check result->asset_diagnostics before using it as drawable content. Asset loaders reject these diagnostics as a
 // whole.
 Result3D<ModelData3D> read_model_data(std::string_view bytes, const std::filesystem::path& path);
+// The skeletons and clips alone of a glTF file in kin's content (parts empty), to play on another model
+// (kin/render3d/retarget3d.hpp). The file needs no mesh: without a skin, the skeleton is the nodes it animates and all
+// that hang together with them. Fails when it has no animation of joints.
+Result3D<ModelData3D> read_model_clips(const std::filesystem::path& path);
 
 // A model watcher. Construction does no I/O; poll() loads initially and when the file changes.
 class ModelFile3D {

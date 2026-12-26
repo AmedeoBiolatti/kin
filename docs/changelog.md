@@ -23,6 +23,64 @@ releases may change APIs.
 - Packs leave out editors' source files (`.blend` and its `.blend1` backups, `.psd`, `.xcf`, `.kra`, `.aseprite`,
   and the like), and `kin_game(... PACK_EXCLUDE <pattern>...)` / `kin_pack create ... --exclude <pattern>` leave out
   more (`kin::content_pack_excludes`). `kin_pack` says how many files it left out.
+- The opt-in [Vulkan experiment](../experimental/vulkan_native_access/README.md)
+  adds hardware ray queries for sun shadows, diffuse GI and glossy reflections.
+  Standard builds keep the existing rendering paths.
+- [Hybrid reflections](rendering_3d.md#experimental-vulkan-ray-reflections) combine
+  screen-space hits with hardware rays through linked portals. Reflected surfaces
+  receive local lighting and sunlight. Enable `scene.ssr.native_second_bounce`
+  for a second reflection on polished surfaces. Rebuild cooked materials and
+  surface shaders to include clear coat and dielectric specular in hardware reflections.
+  Hardware rays can now hit skinned meshes outside the camera view. Glossy history
+  supports mixed scenes with TAA, local lighting and fog.
+- Direct sunlight can cross two portal links in raster views, voxel lighting and
+  hardware reflections. Reflected point lights and spotlights can also cross two links.
+- Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
+  with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
+  The default of zero keeps the fixed filter.
+- Point and spot lights can shine through [one linked portal](rendering_3d.md#mirrors-and-portals)
+  onto surfaces, into diffuse GI and through volumetric fog. Rebuild cooked materials
+  and custom surface shaders to include the new lighting path.
+- `kin_import_material godot --graphs` preserves [backlighting](rendering_quality.md#q4-materials)
+  from lit Standard and ORM materials and the VisualShader Backlight output.
+- Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
+  with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
+  before or after temporal resolve and reuse the view's depth and normals.
+- `AnimationPlayer3D::transition_to` and `transition_to_blend` [change clips by
+  inertialization](rendering_3d.md#skinned-meshes): the new clip plays at once and the old
+  pose's difference and speed die away. `previous_pose()` gives the pose of the step before.
+- `Animator3D::once` (`"once"` in a `.kinanimator`) lists the states that play through once, and
+  a transition on `finished` leaves them at their end.
+- `.kinanimator` files set [foot locking, knee and elbow hinges and look-at limits](rendering_3d.md#authored-animation-configuration),
+  which were C++ only.
+- 3D characters [play animations made for other rigs](rendering_3d.md#clips-from-other-files):
+  list the files under `"clips"` in a `.kinanimator`, or give `Animator3D::library` a
+  `ClipLibrary3D`. Human rigs are matched part by part from their joints' names; `retarget_clip`
+  and `read_model_clips` do one clip at a time.
+- 3D walks and runs [keep pace with the ground](rendering_3d.md#walking-at-the-right-speed): kin measures
+  how fast each clip's feet go, so blend entries need no positions and planted feet stay in place.
+  `"footsteps"` in a `.kinanimator` gives an event as each foot comes down.
+- 3D blends take a second parameter, for characters that [walk one way and look another](rendering_3d.md#walking-one-way-and-looking-another):
+  `BlendSpace::across`, with `forward` and `sideways` set by `CharacterAnimationLink3D`.
+- 3D characters [lean into turns, starts and stops](rendering_3d.md#leaning-and-joints-that-swing) (`Animator3D::lean`), and hair,
+  straps and tails [swing by themselves](rendering_3d.md#leaning-and-joints-that-swing) (`Animator3D::springs`).
+- An `Animator3D` layer can [show by a parameter](rendering_3d.md#layers-that-come-and-go), and one-shot actions play beside each
+  other in [different slots](rendering_3d.md#one-shot-character-actions).
+- 3D characters [set their feet on stairs, slopes and rough ground](rendering_3d.md#inverse-kinematics): a foot
+  in the air is taken over what is on its way to where it lands, on one stair rather than across its edge, and the
+  hips climb evenly. One that is put down stays there, on a lift or a train too; a body that stops or turns makes it
+  take a step. Both need a `foot_placer`; `AnimationPlayer3D::foot_step` tells when and where each foot comes down. A
+  character that loses the ground for less than 0.05 s, as on steep stairs, is not shown falling.
+- Masks, IK chains, attachments and ragdoll subtrees take [parts of the body](rendering_3d.md#clips-from-other-files)
+  (`"left_hand"`) as well as joints' names, and a `foot_placer` finds the hips and legs by itself.
+- `kin_asset_preview --animator` plays a model by its `.kinanimator` [over the ground](asset_preview.md#a-character-and-its-animator),
+  with its parameters on sliders and its actions on buttons, and loads the files again as they are saved. `K` draws a
+  model's joints over it.
+- `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
+  graph with per-operation CPU timings. The stock template remains available before rendering.
+- In native ray builds, [short rays](rendering_3d.md#experimental-vulkan-ray-reflections) can add the
+  bounce light that probes are too far apart to see, such as in a window's recess or at a kerb's
+  foot. Set `GiProbes3D::native_near_reach` in world units. The default of zero is off.
 
 ### Changed
 
@@ -33,9 +91,66 @@ releases may change APIs.
 - `kin_game` warns about arguments it does not know (they were ignored silently).
 - The `desktop-shipping`, `hex-shipping` and `signal-siege-shipping` presets, which are not `KIN_SHIPPING` builds, are
   now `desktop-size`, `hex-size` and `signal-siege-size`.
+- 3D characters change clips and states by inertialization instead of a linear crossfade. A
+  one-shot action that replaces another goes straight into it instead of through the locomotion pose.
+- 3D blends line up the steps of their clips, so a walk and a run that start on different feet no
+  longer cross their legs, and an `Animator3D` changes between walking states without a skip. Feet are
+  put where they are in the clips on average, so they stay on the floor.
+- 3D blends follow their parameters over a tenth of a second (`BlendSpace::ease_seconds`), so a character that
+  stops, turns or meets a stair does not jump to another pose. One that matches its speed sets off with a whole step.
+- `FootPlacementOptions3D::lock_feet` is on, and `max_pelvis_raise` 0.3 m, by default.
+- Giving an `Animator3D` layer another clip or mask changes the picture over the layer's
+  `fade_seconds` instead of at once (0 is a cut).
+- 3D characters are drawn in a pose between the last two fixed steps, as their bodies already were,
+  so they move evenly at display rates above the step rate.
+- 3D bounce light follows a changed sun, sky or lamp, or a door that has come to rest, within two
+  sweeps of the probe grid. Its voxel windows stay over `global_illumination.area` instead of
+  covering empty space outside it. Pictures of scenes with GI can differ slightly from before.
+- Moving scenes with GI cost less on the CPU and GPU: only changed blocks are voxelized, and the
+  lists behind them are kept between renders.
+- The main 3D pass drops the shader code for features a scene does not use (portals,
+  reflection probes, screen reflections, lamps and others). The leaner pipelines are
+  compiled in the background and give the same picture. Set
+  `Scene3D::debug.shaders_without_unused = false` to compare. Rebuild cooked materials
+  and custom surface shaders to benefit.
+- Ambient occlusion in views of 1.5 million pixels or more costs about a sixth less, with
+  the same picture.
+- Applying the probes' bounce light to a view costs 10-14% less, with the same picture, in
+  scenes without portal lamps or adaptive native-ray histories.
+- Vulkan warm-up builds up to four mesh pipelines concurrently and prepares the
+  light variants needed when screen-space reflection history becomes available.
+- Native 3D views batch compatible meshes submitted individually each frame and do less work
+  for cascaded shadows and temporal anti-aliasing. See the [performance measurements](rendering_measurements.md#cascades-temporal-resolve-and-dynamic-submissions-2026-12-12)
+  for the tested scenes and the cost of the new index uploads.
+- Native 3D views reuse the last two frame plans at the same resolution. Glow reuses one
+  half-size RGBA16F texture. [Reference mode](rendering_validation.md#comparing-stock-frame-plans)
+  keeps a single plan, separate glow output and unfused screen-space blurs for comparisons.
 
 ### Fixed
 
+- Workers can wait for a queued child job even with a single background slot. Pathfinding reports exceptions
+  from cost and post-processing hooks without hanging, and direct paths respect diagonal and corner settings.
+- Scene saves preserve their creation time, refresh their update time and refuse to overwrite a slot during a
+  scene change before the new scene has entered.
+- Async assets finish loading in the language originally requested. Unloading selects the current language's
+  file. Driven servers finish loading assets before each tick even when drawing frames.
+- The caret in `ui2::TextEdit` can move across soft wraps with the arrow keys.
+- Terrain collision reports failed physics updates and retries them.
+- 3D: a state machine's `finished` condition fires for a state that does not repeat (it never did),
+  and `.kinanimator` files accept it. A transition's `blend` time is used when the animator has no
+  entry in `fades` for it, instead of being ignored.
+- GPU: keep upload staging reusable across frames. `Renderer2D::trim_upload_staging()` moves optional shrinking to
+  app-selected loading boundaries, where a submission can reclaim the old Vulkan allocations.
+- [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
+  crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
+  moving lamps more closely where their beams overlap.
+- 3D [screen-space reflections](rendering_quality.md#q3-reflections) fall back to local probes or the
+  environment when a newly visible surface would otherwise reflect the previous frame's blocker.
+- 3D: a new view with GI and exact area lights no longer starts with area light left in its memory by
+  an earlier view, and repeated runs of such a scene draw the same picture.
+- 3D GI probes now trace through empty parts of partially covered voxels on both sides of surfaces.
+  Local one-sided back hits no longer dim the irradiance of an active probe. See the
+  [quality and cost measurements](rendering_quality.md#q2-indirect-light).
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
   targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
   was added or removed. The same held in reflection captures of a scene drawn with TAA.

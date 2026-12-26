@@ -92,7 +92,11 @@ std::string gpu_backend_error() {
     return g_gpu_backend_error;
 }
 
-std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsync, bool allow_gpu) {
+std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsync, bool allow_gpu
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    , bool native_ray_query
+#endif
+) {
     const auto choice = requested_renderer();
 #if defined(__ANDROID__)
     // A phone draws at its display's rate, never faster: frames it cannot show
@@ -107,11 +111,19 @@ std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsy
     return std::make_unique<SdlRenderer2DBackend>(window, vsync);
 #elif !KIN_HAS_SDL_RENDERER
     // No fallback is compiled into this profile. Propagate device errors.
-    return std::make_unique<GpuRenderer2DBackend>(window, vsync);
+    return std::make_unique<GpuRenderer2DBackend>(window, vsync
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                , native_ray_query
+#endif
+            );
 #else
     if ((allow_gpu || choice == RendererRequest::Gpu) && choice != RendererRequest::Sdl) {
         try {
-            auto backend = std::make_unique<GpuRenderer2DBackend>(window, vsync);
+            auto backend = std::make_unique<GpuRenderer2DBackend>(window, vsync
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                , native_ray_query
+#endif
+            );
             set_gpu_backend_error({});
             return backend;
         } catch (const std::exception& e) {
@@ -311,6 +323,10 @@ RendererBackendStats Renderer2D::backend_stats() const {
 
 void Renderer2D::reset_backend_stats() {
     _backend->reset_stats();
+}
+
+void Renderer2D::trim_upload_staging() {
+    _backend->trim_upload_staging();
 }
 
 Renderer2D::GpuScope::~GpuScope() {

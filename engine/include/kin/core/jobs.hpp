@@ -81,16 +81,7 @@ struct JobStateBase {
         const JobStatus s = status.load(std::memory_order_acquire);
         return s == JobStatus::Done || s == JobStatus::Cancelled;
     }
-    void wait() const {
-        if (progress) {
-            while (!is_finished()) {
-                progress();
-            }
-            return;
-        }
-        std::unique_lock lock{mutex};
-        finished.wait(lock, [this] { return is_finished(); });
-    }
+    void wait() const;
     void finish(JobStatus final_status) {
         {
             std::lock_guard lock{mutex};
@@ -144,6 +135,7 @@ public:
         return _state && _state->status.load(std::memory_order_acquire) == detail::JobStatus::Cancelled;
     }
 
+    // A worker waiting for queued work on its pool runs that job itself.
     // Waits, then returns the result. Rethrows the job's exception; throws
     // std::runtime_error when the job was cancelled before it ran.
     std::add_lvalue_reference_t<T> get() {
@@ -219,6 +211,7 @@ public:
     JobSystemStats stats() const;
 
 private:
+    friend struct detail::JobStateBase;
     using StatePtr = std::shared_ptr<detail::JobStateBase>;
 
     template<typename F, typename Then>
@@ -226,7 +219,8 @@ private:
 
     void enqueue(StatePtr state, bool has_then);
     void worker_loop();
-    bool run_one();
+    bool run_one(const detail::JobStateBase* wanted = nullptr);
+    void run_job(std::unique_lock<std::mutex>& lock, const StatePtr& job);
 
     // One parallel_for's bookkeeping; see parallel_for().
     struct ParallelRun {

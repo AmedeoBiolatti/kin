@@ -48,6 +48,9 @@ public:
     u32 samplers() const { return _samplers; }
     // Fragment storage buffer slots (after the samplers in set 2).
     u32 storage_buffers() const { return _storage_buffers; }
+    u32 uniform_buffers() const { return _uniform_buffers; }
+    // One of the engine's own: its SPIR-V, for the life of the program (from_embedded); empty for another.
+    std::span<const u8> embedded_code() const { return _embedded; }
     bool belongs_to(SDL_GPUDevice* device) const { return _device && *_device == device; }
     explicit operator bool() const { return _shader && _device && *_device; }
 
@@ -58,6 +61,8 @@ private:
     SDL_GPUShader* _shader = nullptr;
     u32 _samplers = 0;
     u32 _storage_buffers = 0;
+    u32 _uniform_buffers = 0;
+    std::span<const u8> _embedded;
 };
 
 std::vector<u8> read_shader_file(const std::filesystem::path& path);

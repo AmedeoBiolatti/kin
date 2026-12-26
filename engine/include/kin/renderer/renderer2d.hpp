@@ -45,7 +45,11 @@ struct CompressedImage;
 // Fixed profiles reject conflicting overrides. GPU-only headless apps require
 // a real video driver (their window can remain hidden).
 std::unique_ptr<IRenderer2DBackend> make_render_backend(Window& window, bool vsync = false,
-                                                        bool allow_gpu = true);
+                                                        bool allow_gpu = true
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                                                     , bool native_ray_query = false
+#endif
+);
 
 // Why make_render_backend's last try at the SDL_GPU backend failed (no Vulkan
 // driver, a device too old...), where it then fell back to SDL_Renderer; empty
@@ -206,6 +210,9 @@ public:
     IRendererBackend3D* renderer_3d();
     RendererBackendStats backend_stats() const;
     void reset_backend_stats();
+    // Retire oversized shared upload staging after sustained lower demand.
+    // Call at a loading boundary where backend cleanup can run on submission.
+    void trim_upload_staging();
     // GPU time per frame in backend_stats().last_gpu_frame_ms (SDL_GPU only; off
     // by default, as it costs a fence per frame and a waiting thread).
     void set_gpu_timing_enabled(bool enabled);

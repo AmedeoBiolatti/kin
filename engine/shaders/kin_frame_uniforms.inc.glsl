@@ -18,14 +18,15 @@ layout(set = 3, binding = KIN_FRAME_BINDING) uniform Frame {
                         // w: 1 with an environment (else the hemisphere)
     mat4 environment_matrix; // world to the environment's space
     mat4 shadow_matrix[4]; // world to the shadow map's clip space, a cascade each
-    vec4 shadow;        // x: cascades, y: receiver-plane PCF correction, z: a texel (uv)
-    vec4 cascade_bias[4]; // per cascade: x: depth bias, y: normal offset (world units)
+    vec4 shadow;        // cascades, receiver-plane correction, texel (uv), tangent of the sun's angular radius
+    vec4 cascade_bias[4]; // depth bias, normal offset (world units), zw: filter radii per unit depth (texels)
     vec4 cascade_end;   // the view depth where each cascade ends
     vec4 cascade_blend; // and where it starts to fade into the next
     vec4 cascade_forward; // xyz: the camera's forward, to measure view depth along
     vec4 occlusion;     // x: 1 with ambient occlusion, y: 1 with contact shadows, zw: 1 / the view's size
     vec4 lights[MAX_LIGHTS * 2]; // position.xyz and radius; colour.rgb (linear)
-    vec4 gi;            // x: 1 when global illumination's probes light the scene (their light on the view, uGiLight);
+    vec4 gi;            // x: 1 when global illumination's probes light the scene (their light on the view, uGiLight),
+                        // 2 with traced near light in it (near_light_resolve.comp), which replaces occlusion on it;
                         // y: 1 with area lights (uGiCoverage holds their light, gi_area.comp), z: their emitters
                         // (KinAreaShading), w: the probes' strength (the area lights' too)
     vec4 grid;          // x: 1 when the light grid lights this pass (KIN_LIGHT_GRID), y: a tile's side (pixels), z: the
@@ -34,15 +35,16 @@ layout(set = 3, binding = KIN_FRAME_BINDING) uniform Frame {
     vec4 time;          // x: Scene3D::time (seconds), for materials that move;
                         // y: 1 without Scene3D::specular_multiscatter; z: the surface channel drawn in place of
                         // the light (RenderDebugOptions3D::surface_channel: 0 none, a bake's)
+                        // w: private stand-in bake, normal and ORM alpha carry the clear coat
     vec4 probes;        // x: the reflection probes this pass reads (Lights3D::reflection_probes), y: their last level
     // Six a probe (kin_probe_reflection): the boxes' world-to-local rows (xyz) with their centre (w); the influence
     // box's half extents and blend; the parallax box's half extents (0: none) and the intensity; where it was
     // captured and its layer of uEnvSpecular (negative: no diffuse light from it).
     vec4 probe[16 * 6];
     vec4 ssr;           // screen-space reflections (Scene3D::ssr): x: 1 when this pass reads them, yz: their grid's
-                        // size (half the view's), w: the roughness past which there are none
+                        // size (one trace per pixel), w: the roughness past which there are none
     vec4 ssr_pyramid;   // the previous frame's picture in their buffer (ssr_pyramid.comp): x: levels, y: the previous
-                        // projection's [1][1], z: level 0's first word
+                        // projection's [1][1], z: level 0's first word, w: its packed width and height
     mat4 ssr_previous;  // world to the previous frame's clip space (unjittered)
     vec4 portal_sun; // count, shadow texel (uv), sun shadow strength
     KinPortalSun portal[8];
