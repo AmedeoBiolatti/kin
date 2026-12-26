@@ -1,5 +1,6 @@
 // Shared shadow sampling. The caller supplies frame, locals, vWorld,
 // material.params.z and shadow_offset_normal(n).
+#include "kin_features.inc.glsl"
 
 // Keep the larger filter out of the plain mesh pipelines. Even a uniform
 // branch around it increases their register pressure on some GPUs.
@@ -48,7 +49,7 @@ float soft_sun(int k, vec2 uv, float ref, vec2 gradient) {
 
 bool sun_derivatives() {
 #ifdef KIN_LIGHTS
-    return frame.shadow.y > 0.5 || frame.shadow.w > 0.0;
+    return frame.shadow.y > 0.5 || (KIN_HAS_SOFT_SUN && frame.shadow.w > 0.0);
 #else
     return frame.shadow.y > 0.5;
 #endif
@@ -79,7 +80,7 @@ float cascade_light(int k, vec3 n, vec3 world_dx, vec3 world_dy) {
         }
     }
 #ifdef KIN_LIGHTS
-    if (frame.shadow.w > 0.0) {
+    if (KIN_HAS_SOFT_SUN && frame.shadow.w > 0.0) {
         // Fractional disk offsets have independent bilinear phases.
         float bias = frame.shadow.z * (abs(gradient.x) + abs(gradient.y));
         float lit = soft_sun(k, uv, ndc.z + frame.cascade_bias[k].x + bias, gradient);
@@ -111,7 +112,7 @@ float cascade_light(int k, vec3 n, vec3 world_dx, vec3 world_dy) {
 float sunlight(vec3 n, vec3 world_dx, vec3 world_dy) {
     // The ordinary world-space sun stops at a portal; its transported path is shaded separately.
 #ifdef KIN_PORTAL_SUN
-    for (int i = 0; i < int(frame.portal_sun.x); ++i) {
+    for (int i = 0; i < (KIN_HAS_PORTALS ? int(frame.portal_sun.x) : 0); ++i) {
         if (kin_portal_crossing(frame.portal[i], vWorld, frame.sun_direction.xyz, false)) {
             return 0.0;
         }

@@ -168,7 +168,8 @@ public:
 // What the GI scene takes in of a surface material (SurfaceTraits3D::gi): a stand-in drawn from the surface (its
 // colour and emission over a square); the material without the surface (its colour and emission fields, not its maps,
 // as kin's stock material makes them); nothing (it neither shades nor lights the GI: see-through water).
-enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain };
+// WorldXZ samples the same stand-in as StandIn, tiled every four world units on XZ instead of using mesh UVs.
+enum class SurfaceGi3D : u8 { StandIn, Fields, None, Terrain, WorldXZ };
 
 struct SurfaceTraits3D {
     // It makes its own emission: the GI scene takes in the stand-in's, whatever the material's emission fields say.
@@ -902,8 +903,11 @@ struct GiProbes3D {
     // Probes updated each render: those new to their window first, then the others in turn, the levels sharing them
     // 4 : 2 : 1 from the nearest (0: as many as a million rays allow).
     u32 per_render = 2048;
-    // How much of a probe's last answer an update keeps (0 to 0.99): more is steadier, slower. A young probe keeps
-    // less: the mean of its updates so far, until that weighs as much.
+    // Maximum share of the previous result to keep (0 to 0.99). Young probes limit this by age.
+    // When the grid takes multiple batches to fill, the first three lighting samples get weights 1, 2, 3
+    // before applying history limits. Distance moments use equal weights during startup.
+    // After the sun, the sky or a lamp changed, or a door or a wall moved and came to rest, a probe whose light differs
+    // by more than its noise starts again: a long history need not be shortened to keep up with them.
     f32 hysteresis = 0.97f;
     f32 intensity = 1.0f; // their light's strength
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
@@ -916,7 +920,15 @@ struct GiProbes3D {
     bool native_adaptive_history = false;
     // Fixed per-view arena for geometry, hit attributes and acceleration structures.
     u64 max_native_bytes = 32ull * 1024 * 1024;
+    // How far (world units, off at 0) short rays look for what the probes are too coarse to see near each receiver: a
+    // window's recess, a kerb's foot, folds. Its light replaces the probes' from there, and ambient occlusion on it.
+    // About a metre at human scale. Needs temporal anti-aliasing. Lights its hits, and holds its scene, as
+    // Scene3D::ssr's rays do (its max_distance and max_native_bytes), which need not be enabled.
+    f32 native_near_reach = 0.0f;
 #endif
+    // Smooth diffuse probe noise across a continuous receiver in the view. Radius in finest probe spacings
+    // (0 to 2, off at 0). Larger footprints trade indirect shadow detail for steadier lighting.
+    f32 filter_radius = 0.0f;
 };
 
 // Global illumination (docs/rendering_3d.md, "Global illumination"; docs/3d_plan.md, G5): light that reaches a surface

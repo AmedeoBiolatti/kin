@@ -1,8 +1,21 @@
 #include "gpu_pipeline_cache.hpp"
 
+#include "gpu_memory.hpp"
+#include "gpu_shader.hpp"
+#include "gpu_shader_features.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
+#include <deque>
+#include <kin/core/jobs.hpp>
 #include <kin/platform/log.hpp>
+#include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <unordered_set>
 
 namespace kin::gpu {
 
@@ -79,12 +92,153 @@ void set_blend(SDL_GPUColorTargetBlendState& blend, GpuBlendMode mode) {
 
 } // namespace
 
+// Makes the pipelines without unused features one after another beside the game, on a thread of its own: tens of
+// milliseconds each on a cold driver cache, which a job system's worker would keep from the frame's own jobs.
+struct GpuPipelineCache::Worker {
+    struct Job {
+        GpuPipelineKey key;
+        SDL_GPUShader* fragment = nullptr;
+        SDL_GPUGraphicsPipeline* pipeline = nullptr;
+        u64 elapsed = 0;
+    };
+
+    explicit Worker(const GpuPipelineCache& owner) : cache(owner), thread([this] { run(); }) {}
+    ~Worker() {
+        {
+            const std::lock_guard lock{mutex};
+            stop = true;
+        }
+        changed.notify_all();
+        thread.join();
+    }
+
+    void run() {
+        SDL_SetCurrentThreadPriority(SDL_THREAD_PRIORITY_LOW);
+        std::unique_lock lock{mutex};
+        for (;;) {
+            changed.wait(lock, [&] { return stop || !queue.empty(); });
+            if (stop)
+                return;
+            Job job = queue.front();
+            queue.pop_front();
+            running = job.key.fragment;
+            lock.unlock();
+            const u64 start = SDL_GetTicksNS();
+            job.pipeline = cache.create(job.key, job.fragment);
+            job.elapsed = SDL_GetTicksNS() - start;
+            lock.lock();
+            running = nullptr;
+            done.push_back(job);
+            changed.notify_all();
+        }
+    }
+
+    const GpuPipelineCache& cache;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Job> queue;
+    std::vector<Job> done;
+    SDL_GPUShader* running = nullptr; // the shader of the one being made
+    bool stop = false;
+    std::thread thread; // last: it uses the rest
+};
+
+GpuPipelineCache::GpuPipelineCache() = default;
+
 GpuPipelineCache::~GpuPipelineCache() {
     destroy();
 }
 
+void GpuPipelineCache::offer(const GpuShader& fragment, std::span<const u8> code, bool keep) {
+    // (A shader that is gone may have left its address to this one.)
+    if (_features.contains(fragment.handle()))
+        forget(fragment.handle());
+    const u32 has = KIN_ENABLE_THREADS && fragment ? shader_features(code) : 0;
+    constexpr std::size_t most_kept = 32 * 1024 * 1024;
+    if (!has || (keep && _kept_bytes + code.size() > most_kept))
+        return;
+    Features& f = _features[fragment.handle()];
+    if (keep) {
+        f.kept.assign(code.begin(), code.end());
+        _kept_bytes += code.size();
+    }
+    f.code = keep ? std::span<const u8>{f.kept} : code;
+    f.has = has;
+    f.info.code_size = code.size();
+    f.info.entrypoint = "main";
+    f.info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    f.info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    f.info.num_uniform_buffers = fragment.uniform_buffers();
+    f.info.num_samplers = fragment.samplers();
+    f.info.num_storage_buffers = fragment.storage_buffers();
+}
+
+void GpuPipelineCache::ask(const GpuPipelineKey& key, Features& features) {
+    if (!_asked.insert(key).second)
+        return;
+    auto made = std::ranges::find(features.without, key.without, [](const auto& entry) { return entry.first; });
+    if (made == features.without.end()) {
+        const std::vector<u8> code = shader_without(features.code, key.without);
+        features.info.code = code.data();
+        SDL_GPUShader* shader = tracked_create_shader(_device, &features.info);
+        features.info.code = nullptr;
+        if (!shader)
+            return; // (the whole one goes on being used)
+        features.without.push_back({key.without, shader});
+        made = std::prev(features.without.end());
+    }
+    if (!_worker)
+        _worker = std::make_unique<Worker>(*this);
+    {
+        const std::lock_guard lock{_worker->mutex};
+        _worker->queue.push_back({key, made->second});
+    }
+    ++_pending;
+    _worker->changed.notify_all();
+}
+
+void GpuPipelineCache::collect() {
+    if (!_pending)
+        return;
+    std::vector<Worker::Job> done;
+    {
+        const std::lock_guard lock{_worker->mutex};
+        done.swap(_worker->done);
+    }
+    if (done.empty())
+        return;
+    for (const auto& job : done)
+        remember(job.key, job.pipeline, job.elapsed);
+    _pending -= done.size();
+    ++_revision; // (draws that kept the whole one ask again)
+}
+
+void GpuPipelineCache::drop_features(SDL_GPUShader* fragment) {
+    const auto it = _features.find(fragment);
+    if (it == _features.end())
+        return;
+    if (_worker) {
+        std::unique_lock lock{_worker->mutex};
+        _pending -= std::erase_if(_worker->queue, [&](const auto& job) { return job.key.fragment == fragment; });
+        _worker->changed.wait(lock, [&] { return _worker->running != fragment; });
+        _pending -= std::erase_if(_worker->done, [&](const auto& job) {
+            if (job.key.fragment != fragment)
+                return false;
+            if (job.pipeline)
+                SDL_ReleaseGPUGraphicsPipeline(_device, job.pipeline);
+            return true;
+        });
+    }
+    std::erase_if(_asked, [&](const GpuPipelineKey& key) { return key.fragment == fragment; });
+    for (const auto& [without, shader] : it->second.without)
+        tracked_release_shader(_device, shader);
+    _kept_bytes -= it->second.kept.size();
+    _features.erase(it);
+}
+
 void GpuPipelineCache::forget(SDL_GPUShader* fragment) {
     ++_revision;
+    drop_features(fragment);
     std::erase_if(_entries, [&](const Entry& e) {
         if (e.key.fragment != fragment) {
             return false;
@@ -102,6 +256,10 @@ void GpuPipelineCache::forget(SDL_GPUShader* fragment) {
 
 void GpuPipelineCache::destroy() {
     ++_revision;
+    while (!_features.empty())
+        drop_features(_features.begin()->first);
+    _worker.reset();
+    _pending = 0;
     if (_device) {
         for (Entry& e : _entries) {
             if (e.pipeline) {
@@ -125,10 +283,24 @@ std::size_t GpuPipelineCache::Hash::operator()(const GpuPipelineKey& key) const 
     mix(u64(key.blend) | u64(key.layout) << 8 | u64(key.stencil) << 16 | u64(key.depth) << 24 | u64(key.cull) << 32 |
         u64(key.samples) << 40 | u64(key.depth_only) << 48);
     mix(u64(key.format) | u64(key.depth_stencil) << 32);
+    if (key.without)
+        mix(key.without);
     return static_cast<std::size_t>(h);
 }
 
 SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
+    if (key.without) {
+        GpuPipelineKey wanted = key;
+        const auto features = _features.find(key.fragment);
+        wanted.without = features == _features.end() ? 0 : key.without & features->second.has;
+        if (wanted.without) {
+            if (const auto it = _index.find(wanted); it != _index.end())
+                return _entries[it->second].pipeline;
+            ask(wanted, features->second);
+            wanted.without = 0;
+        }
+        return get(wanted);
+    }
     if (const auto it = _index.find(key); it != _index.end())
         return _entries[it->second].pipeline;
     if (!_device || !key.vertex || !key.fragment) {
@@ -141,6 +313,58 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
         }
         _failed.erase(it);
     }
+    const u64 start = SDL_GetTicksNS();
+    auto* pipeline = create(key);
+    return remember(key, pipeline, SDL_GetTicksNS() - start);
+}
+
+void GpuPipelineCache::warm(std::span<const GpuPipelineKey> keys, JobSystem* jobs) {
+    if (!_device)
+        return;
+    std::unordered_set<GpuPipelineKey, Hash> seen;
+    struct Pending {
+        GpuPipelineKey key;
+        SDL_GPUGraphicsPipeline* pipeline = nullptr;
+        u64 elapsed = 0;
+    };
+    std::vector<Pending> pending;
+    for (const auto& key : keys) {
+        if (key.vertex && key.fragment && !_index.contains(key) && seen.insert(key).second) {
+            if (_failed.contains(key))
+                get(key); // honour the ordinary retry interval
+            else
+                pending.push_back({key});
+        }
+    }
+    // Leave small batches, cooperative jobs and other backends on the calling thread.
+    if (!KIN_ENABLE_THREADS || pending.size() < 4 || (jobs && !jobs->worker_count()) ||
+        SDL_strcmp(SDL_GetGPUDeviceDriver(_device), "vulkan") != 0) {
+        for (const auto& entry : pending)
+            get(entry.key);
+        return;
+    }
+    // Bound driver memory even on machines with many cores. Games without a job system
+    // need the workers only while loading a cold batch.
+    std::optional<JobSystem> local;
+    if (!jobs)
+        jobs = &local.emplace(JobSystemConfig{.workers = 3});
+    std::atomic_size_t next = 0;
+    jobs->parallel_for(std::min(4, jobs->worker_count() + 1), [&](i32) {
+        for (;;) {
+            const auto i = next.fetch_add(1, std::memory_order_relaxed);
+            if (i >= pending.size())
+                return;
+            auto& entry = pending[i];
+            const u64 start = SDL_GetTicksNS();
+            entry.pipeline = create(entry.key);
+            entry.elapsed = SDL_GetTicksNS() - start;
+        }
+    });
+    for (const auto& entry : pending)
+        remember(entry.key, entry.pipeline, entry.elapsed);
+}
+
+SDL_GPUGraphicsPipeline* GpuPipelineCache::create(const GpuPipelineKey& key, SDL_GPUShader* fragment) const {
     const GpuVertexLayout layout = key.layout;
     const GpuStencilOp stencil = key.stencil;
 
@@ -267,7 +491,7 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
 
     SDL_GPUGraphicsPipelineCreateInfo info{};
     info.vertex_shader = key.vertex;
-    info.fragment_shader = key.fragment;
+    info.fragment_shader = fragment ? fragment : key.fragment;
     info.vertex_input_state = vertex_input;
     info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
     info.rasterizer_state.fill_mode = key.wireframe ? SDL_GPU_FILLMODE_LINE : SDL_GPU_FILLMODE_FILL;
@@ -306,10 +530,16 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
         info.depth_stencil_state.write_mask = stencil_write ? 0xFF : 0x00;
     }
 
-    const u64 start_ns = SDL_GetTicksNS();
     SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(_device, &info);
     if (!pipeline) {
         KIN_LOG_WARN_F("render", "pipeline not made", (LogFields{{.name = "reason", .value = SDL_GetError()}}));
+    }
+    return pipeline;
+}
+
+SDL_GPUGraphicsPipeline* GpuPipelineCache::remember(const GpuPipelineKey& key, SDL_GPUGraphicsPipeline* pipeline,
+                                                   u64 elapsed) {
+    if (!pipeline) {
         _failed.emplace(key, 1000u);
         return nullptr;
     }
@@ -317,7 +547,7 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::get(const GpuPipelineKey& key) {
     // cold driver cache).
     KIN_LOG_DEBUG_F(
         "render", "pipeline created",
-        (LogFields{{.name = "ms", .value = std::to_string(static_cast<f64>(SDL_GetTicksNS() - start_ns) / 1e6)},
+        (LogFields{{.name = "ms", .value = std::to_string(static_cast<f64>(elapsed) / 1e6)},
                    {.name = "pipelines", .value = std::to_string(_entries.size() + 1)}}));
     _index.emplace(key, _entries.size());
     _entries.push_back(Entry{key, pipeline});

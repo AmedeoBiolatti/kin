@@ -423,9 +423,23 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     }
     stats.ray_reflections_blas_builds = stats.ray_reflections_tlas_builds = stats.ray_reflections_native_bytes = 0;
     stats.ray_reflections_fallback.clear();
-    if (!scene.ssr.enabled || !scene.ssr.native_ray_query)
+    stats.ray_near_active = stats.ray_near_history = false;
+    stats.ray_near_fallback.clear();
+    const auto& illumination = scene.global_illumination;
+    const bool near_light = illumination.enabled && illumination.probes.native_near_reach > 0;
+    if (!near_light) {
+        auto& gi = view->_gi;
+        gi.near_light = {};
+        gi.near_rays.reset();
+        gi.near_current.reset();
+        gi.near_previous.reset();
+        gi.near_serial = 0;
+        gi.near_lit = false;
+    }
+    const bool ray_reflections = scene.ssr.enabled && scene.ssr.native_ray_query;
+    if (!ray_reflections && !near_light)
         view->_reflection_scene.reset();
-    else
+    if (ray_reflections)
         stats.ray_reflections_fallback = "reflection prepass unavailable";
     stats.ray_gi_active = false;
     stats.ray_gi_counting_active = false;

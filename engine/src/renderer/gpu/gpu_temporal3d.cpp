@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -263,84 +264,58 @@ constexpr f32 match_by_place_reach = 2.0f;
 
 } // namespace
 
-void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem* jobs, bool skinned) {
-    // A copy's past is looked for in the last frame's copies of the same mesh in the
-    // same scene (the world or the overlay): by its explicit history_id, else its legacy id
-    // (a copy of that mesh with that id), else by its place in the mesh's copies in
-    // draw order, when there are as many as before and it has not moved more than
-    // eight times its size (else it is probably another one). Failing that, by where it
-    // is: the nearest copy of the mesh last frame within twice its size (a crowd that
-    // lost one in the middle of its list, or gained one, still matches). A copy none of
-    // these find has no past: new. The camera's own motion is not part of any of this.
-    //
-    // Most copies need none of that: no id, and the same matrix in the same place as
-    // last frame (or no history to look in). Those are settled first, in pieces on the
-    // workers when there are many; the rest are marked and taken here in draw order, so
-    // that "the first copy with an id wins" holds however the pieces were run.
-    GpuCopyHistory& now = view._taa_now;
-    const GpuCopyHistory& last = view._taa_last;
-    now.groups.clear();
-    now.ids.clear();
-    struct Group {
-        u64 key;
-        u32 first, count, past_first, past_count;
-        u32 effect_first = ~0u, past_effect_first = ~0u;
-        bool transparent = false;
-        bool grid_made = false;
-        f32 cell = 1.0f;
-        std::unordered_multimap<u64, u32> grid; // last frame's copies' centres by cell (made only if needed)
-    };
-    std::vector<Group> groups;
-    const u32 ref_count = static_cast<u32>(_refs.size());
+u64 GpuRenderer3D::copy_group_key(const DrawRef& ref) const {
     // By the mesh's serial, not its address: a mesh freed and another made in the same place would else inherit its
     // copies' past.
-    const auto key_of_ref = [&](u32 r) {
-        const auto& ref = _refs[r];
-        u64 key = mix64(ref.mesh->serial * 2 + ref.scene);
-        // Direct tables hold only opaque and masked draws. Avoid fetching a material for each of those.
-        if (!ref.direct && pass_of(ref.draw->material) != Pass::Opaque)
-            (void)taa_material_hash(key, ref.draw->material, ref.draw->material.texture.backend().get());
-        return key;
-    };
-    // Groups in order of first appearance. Found by sorting the keys, not by a map made anew each frame.
-    std::vector<u32>& group_of = _taa_group_of; // first a draw to follow, then the group index
+    u64 key = mix64(ref.mesh->serial * 2 + ref.scene);
+    // Direct tables hold only opaque and masked draws. Avoid fetching a material for each of those.
+    if (!ref.direct && pass_of(ref.draw->material) != Pass::Opaque)
+        (void)taa_material_hash(key, ref.draw->material, ref.draw->material.texture.backend().get());
+    return key;
+}
+
+void GpuRenderer3D::group_copies(GpuView3D& view, bool history_usable, bool same_groups) {
+    GpuCopyHistory& now = view._taa_now;
+    const GpuCopyHistory& last = view._taa_last;
+    if (!same_groups)
+        ++_taa_grouping;
+    _taa_groups_refs = _refs_serial;
+    _taa_settled = now.grouping = 0; // until match_copies has filled them
+    now.groups.clear();
+    std::vector<CopyGroup>& groups = _taa_groups;
+    groups.clear();
+    _taa_blended.clear();
+    const u32 ref_count = static_cast<u32>(_refs.size());
+    // Groups in order of first appearance, found by a table of them (open addressing, at most half full).
+    std::vector<u32>& group_of = _taa_group_of;
+    group_of.resize(ref_count);
     _taa_copy_refs.resize(ref_count);
-    {
-        _taa_keyed.clear();
-        group_of.resize(ref_count);
-        // Sort only the start of each run. Its followers inherit the preceding draw's group in the forward
-        // scan below, including when a later run rejoins an earlier one.
-        for (u32 r = 0; r < ref_count; ++r) {
-            const u64 key = key_of_ref(r);
-            if (r && _taa_keyed.back().first == key)
-                group_of[r] = r - 1;
-            else
-                _taa_keyed.emplace_back(key, r);
-        }
-        std::sort(_taa_keyed.begin(), _taa_keyed.end());
-        for (std::size_t i = 0; i < _taa_keyed.size();) {
-            std::size_t j = i;
-            for (; j < _taa_keyed.size() && _taa_keyed[j].first == _taa_keyed[i].first; ++j) {
-                group_of[_taa_keyed[j].second] = _taa_keyed[i].second;
+    _taa_group_table.assign(std::bit_ceil(static_cast<std::size_t>(ref_count) * 2 + 1), ~0u);
+    u64 key = 0;
+    u32 id = 0;
+    for (u32 r = 0; r < ref_count; ++r) {
+        if (const u64 next = copy_group_key(_refs[r]); r == 0 || next != key) {
+            key = next;
+            const std::size_t mask = _taa_group_table.size() - 1;
+            std::size_t at = mix64(key) & mask;
+            while (_taa_group_table[at] != ~0u && groups[_taa_group_table[at]].key != key) {
+                at = (at + 1) & mask;
             }
-            i = j;
-        }
-        for (u32 r = 0; r < ref_count; ++r) {
-            if (group_of[r] == r) { // the first of its group (a later draw's first is before it)
-                const u32 id = static_cast<u32>(groups.size());
-                groups.emplace_back(Group{key_of_ref(r), 0, 0, 0, 0});
+            if (_taa_group_table[at] == ~0u) {
+                _taa_group_table[at] = static_cast<u32>(groups.size());
+                groups.emplace_back(CopyGroup{key, 0, 0, 0, 0});
                 groups.back().transparent = pass_of(_refs[r].draw->material) != Pass::Opaque;
-                group_of[r] = id;
-            } else {
-                group_of[r] = group_of[group_of[r]];
             }
-            auto& group = groups[group_of[r]];
-            _taa_copy_refs[r].slot = group.count; // relative to the group until its first slot is known
-            group.count += _refs[r].copies;
+            id = _taa_group_table[at];
         }
+        group_of[r] = id;
+        if (groups[id].transparent)
+            _taa_blended.push_back(r);
+        _taa_copy_refs[r].slot = groups[id].count; // relative to the group until its first slot is known
+        groups[id].count += _refs[r].copies;
     }
     u32 total = 0, effect_count = 0;
-    for (Group& g : groups) {
+    for (CopyGroup& g : groups) {
         g.first = total;
         total += g.count;
         if (g.transparent) {
@@ -365,22 +340,92 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
     _taa_matched.assign(effect_count, ~0u);
     _taa_prev.resize(total);
     _taa_slow.resize(total);
-    // Skinned copies: each copy's joints in the frame's (a place in `now.joints`), and where its past is, for the
-    // joints of last frame to be found by the same match as its model matrix.
-    now.joint_first.resize(skinned ? total : 0);
-    if (skinned) {
-        _taa_past.resize(total);
-        _taa_prev_joint.resize(total);
-    }
     // Each draw's first slot among its group's, and where the same place was last frame.
     for (u32 r = 0; r < ref_count; ++r) {
-        const Group& g = groups[group_of[r]];
+        const CopyGroup& g = groups[group_of[r]];
         const bool same_count = g.past_count == g.count;
         const auto offset = _taa_copy_refs[r].slot;
         _taa_copy_refs[r] = {g.first + offset, same_count ? g.past_first + offset : ~0u,
                              g.transparent ? g.effect_first + offset : ~0u,
                              same_count && g.past_effect_first != ~0u ? g.past_effect_first + offset : ~0u};
     }
+}
+
+void GpuRenderer3D::find_awake_copies(const FrameCtx& ctx) {
+    // Not a scene's own opaque draw of rigid copies with no id: those stay as they are for as long as the refs do.
+    constexpr u32 chunk = 512, parallel_from = 2048; // copies a task, and from how many (as cull_and_upload's)
+    _taa_awake.clear();
+    _taa_awake_tasks.assign(1, 0);
+    _taa_awake_grouping = _taa_grouping;
+    u32 in_task = 0, copies = 0;
+    for (const Piece& piece : _pieces) {
+        const DrawRef& ref = _refs[piece.ref];
+        if (!ref.batch && !ref.skinned && !_taa_groups[_taa_group_of[piece.ref]].transparent &&
+            !ctx.scenes[ref.scene]->instances_exposed() &&
+            std::none_of(ref.instances + piece.begin, ref.instances + piece.end,
+                         [](const MeshInstance3D& copy) { return copy.id != 0 || copy.history_id != 0; }))
+            continue;
+        _taa_awake.push_back(piece);
+        copies += piece.end - piece.begin;
+        if ((in_task += piece.end - piece.begin) >= chunk) {
+            _taa_awake_tasks.push_back(static_cast<u32>(_taa_awake.size()));
+            in_task = 0;
+        }
+    }
+    if (copies < parallel_from)
+        _taa_awake_tasks.assign(1, 0);
+    if (_taa_awake_tasks.back() != _taa_awake.size())
+        _taa_awake_tasks.push_back(static_cast<u32>(_taa_awake.size()));
+}
+
+void GpuRenderer3D::match_copies(const FrameCtx& ctx, JobSystem* jobs, bool skinned) {
+    // A copy's past is looked for in the last frame's copies of the same mesh in the
+    // same scene (the world or the overlay): by its explicit history_id, else its legacy id
+    // (a copy of that mesh with that id), else by its place in the mesh's copies in
+    // draw order, when there are as many as before and it has not moved more than
+    // eight times its size (else it is probably another one). Failing that, by where it
+    // is: the nearest copy of the mesh last frame within twice its size (a crowd that
+    // lost one in the middle of its list, or gained one, still matches). A copy none of
+    // these find has no past: new. The camera's own motion is not part of any of this.
+    //
+    // Most copies need none of that: no id, and the same matrix in the same place as
+    // last frame (or no history to look in). Those are settled first, in pieces on the
+    // workers when there are many; the rest are marked and taken here in draw order, so
+    // that "the first copy with an id wins" holds however the pieces were run.
+    GpuView3D& view = *ctx.view;
+    const bool history_usable = !ctx.taa_reset;
+    GpuCopyHistory& now = view._taa_now;
+    const GpuCopyHistory& last = view._taa_last;
+    now.ids.clear();
+    // The same refs make the same groups, but for the blended ones, whose material may have changed alone.
+    const bool same_groups = _taa_groups_refs == _refs_serial && std::ranges::all_of(_taa_blended, [&](u32 r) {
+                                 return copy_group_key(_refs[r]) == _taa_groups[_taa_group_of[r]].key;
+                             });
+    // Then a copy that stays as it was submitted is in both of the view's records already, and its answer (it has not
+    // moved) in the scratch: only the others, the awake ones, are taken again.
+    const bool held = same_groups && history_usable && last.grouping == _taa_grouping &&
+                      now.grouping == _taa_grouping && _taa_settled == _taa_grouping;
+    if (held) {
+        if (_taa_awake_grouping != _taa_grouping)
+            find_awake_copies(ctx);
+        std::ranges::fill(now.effects, 0);
+        std::ranges::fill(_taa_matched, ~0u);
+        for (CopyGroup& g : _taa_groups)
+            if (std::exchange(g.grid_made, false))
+                g.grid.clear(); // (of the record before)
+    } else {
+        group_copies(view, history_usable, same_groups);
+        // Skinned copies: each copy's joints in the frame's (a place in `now.joints`), and where its past is, for the
+        // joints of last frame to be found by the same match as its model matrix.
+        const std::size_t total = now.matrices.size();
+        now.joint_first.resize(skinned ? total : 0);
+        if (skinned) {
+            _taa_past.resize(total);
+            _taa_prev_joint.resize(total);
+        }
+    }
+    const std::vector<Piece>& pieces = held ? _taa_awake : _pieces;
+    const std::vector<u32>& tasks = held ? _taa_awake_tasks : _tasks;
     const auto settle = [&](const Piece& piece) {
         const DrawRef& ref = _refs[piece.ref];
         const CopyRef& place = _taa_copy_refs[piece.ref];
@@ -411,27 +456,29 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
             }
         }
     };
-    if (jobs && _tasks.size() > 2) {
-        jobs->parallel_for(static_cast<i32>(_tasks.size() - 1), [&](i32 t) {
-            for (u32 p = _tasks[static_cast<u32>(t)]; p < _tasks[static_cast<u32>(t) + 1]; ++p) {
-                settle(_pieces[p]);
+    if (jobs && tasks.size() > 2) {
+        jobs->parallel_for(static_cast<i32>(tasks.size() - 1), [&](i32 t) {
+            for (u32 p = tasks[static_cast<u32>(t)]; p < tasks[static_cast<u32>(t) + 1]; ++p) {
+                settle(pieces[p]);
             }
         });
     } else {
-        for (const Piece& piece : _pieces) {
+        for (const Piece& piece : pieces) {
             settle(piece);
         }
     }
+    now.grouping = _taa_grouping;
+    _taa_settled = history_usable && last.grouping == _taa_grouping ? _taa_grouping : 0;
     // The common still, unskinned case needs neither the per-draw fallback nor joint offsets.
-    if (!skinned && std::ranges::find(_taa_slow, 1) == _taa_slow.end())
+    if (!held && !skinned && std::ranges::find(_taa_slow, 1) == _taa_slow.end())
         return;
-    u32 flat = 0;
-    for (u32 r = 0; r < ref_count; ++r) {
+    for (const Piece& piece : pieces) { // in the draws' order
+        const u32 r = piece.ref;
         const DrawRef& ref = _refs[r];
-        Group& g = groups[group_of[r]];
+        CopyGroup& g = _taa_groups[_taa_group_of[r]];
         const bool known = g.past_first != ~0u;
         const bool same_count = known && g.past_count == g.count;
-        for (u32 i = 0; i < ref.copies; ++i, ++flat) {
+        for (u32 i = piece.begin, flat = piece.flat; i < piece.end; ++i, ++flat) {
             if (!_taa_slow[flat]) {
                 continue;
             }
@@ -562,10 +609,11 @@ void GpuRenderer3D::match_copies(GpuView3D& view, bool history_usable, JobSystem
     if (skinned) {
         // The joints of the copy's past: where that copy's range started in last frame's, if it was a skinned copy
         // then.
-        for (u32 f = 0; f < total; ++f) {
-            const u32 past = _taa_past[f];
-            _taa_prev_joint[f] = past != ~0u && past < last.joint_first.size() ? last.joint_first[past] : ~0u;
-        }
+        for (const Piece& piece : pieces)
+            for (u32 f = piece.flat; f < piece.flat + (piece.end - piece.begin); ++f) {
+                const u32 past = _taa_past[f];
+                _taa_prev_joint[f] = past != ~0u && past < last.joint_first.size() ? last.joint_first[past] : ~0u;
+            }
     }
 }
 

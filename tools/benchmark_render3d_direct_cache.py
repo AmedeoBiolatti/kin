@@ -49,6 +49,7 @@ def main():
         label = f"{'capture' if capture else 'run'}-{repeat}-{'on' if enabled else 'off'}"
         command = [str(binary), "--recipe", str(recipe), "--metrics", str(root / (label + ".csv")),
                    "--report=" + str(root / (label + ".json")), "--profile-cpu", "--measured", str(frames),
+                   "--cache-shadows", "0",
                    "--workers", str(args.workers), "--retain-scene-instances",
                    str(int(enabled or args.mode != "direct")), "--cache-local-shadow-gather",
                    str(int(args.mode == "draw-commands" or (enabled and args.mode == "local-gather"))),

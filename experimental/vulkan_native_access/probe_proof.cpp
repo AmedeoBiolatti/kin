@@ -403,6 +403,9 @@ void check_native_probes(App& app) {
         auto batch_rays = device.create_buffer(
             SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE, nullptr, 1024);
         params.batch[1] = 4;
+        // Tilt the rays enough to make azimuth visible in the distances to the
+        // plane, while keeping the same eight front hits for each probe.
+        params.rotation = Mat4f::rotation_y(2);
         prepare_counted();
         {
             auto frame = device.begin_frame();
@@ -417,6 +420,17 @@ void check_native_probes(App& app) {
                  q.active_probes == 1 && q.invalid_probes == 1 && q.primary_queries == 32 && q.misses == 16 &&
                  q.front_hits == 16 && q.back_hits == 0 && q.secondary_sun_queries == 16 && q.invalid_hits == 0,
              "mixed probe-entry states conserve scheduled slots and actual queries");
+        std::array<Vec4f, 32> hits;
+        need(device.read_buffer(batch_rays.handle(), 0, sizeof(hits), bytes), "neighbouring probe ray readback");
+        std::memcpy(hits.data(), bytes.data(), sizeof(hits));
+        float difference = 0;
+        for (u32 i = 0; i < 8; ++i) {
+            const float a = hits[i].w, b = hits[16 + i].w;
+            need(a >= 2 && b >= 2 && a < 50 && b < 50, "both neighbouring probes see the plane");
+            difference += std::abs(a - b);
+        }
+        need(difference > .1f, "neighbouring probes sample different directions in the same batch");
+        params.rotation = base_params.rotation;
         params.batch[1] = 1;
         // Concurrent recordings have independent device counters, immutable params and source labels.
         prepare_counted();

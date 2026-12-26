@@ -93,12 +93,19 @@ vec4 trace_ray(vec3 origin, vec3 way, bool diagnostic, out Indirect indirect) {
 vec4 trace_reflection_hit(vec3 origin, vec3 way, float travelled, inout int crossings,
                           bool can_continue, out SpecularBounce next) {
     rayQueryEXT ray;
+#ifdef KIN_NEAR_LIGHT
+    const float reach = p.tuning.w;
+    const uint facing = gl_RayFlagsNoneEXT; // the back of a single-sided wall blocks light too
+#else
+    const float reach = p.tuning.x;
+    const uint facing = gl_RayFlagsCullBackFacingTrianglesEXT;
+#endif
     // Clip the query at the nearest opening. The same TLAS contains both sides of every link.
     for (;; ++crossings) {
-        float limit = p.tuning.x - travelled;
+        float limit = reach - travelled;
         int portal = next_portal(origin, way, limit);
         if (limit >= p.tuning.z) {
-            trace_scene(ray, gl_RayFlagsCullBackFacingTrianglesEXT, origin, way, limit, travelled);
+            trace_scene(ray, facing, origin, way, limit, travelled);
             if (rayQueryGetIntersectionTypeEXT(ray, true) != gl_RayQueryCommittedIntersectionNoneEXT)
                 break;
         }
@@ -149,7 +156,7 @@ vec4 trace_reflection_hit(vec3 origin, vec3 way, float travelled, inout int cros
     vec3 shading = n;
 #ifdef KIN_REFLECTIONS
     float footprint = 0.0;
-    vec3 layers = vec3(1.0, 0.0, 0.045); // occlusion, coat and coat roughness
+    vec4 layers = vec4(1.0, 0.0, 0.045, 0.5); // occlusion, coat, coat roughness and specular
 #endif
     if (m.triangles.z != 0xffffffffu) {
         vec2 bary = rayQueryGetIntersectionBarycentricsEXT(ray, true);

@@ -20,6 +20,7 @@ layout(std430, set = 2, binding = 9) readonly buffer Emitters {
 #define KIN_GI_SCENE
 #define KIN_GI_PROBES
 #include "kin_gi.inc.glsl"
+#include "kin_gi_radiance.inc.glsl"
 
 layout(std140, set = 3, binding = 0) uniform View {
     mat4 inverse_view_projection;
@@ -58,7 +59,8 @@ void main() {
     float t;
     if (kin_gi_march(u.scene, from, way, 1e30, 1024, voxel, level, t, steps)) {
         const vec4 albedo = texelFetch(uGiAlbedo, voxel, 0);
-        const vec3 n = texelFetch(uNormal, voxel, 0).xyz * 2.0 - 1.0;
+        const vec4 normal = texelFetch(uNormal, voxel, 0);
+        const vec3 n = normal.xyz * 2.0 - 1.0;
         if (mode == 1) {
             c = albedo.rgb * (0.55 + 0.45 * abs(dot(n, way)));
         } else if (mode == 2) {
@@ -67,7 +69,10 @@ void main() {
             const vec4 glow = texelFetch(uEmission, voxel, 0);
             c = glow.a > 0.5 ? glow.rgb * strengths[uint(glow.a + 0.5) - 1u].rgb : glow.rgb;
         } else if (mode == 5) {
-            c = (dot(n, way) <= 0.0 ? texelFetch(uRadiance, voxel, 0) : texelFetch(uRadianceBack, voxel, 0)).rgb;
+            if (dot(n, way) <= 0.0)
+                c = kin_gi_outgoing(texelFetch(uRadiance, voxel, 0).rgb, normal, voxel, way);
+            else
+                c = normal.a > 0.75 ? texelFetch(uRadianceBack, voxel, 0).rgb : vec3(0.0);
         } else if (mode == 6 && u.target.w > 0.5) {
             // On the side the camera sees.
             const vec3 facing = dot(n, way) > 0.0 ? -n : n;

@@ -1701,34 +1701,21 @@ through each link using the transposed rotation of `through`. The
 same solar disc sets the minimum width of base and coat highlights
 for both straight and linked paths. The fill stays local.
 
-`kin_light_path` checks the nearest aperture on a directional ray
-or a finite lamp segment. An opening on either side cuts the straight
-sun path. A linked path must reach the front of its entry first and
-leave the exit toward the sun without crossing another opening.
-These tests are independent of shadow range. The two geometry rays
-share `ssr.max_distance`. The first starts off the hit along its
-geometric normal, parallel to the beam, and stops before the entry.
-The second starts at the transformed crossing. Either blocker applies
-the sun shadow strength once. No additional buffer slots are needed.
+Each ray portal stores a bit mask of possible second openings in
+`opening.z`. The CPU rejects pairs with incompatible facing. The
+shader unfolds the sun direction through each candidate pair.
+`direct_path` tests the nearest aperture on each segment and requires
+the specified entry from the front. It stops at an unexpected opening
+even with shadows disabled. The shadow rays share `ssr.max_distance`
+for the sun. A blocker applies shadow strength once across all segments.
 
-Each dispatch packs up to 32 lamps, first points and then
-spots in submission order, including offscreen lamps. As in voxel
-lighting, `portal_lamps` ranks one-link images for the remaining
-entries without camera culling. These records use the grid's size,
-radius, colour and cone parameters. The virtual position and rotated
-axis account for both segments of the path. In the reflection shader
-`cone.y` stores shadow reach and `cone.z` the one-based link index
-or zero for a physical lamp.
-
-`kin_lamp_path` checks the finite segment to the lamp against both
-sides of each opening. An image needs the nearest crossing to be its
-own entry, seen from the front. A physical lamp needs no crossing.
-Within shadow reach, the shader splits the biased visibility ray at
-the entry plane and transforms the remaining segment through the link.
-Either segment can be blocked. The source segment starts just beyond
-the reciprocal opening and stops at another link or the lamp. As in
-the main view, unshadowed images still use the entry aperture. The
-ray tests have hard edges and are independent of raster shadow slots.
+The 32 lamp records hold physical points and spots first, then ranked
+one-link images, then two-link images. The virtual position and rotated
+cone account for distance and direction along the whole path. For this
+dispatch, `cone.y` stores the shadow reach and `cone.zw` the one-based
+link indices, zero for absent links. A shadowed lamp tests each segment
+when the full path falls within reach. These hard shadows use no raster
+shadow slots.
 
 Reflection binding 11 holds three sampled volumes from `gi_atlases`.
 They use the active probe field's irradiance, moments and probe data,
@@ -1753,8 +1740,11 @@ fixed portal array. Camera-visible boxes take slots first. Offscreen
 boxes can use spare slots for ray hits. Both light passes include
 `kin_reflection_probes.inc.glsl` for box projection and blending.
 At the final hit GI takes precedence over local diffuse light, while
-local specular takes precedence over GI. Changes to the selected boxes
-or their published captures invalidate native glossy history.
+local specular takes precedence over GI. Changing the selected boxes,
+replacing a capture or recapturing all six faces at once resets glossy
+history. A live probe that updates a few faces per frame still refilters
+each published panorama, but lets the glossy filter accumulate across
+updates. This can delay the response to sudden lighting changes.
 
 For smooth triangles the shader projects the edges perpendicular to
 the final ray and uses the change in interpolated vertex normal across
@@ -1816,16 +1806,23 @@ skinning, morphs, surface shaders and alpha blending select hybrid
 reflections. With a previous picture, the native dispatch reads the
 current SSR trace at the same pixel, reprojects its hit and checks
 the previous picture's depth at each of four taps. Reliable hits
-skip the hardware query. Partial hits blend with ray hits. Both use
-the mirror filter, even when `native_glossy` is requested.
+skip the hardware query. Partial hits blend with ray hits. In glossy
+mode the shader checks SSR along the mirror direction and fades the
+screen weight to zero between 0.06 and 0.18 roughness. The independent
+SSR intensity lives in `local.probes.w`. The roughness ceiling stays in
+`tuning.w`.
 
 Only the ray scene is reduced. Opaque surfaces with a GI stand-in and
 no vertex offsets can supply baked base colour and linear emission
 when material descriptors are available. The raster passes keep the
-original scene. Deformation, transparency, portal pictures and
-the full material response can appear in the screen result. The
-ray hit applies distance fog along the reflected path.
-Decals, an empty rigid subset or a rejected native allocation keep
+original scene. A skinned mesh retains triangle-order joint indices
+and quantised weights. The CPU poses positions and smooth normals once
+per distinct palette, including offscreen copies. A pose revision
+replaces that BLAS while in-flight recordings keep their snapshots.
+This applies to reflections only. Native GI and shadow queries retain
+their own admission rules. Morphs, transparency and portal pictures
+can still appear in the screen result. A hit includes distance fog.
+Decals, an empty ray scene or a rejected native allocation keep
 ordinary SSR.
 `ray_reflections_hybrid` identifies the combined mode.
 `ray_reflection_instances` and `ray_reflection_proxies` count all
@@ -1833,25 +1830,29 @@ native instances and the subset using baked stand-ins respectively.
 
 For these stand-ins the first hardware reflection request also draws
 the normal and occlusion/roughness/metallic channels at the original
-bake time. The two draws reuse the GI scratch textures. One 64×64
+bake time. A first reflection upgrades any 64×64 GI-only bake to
+128×128, including base colour and emission. One 128×128
 linear RGBA16F texture with mips stores signed tangent XY, roughness
-and metallic. This costs 43,688 bytes of texels per distinct material.
+and metallic. This costs 174,760 bytes of texels per distinct material.
 The hit reconstructs positive tangent Z and uses the triangle's UV
 frame. The graph already applied its UV transform and normal strength.
 
 The same draws leave one minus coat strength in the normal target's
 alpha and coat roughness in the ORM target's alpha. Older cooked
 shaders wrote coverage there, so they decode as uncoated. Public
-surface captures still write coverage. A second resolve packs
-occlusion, coat strength and coat roughness into a 64×64 linear RGBA8
-texture with mips, adding 21,844 bytes per distinct stand-in. GI alone
+surface captures still write coverage. The private normal target stores
+`-2 - specular` in the unused Y component. Older shaders leave a component
+in [−1, 1], which decodes to the stock specular of 0.5.
+A second resolve packs occlusion, coat strength, coat roughness and
+dielectric specular into a 128×128 linear RGBA8 texture with mips,
+adding 87,380 bytes per distinct stand-in. GI alone
 skips both reflection textures. The 128-entry table binds required
 maps first, then baked finishes, then occlusion and coat. A missing
 finish leaves the material's scalar factors and mesh normal in use.
 
 Reflection rays use the same eight one-way apertures as voxel probes.
 Each query ends at the nearest front-facing opening or the remaining
-distance limit. A nearer rigid hit wins. On reaching an opening the
+distance limit. A nearer geometry hit wins. On reaching an opening the
 shader transforms the point and direction and queries the same TLAS
 from the exit. Both bounces share the distance budget and a limit of
 four crossings. A fifth counts as a miss on the current bounce.
@@ -1896,7 +1897,7 @@ the current emission. `ray_reflections_shared` reports reuse of the GI scene.
 
 Without native GI, views on the same renderer can share a reflection
 arena for the same source scene, byte budget and ordered mesh instances.
-The renderer checks the rigid subset for each camera. Mesh revisions
+The renderer checks the eligible meshes for each camera. Mesh revisions
 still invalidate their BLAS. The TLAS is reused only when the packed
 instances match, including transforms, masks, facing and BLAS addresses.
 The renderer can build another TLAS over pending meshes on the same
@@ -1919,9 +1920,14 @@ Set `scene.ssr.native_glossy` alongside native ray reflections and TAA,
 or select `--reflections glossy --walk-1080p`. The two existing benchmark
 modes, `rt` and `ssr`, keep the mirror and screen-space paths respectively.
 
-The rigid velocity prepass writes an extra RGBA8 target containing
-octahedral world normals and the roughness factor times the green
-channel of the metallic-roughness map. This lets the ray pass skip
+The rigid and skinned velocity prepass writes an extra RGBA8 target
+containing octahedral world normals and the roughness factor times the
+green channel of the metallic-roughness map. A surface stand-in instead
+supplies evaluated roughness from the finish texture's blue channel.
+Hybrid scenes with fog, local lights, a full-sized TAA view and a
+compatible material set can use this guide. An overlay, decals,
+morphs, custom material shaders, vertex offsets or
+custom alpha masks prevent the guide from replacing the normal prepass. This lets the ray pass skip
 rough receivers outside the reflection range. It samples one visible
 GGX microfacet normal per traced pixel with a spatially rotated sequence,
 using squared perceptual roughness for the GGX width. The fourth half
@@ -1955,6 +1961,9 @@ resets the view's reflection history, including offscreen changes.
 Changing the area lighting mode, emitter budget, minimum size or an
 emitter's sidedness also invalidates history.
 Continuous lamp fades retain history and can lag behind rapid changes.
+In hybrid mode, updates to a planar picture and UV scrolling on a normal
+map alone leave history available elsewhere in the view. A change to the
+normal map itself still invalidates history.
 Moving geometry, depth edges, changed normals and changed roughness
 reject history locally. A sharp mirror at roughness 0.06 or below skips both filters.
 The history still precedes the ordinary full-view TAA pass.

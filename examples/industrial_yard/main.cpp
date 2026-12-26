@@ -27,7 +27,7 @@ struct Options {
     bool gpu_pass_markers = false, receives = true, validate = false, animation = true, motion = true, glass = true,
          structures = true, shadows = true, taa = false, ao = false, contact = false, profile = false, visible = false,
          preview = false, rebuild = false, batch_static_props = false, retain_scene_instances = true,
-         cache_local_shadow_gather = true, cache_draw_commands = true, cache_shadows = false;
+         cache_local_shadow_gather = true, cache_draw_commands = true, cache_shadows = true;
 };
 double cpu(bool process) {
 #ifdef __linux__

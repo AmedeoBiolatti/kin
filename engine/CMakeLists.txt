@@ -274,6 +274,7 @@ if(KIN_HAS_GPU_RENDERER)
         src/renderer/gpu/gpu_pipeline_cache.cpp
         src/renderer/gpu/gpu_renderer2d_backend.cpp
         src/renderer/gpu/gpu_shader.cpp
+        src/renderer/gpu/gpu_shader_features.cpp
         src/renderer/gpu/gpu_texture.cpp
     )
 else()

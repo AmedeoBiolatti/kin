@@ -1,7 +1,7 @@
 """A kin scene snapshot (write_scene_snapshot, kin/render3d/snapshot3d.hpp) rendered by Blender's Cycles.
 
     blender -b --factory-startup --python tools/cycles/render_snapshot.py -- <snapshot dir> --out <dir>
-        [--samples N] [--seed N] [--denoise]
+        [--samples N] [--seed N] [--denoise] [--kin-light-range]
 
 Writes <out>/cycles.exr (linear, RGBA: alpha 0 where kin's picture is not compared: a portal) and <out>/cycles.png
 (the same through the view's exposure and tonemap, as kin shows it). tools/cycles/compare.py runs it.
@@ -18,8 +18,8 @@ How kin's scene becomes Cycles' (the lights as tools/reference/blender_truth.py 
   share, its radius from kin's d);
 - `unlit` an emission of its colour, unseen by diffuse rays (kin's unlit surfaces light nothing);
 - the sun and the fill Sun lamps of strength pi * max(c) (the sun's disc as wide as the sky's), point and spot lights
-  lamps of power 4 pi^2 * max(c) (a white surface facing one at a metre then shows c, as kin's; kin fades them to
-  nothing at their radius, Cycles does not), as big as their size;
+  lamps of power 4 pi^2 * max(c) and the given size. By default these have infinite range. --kin-light-range
+  applies kin's fade to zero at each lamp's radius;
 - the world the sky's panorama (sky.hdr, when the sky lights the scene) or the ambient (above, and the ground
   ambient below).
 """
@@ -38,7 +38,7 @@ import blender_truth as bt  # noqa: E402
 
 def args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    opts = {"samples": 256, "seed": 0, "denoise": False, "out": None}
+    opts = {"samples": 256, "seed": 0, "denoise": False, "kin_light_range": False, "out": None}
     rest = []
     i = 0
     while i < len(argv):
@@ -46,14 +46,14 @@ def args():
         if a in ("--out", "--samples", "--seed"):
             opts[a[2:]] = argv[i + 1]
             i += 2
-        elif a == "--denoise":
-            opts["denoise"] = True
+        elif a in ("--denoise", "--kin-light-range"):
+            opts[a[2:].replace("-", "_")] = True
             i += 1
         else:
             rest.append(a)
             i += 1
     opts["snapshot"] = rest[0]
-    opts["out"] = opts["out"] or os.path.join(rest[0], "cycles")
+    opts["out"] = opts["out"] or os.path.join(rest[0], "cycles-kin-range" if opts["kin_light_range"] else "cycles")
     return opts
 
 
@@ -294,7 +294,48 @@ def add_object(o, index, materials, folder, meshes):
     return obj
 
 
-def lamp(name, kind, position, color, size, direction=None):
+def light_window(obj, radius):
+    """Apply the distance window in kin_point_light and kin_spot_light on each light path."""
+    data = obj.data
+    if radius <= 0:
+        data.energy = 0
+        return
+    data.use_nodes = True
+    nodes, links = data.node_tree.nodes, data.node_tree.links
+    # Ray Length ends on the sampled emitter. Recover the receiver so the whole sphere fades
+    # by its centre's distance, including when a secondary bounce receives the light.
+    geometry = nodes.new("ShaderNodeNewGeometry")
+    path = nodes.new("ShaderNodeLightPath")
+    receiver = nodes.new("ShaderNodeVectorMath")
+    receiver.operation = "MULTIPLY_ADD"
+    links.new(geometry.outputs["Incoming"], receiver.inputs[0])
+    links.new(path.outputs["Ray Length"], receiver.inputs[1])
+    links.new(geometry.outputs["Position"], receiver.inputs[2])
+    distance = nodes.new("ShaderNodeVectorMath")
+    distance.operation = "DISTANCE"
+    links.new(receiver.outputs[0], distance.inputs[0])
+    distance.inputs[1].default_value = obj.location
+
+    def math_node(operation, a, b):
+        node = nodes.new("ShaderNodeMath")
+        node.operation = operation
+        for socket, value in zip(node.inputs, (a, b)):
+            if isinstance(value, float):
+                socket.default_value = value
+            else:
+                links.new(value, socket)
+        return node
+
+    ratio = math_node("MULTIPLY", distance.outputs["Value"], 1.0 / radius)
+    fourth = math_node("POWER", ratio.outputs[0], 4.0)
+    window = math_node("SUBTRACT", 1.0, fourth.outputs[0])
+    window.use_clamp = True
+    squared = math_node("MULTIPLY", window.outputs[0], window.outputs[0])
+    emission = next(node for node in nodes if node.type == "EMISSION")
+    links.new(squared.outputs[0], emission.inputs["Strength"])
+
+
+def lamp(name, kind, position, color, size, direction=None, radius=None):
     peak = max(color) if max(color) > 0 else 1.0
     data = bpy.data.lights.new(name, kind)
     data.energy = 4 * math.pi * math.pi * peak
@@ -305,6 +346,8 @@ def lamp(name, kind, position, color, size, direction=None):
     obj.location = bt.blender(position)
     if direction is not None:
         obj.rotation_euler = bt.blender(direction).to_track_quat("-Z", "Y").to_euler()
+    if radius is not None:
+        light_window(obj, radius)
     return data
 
 
@@ -333,9 +376,11 @@ def main():
     if max(doc["fill"]["color"]) > 0:
         bt.sun("fill", doc["fill"]["direction"], doc["fill"]["color"], doc["fill"]["shadow"])
     for i, p in enumerate(doc["points"]):
-        lamp(f"point_{i}", "POINT", p["position"], p["color"], p["size"])
+        lamp(f"point_{i}", "POINT", p["position"], p["color"], p["size"],
+             radius=p["radius"] if opts["kin_light_range"] else None)
     for i, p in enumerate(doc["spots"]):
-        data = lamp(f"spot_{i}", "SPOT", p["position"], p["color"], p["size"], p["direction"])
+        data = lamp(f"spot_{i}", "SPOT", p["position"], p["color"], p["size"], p["direction"],
+                    radius=p["radius"] if opts["kin_light_range"] else None)
         data.spot_size = math.radians(2 * p["outer"])
         data.spot_blend = max(0.0, min(1.0, (p["outer"] - p["inner"]) / max(p["outer"], 1e-3)))
 
@@ -406,7 +451,8 @@ def main():
     out_img.save()
     with open(os.path.join(opts["out"], "cycles.json"), "w") as f:
         json.dump({"blender": bpy.app.version_string, "device": device, "samples": int(opts["samples"]),
-                   "denoise": opts["denoise"], "seconds": round(seconds, 1), "objects": len(doc["objects"])}, f,
+                   "denoise": opts["denoise"], "kin_light_range": opts["kin_light_range"],
+                   "seconds": round(seconds, 1), "objects": len(doc["objects"])}, f,
                   indent=1)
     print(f"render_snapshot: {seconds:.1f} s on {device}, wrote {opts['out']}/cycles.png")
 
