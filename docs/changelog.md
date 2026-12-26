@@ -84,6 +84,10 @@ releases may change APIs.
 
 ### Changed
 
+- [Frame rate](platform.md#frame-rate): shipping builds wait for the display unless the game sets
+  `WindowedAppConfig::vsync` (they drew as many frames as the GPU could make). `Renderer2D::set_vsync` changes it while
+  the game runs, and `vsync()` says what the display gave. A minimized or covered window draws at most 20 frames a second
+  (`unseen_max_fps`). `Window::minimized()`, `covered()` and `focused()` are new.
 - A game in its own project needs only `KIN_SHIPPING` for a build to give players: `KIN_PACKAGE_STRIP` is on by
   default in shipping builds, kin's tools no longer add tests to a project that does not build kin's tests
   (`KIN_BUILD_TESTS`), and with MSVC `kin_game` puts the game and the libraries of its own it links on kin's static

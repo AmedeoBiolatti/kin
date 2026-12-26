@@ -24,6 +24,8 @@ public:
     RendererBackendCapabilities capabilities() const override;
     RendererBackendStats stats() const override;
     void reset_stats() override;
+    bool vsync() const override { return _vsync; }
+    void set_vsync(bool on) override;
     void set_texture_batching_enabled(bool enabled) override;
     bool texture_batching_enabled() const override;
 
@@ -159,6 +161,7 @@ private:
     // "Shape edges"), a whole one on SDL's software driver, whose triangles snap
     // their corners to half pixels (a half pixel band would come and go).
     f32 _soft_edge_pixels = 0.5f;
+    bool _vsync = false;
     bool _warned_min_max = false;
     RendererBackendStats _stats;
     bool _texture_batching_enabled = true;

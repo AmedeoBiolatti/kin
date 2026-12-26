@@ -451,12 +451,26 @@ void App::set_max_fps(f32 fps) {
 #endif
 }
 
+bool App::unseen() const {
+    return open_window_count() > 0 && std::ranges::all_of(_windows, [](const auto& window) {
+        return window->close_requested() || window->minimized() || window->covered();
+    });
+}
+
 void App::pace_frame(u64& next_frame_ns) {
     _frame_stats.pacing_wait = 0.0f;
     for (const auto& window : _windows) {
         window->hint_frame_rate(_max_fps); // a phone's display runs at it
     }
-    if (_max_fps <= 0.0f) {
+    f32 rate = _max_fps;
+    if (_config.unseen_max_fps > 0.0f && unseen()) {
+        // At half the most steps a frame may take, game time keeps up with some to spare.
+        const f32 fixed_dt = _config.fixed_dt > 0.0f ? _config.fixed_dt : default_fixed_dt;
+        const f32 enough = 2.0f / (fixed_dt * static_cast<f32>(std::max(_config.max_steps, 1)));
+        const f32 slow = std::max(_config.unseen_max_fps, enough);
+        rate = rate > 0.0f ? std::min(rate, slow) : slow;
+    }
+    if (rate <= 0.0f) {
         next_frame_ns = 0;
         if (!_config.vsync && _config.yield_when_unpaced) {
             SDL_Delay(1);
@@ -468,7 +482,7 @@ void App::pace_frame(u64& next_frame_ns) {
     // at once; one more than a period past it starts the deadlines over from
     // now instead of rushing the next ones to catch up. Either way a late
     // frame is never made later by a wait.
-    const u64 period = static_cast<u64>(1'000'000'000.0 / static_cast<f64>(_max_fps));
+    const u64 period = static_cast<u64>(1'000'000'000.0 / static_cast<f64>(rate));
     const u64 now = SDL_GetTicksNS();
     next_frame_ns = next_frame_ns == 0 ? now : next_frame_ns + period;
     if (now > next_frame_ns + period) {

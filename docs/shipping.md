@@ -213,6 +213,7 @@ new build folder):
 | Content pack | Built on request (`<game>_content`) | Built with the game |
 | Log | The console | Also `log.txt` in the game's user data folder (the previous run's is kept as `log.previous.txt`), beside its saves: `kin/<GameInfo::id>`, or `kin/<window title>` without an id. Past 4 MB it goes on in a new `log.txt`, the lines before it in `log.older.txt` |
 | `--content`, `KIN_CONTENT` | Used | Ignored |
+| `WindowedAppConfig::vsync` unless the game sets it | Off | On |
 | Arguments in a web page's address (`?arg=`) | Used | Ignored by kin |
 | GPU shaders (`KIN_REQUIRE_GPU_SHADERS`) | Optional | Required: glslc or `KIN_SPIRV_DIR` |
 | Windows | Console app, shared runtime | Windowed app, static runtime |

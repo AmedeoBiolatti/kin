@@ -303,6 +303,18 @@ void Renderer2D::set_overdraw_view(bool enabled) {
     _backend->set_overdraw_view(enabled);
 }
 
+bool Renderer2D::vsync() const {
+    return _backend->vsync();
+}
+
+void Renderer2D::set_vsync(bool on) {
+#if !defined(__ANDROID__)
+    _backend->set_vsync(on);
+#else
+    (void)on;
+#endif
+}
+
 std::string Renderer2D::pipeline_record() const {
     return _backend->pipeline_record();
 }

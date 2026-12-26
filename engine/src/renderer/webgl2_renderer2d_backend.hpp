@@ -20,6 +20,7 @@ public:
     RendererBackendCapabilities capabilities() const override;
     RendererBackendStats stats() const override { return _stats; }
     void reset_stats() override { _stats = {}; }
+    bool vsync() const override { return true; } // the browser calls the game once a frame it shows
     void clear(Color color) override;
     void present() override;
     void set_logical_size(Vec2i size) override;

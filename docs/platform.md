@@ -120,6 +120,20 @@ Child processes talk to the world outside the game, so they are not
 deterministic: keep them out of a headless simulation, or out of what its
 report checks.
 
+## Frame rate
+
+- **vsync** (`WindowedAppConfig::vsync`): each frame waits for the display. On by
+  default in shipping builds, off in development builds, whose speed is measured.
+  A settings menu changes it while the game runs with `Renderer2D::set_vsync`;
+  `vsync()` says what the display gave.
+- **A cap** (`WindowedAppConfig::max_fps`, `App::set_max_fps` while it runs):
+  frames are paced to it with or without vsync. None by default on a desktop.
+- **A window nobody can see** draws at most 20 frames a second
+  (`unseen_max_fps`) while it is minimized, or covered where the system says so.
+  The game goes on at its usual speed; one that should stop
+  asks `Window::minimized()`, `covered()` or `focused()`. Runs with `--frames` or
+  `--profile` are not slowed, nor are windows made hidden.
+
 ## The user's data
 
 `kin::user_data_dir(app_id)` (`kin/platform/user_data.hpp`) is the folder for

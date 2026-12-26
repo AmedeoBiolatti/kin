@@ -43,6 +43,12 @@ struct AppConfig {
     // deadlines, so the rate holds without drift; headless runs ignore it. On
     // a phone the display is asked to run at it (Window::hint_frame_rate).
     f32 max_fps = 0.0f;
+    // Most frames a second while the player can see none of its windows
+    // (minimized, or covered where the system says so): it goes on, for a
+    // game that others play in, at less cost. More where the fixed steps
+    // need it to keep up (max_steps a frame); 0: as if seen. A window made
+    // hidden counts as seen.
+    f32 unseen_max_fps = 20.0f;
     // A frame time within this many seconds of a whole number of fixed steps
     // counts as exactly that many (0: off): see FrameTimeSnapper.
     f32 snap_tolerance = 0.001f;
@@ -174,6 +180,12 @@ public:
     f32 max_fps() const { return _max_fps; }
     void set_max_fps(f32 fps);
 
+    // Whether presenting waits for the display (AppConfig::vsync), which then
+    // paces the loop. run_windowed_app keeps it as Renderer2D::vsync says;
+    // change it there (Renderer2D::set_vsync).
+    bool vsync() const { return _config.vsync; }
+    void set_vsync(bool on) { _config.vsync = on; }
+
     // Draw only when something changes (see AppConfig::wait_for_events).
     bool waits_for_events() const { return _wait_for_events; }
     void set_wait_for_events(bool enabled) { _wait_for_events = enabled; }
@@ -187,6 +199,7 @@ public:
 
 private:
     void pump_events();
+    bool unseen() const;
     void app_event(AppEvent event);
     static bool watch_app_events(void* userdata, ::SDL_Event* event); // an SDL_EventFilter
     void handle_window_close(WindowId window_id);
