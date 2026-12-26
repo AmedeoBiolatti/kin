@@ -20,6 +20,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -375,6 +376,25 @@ int main() {
     }
 
 #endif
+
+    // An error that escapes a frame (a lost GPU device) stops the game with exit code 1, the reason in its report,
+    // instead of leaving run_scene_app (a game's main that does not catch it ends in std::terminate).
+    {
+        struct FailingScene final : kin::Scene {
+            void update(kin::SceneContext&) override { throw std::runtime_error("the GPU device was lost (test)"); }
+        };
+        kin::SceneManager failing;
+        failing.push(std::make_unique<FailingScene>());
+        std::ostringstream failed_report;
+        const int code = kin::run_scene_app({
+            .window = {.title = "runtime-error-test", .width = 64, .height = 64},
+            .headless = {.enabled = true, .frames = 3},
+            .report_output = &failed_report,
+        }, failing);
+        assert(code == 1);
+        assert(failed_report.str().find("runtime-error-test stopped because of an error.") != std::string::npos);
+        assert(failed_report.str().find("the GPU device was lost (test)") != std::string::npos);
+    }
 
     std::ostringstream metadata;
     kin::run_scene_app({

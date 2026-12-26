@@ -9,6 +9,20 @@ releases may change APIs.
 
 ### Added
 
+- `ship-3d` and `ship-3d-vs` presets: a shipping build with kin's 3D engine, in `build-ship-3d/`. CI now builds a 3D
+  game (Camp walk) this way in the Steam Runtime, checks it needs nothing newer than glibc 2.31, starts it there and
+  draws it on Mesa's software Vulkan driver under Vulkan's validation layer; it also packages it for Windows, and builds
+  the starter as a game in its own project, for players, on Linux and with MSVC.
+- A game that stops on an error is said to stop, not ended silently: an error that escapes a frame of
+  `run_scene_app` (a lost GPU device: a driver reset or update) is logged and put in the run report, and the game
+  exits with code 1; a windowed game that asks for 3D and gets no 3D renderer (no Vulkan driver) stops before its first
+  frame and says why (`gpu_backend_error`); 3D drawn by a software Vulkan driver is logged as such. In shipping builds
+  the player is told in a message box (`show_error_dialog`; not with `KIN_NO_ERROR_DIALOG`). Errors nothing catches
+  are logged before the process ends (`install_terminate_logging`), and the GPU backend's destructor no longer throws
+  when the device is lost (it ended the process from a destructor).
+- Packs leave out editors' source files (`.blend` and its `.blend1` backups, `.psd`, `.xcf`, `.kra`, `.aseprite`,
+  and the like), and `kin_game(... PACK_EXCLUDE <pattern>...)` / `kin_pack create ... --exclude <pattern>` leave out
+  more (`kin::content_pack_excludes`). `kin_pack` says how many files it left out.
 - The opt-in [Vulkan experiment](../experimental/vulkan_native_access/README.md)
   adds hardware ray queries for sun shadows, diffuse GI and glossy reflections.
   Standard builds keep the existing rendering paths.
@@ -70,6 +84,13 @@ releases may change APIs.
 
 ### Changed
 
+- A game in its own project needs only `KIN_SHIPPING` for a build to give players: `KIN_PACKAGE_STRIP` is on by
+  default in shipping builds, kin's tools no longer add tests to a project that does not build kin's tests
+  (`KIN_BUILD_TESTS`), and with MSVC `kin_game` puts the game and the libraries of its own it links on kin's static
+  runtime (a shipping game in its own project failed to link, LNK2038).
+- `kin_game` warns about arguments it does not know (they were ignored silently).
+- The `desktop-shipping`, `hex-shipping` and `signal-siege-shipping` presets, which are not `KIN_SHIPPING` builds, are
+  now `desktop-size`, `hex-size` and `signal-siege-size`.
 - 3D characters change clips and states by inertialization instead of a linear crossfade. A
   one-shot action that replaces another goes straight into it instead of through the locomotion pose.
 - 3D blends line up the steps of their clips, so a walk and a run that start on different feet no

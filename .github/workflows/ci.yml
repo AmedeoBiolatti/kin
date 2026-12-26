@@ -201,7 +201,7 @@ jobs:
             cc: gcc-13
             cxx: g++-13
             config: MinSizeRel
-            preset: hex-shipping
+            preset: hex-size
             options: >-
               -DKIN_RENDERER=software -DKIN_HEX_DEMO_BAKED_FONT=ON
               -DKIN_ENABLE_SDL_DYNAMIC_API=OFF
@@ -306,11 +306,11 @@ jobs:
           if-no-files-found: ignore
 
       - name: Package recommended SDL software export
-        if: matrix.preset == 'hex-shipping'
+        if: matrix.preset == 'hex-size'
         run: cmake --build build --config MinSizeRel --target hex_demo_package
 
       - name: Audit shipping compiler and linker commands
-        if: runner.os == 'Linux' && matrix.preset == 'hex-shipping'
+        if: runner.os == 'Linux' && matrix.preset == 'hex-size'
         run: python3 tools/audit_release_build.py --build build --target hex_demo --output build/packages/release-audit.json
 
       - name: Upload matching debug symbols
@@ -444,6 +444,265 @@ jobs:
           name: signal-siege-windows
           path: build-ship/packages/*.zip
           if-no-files-found: error
+
+  # Camp walk, a 3D game, as Linux players get it: built in the Steam Runtime
+  # as Signal Siege is above, with kin's 3D engine (the ship-3d preset). The
+  # runtime has no Vulkan driver, so there it only starts (--game-info); it is
+  # drawn on this runner, on lavapipe under Vulkan's validation layer, from
+  # another folder.
+  ship-3d-linux:
+    needs: select-run
+    if: needs.select-run.outputs.run == 'true'
+    name: Ship 3D Linux (Steam Runtime)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      SNIPER_SDK: registry.gitlab.steamos.cloud/steamrt/sniper/sdk:latest
+      CMAKE_VERSION: 3.31.6
+      NINJA_VERSION: 1.12.1
+    steps:
+      - uses: actions/checkout@v4
+
+      # SPIR-V is the same on every machine, and glslc does not run in the runtime.
+      - name: Compile the shaders
+        run: |
+          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
+            glslc mesa-vulkan-drivers vulkan-validationlayers xvfb python3-pil
+          cmake -DOUTPUT_DIR="$PWD/spirv" -DKIN_EXPERIMENTAL_3D=ON -P cmake/kin_spirv.cmake
+
+      # The runtime's CMake is older than kin needs.
+      - name: CMake and Ninja for the runtime
+        run: |
+          mkdir -p .ci-tools/bin
+          curl -fsSL "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/cmake-$CMAKE_VERSION-linux-x86_64.tar.gz" \
+            | tar xz -C .ci-tools --strip-components=1
+          curl -fsSLo ninja.zip "https://github.com/ninja-build/ninja/releases/download/v$NINJA_VERSION/ninja-linux.zip"
+          unzip -q ninja.zip -d .ci-tools/bin
+          rm ninja.zip
+
+      - name: Package in the Steam Runtime
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src -e CC=gcc-14 -e CXX=g++-14 "$SNIPER_SDK" bash -euxc '
+            export PATH=/src/.ci-tools/bin:$PATH
+            cmake --preset ship-3d -DKIN_SPIRV_DIR=/src/spirv
+            cmake --build --preset ship-3d --target camp_walk_package --parallel 4'
+
+      - name: Needs nothing newer than the runtime
+        run: |
+          tar xzf build-ship-3d/packages/camp_walk-*.tar.gz -C "$RUNNER_TEMP"
+          game=$(ls "$RUNNER_TEMP"/camp_walk-*/camp_walk)
+          newest=$(objdump -T "$game" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)
+          echo "Newest glibc symbol: $newest"
+          test "$(printf '%s\n' "$newest" GLIBC_2.31 | sort -V | tail -1)" = GLIBC_2.31
+          if objdump -p "$game" | grep -q 'NEEDED.*libstdc++'; then
+            echo "The game links libstdc++ from the system"
+            exit 1
+          fi
+
+      - name: Starts in the Steam Runtime
+        run: |
+          docker run --rm -v "$PWD:/src" "$SNIPER_SDK" bash -euxc '
+            mkdir -p /tmp/run && cd /tmp/run
+            tar xzf /src/build-ship-3d/packages/camp_walk-*.tar.gz
+            ./camp_walk-*/camp_walk --game-info > info.json
+            grep -q "Camp walk" info.json'
+
+      - name: Run the package on the GPU, under validation
+        env:
+          SDL_VIDEO_DRIVER: x11
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+        run: xvfb-run -a -s "-screen 0 1280x800x24" bash .github/scripts/run-shipped-3d.sh "$PWD/build-ship-3d/packages" "$RUNNER_TEMP/run3d"
+
+      # No Vulkan driver (the loader is pointed at none): the game, run as a
+      # player runs it (windowed: --frames and --report would make it
+      # headless), must stop before its first frame and say why
+      # (KIN_NO_ERROR_DIALOG: no message box for nobody to close).
+      - name: Says why without Vulkan
+        env:
+          SDL_VIDEO_DRIVER: x11
+          SDL_AUDIO_DRIVER: dummy
+          VK_DRIVER_FILES: /nonexistent.json
+          VK_ICD_FILENAMES: /nonexistent.json
+          KIN_NO_ERROR_DIALOG: "1"
+        run: |
+          cd "$RUNNER_TEMP/run3d"
+          status=0
+          timeout 120 xvfb-run -a -s "-screen 0 1280x800x24" ./camp_walk-*/camp_walk > novulkan.log 2>&1 || status=$?
+          cat novulkan.log
+          test "$status" -eq 1
+          grep -q 'needs a graphics card and driver that support Vulkan' novulkan.log
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: camp-walk-linux
+          path: |
+            build-ship-3d/packages/*.tar.gz
+            ${{ runner.temp }}/run3d/camp.png
+            ${{ runner.temp }}/run3d/report.json
+            ${{ runner.temp }}/run3d/run.log
+          if-no-files-found: warn
+
+  # Camp walk as Windows players get it (ship-3d, with Ninja so that ccache
+  # can cache its compiles), from another folder. The runner has no Vulkan
+  # driver, so it only starts (--game-info).
+  ship-3d-windows:
+    needs: select-run
+    if: needs.select-run.outputs.run == 'true'
+    name: Ship 3D Windows
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/ccache
+        with:
+          key: Ship 3D Windows
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Install glslc
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-shaderc
+
+      - name: Configure
+        env:
+          CC: cl
+          CXX: cl
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $glslc = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/glslc.exe').Replace('\', '/')
+          cmake --preset ship-3d "-DKIN_GLSLC=$glslc"
+
+      - name: Package
+        run: cmake --build --preset ship-3d --target camp_walk_package --parallel 4
+
+      - name: Starts from elsewhere
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/run3d" && cd "$RUNNER_TEMP/run3d"
+          cmake -E tar xf "$GITHUB_WORKSPACE"/build-ship-3d/packages/camp_walk-*.zip
+          ./camp_walk-*/camp_walk.exe --game-info > info.json
+          grep -q "Camp walk" info.json
+          test -f camp_walk-*/licenses/SDL.txt
+
+      # The runner has no Vulkan driver (and the loader is pointed at none): the
+      # game, run as a player runs it (windowed: --frames and --report would
+      # make it headless), must stop before its first frame and say why
+      # (KIN_NO_ERROR_DIALOG: no message box for nobody to close).
+      - name: Says why without Vulkan
+        shell: bash
+        env:
+          SDL_AUDIO_DRIVER: dummy
+          VK_DRIVER_FILES: C:/nonexistent.json
+          VK_ICD_FILENAMES: C:/nonexistent.json
+          KIN_NO_ERROR_DIALOG: "1"
+        run: |
+          cd "$RUNNER_TEMP/run3d"
+          status=0
+          timeout 120 ./camp_walk-*/camp_walk.exe > novulkan.log 2>&1 || status=$?
+          cat novulkan.log
+          test "$status" -eq 1
+          grep -q 'needs a graphics card and driver that support Vulkan' novulkan.log
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camp-walk-windows
+          path: build-ship-3d/packages/*.zip
+          if-no-files-found: error
+
+  # A game in its own project, as games outside kin's tree are built: the
+  # starter, with kin added from this checkout, for players (KIN_SHIPPING, and
+  # kin's 3D engine on). None of kin's tests may reach the game's, the package
+  # must be stripped, and on MSVC the game must link with kin's static
+  # runtime. Its package runs from another folder.
+  own-project:
+    needs: select-run
+    if: needs.select-run.outputs.run == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Own project Linux GCC (shipping, 3D)
+            os: ubuntu-24.04
+          - name: Own project Windows MSVC (shipping, 3D)
+            os: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ./.github/actions/linux-deps
+        if: runner.os == 'Linux'
+        with:
+          packages: glslc
+
+      - uses: ./.github/actions/ccache
+        with:
+          key: ${{ matrix.name }}
+
+      - uses: ilammy/msvc-dev-cmd@v1
+        if: runner.os == 'Windows'
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
+        env:
+          CC: gcc-13
+          CXX: g++-13
+        run: cmake -S games/starter -B build-starter -G Ninja -DCMAKE_BUILD_TYPE=Release -DKIN_DIR="$GITHUB_WORKSPACE" -DKIN_SHIPPING=ON -DKIN_EXPERIMENTAL_3D=ON
+
+      - name: Install glslc (Windows)
+        if: runner.os == 'Windows'
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: mingw-w64-ucrt-x86_64-shaderc
+
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        env:
+          CC: cl
+          CXX: cl
+          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+        run: |
+          $glslc = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/glslc.exe').Replace('\', '/')
+          cmake -S games/starter -B build-starter -G Ninja -DCMAKE_BUILD_TYPE=Release "-DKIN_DIR=$env:GITHUB_WORKSPACE" -DKIN_SHIPPING=ON -DKIN_EXPERIMENTAL_3D=ON "-DKIN_GLSLC=$glslc"
+
+      - name: Package
+        run: cmake --build build-starter --target starter_package --parallel 4
+
+      - name: Only the game's own tests
+        shell: bash
+        run: |
+          ctest --test-dir build-starter -N | tee tests.txt
+          test "$(grep -c 'Test *#' tests.txt)" -eq 1
+          grep -q 'starter-smoke' tests.txt
+
+      - name: Run the package from elsewhere
+        shell: bash
+        env:
+          SDL_VIDEO_DRIVER: dummy
+          SDL_AUDIO_DRIVER: dummy
+        run: |
+          mkdir -p "$RUNNER_TEMP/own" && cd "$RUNNER_TEMP/own"
+          for archive in "$GITHUB_WORKSPACE"/build-starter/packages/starter-*.zip "$GITHUB_WORKSPACE"/build-starter/packages/starter-*.tar.gz; do
+            if [ -e "$archive" ]; then cmake -E tar xf "$archive"; fi
+          done
+          game=$(ls -d starter-*/)
+          if [ "$RUNNER_OS" = Linux ]; then
+            file "${game}starter" | tee file.txt
+            grep -q ', stripped' file.txt
+          fi
+          "./${game}starter" --headless --frames=10 --seed=7 --report=report.json
+          grep -q '"status": "ok"' report.json
 
   # The SDL_GPU backend's tests skip without a GPU, so the jobs above never run
   # them. These give them Mesa's software Vulkan driver (lavapipe) and a

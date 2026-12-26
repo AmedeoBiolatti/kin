@@ -1,6 +1,9 @@
 // kin_pack: a game's content folder as one .kinpak archive, and back.
 //
-//   kin_pack create <folder> <pack> [--force]   pack a folder (skipped when the pack is up to date)
+//   kin_pack create <folder> <pack> [--force] [--exclude <pattern>]...
+//                                               pack a folder (skipped when the pack is up to date); editor
+//                                               sources and the files each pattern names are left out
+//                                               (kin::content_pack_excludes)
 //   kin_pack list <pack>                        the files in a pack, with their sizes
 //   kin_pack verify <pack>                      check every file against its checksum
 //   kin_pack extract <pack> <folder>            unpack into a folder
@@ -37,7 +40,7 @@ fs::path arg_path(std::string_view arg) {
 }
 
 int usage() {
-    std::cerr << "usage: kin_pack create <folder> <pack> [--force]\n"
+    std::cerr << "usage: kin_pack create <folder> <pack> [--force] [--exclude <pattern>]...\n"
                  "       kin_pack list <pack>\n"
                  "       kin_pack verify <pack>\n"
                  "       kin_pack extract <pack> <folder>\n";
@@ -55,7 +58,7 @@ std::shared_ptr<const kin::ContentPack> open_pack(const fs::path& file) {
 
 // The pack holds exactly the folder's files (as write_content_pack picks
 // them), at their sizes, and was written after the newest of them.
-bool up_to_date(const fs::path& dir, const fs::path& out) {
+bool up_to_date(const fs::path& dir, const fs::path& out, const std::vector<std::string>& exclude) {
     std::error_code error;
     if (!fs::is_regular_file(out, error)) {
         return false;
@@ -80,10 +83,14 @@ bool up_to_date(const fs::path& dir, const fs::path& out) {
         if (!it->is_regular_file(error)) {
             continue;
         }
+        std::string path = utf8(it->path().lexically_relative(dir));
+        if (kin::content_pack_excludes(path, exclude)) {
+            continue;
+        }
         if (it->last_write_time(error) > packed) {
             return false;
         }
-        files.emplace_back(utf8(it->path().lexically_relative(dir)), it->file_size(error));
+        files.emplace_back(std::move(path), it->file_size(error));
     }
     if (error || files.size() != pack->entries().size()) {
         return false;
@@ -98,17 +105,21 @@ bool up_to_date(const fs::path& dir, const fs::path& out) {
     return true;
 }
 
-int create(const fs::path& dir, const fs::path& out, bool force) {
-    if (!force && up_to_date(dir, out)) {
+int create(const fs::path& dir, const fs::path& out, bool force, const std::vector<std::string>& exclude) {
+    if (!force && up_to_date(dir, out, exclude)) {
         std::cout << "kin_pack: " << out.string() << " is up to date\n";
         return 0;
     }
-    const kin::ContentPackWriteResult result = kin::write_content_pack(dir, out);
+    const kin::ContentPackWriteResult result = kin::write_content_pack(dir, out, {.exclude = exclude});
     if (!result.ok) {
         std::cerr << "kin_pack: " << result.error << '\n';
         return 1;
     }
-    std::cout << "kin_pack: " << out.string() << ": " << result.files << " files, " << result.bytes << " bytes\n";
+    std::cout << "kin_pack: " << out.string() << ": " << result.files << " files, " << result.bytes << " bytes";
+    if (result.excluded) {
+        std::cout << " (" << result.excluded << " left out, " << result.excluded_bytes << " bytes)";
+    }
+    std::cout << '\n';
     return 0;
 }
 
@@ -163,12 +174,26 @@ int extract(const fs::path& file, const fs::path& dir) {
 int main(int argc, char** argv) {
     std::vector<std::string_view> args(argv + 1, argv + argc);
     const bool force = std::erase(args, std::string_view{"--force"}) > 0;
+    std::vector<std::string> exclude;
+    for (auto it = args.begin(); it != args.end();) {
+        if (*it != "--exclude") {
+            ++it;
+        } else if (it + 1 == args.end()) {
+            return usage();
+        } else {
+            exclude.emplace_back(*(it + 1));
+            it = args.erase(it, it + 2);
+        }
+    }
     if (args.empty()) {
         return usage();
     }
     const std::string_view command = args[0];
     if (command == "create" && args.size() == 3) {
-        return create(arg_path(args[1]), arg_path(args[2]), force);
+        return create(arg_path(args[1]), arg_path(args[2]), force, exclude);
+    }
+    if (!exclude.empty()) {
+        return usage();
     }
     if (command == "list" && args.size() == 2) {
         return list(arg_path(args[1]));

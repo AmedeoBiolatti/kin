@@ -241,9 +241,56 @@ function(_kin_game_graphs out_var target content baked_lighting)
     set(${out_var} "${made}" PARENT_SCOPE)
 endfunction()
 
+# A shipping build on MSVC uses the static runtime (CMakeLists.txt), set where kin
+# is configured. A game in its own project makes its targets in its own scope,
+# where they would stay on the DLL runtime, and the link fails (LNK2038): the
+# game and the targets of its own it links get the static runtime here.
+function(_kin_game_static_runtime target)
+    get_property(done TARGET ${target} PROPERTY KIN_STATIC_RUNTIME_SET)
+    get_property(imported TARGET ${target} PROPERTY IMPORTED)
+    get_property(type TARGET ${target} PROPERTY TYPE)
+    if(done OR imported OR type STREQUAL "INTERFACE_LIBRARY")
+        return()
+    endif()
+    set_target_properties(${target} PROPERTIES KIN_STATIC_RUNTIME_SET ON
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    get_property(libraries TARGET ${target} PROPERTY LINK_LIBRARIES)
+    foreach(library IN LISTS libraries)
+        if(TARGET "${library}")
+            get_property(aliased TARGET "${library}" PROPERTY ALIASED_TARGET)
+            if(aliased)
+                set(library "${aliased}")
+            endif()
+            _kin_game_static_runtime("${library}")
+        endif()
+    endforeach()
+endfunction()
+
+# PACK_EXCLUDE's patterns (kin::content_pack_excludes) for install(DIRECTORY):
+# one with a '/' against the file's path under `content`, one without against
+# its name.
+function(_kin_game_loose_excludes out_var content)
+    string(REGEX REPLACE "([][.+^$(){}|\\?*])" "\\\\\\1" root "${content}")
+    set(excludes)
+    foreach(pattern IN LISTS ARGN)
+        if(pattern MATCHES "/")
+            string(REGEX REPLACE "([][.+^$(){}|\\])" "\\\\\\1" regex "${pattern}")
+            string(REPLACE "?" "." regex "${regex}")
+            string(REPLACE "*" ".*" regex "${regex}")
+            list(APPEND excludes REGEX "^${root}/${regex}$" EXCLUDE)
+        else()
+            list(APPEND excludes PATTERN "${pattern}" EXCLUDE)
+        endif()
+    endforeach()
+    set(${out_var} "${excludes}" PARENT_SCOPE)
+endfunction()
+
 function(kin_game target)
     cmake_parse_arguments(ARG "NO_CONTENT;BAKED_LIGHTING" "CONTENT;NAME;TITLE;VERSION;ICON;MANIFEST;INFO;STEAM_APP_ID;STEAM_REDIST;IMPORTS"
-        "FILES;RUNTIME_TARGETS" ${ARGN})
+        "FILES;RUNTIME_TARGETS;PACK_EXCLUDE" ${ARGN})
+    if(ARG_UNPARSED_ARGUMENTS)
+        message(WARNING "kin_game(${target}): arguments it does not know, ignored: ${ARG_UNPARSED_ARGUMENTS}")
+    endif()
     if(NOT ARG_NAME)
         set(ARG_NAME "${target}")
     endif()
@@ -383,6 +430,10 @@ function(kin_game target)
         endif()
     endif()
 
+    if(KIN_SHIPPING AND MSVC)
+        _kin_game_static_runtime(${target})
+    endif()
+
     if(KIN_SHIPPING AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         # The C++ runtime inside the game, so players need no newer libstdc++
         # than their system has. glibc stays shared: the build machine's
@@ -403,8 +454,14 @@ function(kin_game target)
             # kin_pack leaves an up-to-date pack alone, so this costs a scan of
             # the folder when nothing changed.
             set(pack "$<TARGET_FILE_DIR:${target}>/${ARG_NAME}.kinpak")
+            # Editor sources (.blend, .psd...) stay out, and whatever PACK_EXCLUDE names
+            # (kin::content_pack_excludes: "README.md", "docs/*").
+            set(excludes)
+            foreach(pattern IN LISTS ARG_PACK_EXCLUDE)
+                list(APPEND excludes --exclude "${pattern}")
+            endforeach()
             add_custom_target(${target}_content
-                COMMAND kin_pack create "${content}" "${pack}"
+                COMMAND kin_pack create "${content}" "${pack}" ${excludes}
                 COMMENT "Packing ${ARG_NAME} content"
                 VERBATIM)
             if(TARGET ${target}_import_2d)
@@ -421,8 +478,12 @@ function(kin_game target)
             set_target_properties(${target} PROPERTIES KIN_GAME_CONTENT_PACK "${ARG_NAME}.kinpak")
         else()
             set_target_properties(${target} PROPERTIES KIN_GAME_CONTENT_DIRECTORY "${ARG_NAME}")
+            # The files a pack leaves out (kin::content_pack_excludes), as install patterns.
+            _kin_game_loose_excludes(excludes "${content}" ${ARG_PACK_EXCLUDE})
             install(DIRECTORY "${content}/" DESTINATION "${ARG_NAME}" COMPONENT ${target}
-                    PATTERN ".*" EXCLUDE)
+                    PATTERN ".*" EXCLUDE
+                    REGEX "\\.([Bb][Ll][Ee][Nn][Dd][0-9]*|[Pp][Ss][DdBb]|[Xx][Cc][Ff]|[Kk][Rr][Aa]|[Aa][Ss][Ee]([Pp][Rr][Ii][Tt][Ee])?|[Ss][Pp][Pp]|[Zz][Tt][Ll]|[Zz][Pp][Rr]|[Mm][AaBb]|[Mm][Aa][Xx])$" EXCLUDE
+                    ${excludes})
         endif()
     endif()
 

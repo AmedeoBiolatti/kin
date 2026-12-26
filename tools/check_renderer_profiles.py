@@ -62,7 +62,7 @@ def main():
             if "SDL_render_sw.c.o" in ninja or "engine/CMakeFiles/kin_engine.dir" in ninja:
                 raise RuntimeError("isolated runtime unexpectedly retained the SDL engine")
         shipping = command.copy()
-        shipping[2] = "hex-shipping"
+        shipping[2] = "hex-size"
         subprocess.run(shipping, cwd=root, stdout=log, stderr=subprocess.STDOUT, check=True)
         selected = cache_values(output / "CMakeCache.txt")
         if selected.get("KIN_EXPERIMENTAL_MINIMAL_X11") != "OFF" or selected.get("KIN_RENDERER") != "software":

@@ -145,6 +145,7 @@ add_library(kin_engine STATIC
     src/platform/app.cpp
     src/platform/input.cpp
     src/platform/input_router.cpp
+    src/platform/error_dialog.cpp
     src/platform/file_dialogs.cpp
     src/platform/gamepad.cpp
     src/platform/resource_paths.cpp

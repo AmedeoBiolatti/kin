@@ -199,7 +199,13 @@ private:
 };
 
 // Runs the scene app and returns a process exit code: 0 on success, 1 if a
-// scene reported a failure via SceneContext::report.
+// scene reported a failure via SceneContext::report, or the game stopped on an
+// error that escaped a frame (a lost GPU device: a driver reset or update), or
+// could not start (its window or renderer could not be made, or a windowed game
+// with rendering_3d got no 3D renderer: no Vulkan driver). Those are logged
+// and put in the run report, and a shipping build (KIN_SHIPPING) with a window
+// also tells the player in a message box (show_error_dialog). Errors nothing
+// catches are logged before the process ends (install_terminate_logging).
 int run_scene_app(const SceneAppConfig& config, SceneManager& scenes);
 
 // Owned entry point. Native runs synchronously. Browser transfers the session

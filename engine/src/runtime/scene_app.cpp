@@ -23,8 +23,10 @@
 #include <kin/core/json.hpp>
 #include <kin/core/profile.hpp>
 #include <kin/core/rng.hpp>
+#include <kin/platform/error_dialog.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/platform/user_data.hpp>
+#include <kin/renderer/renderer2d.hpp>
 #include <kin/runtime/debug_overlay.hpp>
 #ifdef KIN_ENABLE_RENDER_PROBE
 #include <kin/runtime/render_probe.hpp>
@@ -589,7 +591,83 @@ struct SceneAppSession::Impl {
             finished = true;
             return;
         }
-        initialize();
+        try {
+            initialize();
+        } catch (const std::exception& error) {
+            stop_on_error(error.what(), title + " could not start.");
+            try {
+                finish(); // (the report, when one was asked for)
+            } catch (...) {
+            }
+            finished = true;
+            result = 1;
+            return;
+        }
+        if (!can_draw_3d()) {
+            finish();
+            result = 1;
+        }
+    }
+
+    // A game that stops on an error, or cannot start: said in the log and the run report, and in a build for players
+    // that has a window, in a message box too, since a player sees neither the console nor the log.
+    void stop_on_error(const std::string& details, const std::string& message) {
+        KIN_LOG_ERROR_F("runtime", message, (LogFields{{.name = "error", .value = details}}));
+        run_report.fail(message + " " + details);
+#if defined(KIN_SHIPPING) && !defined(__EMSCRIPTEN__)
+        if (window.mode != AppMode::Headless) {
+            std::string text = message + "\n\n" + details;
+            if (const std::filesystem::path log = logger_config().file_path; !log.empty()) {
+                text += "\n\nThe log: " + log.string();
+            }
+            show_error_dialog(title, text, driver ? &driver->window() : nullptr);
+        }
+#endif
+    }
+
+    // A windowed game that asks for 3D (SceneAppConfig::rendering_3d) and gets no 3D renderer (no Vulkan driver, a
+    // device too old) stops before its first frame, saying why, instead of running with nothing drawn. Headless runs
+    // go on: they may not draw at all.
+    bool can_draw_3d() {
+#ifdef KIN_EXPERIMENTAL_3D
+        if (!config.rendering_3d || window.mode == AppMode::Headless || !driver) {
+            return true;
+        }
+        renderer3d = std::make_unique<Renderer3D>(driver->renderer());
+        scene_renderer3d = renderer3d.get();
+        if (renderer3d->available()) {
+            if (renderer3d->capabilities().software) {
+                KIN_LOG_WARN("runtime",
+                             "3D is drawn by a software Vulkan driver, not a graphics card: it will be slow");
+            }
+            return true;
+        }
+        std::string why = gpu_backend_error();
+        if (why.empty()) {
+            why = "the renderer in use (" + std::string{driver->renderer().backend_name()} + ") does not draw 3D";
+        }
+        stop_on_error(why, title + " needs a graphics card and driver that support Vulkan, and none could be used. "
+                                   "Installing the graphics card's latest driver may help.");
+        return false;
+#else
+        return true;
+#endif
+    }
+
+    // An error that escaped a frame (a lost GPU device: a driver reset or update): the game stops, saying why.
+    int stop_after_error(const std::string& details) {
+        stop_on_error(details, title + " stopped because of an error.");
+        try {
+            finish();
+        } catch (const std::exception& error) {
+            KIN_LOG_WARN_F("runtime", "shutdown after an error failed",
+                           (LogFields{{.name = "error", .value = error.what()}}));
+        } catch (...) {
+            KIN_LOG_WARN("runtime", "shutdown after an error failed");
+        }
+        finished = true;
+        result = 1;
+        return result;
     }
     ~Impl() {
         try {
@@ -660,6 +738,7 @@ struct SceneAppSession::Impl {
     std::optional<int> dispatch() {
 
         configure_runtime_logging(config.headless, config.game);
+        install_terminate_logging();
 #ifndef KIN_EXPERIMENTAL_3D
         if (config.rendering_3d) {
             KIN_LOG_ERROR("runtime", "3D rendering requested in a 2D-only build");
@@ -1491,15 +1570,30 @@ struct SceneAppSession::Impl {
         return result;
     }
     int run() {
-        if (!finished)
-            driver->run();
+        if (!finished) {
+            try {
+                driver->run();
+            } catch (const std::exception& error) {
+                return stop_after_error(error.what());
+            } catch (...) {
+                return stop_after_error("an exception that is not a std::exception");
+            }
+        }
         return finish();
     }
     bool step(f32 elapsed_seconds) {
         if (finished)
             return false;
-        if (!driver->step(elapsed_seconds)) {
-            finish();
+        try {
+            if (!driver->step(elapsed_seconds)) {
+                finish();
+                return false;
+            }
+        } catch (const std::exception& error) {
+            stop_after_error(error.what());
+            return false;
+        } catch (...) {
+            stop_after_error("an exception that is not a std::exception");
             return false;
         }
         return true;

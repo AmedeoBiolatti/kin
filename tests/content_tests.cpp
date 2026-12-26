@@ -125,6 +125,29 @@ void test_pack_round_trip(const fs::path& work, const fs::path& source) {
     assert(kin::write_content_pack(work / "no-such-folder", work / "other.kinpak").error.size() > 0);
 }
 
+// Editor sources and the files a game names are left out of its pack.
+void test_pack_excludes(const fs::path& work) {
+    const fs::path dir = work / "excluding";
+    fs::remove_all(dir);
+    for (const char* name : {"hero.glb", "keep.txt", "hero.blend", "hero.blend1", "art/sky.PSD", "art/hero.kra",
+                             "docs/notes.md", "docs/deep/more.md", "README.md", "hero.blend.txt", "hero.blender"})
+        write(dir / name, "bytes");
+    const std::vector<std::string> exclude{"README.md", "docs/*"};
+    const kin::ContentPackWriteResult written = kin::write_content_pack(dir, work / "excluding.kinpak", {exclude});
+    assert(written.ok && written.excluded == 7 && written.excluded_bytes == 7 * 5);
+    const auto pack = kin::ContentPack::open(work / "excluding.kinpak");
+    assert(pack);
+    std::vector<std::string> paths;
+    for (const auto& entry : pack->entries())
+        paths.push_back(entry.path);
+    assert((paths == std::vector<std::string>{"hero.blend.txt", "hero.blender", "hero.glb", "keep.txt"}));
+    // A pattern with a '/' is matched against the whole path, one without against the name.
+    assert(kin::content_pack_excludes("a/b/c.txt", std::vector<std::string>{"*.txt"}));
+    assert(kin::content_pack_excludes("a/b.txt", std::vector<std::string>{"b?txt"}));
+    assert(!kin::content_pack_excludes("other/docs/x.md", exclude) && !kin::content_pack_excludes("keep.txt", exclude));
+    assert(kin::is_editor_source_file("scene.blend12") && !kin::is_editor_source_file("blend"));
+}
+
 void test_damaged_packs(const fs::path& work) {
     const std::string good = read(work / "game.kinpak");
     const auto refuses = [&](std::string bytes, std::string_view why) {
@@ -337,6 +360,7 @@ int main() try {
     const fs::path source = make_content(work / "source", some_font());
 
     test_pack_round_trip(work, source);
+    test_pack_excludes(work);
     test_damaged_packs(work);
     test_mounts(work, source);
     test_mount_through_link(work);
