@@ -56,7 +56,10 @@ void main() {
     if (r > .06 && p.size.z > 0.0) {
         vec4 mv = texelFetch(uMotion, pixel, 0);
         vec2 shift = mv.ba * p.size.xy;
-        ivec2 q = ivec2(floor(vec2(pixel) + .5 - shift + p.jitter.xy));
+        // A still pixel keeps its own history. Rounding the jitter's steps to whole pixels does not cancel over its
+        // period: a wide jitter would drag the history across the surface, a few pixels every eight frames.
+        bool still = dot(shift, shift) < 1e-4;
+        ivec2 q = still ? pixel : ivec2(floor(vec2(pixel) + .5 - shift + p.jitter.xy));
         // TAA marks independent movement in normal.y and unmatched copies with a large velocity.
         if (mv.g < 2.0 && all(greaterThanEqual(q, ivec2(0))) && all(lessThan(q, size))) {
             uvec4 old = history[index_at(q)];
@@ -66,13 +69,13 @@ void main() {
                 vec4 past = pair(old.xy);
                 // Limit trails after a view or light change. Bright incoming
                 // radiance can be sparse, so avoid clipping to a single sample.
-                float limit = mix(20.0, 4.0, smoothstep(.25, 6.0, length(shift)));
+                float limit = still ? 64.0 : mix(20.0, 4.0, smoothstep(.25, 6.0, length(shift)));
                 if (abs(current.a - past.a) > .6 || weight < 1e-5) limit = 2.0;
-                count = min(limit, round(meta.a * 32.0) + 1.0);
+                count = min(limit, round(meta.a * 64.0) + 1.0);
                 current = mix(past, current, 1.0 / count);
             }
         }
     }
     result[i] = uvec4(packHalf2x16(current.rg), packHalf2x16(current.ba),
-                      floatBitsToUint(depth), packUnorm4x8(vec4(guide, count / 32.0)));
+                      floatBitsToUint(depth), packUnorm4x8(vec4(guide, count / 64.0)));
 }

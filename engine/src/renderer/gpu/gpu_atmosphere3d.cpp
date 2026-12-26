@@ -167,17 +167,20 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::sky_pipeline(SDL_GPUTextureFormat format
                                                  .extra_write = velocity});
 }
 
-SDL_GPUGraphicsPipeline* GpuRenderer3D::sky_velocity_pipeline(SDL_GPUTextureFormat depth) const {
+SDL_GPUGraphicsPipeline* GpuRenderer3D::sky_velocity_pipeline(SDL_GPUTextureFormat depth, bool glossy) const {
     if (!_sky_velocity_only_shader) {
         return nullptr;
     }
-    return _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
-                                                 .fragment = _sky_velocity_only_shader.handle(),
-                                                 .blend = GpuBlendMode::Replace,
-                                                 .format = hdr_format,
-                                                 .layout = GpuVertexLayout::None,
-                                                 .depth_stencil = depth,
-                                                 .depth = GpuDepthTest::Test});
+    return _owner->_pipelines.get(
+        GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
+                       .fragment = _sky_velocity_only_shader.handle(),
+                       .blend = GpuBlendMode::Replace,
+                       .format = hdr_format,
+                       .layout = GpuVertexLayout::None,
+                       .depth_stencil = depth,
+                       .depth = GpuDepthTest::Test,
+                       // The sky writes velocity only. Depth zero excludes it from rays.
+                       .extra_format = glossy ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : SDL_GPU_TEXTUREFORMAT_INVALID});
 }
 
 void GpuRenderer3D::fog_under_clouds(FrameCtx& ctx) {
@@ -366,7 +369,7 @@ void GpuRenderer3D::draw_sky(FrameCtx& ctx, SDL_GPURenderPass* pass, u32 mode) {
     const Scene3D& scene = ctx.scene;
     const Sky3D& sky = scene.sky;
     SDL_GPUGraphicsPipeline* p =
-        mode == 2 ? sky_velocity_pipeline(_ao_depth_format)
+        mode == 2 ? sky_velocity_pipeline(_ao_depth_format, ctx.glossy)
                   : sky_pipeline(ctx.taa ? hdr_format : view->_format, ctx.taa ? 1u : view->_samples, mode == 1);
     if (!p) {
         return;

@@ -38,7 +38,8 @@ layout(std430, set = 0, binding = 6) readonly buffer Copies {
     Copy copies[];
 };
 layout(std430, set = 0, binding = 7) readonly buffer Work {
-    uint work[]; // each level's bits, a stored block each, then the runs: a copy (of the draw's) and a run, each
+    uint work[]; // each level's bits, a stored block each; the runs: a draw, a copy (of the draw's) and a run, each;
+                 // the draws' records
 };
 #ifdef KIN_GI_ATTRIBUTES
 layout(std430, set = 0, binding = 8) readonly buffer Owners {
@@ -60,19 +61,25 @@ layout(std430, set = 1, binding = 1) buffer Sides {
 };
 #endif
 
-layout(std140, set = 2, binding = 0) uniform Params {
-    vec4 origin;   // w: voxels a unit (1 / cell); xyz: 0 (the voxels are counted from the world's origin)
-    uvec4 size;    // xyz: voxels a window; w: the draw's first item
-    uvec4 mesh;    // x: its first index in Indices, y: its triangles, z: its base vertex, w: its copies
-    uvec4 flags;   // x: skinned, y: a cut-out, z: the textures hold sRGB bytes (decode them), w: an emissive map (2: a
-                   // linear one, a surface material's GI stand-in's: gpu_gi3d.cpp)
+// What a dispatch's draws share. They read the same buffers and textures, on one level.
+layout(std140, set = 2, binding = 0) uniform Level {
+    uvec4 size;   // xyz: voxels a window; w: the dispatch's runs
+    ivec4 window; // xyz: the window's first voxel (in the level's voxels); w: the level's offset along z
+    ivec4 low;    // xyz: the first voxel of the box round the blocks to make; w: every block inside the box is dirty
+    ivec4 high;   // xyz: its last; w: the threads that share a triangle, as a power of two (0 to 6)
+    uvec4 first;  // the first words in Work of x: the level's bits, y: the dispatch's runs, z: the draws' records;
+                  // w: the textures hold sRGB bytes (decode them)
+    vec4 grid;    // x: voxels per unit
+} level;
+
+// A draw's record in Work (GiVoxelizeDraw in gpu_gi3d.cpp), read by main().
+struct Draw {
+    uvec4 mesh;    // x: its first index in Indices, y: its triangles, z: its base vertex, w: its first copy in Copies
+    uvec4 flags;   // x: skinned, y: a cut-out, z: its first item, w: an emissive map (2: a linear one, a surface
+                   // material's GI stand-in's: gpu_gi3d.cpp)
+    vec4 origin;   // x: inverse world XZ stand-in extent (0 for mesh UVs), y: metal share (-1 in base alpha)
     vec4 material; // x: emissive strength, y: alpha cutoff, z: 1 double-sided, w: its emitter's number (0: none: the
                    // strength is in the voxel)
-    uvec4 first;   // x: the draw's first copy in Copies; y: the level's first word in Work; z: the draw's first run's,
-                   // w: its runs
-    ivec4 window;  // xyz: the window's first voxel (in the level's voxels); w: the level's offset along z
-    ivec4 low;     // xyz: the first voxel of the box round the blocks to make; w: every block inside the box is dirty
-    ivec4 high;    // xyz: its last
     vec4 emission; // xyz: linear factor, w: independent emission
     vec4 vertex;   // the vertex colour's share in the base colour (rgb) and alpha (a): 1, or 0 where a surface's
                    // stand-in's surface doesn't read it (SurfaceTraits3D)
@@ -128,6 +135,8 @@ void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 
         normal = mat3(m) * normal;
     }
     position = (copies[copy].model * vec4(position, 1.0)).xyz;
+    if (p.origin.x > 0.0)
+        uv = position.xz * p.origin.x + 0.5;
     normal = mat3(copies[copy].normal0.xyz, copies[copy].normal1.xyz, copies[copy].normal2.xyz) * normal;
     if (p.terrain1.w > 0.5) {
         // The sample under the vertex (its grid's vertices sit on samples at every level), clamped to the terrain.
@@ -142,17 +151,14 @@ void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 
     }
 }
 
-// Item `id` (of this draw): its triangle in voxels and its corners. False when it touches no voxel to make (no area,
-// or its box is outside the box round the blocks to make, in the window).
-bool load(uint id, out Tri t, out Corners k) {
-    const uint nth = id / p.mesh.y;
-    const uint triangle = id - nth * p.mesh.y;
-    const uint copy = p.first.x + nth;
+// A copy's triangle in voxels and its corners. False when it touches no voxel to make (no area, or its box is outside
+// the box round the blocks to make, in the window).
+bool load(uint copy, uint triangle, out Tri t, out Corners k) {
     const uint first = p.mesh.x + triangle * 3u;
     vec3 position[3];
     for (uint i = 0u; i < 3u; ++i) {
         corner(copy, indices[first + i], position[i], k.normal[i], k.uv[i], k.colour[i]);
-        position[i] *= p.origin.w;
+        position[i] *= level.grid.x;
     }
     k.copy = copy;
     t.v0 = position[0];
@@ -164,7 +170,7 @@ bool load(uint id, out Tri t, out Corners k) {
         return false; // no area (or not finite)
     }
     const vec3 lo = min(t.v0, min(t.v1, t.v2)), hi = max(t.v0, max(t.v1, t.v2));
-    const ivec3 from = max(p.window.xyz, p.low.xyz), to = min(p.window.xyz + ivec3(p.size.xyz) - 1, p.high.xyz);
+    const ivec3 from = max(level.window.xyz, level.low.xyz), to = min(level.window.xyz + ivec3(level.size.xyz) - 1, level.high.xyz);
     if (any(lessThan(hi, vec3(from))) || any(greaterThanEqual(lo, vec3(to + 1)))) {
         return false;
     }
@@ -214,6 +220,46 @@ bool needs_visit(Tri t, ivec3 voxel) {
 }
 
 #ifndef KIN_GI_ATTRIBUTES
+// Project the triangle inside this voxel onto a coordinate axis or a face diagonal. Neighbouring
+// facets of a curved surface can share a diagonal even if their dominant axes differ. Orient the
+// diagonal by its smallest normal component k and the relative sign of the other two components.
+// The gap between the two thresholds keeps k and both signs stable after RGB8 quantization.
+uint depth_bounds(Tri t, ivec3 voxel) {
+    const vec3 lo = max(vec3(0.0), min(t.v0, min(t.v1, t.v2)) - vec3(voxel));
+    const vec3 hi = min(vec3(1.0), max(t.v0, max(t.v1, t.v2)) - vec3(voxel));
+    const vec3 centre = (lo + hi) * 0.5;
+    const vec3 radius = (hi - lo) * 0.5;
+    const vec3 m = abs(t.n);
+    const int k = m.x < m.y && m.x < m.z ? 0 : m.y < m.z ? 1 : 2;
+    const int i = (k + 1) % 3, j = (k + 2) % 3;
+    const bool diagonal = min(m[i], m[j]) >= 0.5 * m[t.w] && m[k] < 0.4 * m[t.w];
+    // The existing sides word has face bits 0..5 and a subcell mask in 8..15. Bits 6 and 7 flag
+    // axial and diagonal contributions. In 16..31 mark both ends of a 16-slice axial interval,
+    // or use 10 slices and six bits to identify the diagonal. Atomic OR unions all contributors.
+    vec3 dir = vec3(0.0);
+    uint flags = 64u;
+    if (diagonal) {
+        const bool flip = t.n[i] * t.n[j] < 0.0;
+        dir[i] = 0.5;
+        dir[j] = flip ? -0.5 : 0.5;
+        flags = 128u | (1u << (26 + k * 2 + int(flip)));
+    } else {
+        dir[t.w] = 1.0;
+    }
+    // Restrict the triangle plane to the two transverse intervals of the clipped bounding box.
+    // Moving along them changes projected depth by dir - dir[w] * slope. Intersect the resulting
+    // interval with the box projection to retain the tighter bound on each side.
+    const vec3 slope = t.n / t.n[t.w];
+    const float box = 0.5 + dot(dir, centre - 0.5);
+    const float h = box + dir[t.w] * dot(slope, t.v0 - vec3(voxel) - centre);
+    const float spread = dot(abs(dir - dir[t.w] * slope), radius);
+    const float extent = dot(abs(dir), radius);
+    const float count = diagonal ? 10.0 : 16.0;
+    const uint first = uint(clamp(floor(count * max(box - extent, h - spread)), 0.0, count - 1.0));
+    const uint last = uint(clamp(floor(count * min(box + extent, h + spread)), 0.0, count - 1.0));
+    return flags | (1u << (16u + first)) | (1u << (16u + last));
+}
+
 // Conservative triangle coverage inside a coarse voxel. The same separating axes as touches(), applied to its
 // eight half-size boxes; keep a small geometric tolerance so a face on their boundary covers both neighbours.
 uint subcells_of(Tri t, ivec3 voxel) {
@@ -303,24 +349,26 @@ vec4 base_at(Tri t, Corners k, vec3 b, vec2 uv) {
         return copies[k.copy].colour * vertex; // (its base map holds heights)
     }
     vec4 tex = textureLod(uBase, uv, mip_for(t, k, vec2(textureSize(uBase, 0))));
-    if (p.flags.z != 0u) {
+    if (level.first.w != 0u) {
         tex.rgb = decode(tex.rgb);
     }
-    return copies[k.copy].colour * vertex * tex;
+    vec4 base = copies[k.copy].colour * vertex * tex;
+    if (p.origin.y < 0.0) base.a = tex.a; // opaque stand-in's finish is independent of the copy's tint
+    return base;
 }
 
 bool dirty_at(ivec3 st) {
-    const ivec3 size = ivec3(p.size.xyz);
+    const ivec3 size = ivec3(level.size.xyz);
     const ivec3 bricks = size >> 3, brick = st >> 3;
     const uint block = uint(brick.x + bricks.x * (brick.y + bricks.y * brick.z));
-    return (work[p.first.y + (block >> 5u)] & (1u << (block & 31u))) != 0u;
+    return (work[level.first.x + (block >> 5u)] & (1u << (block & 31u))) != 0u;
 }
 
 // Voxel `voxel` (the world's voxels, in the window) touched by item `item`, in a dirty stored block.
 void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
-    const ivec3 size = ivec3(p.size.xyz);
-    const ivec3 stored = ivec3(st.xy, st.z + p.window.w);
-    const uint at = uint(stored.x) + p.size.x * (uint(stored.y) + p.size.y * uint(stored.z));
+    const ivec3 size = ivec3(level.size.xyz);
+    const ivec3 stored = ivec3(st.xy, st.z + level.window.w);
+    const uint at = uint(stored.x) + level.size.x * (uint(stored.y) + level.size.y * uint(stored.z));
     item |= p.material.x > 0.0 ? 0u : 0x80000000u; // the emissive first
 #ifdef KIN_GI_ATTRIBUTES
     if (owners[at] != item) {
@@ -341,7 +389,7 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
         vec3 own = p.emission.w > 0.5 ? vec3(1.0) : base.rgb;
         if (p.flags.w != 0u) {
             own = textureLod(uEmissive, uv, mip_for(t, k, vec2(textureSize(uEmissive, 0)))).rgb;
-            if (p.flags.z != 0u && p.flags.w == 1u) {
+            if (level.first.w != 0u && p.flags.w == 1u) {
                 own = decode(own);
             }
         }
@@ -351,12 +399,32 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
         // With an emitter, the colour alone: the GI's light takes the strength from the emitter's (gi_light.comp).
         emission = p.material.w > 0.5 ? own : own * p.material.x;
     }
-    // The base colour, metals' too: a metal reflects its colour's share of the light, here as if diffuse (the GI's
-    // light is blurred), which keeps a furnace's metal as bright as its sky.
-    imageStore(uAlbedo, stored, vec4(clamp(base.rgb, 0.0, 1.0), 1.0));
+    // Keep the owner's plane for the sun map. Its signed distance along n from the voxel centre is
+    // at most half a voxel diagonal. Encode it in alpha bytes 1..255, reserving zero for empty voxels.
+    const float plane = dot(t.v0 - (vec3(voxel) + 0.5), n);
+    const float occupied = (128.0 + 127.0 * clamp(plane, -1.0, 1.0)) / 255.0;
+    imageStore(uAlbedo, stored, vec4(clamp(base.rgb, 0.0, 1.0), occupied));
     const uint ways = sides[at];
     const bool both_ways = ((ways & 0x15u) & ((ways >> 1u) & 0x15u)) != 0u;
-    imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, p.material.z > 0.5 || both_ways ? 1.0 : 128.0 / 255.0));
+    // 128..191 stay below the two-sided threshold (0.75). Two-sided voxels need both radiance slots.
+    const float metal = p.origin.y < 0.0 ? base.a : p.origin.y;
+    float side = p.material.z > 0.5 || both_ways ? 1.0 : (128.0 + round(63.0 * metal)) / 255.0;
+    // Use spare single-sided codes only when all triangles agree on the projection. The probe
+    // trace infers the axis or diagonal from the owner's normal. Broad intervals, mixed projections
+    // and uncertain axes keep the ordinary encoding and the subcell test alone.
+    if (side == 128.0 / 255.0) {
+        const bool axial = (ways & 192u) == 64u && bitCount(ways & 63u) == 1;
+        const bool diagonal = (ways & 192u) == 128u && bitCount(ways >> 26u) == 1;
+        const uint bounds = (ways >> 16u) & (diagonal ? 1023u : 65535u);
+        const int first = findLSB(bounds);
+        const int span = findMSB(bounds) - first;
+        if (axial && span < 6 && abs(n[t.w]) > max(abs(n[t.u]), abs(n[t.v])) + 2.0 / 255.0) {
+            side = float(1 + first + 16 * span) / 255.0;
+        } else if (diagonal && span < 3) {
+            side = float(97 + first + 10 * span) / 255.0;
+        }
+    }
+    imageStore(uNormal, stored, vec4(n * 0.5 + 0.5, side));
     imageStore(uEmission, stored, vec4(min(emission, vec3(65000.0)), p.material.w));
     imageStore(uSubcells, stored, vec4(float((ways >> 8u) & 255u) / 255.0));
 #else
@@ -373,7 +441,8 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     const vec3 face = dot(t.n, facing) < 0.0 ? -t.n : t.n;
     const vec3 a = abs(face);
     const uint axis = a.x >= a.y && a.x >= a.z ? 0u : a.y >= a.z ? 1u : 2u;
-    atomicOr(sides[at], (1u << (axis * 2u + (face[axis] < 0.0 ? 1u : 0u))) | (subcells_of(t, voxel) << 8u));
+    atomicOr(sides[at], (1u << (axis * 2u + (face[axis] < 0.0 ? 1u : 0u))) |
+                           (subcells_of(t, voxel) << 8u) | depth_bounds(t, voxel));
 #endif
 }
 
@@ -391,14 +460,14 @@ void column(Tri t, Corners k, ivec2 c, uint item) {
         voxel[t.u] = c.x;
         voxel[t.v] = c.y;
         voxel[t.w] = w;
-        if (p.low.w != 0) {
+        if (level.low.w != 0) {
             // A dense box needs neither the dirty-mask lookup nor wrapping rejected triangle/voxel pairs.
             if (needs_visit(t, voxel)) {
-                visit(t, k, voxel, kin_gi_wrap(voxel, ivec3(p.size.xyz)), item);
+                visit(t, k, voxel, kin_gi_wrap(voxel, ivec3(level.size.xyz)), item);
             }
         } else {
             // A moving window's bounding box may cover several thin slabs. Reject the kept blocks before SAT.
-            const ivec3 st = kin_gi_wrap(voxel, ivec3(p.size.xyz));
+            const ivec3 st = kin_gi_wrap(voxel, ivec3(level.size.xyz));
             if (dirty_at(st) && needs_visit(t, voxel)) {
                 visit(t, k, voxel, st, item);
             }
@@ -416,27 +485,41 @@ ivec2 column_at(Tri t, uint i) {
     return ivec2(t.lo[t.u] + int(i % across), t.lo[t.v] + int(i / across));
 }
 
+uvec4 words(uint at) {
+    return uvec4(work[at], work[at + 1u], work[at + 2u], work[at + 3u]);
+}
+
 void main() {
-    // Four independent triangles per group. Wide triangles share their columns
-    // without queuing a second pass or making the other teams reload them.
-    const uint lanes = 16u; // gi_voxel_lanes in gpu_gi3d.cpp
+    // A team of `lanes` threads takes a triangle: one thread where the triangles are about a voxel big, up to the
+    // whole group where they span many, sharing their columns without queuing a second pass (gi_lanes in gpu_gi3d.cpp).
+    const uint shift = uint(level.high.w), lanes = 1u << shift;
     const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    const uint run = group / lanes; // 64 threads per group, 64 triangles per run
-    if (run >= p.first.w) {
+    const uint run = group >> shift; // 64 threads per group, 64 triangles per run
+    if (run >= level.size.w) {
         return;
     }
-    const uint within = (group % lanes) * (64u / lanes) + gl_LocalInvocationIndex / lanes;
-    const uint triangle = work[p.first.z + run * 2u + 1u] * 64u + within;
+    const uint at = level.first.y + run * 3u;
+    const uint record = level.first.z + work[at] * 32u; // GiVoxelizeDraw's words
+    p.mesh = words(record);
+    const uint within = (group & (lanes - 1u)) * (64u >> shift) + (gl_LocalInvocationIndex >> shift);
+    const uint triangle = work[at + 2u] * 64u + within;
     if (triangle >= p.mesh.y) {
         return;
     }
-    const uint id = work[p.first.z + run * 2u] * p.mesh.y + triangle;
+    p.flags = words(record + 4u);
+    p.origin = uintBitsToFloat(words(record + 8u));
+    p.material = uintBitsToFloat(words(record + 12u));
+    p.emission = uintBitsToFloat(words(record + 16u));
+    p.vertex = uintBitsToFloat(words(record + 20u));
+    p.terrain0 = uintBitsToFloat(words(record + 24u));
+    p.terrain1 = uintBitsToFloat(words(record + 28u));
+    const uint nth = work[at + 1u];
     Tri t;
     Corners k;
-    if (load(id, t, k)) {
+    if (load(p.mesh.w + nth, triangle, t, k)) {
         const uint n = columns(t);
-        for (uint i = gl_LocalInvocationIndex % lanes; i < n; i += lanes) {
-            column(t, k, column_at(t, i), p.size.w + id);
+        for (uint i = gl_LocalInvocationIndex & (lanes - 1u); i < n; i += lanes) {
+            column(t, k, column_at(t, i), p.flags.z + nth * p.mesh.y + triangle);
         }
     }
 }

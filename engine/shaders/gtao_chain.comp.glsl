@@ -24,7 +24,7 @@ layout(set = 2, binding = 0) uniform Params {
     vec4 unproject_zw;   // e, f, g, h
     vec4 sizes;          // xy: the result's size, zw: the depth's
     vec4 shape;          // x: radius (units), y: the power of the result, z: pixels a unit spans at depth 1, w: 1 if orthographic
-    vec4 detail;         // x: full-weight reach beneath the GI lookup offset
+    vec4 detail;         // x: full-weight reach beneath the GI lookup offset, y: GI contact input available
 } params;
 
 const float PI = 3.14159265358979;
@@ -47,6 +47,7 @@ const float MIP_FIRST = 19.7;   // 2^4.3
 const float MOST_PIXELS_PER_VIEW = 0.12;
 
 #include "kin_depth.inc.glsl"
+#include "kin_gtao_contact.inc.glsl"
 #include "kin_chain.inc.glsl"
 
 void main() {
@@ -72,7 +73,8 @@ void main() {
     // The lookup offset bounds unresolved geometry. Preserve full occlusion inside it; the authored
     // falloff then fades that detail out, capped by the ordinary AO radius.
     const float detail_radius = min(params.detail.x / (1.0 - FALLOFF), radius);
-    const bool separate_detail = detail_radius < radius;
+    const vec3 blocked = gi_contact(at);
+    const bool separate_detail = detail_radius < radius || dot(blocked, blocked) > 0.0;
     const float detail_reach = min(params.shape.z * detail_radius / (ortho ? 1.0 : max(-p.z, 1e-3)),
                                   MOST_PIXELS_PER_VIEW * params.sizes.w);
     const bool gather_detail = separate_detail && detail_reach >= 1.5;
@@ -88,6 +90,7 @@ void main() {
     const float falloff_mul = -1.0 / falloff_range;
     const float falloff_add = (radius - falloff_range) / falloff_range + 1.0;
 
+    const float plane = max(0.005, radius * 0.01), detail_plane = max(0.005, detail_radius * 0.01);
     const float angle_noise = noise(vec2(at));
     const float step_noise = noise(vec2(at.yx) + vec2(37.0, 17.0));
     float visibility = 0.0, detail_visibility = 0.0, detail_open = 0.0;
@@ -116,42 +119,41 @@ void main() {
             // floor(log2(offset) - bias), clamped: the offset is at least a pixel, so only the upper bounds are tested.
             const int mip = int(offset >= MIP_FIRST) + int(offset >= 2.0 * MIP_FIRST) + int(offset >= 4.0 * MIP_FIRST) + int(offset >= 8.0 * MIP_FIRST);
             const ivec2 o = ivec2(round(omega * offset));
+            const ivec2 last = max(depth_size >> mip, ivec2(1)) - 1;
+            const float texel = float(1 << mip);
+            // A tap off the screen or in the sky is worked out like the others and then not taken: jumping over it
+            // costs every pixel more than it saves (a sixth of this pass).
             for (int side = 0; side < 2; ++side) {
                 const ivec2 q = side == 0 ? at + o : at - o;
-                if (q.x < 0 || q.y < 0 || q.x >= depth_size.x || q.y >= depth_size.y) {
-                    continue; // off the screen: nothing known there
-                }
-                const ivec2 qm = min(q >> mip, max(depth_size >> mip, ivec2(1)) - 1);
-                const float d = texelFetch(uChain, qm, mip).r;
-                if (d <= 0.0) {
-                    continue; // the sky
-                }
+                const ivec2 qm = min(q >> mip, last);
+                const float d = texelFetch(uChain, max(qm, ivec2(0)), mip).r;
+                const bool known = all(lessThan(uvec2(q), uvec2(depth_size))) && d > 0.0;
                 // The centre of the texel the tap fell in (a pixel's own at level 0).
-                const vec3 delta = chain_position((vec2(qm) + 0.5) * float(1 << mip), d, ortho) - p;
+                const vec3 delta = chain_position((vec2(qm) + 0.5) * texel, d, ortho) - p;
                 // One reciprocal square root for the distance and the direction both.
                 const float dist2 = dot(delta, delta);
                 const float inv = inversesqrt(max(dist2, 1e-10));
-                const float weight = clamp(dist2 * inv * falloff_mul + falloff_add, 0.0, 1.0);
+                const float rise = dot(delta, n), towards = dot(delta, v) * inv;
+                const float low = side == 0 ? low0 : low1;
                 // A second horizon pair reuses the taps inside the unresolved GI near field.
                 // Far taps must not relax a short-range horizon back to the tangent plane.
-                if (gather_detail && dist2 <= detail_radius * detail_radius) {
-                    const float local_weight = clamp(dist2 * inv * detail_falloff_mul + detail_falloff_add, 0.0, 1.0);
-                    const float local_h = mix(side == 0 ? low0 : low1, dot(delta, v) * inv, local_weight);
-                    const float local_relaxation = dot(delta, n) > max(0.005, detail_radius * 0.01) ? 0.0 : THICKNESS;
-                    if (side == 0)
-                        detail0 = local_h > detail0 ? local_h : mix(detail0, local_h, local_relaxation);
-                    else
-                        detail1 = local_h > detail1 ? local_h : mix(detail1, local_h, local_relaxation);
-                }
-                float h = dot(delta, v) * inv;
-                h = mix(side == 0 ? low0 : low1, h, weight);
+                const float local_weight = clamp(dist2 * inv * detail_falloff_mul + detail_falloff_add, 0.0, 1.0);
+                const float local_h = mix(low, towards, local_weight);
+                const float detail = side == 0 ? detail0 : detail1;
+                const float local_next = local_h > detail ? local_h : mix(detail, local_h, rise > detail_plane ? 0.0 : THICKNESS);
+                const bool local_known = known && gather_detail && dist2 <= detail_radius * detail_radius;
                 // A continuing raised surface (a recess's frame/wall) still blocks the horizon. Relax only
                 // after returning to the receiver plane; the tolerance excludes coplanar depth/normal noise.
-                const float relaxation = dot(delta, n) > max(0.005, radius * 0.01) ? 0.0 : THICKNESS;
+                const float weight = clamp(dist2 * inv * falloff_mul + falloff_add, 0.0, 1.0);
+                const float h = mix(low, towards, weight);
+                const float horizon = side == 0 ? horizon0 : horizon1;
+                const float next = h > horizon ? h : mix(horizon, h, rise > plane ? 0.0 : THICKNESS);
                 if (side == 0) {
-                    horizon0 = h > horizon0 ? h : mix(horizon0, h, relaxation);
+                    detail0 = local_known ? local_next : detail0;
+                    horizon0 = known ? next : horizon0;
                 } else {
-                    horizon1 = h > horizon1 ? h : mix(horizon1, h, relaxation);
+                    detail1 = local_known ? local_next : detail1;
+                    horizon1 = known ? next : horizon1;
                 }
             }
         }
@@ -165,6 +167,7 @@ void main() {
         const float arc1 = (cos_n + 2.0 * h1 * sin(angle_n) - cos(2.0 * h1 - angle_n)) * 0.25;
         visibility += projected_length * (arc0 + arc1);
         if (gather_detail) {
+            remove_gi_contact(blocked, n, axis, low0, low1, detail0, detail1);
             // Residual visibility is relative to these same slices without local occluders. Their two-slice
             // approximation of the open hemisphere need not be one, especially at grazing normals.
             detail_open += projected_length * (cos_n + angle_n * sin(angle_n));

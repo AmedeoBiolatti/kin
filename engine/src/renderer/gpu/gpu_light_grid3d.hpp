@@ -83,6 +83,7 @@ struct LightGridLists {
     static_assert(max_lights <= max_count);
     std::vector<u32> data;
     std::vector<u64> axes; // X, Y, Z slabs, each with ceil(light count / 64) words
+    std::vector<u32> runs; // where each run of X slabs with the same lights starts, and the end
 
     // False only on index overflow. Empty input produces the existing one-word
     // dummy binding; nonempty input with no covered cells keeps zero headers.
@@ -116,31 +117,68 @@ struct LightGridLists {
             for (u32 z = b.z0; z <= b.z1; ++z)
                 zs[std::size_t(z) * words + word] |= bit;
         }
+        runs.assign(1, 0);
+        for (u32 x = 1; x < across; ++x)
+            if (!std::equal(xs + std::size_t(x) * words, xs + std::size_t(x + 1) * words,
+                            xs + std::size_t(x - 1) * words))
+                runs.push_back(x);
+        runs.push_back(across);
         const u32 cells = across * down * slices;
         // Resize without first shrinking to the headers: retained index words
         // are overwritten once, rather than zeroed before being filled.
         data.resize(cells + static_cast<std::size_t>(total));
         const auto emit = [&]<bool single_word>() {
             const u32 n = single_word ? 1u : words;
-            u32 cell = 0;
-            u32* const indices = data.data() + cells;
+            u32* row = data.data(); // this row of cells' headers
+            u32* const indices = row + cells;
             u32* out = indices;
-            std::array<u64, max_lights / 64> yz;
+            u32 before = 0; // the IDs of the row before
+            std::array<u64, max_lights / 64> yz{};
             for (u32 z = 0; z < slices; ++z)
-                for (u32 y = 0; y < down; ++y) {
-                    for (u32 w = 0; w < n; ++w)
-                        yz[w] = ys[std::size_t(y) * words + w] & zs[std::size_t(z) * words + w];
-                    for (u32 x = 0; x < across; ++x) {
-                        const u32 first = static_cast<u32>(out - indices);
+                for (u32 y = 0; y < down; ++y, row += across) {
+                    bool same = z + y != 0;
+                    for (u32 w = 0; w < n; ++w) {
+                        const u64 lights = ys[std::size_t(y) * words + w] & zs[std::size_t(z) * words + w];
+                        same = same && lights == yz[w];
+                        yz[w] = lights;
+                    }
+                    if (same) { // the row before's lists again, after them
+                        const u32* const above = row - across;
+                        if (before == 0) {
+                            std::copy_n(above, across, row);
+                            continue;
+                        }
+                        for (u32 x = 0; x < across; ++x)
+                            row[x] = above[x] + (before << 12);
+                        std::copy_n(out - before, before, out);
+                        out += before;
+                        continue;
+                    }
+                    const u32* const from = out;
+                    for (std::size_t k = 0; k + 1 < runs.size(); ++k) {
+                        const u32 begin = runs[k], end = runs[k + 1];
+                        u32 header = static_cast<u32>(out - indices) << 12;
+                        const u32* const list = out;
                         for (u32 w = 0; w < n; ++w) {
-                            u64 bits = xs[std::size_t(x) * words + w] & yz[w];
+                            u64 bits = xs[std::size_t(begin) * words + w] & yz[w];
                             while (bits) {
                                 *out++ = 64 * w + std::countr_zero(bits);
                                 bits &= bits - 1;
                             }
                         }
-                        data[cell++] = (first << 12) | (static_cast<u32>(out - indices) - first);
+                        // The run's first list, and the same for each cell after it.
+                        const u32 count = static_cast<u32>(out - list);
+                        header |= count;
+                        if (end - begin == 1) {
+                            row[begin] = header;
+                            continue;
+                        }
+                        for (u32 x = begin; x < end; ++x, header += count << 12)
+                            row[x] = header;
+                        for (const u32* const stop = out + std::size_t(end - begin - 1) * count; out != stop; ++out)
+                            *out = *(out - count);
                     }
+                    before = static_cast<u32>(out - from);
                 }
             assert(static_cast<u64>(out - indices) == total);
         };
