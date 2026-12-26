@@ -6,8 +6,11 @@
 #include "gpu_geometry_batch.hpp" // GpuBlendMode
 
 #include <SDL3/SDL.h>
+#include <memory>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace kin {
@@ -15,6 +18,8 @@ class JobSystem;
 }
 
 namespace kin::gpu {
+
+class GpuShader;
 
 // What a draw does with the depth buffer (3D views). Depth is reverse Z
 // (kin/core/math3d.hpp): nearer is greater, so a fragment passes where its
@@ -53,12 +58,16 @@ struct GpuPipelineKey {
     SDL_GPUColorComponentFlags write_mask =
         SDL_GPU_COLORCOMPONENT_R | SDL_GPU_COLORCOMPONENT_G | SDL_GPU_COLORCOMPONENT_B | SDL_GPU_COLORCOMPONENT_A;
 
+    // ShaderFeature bits the fragment shader may do without (GpuPipelineCache::offer): the pipeline it has is one
+    // without those the shader knows of once that is made, the whole one until then.
+    u32 without = 0;
+
     friend bool operator==(const GpuPipelineKey&, const GpuPipelineKey&) = default;
 };
 
 class GpuPipelineCache {
 public:
-    GpuPipelineCache() = default;
+    GpuPipelineCache();
     ~GpuPipelineCache();
 
     GpuPipelineCache(const GpuPipelineCache&) = delete;
@@ -86,6 +95,15 @@ public:
                                   .depth_stencil = depth_stencil,
                                   .stencil = stencil});
     }
+
+    // Lets pipelines be made without some of `fragment`'s features (gpu_shader_features.hpp). `code` is its SPIR-V,
+    // copied with `keep` (up to 32 MB of them: past that a shader stays whole), else it must outlive the cache. A
+    // shader with no such constants is left as it is.
+    void offer(const GpuShader& fragment, std::span<const u8> code, bool keep);
+    // Takes in what the worker has made since the last call (once a frame; not while a pass is recorded).
+    void collect();
+    // Pipelines asked for and not made yet.
+    std::size_t pending() const { return _pending; }
 
     // How many pipelines are made.
     std::size_t size() const { return _entries.size(); }
@@ -117,7 +135,20 @@ private:
         std::size_t operator()(const GpuPipelineKey& key) const;
     };
 
-    SDL_GPUGraphicsPipeline* create(const GpuPipelineKey& key) const;
+    // The features of one shader, and its modules without some of them.
+    struct Features {
+        std::vector<u8> kept;
+        std::span<const u8> code;
+        SDL_GPUShaderCreateInfo info{};
+        u32 has = 0;
+        std::vector<std::pair<u32, SDL_GPUShader*>> without;
+    };
+    struct Worker;
+
+    // `fragment`: in place of the key's own.
+    SDL_GPUGraphicsPipeline* create(const GpuPipelineKey& key, SDL_GPUShader* fragment = nullptr) const;
+    void ask(const GpuPipelineKey& key, Features& features);
+    void drop_features(SDL_GPUShader* fragment);
     SDL_GPUGraphicsPipeline* remember(const GpuPipelineKey& key, SDL_GPUGraphicsPipeline* pipeline, u64 elapsed);
 
     SDL_GPUDevice* _device = nullptr;
@@ -127,6 +158,10 @@ private:
     // frame: a driver that refused one is not asked again for each).
     std::unordered_map<GpuPipelineKey, u32, Hash> _failed;
     u64 _revision = 1;
+    std::unordered_map<SDL_GPUShader*, Features> _features;
+    std::unordered_set<GpuPipelineKey, Hash> _asked; // with `without`: once each, made or not
+    std::size_t _pending = 0, _kept_bytes = 0;
+    std::unique_ptr<Worker> _worker; // started by the first one asked for
 };
 
 } // namespace kin::gpu

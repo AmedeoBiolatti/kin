@@ -1,5 +1,6 @@
 // Raw GI checks use controlled rays and probe fields so beauty shading cannot hide errors.
 #include "../engine/src/renderer/gpu/gpu_device.hpp"
+#include "../engine/src/renderer/gpu/gpu_shader_features.hpp"
 #include "gi_test_shaders.hpp"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace kin;
@@ -331,8 +333,8 @@ void update_contracts(Window& window) {
     f.rays.assign(16, {1, 2, 4, 1});
     f.params.misc[0] = .9f;
     f.run();
-    constant({1.75f, 3.5f, 7, 4}); // keep=min(.9,3/4), including recovery from inside
-    need(f.data[3] == 1, "inside probe must recover on front hits");
+    constant({1.75f, 3.5f, 7, 4});                                   // keep=min(.9,3/4), including recovery from inside
+    need(f.data[3] >= 1, "inside probe must recover on front hits"); // (past 1: its usual noise)
     f.params.misc[0] = .5f;
     f.run();
     constant({1.375f, 2.75f, 5.5f, 5}); // mature history uses configured hysteresis
@@ -382,6 +384,49 @@ void update_contracts(Window& window) {
     constant({1.75f, 3.5f, 7, 4});
     f.params.misc[3] = 0;
     f.params.misc[0] = .5f;
+
+    // After the sun or a lamp changed, a probe whose light moved by more than its usual noise starts its lighting
+    // history again. Its distances keep theirs. Others, and other levels, go on as ever.
+    {
+        f.params.misc[0] = .9f;
+        const auto settle = [&](float swing) {
+            f.params.batch[0] = 0;
+            f.reset({0x4000, 0x4400, 0x4800, 0x4200});
+            for (int i = 0; i < 24; ++i) {
+                const float k = i % 2 ? 1 + swing : 1 - swing;
+                f.rays.assign(16, {2 * k, 4 * k, 8 * k, 1});
+                f.run();
+            }
+        };
+        for (u32 levels : {0u, 1u, 2u}) {
+            settle(0);
+            f.rays.assign(16, {1, 2, 4, .5f});
+            f.params.batch[0] = levels;
+            f.run();
+            if (levels == 1)
+                constant({1, 2, 4, 1});
+            else
+                constant({1.9f, 3.8f, 7.6f, 28});
+            need(f.moments[0] > .9f, "a lighting change keeps the distance history");
+        }
+        settle(0);
+        f.rays.assign(16, {1.94f, 3.88f, 7.76f, 1});
+        f.params.batch[0] = 1;
+        f.run();
+        near(f.texel(3, 3, 3), 28, "a small change keeps the lighting history");
+        settle(.2f); // each update is a fifth off: another as far is noise, one three times as far is not
+        const float before = f.texel(3, 3);
+        f.rays.assign(16, {2.4f, 4.8f, 9.6f, 1});
+        f.params.batch[0] = 1;
+        f.run();
+        near(f.texel(3, 3), .9f * before + .24f, "usual noise keeps the lighting history");
+        f.rays.assign(16, {.8f, 1.6f, 3.2f, 1});
+        f.run();
+        constant({.8f, 1.6f, 3.2f, 1});
+        f.params.batch[0] = 0;
+        f.params.misc[0] = .5f;
+        f.rays.assign(16, {1, 2, 4, 1});
+    }
 
     // A light step shortens irradiance history without restarting the age or disturbing visibility.
     f.reset({0x4000, 0x4400, 0x4800, 0x4200});
@@ -1322,15 +1367,47 @@ void contact_occlusion(Fixture& f, bool chain) {
 void surface_reconstruction_contracts(Window& window) {
     gpu::GpuDevice device(window);
     gpu_ready = true;
-    for (const std::string name :
-         {"plane_hole", "wide_hole", "perspective", "dark_neighbours", "window_fade", "outside_window", "untraced",
-          "normal_boundary", "depth_boundary", "disconnected", "world_bound", "legitimate_dark", "no_donor",
-          "partial_confidence", "weak_visibility", "odd_edge", "filter_off", "filter_plane", "filter_perspective",
-          "filter_dark", "filter_depth", "filter_normal", "filter_window", "filter_gap", "filter_radius", "filter_partial",
-          "filter_edge_ramp", "filter_narrow_strip", "filter_contact_dark", "filter_contact_bright",
-          "filter_contact_equal", "filter_contact_floor", "filter_contact_back", "filter_contact_off",
-          "filter_contact_outside", "filter_contact_near", "filter_contact_near_bright", "filter_contact_limit",
-          "filter_contact_moderate", "filter_contact_side_moderate", "filter_contact_near_moderate"}) {
+    for (const std::string name : {"plane_hole",
+                                   "wide_hole",
+                                   "perspective",
+                                   "dark_neighbours",
+                                   "window_fade",
+                                   "outside_window",
+                                   "untraced",
+                                   "normal_boundary",
+                                   "depth_boundary",
+                                   "disconnected",
+                                   "world_bound",
+                                   "legitimate_dark",
+                                   "no_donor",
+                                   "partial_confidence",
+                                   "weak_visibility",
+                                   "odd_edge",
+                                   "filter_off",
+                                   "filter_plane",
+                                   "filter_perspective",
+                                   "filter_dark",
+                                   "filter_depth",
+                                   "filter_normal",
+                                   "filter_window",
+                                   "filter_gap",
+                                   "filter_radius",
+                                   "filter_partial",
+                                   "filter_edge_ramp",
+                                   "filter_narrow_strip",
+                                   "filter_contact_dark",
+                                   "filter_contact_bright",
+                                   "filter_contact_equal",
+                                   "filter_contact_floor",
+                                   "filter_contact_back",
+                                   "filter_contact_off",
+                                   "filter_contact_outside",
+                                   "filter_contact_near",
+                                   "filter_contact_near_bright",
+                                   "filter_contact_limit",
+                                   "filter_contact_moderate",
+                                   "filter_contact_side_moderate",
+                                   "filter_contact_near_moderate"}) {
         const bool filter = name.starts_with("filter_");
         const bool contact = name.starts_with("filter_contact_");
         const bool near_ledge = name.starts_with("filter_contact_near") || name == "filter_contact_limit";
@@ -1485,8 +1562,8 @@ void surface_reconstruction_contracts(Window& window) {
                 }
             }
             for (auto* volume : {&albedo, &normal, &light}) {
-                f.inputs.push_back(device.create_volume(side, side, side, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT,
-                                                        usage));
+                f.inputs.push_back(
+                    device.create_volume(side, side, side, SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT, usage));
                 f.upload(int(f.inputs.size()) - 1, side, side, side, *volume);
             }
         }
@@ -1670,18 +1747,19 @@ struct ObservedPass {
     SDL_GPUTexture* coverage = nullptr;
 };
 struct Observer {
-    SDL_GPUComputePipeline* resolve = nullptr;
+    // Each shader whole, and without the features a frame may lack (gpu_shader_features.hpp).
+    std::unordered_set<SDL_GPUComputePipeline*> resolve, update;
     SDL_GPUTexture* coverage = nullptr;
     std::unordered_map<SDL_GPUComputePass*, ObservedPass> passes;
     std::unordered_map<SDL_GPUCommandBuffer*, bool> active;
+    std::unordered_map<SDL_GPUCommandBuffer*, bool> updating;
     std::vector<bool> keeps;
+    u32 checking = 0; // the levels whose probes the last update had check their lighting history
     bool fail_resolve = false, fail_main = false, resolved_this_frame = false;
 } observer;
-u64 hash_code(const void* code, size_t size) {
-    u64 value = 14695981039346656037ull;
-    for (size_t i = 0; i < size; ++i)
-        value = (value ^ static_cast<const u8*>(code)[i]) * 1099511628211ull;
-    return value;
+// Whether two modules are the same shader, whichever features each is without.
+bool same_shader(std::span<const u8> a, std::span<const u8> b) {
+    return a.size() == b.size() && kin::gpu::shader_without(a, ~0u) == kin::gpu::shader_without(b, ~0u);
 }
 
 void history_contracts(Window& window) {
@@ -1766,6 +1844,62 @@ void history_contracts(Window& window) {
     need(!observer.fail_main, "main-pass failure was not exercised");
     draw(view, 0);
     draw(view, 1);
+    // A light that changes has the probes check their histories, until every voxel is lit by it (8 renders) and each
+    // probe has been visited twice since. A flicker or a small move does not, nor does a scene that stays as it is.
+    const auto checks = [&](const char* what, bool expected) {
+        draw(view, 1);
+        need(bool(observer.checking) == expected, std::string("history check after ") + what);
+        for (int i = 0; i < 16; ++i)
+            draw(view, 1);
+        need(observer.checking == 0, std::string("the history check must end after ") + what);
+    };
+    checks("a static scene", false);
+    scene.lights.points.push_back({.position = {0, 1, 0}, .color = {2, 2, 2}});
+    checks("a new lamp", true);
+    scene.lights.points[0].color = {1.4f, 1.4f, 1.4f};
+    checks("a flicker", false);
+    scene.lights.points[0].color = {.4f, .4f, .4f};
+    checks("a dimmed lamp", true);
+    scene.lights.points[0].position.x += .1f;
+    checks("a small move", false);
+    scene.lights.points[0].position.x += .5f;
+    checks("a move", true);
+    scene.lights.sun.direction = {1, 1, 0};
+    checks("a turn of a black sun", false);
+    scene.lights.sun.color = {1, 1, 1};
+    checks("sunrise", true);
+    scene.lights.sun.direction = {-1, 1, 0};
+    checks("a turn of the sun", true);
+    scene.lights.ambient = {.1f, .1f, .1f};
+    checks("a darker sky", true);
+    // Nor does what moves, until something wide in two directions (two probe spacings, 1.6 m) has been at rest for 8
+    // renders: a door that opened, not a pole that fell, nor what never stops.
+    auto panel = r3d.create_mesh(meshes::box({2, 2, .1f})).value_or({});
+    auto pole = r3d.create_mesh(meshes::box({2, .2f, .2f})).value_or({});
+    need(panel && pole, "movers unavailable");
+    const auto place = [&](const Mesh3D& mesh, f32 height) {
+        scene.clear();
+        need(scene.draw(floor, {}, {.color = colors::white}).ok() &&
+                 scene.draw(mesh, Mat4f::translation({0, height, 0})).ok(),
+             "mover draw failed");
+    };
+    place(pole, 1.0f);
+    checks("the lamp cleared with the scene", true);
+    for (const bool wide : {false, true}) {
+        const auto& mesh = wide ? panel : pole;
+        for (int i = 0; i < 20; ++i) {
+            place(mesh, 1.0f + .02f * f32(i));
+            draw(view, 1);
+            need(observer.checking == 0, "nothing checks its history while something keeps moving");
+        }
+        int first = 0;
+        for (int i = 2; i <= 24; ++i) { // (the render of the last move was the first)
+            draw(view, 1);
+            first = observer.checking && !first ? i : first;
+        }
+        need(first == (wide ? 8 : 0), "history check after a move began in render " + std::to_string(first));
+        need(observer.checking == 0, "the history check must end after a move");
+    }
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     scene.global_illumination.emitters = GiEmitters3D::Probes;
     scene.global_illumination.probes.native_ray_query = true;
@@ -1808,8 +1942,13 @@ SDL_GPUComputePipeline* SDLCALL __wrap_SDL_CreateGPUComputePipeline(SDL_GPUDevic
                                                                     const SDL_GPUComputePipelineCreateInfo* info) {
     auto* pipeline = __real_SDL_CreateGPUComputePipeline(device, info);
     const auto code = gi_test_shaders("gi_resolve.comp.spv");
-    if (!code.empty() && hash_code(info->code, info->code_size) == hash_code(code.data(), code.size()))
-        observer.resolve = pipeline;
+    const std::span<const u8> made{info->code, info->code_size};
+    observer.resolve.erase(pipeline), observer.update.erase(pipeline); // (an address used before)
+    if (pipeline && !code.empty() && same_shader(made, code))
+        observer.resolve.insert(pipeline);
+    const auto update = gi_test_shaders("gi_probe_update.comp.spv");
+    if (pipeline && !update.empty() && same_shader(made, update))
+        observer.update.insert(pipeline);
     return pipeline;
 }
 SDL_GPUComputePass* SDLCALL __wrap_SDL_BeginGPUComputePass(SDL_GPUCommandBuffer* commands,
@@ -1828,14 +1967,17 @@ SDL_GPUComputePass* SDLCALL __wrap_SDL_BeginGPUComputePass(SDL_GPUCommandBuffer*
 }
 void SDLCALL __wrap_SDL_BindGPUComputePipeline(SDL_GPUComputePass* pass, SDL_GPUComputePipeline* pipeline) {
     const auto p = observer.passes.at(pass);
-    const bool selected = observer.resolve && pipeline == observer.resolve;
+    const bool selected = observer.resolve.contains(pipeline);
     observer.active[p.commands] = selected;
+    observer.updating[p.commands] = observer.update.contains(pipeline);
     if (selected)
         observer.coverage = p.coverage;
     __real_SDL_BindGPUComputePipeline(pass, pipeline);
 }
 void SDLCALL __wrap_SDL_PushGPUComputeUniformData(SDL_GPUCommandBuffer* commands, Uint32 slot, const void* data,
                                                   Uint32 size) {
+    if (observer.updating[commands] && slot == 0)
+        std::memcpy(&observer.checking, static_cast<const u8*>(data) + sizeof(Probes), sizeof(u32));
     if (observer.active[commands]) {
         need(slot == 0 && size == sizeof(Params), "resolve uniform layout drift");
         Params p;
@@ -1848,6 +1990,7 @@ void SDLCALL __wrap_SDL_PushGPUComputeUniformData(SDL_GPUCommandBuffer* commands
 }
 void SDLCALL __wrap_SDL_EndGPUComputePass(SDL_GPUComputePass* pass) {
     observer.active[observer.passes.at(pass).commands] = false;
+    observer.updating[observer.passes.at(pass).commands] = false;
     observer.passes.erase(pass);
     __real_SDL_EndGPUComputePass(pass);
 }

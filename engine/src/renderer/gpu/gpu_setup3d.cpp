@@ -102,6 +102,11 @@ void GpuRenderer3D::ensure_glossy_pipeline() {
             make_compute(_device->handle(), "glossy_resolve.comp.spv",
                          {.samplers = 2, .readonly_buffers = 2, .readwrite_buffers = 1, .readwrite_textures = 0});
 }
+
+SDL_GPUComputePipeline* GpuRenderer3D::make_near_light_pipeline() const {
+    return make_compute(_device->handle(), "near_light_resolve.comp.spv",
+                        {.samplers = 2, .readonly_buffers = 2, .readwrite_buffers = 1});
+}
 #endif
 
 GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
@@ -1028,6 +1033,18 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                            (LogFields{{.name = "reason", .value = e.what()}}));
         }
     }
+    const auto offer = [&](const GpuShader& shader) {
+        if (shader)
+            _owner->_pipelines.offer(shader, shader.embedded_code(), /*keep=*/false);
+    };
+    for (const GpuShader* shader :
+         {&_fragment_shader, &_mesh_fog_shader, &_mesh_light_shader, &_mesh_light_fog_shader, &_mesh_velocity_shader,
+          &_mesh_velocity_fog_shader, &_mesh_velocity_light_shader, &_mesh_velocity_light_fog_shader})
+        offer(*shader);
+    for (const auto* shaders :
+         {&_draw_material_fragments, &_opaque_material_fragments, &_opaque_material_velocity_fragments,
+          &_opaque_material_baked_fragments, &_baked_fragments})
+        std::ranges::for_each(*shaders, offer);
     _capabilities.surface_pass = _depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT && _vertex_shader && _fragment_shader;
     _capabilities.sun_shadow_pass =
         _shadow_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT && _shadow_shader && _shadow_vertex_shader;
@@ -1090,6 +1107,8 @@ GpuRenderer3D::~GpuRenderer3D() {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     if (_glossy_pipeline)
         SDL_ReleaseGPUComputePipeline(_device->handle(), _glossy_pipeline);
+    if (_near_light_pipeline)
+        SDL_ReleaseGPUComputePipeline(_device->handle(), _near_light_pipeline);
 #endif
     for (SDL_GPUComputePipeline* compute : {_probe_copy_pipeline,
                                             _filter_pipeline,

@@ -38,7 +38,8 @@ layout(std430, set = 0, binding = 6) readonly buffer Copies {
     Copy copies[];
 };
 layout(std430, set = 0, binding = 7) readonly buffer Work {
-    uint work[]; // each level's bits, a stored block each, then the runs: a copy (of the draw's) and a run, each
+    uint work[]; // each level's bits, a stored block each; the runs: a draw, a copy (of the draw's) and a run, each;
+                 // the draws' records
 };
 #ifdef KIN_GI_ATTRIBUTES
 layout(std430, set = 0, binding = 8) readonly buffer Owners {
@@ -60,19 +61,25 @@ layout(std430, set = 1, binding = 1) buffer Sides {
 };
 #endif
 
-layout(std140, set = 2, binding = 0) uniform Params {
-    vec4 origin;   // x: inverse world XZ stand-in extent (0 for mesh UVs), y: metal share (-1 in base alpha), w: voxels per unit
-    uvec4 size;    // xyz: voxels a window; w: the draw's first item
-    uvec4 mesh;    // x: its first index in Indices, y: its triangles, z: its base vertex, w: its copies
-    uvec4 flags;   // x: skinned, y: a cut-out, z: the textures hold sRGB bytes (decode them), w: an emissive map (2: a
-                   // linear one, a surface material's GI stand-in's: gpu_gi3d.cpp)
+// What a dispatch's draws share. They read the same buffers and textures, on one level.
+layout(std140, set = 2, binding = 0) uniform Level {
+    uvec4 size;   // xyz: voxels a window; w: the dispatch's runs
+    ivec4 window; // xyz: the window's first voxel (in the level's voxels); w: the level's offset along z
+    ivec4 low;    // xyz: the first voxel of the box round the blocks to make; w: every block inside the box is dirty
+    ivec4 high;   // xyz: its last; w: the threads that share a triangle, as a power of two (0 to 6)
+    uvec4 first;  // the first words in Work of x: the level's bits, y: the dispatch's runs, z: the draws' records;
+                  // w: the textures hold sRGB bytes (decode them)
+    vec4 grid;    // x: voxels per unit
+} level;
+
+// A draw's record in Work (GiVoxelizeDraw in gpu_gi3d.cpp), read by main().
+struct Draw {
+    uvec4 mesh;    // x: its first index in Indices, y: its triangles, z: its base vertex, w: its first copy in Copies
+    uvec4 flags;   // x: skinned, y: a cut-out, z: its first item, w: an emissive map (2: a linear one, a surface
+                   // material's GI stand-in's: gpu_gi3d.cpp)
+    vec4 origin;   // x: inverse world XZ stand-in extent (0 for mesh UVs), y: metal share (-1 in base alpha)
     vec4 material; // x: emissive strength, y: alpha cutoff, z: 1 double-sided, w: its emitter's number (0: none: the
                    // strength is in the voxel)
-    uvec4 first;   // x: the draw's first copy in Copies; y: the level's first word in Work; z: the draw's first run's,
-                   // w: its runs
-    ivec4 window;  // xyz: the window's first voxel (in the level's voxels); w: the level's offset along z
-    ivec4 low;     // xyz: the first voxel of the box round the blocks to make; w: every block inside the box is dirty
-    ivec4 high;    // xyz: its last
     vec4 emission; // xyz: linear factor, w: independent emission
     vec4 vertex;   // the vertex colour's share in the base colour (rgb) and alpha (a): 1, or 0 where a surface's
                    // stand-in's surface doesn't read it (SurfaceTraits3D)
@@ -144,17 +151,14 @@ void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 
     }
 }
 
-// Item `id` (of this draw): its triangle in voxels and its corners. False when it touches no voxel to make (no area,
-// or its box is outside the box round the blocks to make, in the window).
-bool load(uint id, out Tri t, out Corners k) {
-    const uint nth = id / p.mesh.y;
-    const uint triangle = id - nth * p.mesh.y;
-    const uint copy = p.first.x + nth;
+// A copy's triangle in voxels and its corners. False when it touches no voxel to make (no area, or its box is outside
+// the box round the blocks to make, in the window).
+bool load(uint copy, uint triangle, out Tri t, out Corners k) {
     const uint first = p.mesh.x + triangle * 3u;
     vec3 position[3];
     for (uint i = 0u; i < 3u; ++i) {
         corner(copy, indices[first + i], position[i], k.normal[i], k.uv[i], k.colour[i]);
-        position[i] *= p.origin.w;
+        position[i] *= level.grid.x;
     }
     k.copy = copy;
     t.v0 = position[0];
@@ -166,7 +170,7 @@ bool load(uint id, out Tri t, out Corners k) {
         return false; // no area (or not finite)
     }
     const vec3 lo = min(t.v0, min(t.v1, t.v2)), hi = max(t.v0, max(t.v1, t.v2));
-    const ivec3 from = max(p.window.xyz, p.low.xyz), to = min(p.window.xyz + ivec3(p.size.xyz) - 1, p.high.xyz);
+    const ivec3 from = max(level.window.xyz, level.low.xyz), to = min(level.window.xyz + ivec3(level.size.xyz) - 1, level.high.xyz);
     if (any(lessThan(hi, vec3(from))) || any(greaterThanEqual(lo, vec3(to + 1)))) {
         return false;
     }
@@ -345,7 +349,7 @@ vec4 base_at(Tri t, Corners k, vec3 b, vec2 uv) {
         return copies[k.copy].colour * vertex; // (its base map holds heights)
     }
     vec4 tex = textureLod(uBase, uv, mip_for(t, k, vec2(textureSize(uBase, 0))));
-    if (p.flags.z != 0u) {
+    if (level.first.w != 0u) {
         tex.rgb = decode(tex.rgb);
     }
     vec4 base = copies[k.copy].colour * vertex * tex;
@@ -354,17 +358,17 @@ vec4 base_at(Tri t, Corners k, vec3 b, vec2 uv) {
 }
 
 bool dirty_at(ivec3 st) {
-    const ivec3 size = ivec3(p.size.xyz);
+    const ivec3 size = ivec3(level.size.xyz);
     const ivec3 bricks = size >> 3, brick = st >> 3;
     const uint block = uint(brick.x + bricks.x * (brick.y + bricks.y * brick.z));
-    return (work[p.first.y + (block >> 5u)] & (1u << (block & 31u))) != 0u;
+    return (work[level.first.x + (block >> 5u)] & (1u << (block & 31u))) != 0u;
 }
 
 // Voxel `voxel` (the world's voxels, in the window) touched by item `item`, in a dirty stored block.
 void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
-    const ivec3 size = ivec3(p.size.xyz);
-    const ivec3 stored = ivec3(st.xy, st.z + p.window.w);
-    const uint at = uint(stored.x) + p.size.x * (uint(stored.y) + p.size.y * uint(stored.z));
+    const ivec3 size = ivec3(level.size.xyz);
+    const ivec3 stored = ivec3(st.xy, st.z + level.window.w);
+    const uint at = uint(stored.x) + level.size.x * (uint(stored.y) + level.size.y * uint(stored.z));
     item |= p.material.x > 0.0 ? 0u : 0x80000000u; // the emissive first
 #ifdef KIN_GI_ATTRIBUTES
     if (owners[at] != item) {
@@ -385,7 +389,7 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
         vec3 own = p.emission.w > 0.5 ? vec3(1.0) : base.rgb;
         if (p.flags.w != 0u) {
             own = textureLod(uEmissive, uv, mip_for(t, k, vec2(textureSize(uEmissive, 0)))).rgb;
-            if (p.flags.z != 0u && p.flags.w == 1u) {
+            if (level.first.w != 0u && p.flags.w == 1u) {
                 own = decode(own);
             }
         }
@@ -456,14 +460,14 @@ void column(Tri t, Corners k, ivec2 c, uint item) {
         voxel[t.u] = c.x;
         voxel[t.v] = c.y;
         voxel[t.w] = w;
-        if (p.low.w != 0) {
+        if (level.low.w != 0) {
             // A dense box needs neither the dirty-mask lookup nor wrapping rejected triangle/voxel pairs.
             if (needs_visit(t, voxel)) {
-                visit(t, k, voxel, kin_gi_wrap(voxel, ivec3(p.size.xyz)), item);
+                visit(t, k, voxel, kin_gi_wrap(voxel, ivec3(level.size.xyz)), item);
             }
         } else {
             // A moving window's bounding box may cover several thin slabs. Reject the kept blocks before SAT.
-            const ivec3 st = kin_gi_wrap(voxel, ivec3(p.size.xyz));
+            const ivec3 st = kin_gi_wrap(voxel, ivec3(level.size.xyz));
             if (dirty_at(st) && needs_visit(t, voxel)) {
                 visit(t, k, voxel, st, item);
             }
@@ -481,27 +485,41 @@ ivec2 column_at(Tri t, uint i) {
     return ivec2(t.lo[t.u] + int(i % across), t.lo[t.v] + int(i / across));
 }
 
+uvec4 words(uint at) {
+    return uvec4(work[at], work[at + 1u], work[at + 2u], work[at + 3u]);
+}
+
 void main() {
-    // Four independent triangles per group. Wide triangles share their columns
-    // without queuing a second pass or making the other teams reload them.
-    const uint lanes = 16u; // gi_voxel_lanes in gpu_gi3d.cpp
+    // A team of `lanes` threads takes a triangle: one thread where the triangles are about a voxel big, up to the
+    // whole group where they span many, sharing their columns without queuing a second pass (gi_lanes in gpu_gi3d.cpp).
+    const uint shift = uint(level.high.w), lanes = 1u << shift;
     const uint group = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    const uint run = group / lanes; // 64 threads per group, 64 triangles per run
-    if (run >= p.first.w) {
+    const uint run = group >> shift; // 64 threads per group, 64 triangles per run
+    if (run >= level.size.w) {
         return;
     }
-    const uint within = (group % lanes) * (64u / lanes) + gl_LocalInvocationIndex / lanes;
-    const uint triangle = work[p.first.z + run * 2u + 1u] * 64u + within;
+    const uint at = level.first.y + run * 3u;
+    const uint record = level.first.z + work[at] * 32u; // GiVoxelizeDraw's words
+    p.mesh = words(record);
+    const uint within = (group & (lanes - 1u)) * (64u >> shift) + (gl_LocalInvocationIndex >> shift);
+    const uint triangle = work[at + 2u] * 64u + within;
     if (triangle >= p.mesh.y) {
         return;
     }
-    const uint id = work[p.first.z + run * 2u] * p.mesh.y + triangle;
+    p.flags = words(record + 4u);
+    p.origin = uintBitsToFloat(words(record + 8u));
+    p.material = uintBitsToFloat(words(record + 12u));
+    p.emission = uintBitsToFloat(words(record + 16u));
+    p.vertex = uintBitsToFloat(words(record + 20u));
+    p.terrain0 = uintBitsToFloat(words(record + 24u));
+    p.terrain1 = uintBitsToFloat(words(record + 28u));
+    const uint nth = work[at + 1u];
     Tri t;
     Corners k;
-    if (load(id, t, k)) {
+    if (load(p.mesh.w + nth, triangle, t, k)) {
         const uint n = columns(t);
-        for (uint i = gl_LocalInvocationIndex % lanes; i < n; i += lanes) {
-            column(t, k, column_at(t, i), p.size.w + id);
+        for (uint i = gl_LocalInvocationIndex & (lanes - 1u); i < n; i += lanes) {
+            column(t, k, column_at(t, i), p.flags.z + nth * p.mesh.y + triangle);
         }
     }
 }

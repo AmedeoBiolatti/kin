@@ -477,10 +477,9 @@ bool GpuRenderer3D::capture_reflection(IReflectionCaptureBackend3D& base, Scene3
 bool GpuRenderer3D::prepare_glossy(FrameCtx& ctx) {
     auto& view = *ctx.view;
     const auto& scene = ctx.scene;
-    if (!ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy ||
-        !ctx.taa || !ctx.previous_storage || view.extent() != view._size ||
-        _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT || !scene.decals().empty() ||
-        scene.overlay_if_any() ||
+    if (!ctx.ssr_wanted || !scene.ssr.native_ray_query || !scene.ssr.native_glossy || !ctx.taa ||
+        !ctx.previous_storage || view.extent() != view._size || _ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT ||
+        !scene.decals().empty() || scene.overlay_if_any() ||
         !SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
         return false;
     // TAA replaces MSAA. The guide reuses the ordinary rigid and skinned velocity vertices, but
@@ -621,7 +620,9 @@ bool GpuRenderer3D::resolve_glossy(FrameCtx& ctx) {
     return true;
 }
 
-static constexpr u32 reflection_instance_limit = 2048;
+// The most copies a reflection scene holds (its bytes are ScreenSpaceReflections3D::max_native_bytes'). Its buffers are
+// made for as many as it may hold, so most scenes get the smallest size, and larger ones double it.
+static constexpr u32 reflection_instance_limit = 16384, reflection_instance_least = 2048;
 
 const GpuMesh3D* GpuRenderer3D::reflection_mesh(const Scene3D::Draw& draw) {
     const auto& m = draw.material;
@@ -694,7 +695,9 @@ Mesh3D GpuRenderer3D::reflection_pose(const GpuMesh3D& source, std::span<const M
     return Mesh3D{slot->mesh, count, count, {}};
 }
 
-void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u32& proxies) {
+void GpuRenderer3D::reflection_geometry(const Scene3D& scene, NativeRayDraws& rigid, u32& proxies) {
+    rigid.clear();
+    std::size_t total = 0;
     u64 pose_bytes = 0;
     std::unordered_set<const void*> poses;
     for (const auto& draw : scene.draws()) {
@@ -705,11 +708,13 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
         const auto rows = draw.batch ? draw.batch.instances() : scene.instances();
         if (draw.first > rows.size() || draw.count > rows.size() - draw.first)
             throw std::runtime_error("invalid hybrid reflection instance range");
-        Material3D look;
+        const Material3D* used = &m;
         if (m.surface) {
             const auto* proxy = gi_proxy(m);
             if (!proxy)
                 continue;
+            auto& look = rigid.materials.emplace_back();
+            used = &look;
             look.double_sided = m.double_sided;
             look.texture = proxy->base;
             // The additional map holds evaluated values. Keep the scalars for a missing bake or a full map table.
@@ -727,10 +732,11 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
                 ((m.texture || m.emissive_texture || m.metallic_roughness || m.normal) &&
                  mesh->native_vertices.empty()))
                 continue;
-            look = m;
         }
-        if (draw.count > reflection_instance_limit - rigid.instances().size())
+        if (draw.count > reflection_instance_limit - total)
             throw std::runtime_error("native instance budget exhausted");
+        total += draw.count;
+        const bool tinted = !m.surface || m.surface.traits().vertex_color;
         if (draw.skinned) {
             const auto offsets = scene.skin_offsets();
             const auto joints = scene.joint_matrices();
@@ -738,7 +744,6 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
             if (draw.skin_first > offsets.size() || draw.count > offsets.size() - draw.skin_first)
                 throw std::runtime_error("invalid reflection palette range");
             for (u32 i = 0; i < draw.count; ++i) {
-                const auto& row = rows[draw.first + i];
                 const auto first = offsets[draw.skin_first + i];
                 if (!count || first > joints.size() || count > joints.size() - first)
                     throw std::runtime_error("invalid reflection palette");
@@ -749,36 +754,29 @@ void GpuRenderer3D::reflection_geometry(const Scene3D& scene, Scene3D& rigid, u3
                     if (pose_bytes > scene.ssr.max_native_bytes)
                         throw std::runtime_error("native pose input budget exhausted");
                 }
-                auto copy = rigid.add_instances(posed, 1, look).value_or({});
-                if (copy.empty())
-                    throw std::runtime_error("invalid posed reflection geometry");
-                copy[0].transform = row.transform;
-                copy[0].tint = !m.surface || m.surface.traits().vertex_color ? row.tint : colors::white;
+                rigid.draws.push_back(
+                    {&rigid.meshes.emplace_back(std::move(posed)), used, rows.subspan(draw.first + i, 1), tinted});
             }
             continue;
         }
-        auto copies = rigid.add_instances(draw.mesh, draw.count, look).value_or({});
-        if (copies.size() != draw.count)
-            throw std::runtime_error("invalid hybrid reflection geometry");
-        const bool tint = !m.surface || m.surface.traits().vertex_color;
-        for (u32 i = 0; i < draw.count; ++i) {
-            const auto& row = rows[draw.first + i];
-            copies[i].transform = row.transform;
-            copies[i].tint = tint ? row.tint : colors::white;
-        }
+        rigid.draws.push_back({&draw.mesh, used, rows.subspan(draw.first, draw.count), tinted});
     }
-    if (rigid.draws().empty())
+    if (rigid.draws.empty())
         throw std::runtime_error("no geometry available for hybrid reflections");
 }
 
-void GpuRenderer3D::select_reflection_scene(GpuView3D& view, const Scene3D& source, const Scene3D& geometry) {
+void GpuRenderer3D::select_reflection_scene(GpuView3D& view, const Scene3D& source, const NativeRayDraws& geometry) {
     // Views own the arenas. Keep a weak index so closing the last view still releases its native memory.
     std::erase_if(_reflection_scenes, [](const auto& entry) { return entry.rays.expired(); });
     const auto budget = source.ssr.max_native_bytes;
+    u64 copies = 0; // (batches' too; more than the limit are refused as the scene is prepared)
+    for (const auto& draw : geometry.draws)
+        copies += draw.rows.size();
+    const u32 needed = static_cast<u32>(std::min<u64>(copies, reflection_instance_limit));
     const auto frame = _owner->_frame_serial;
     ReflectionScene* previous = nullptr;
     for (auto& entry : _reflection_scenes) {
-        if (entry.budget != budget)
+        if (entry.budget != budget || entry.capacity < needed)
             continue;
         auto rays = entry.rays.lock();
         if (!rays || !rays->has_reflection_slot())
@@ -797,11 +795,146 @@ void GpuRenderer3D::select_reflection_scene(GpuView3D& view, const Scene3D& sour
         previous->frame = frame;
         return;
     }
+    const u32 capacity = std::max(reflection_instance_least, std::bit_ceil(needed));
     view._reflection_scene = std::make_shared<NativeRayScene>(
         *_device, native_ray_shader("shadow.comp.spv"),
-        NativeRaySceneLimits{
-            .meshes = reflection_instance_limit, .instances = reflection_instance_limit, .bytes = budget});
-    _reflection_scenes.push_back({view._reflection_scene, source.draw_identity(), budget, frame});
+        NativeRaySceneLimits{.meshes = capacity, .instances = capacity, .bytes = budget});
+    _reflection_scenes.push_back({view._reflection_scene, source.draw_identity(), budget, frame, capacity});
+}
+
+// What rays from the view need whatever they are for: its camera, and the lights at a hit. Throws where it cannot
+// trace.
+void GpuRenderer3D::view_ray_params(FrameCtx& ctx, NativeRayReflections& params,
+                                    std::array<SDL_GPUTextureSamplerBinding, 5>& lighting) {
+    auto& view = *ctx.view;
+    const auto& scene = ctx.scene;
+    const auto& settings = scene.ssr;
+    if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
+        throw std::runtime_error("native ray queries were not enabled on this device");
+    if (_ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
+        throw std::runtime_error("ray reflections require a D32F prepass");
+    if (!scene.decals().empty())
+        throw std::runtime_error("ray reflections do not support decals");
+    if (!(settings.max_distance > .001f && settings.max_distance <= 65504.f) || !std::isfinite(settings.intensity) ||
+        !std::isfinite(settings.max_roughness))
+        throw std::runtime_error("invalid ray reflection distance, intensity or roughness");
+    const auto& lights = scene.lights;
+    const auto& sun = lights.sun;
+    const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
+    const auto up = lights.ambient;
+    const auto down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
+    const auto unproject = unproject_coefficients(ctx.main_projection);
+    // A projected lamp's link indexes the validated lighting plan. Unlit scenes still need ray portals.
+    std::span<const PortalLink3D> links = scene.portals;
+    if (ctx.portal_sun.count)
+        links = std::span{ctx.portal_sun.links}.first(ctx.portal_sun.count);
+    params.portal_count = pack_ray_portals(links, params.portals);
+    params.to_world = scene.camera.view().inverse();
+    params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
+    params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};
+    const auto extent = view.extent();
+    params.sizes = {1.f / (ctx.main_projection.at(1, 1) * extent.y), 0, f32(extent.x), f32(extent.y)};
+    params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
+    const f32 sun_degrees = scene.sky.enabled ? std::clamp(scene.sky.sun_size, 0.f, 20.f) : .53f;
+    if (!(ctx.baked && sun.bake == LightBake3D::Baked))
+        params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, sun_degrees * (3.14159265f / 360.f)};
+    params.ambient = {up.r, up.g, up.b, 0};
+    params.ground = {down.r, down.g, down.b, 0};
+    const auto& fill = lights.fill;
+    if (length_squared(fill.direction) > 0 && !(ctx.baked && fill.bake == LightBake3D::Baked)) {
+        const auto dir = normalize(fill.direction);
+        const auto& shadow = lights.fill_shadow;
+        params.fill_direction = {dir.x, dir.y, dir.z, shadow.enabled ? std::clamp(shadow.strength, 0.f, 1.f) : 0.f};
+        params.fill_colour = {fill.color.r, fill.color.g, fill.color.b, 0};
+    }
+    params.fill_colour.w = scene.specular_multiscatter ? 1.f : 0.f;
+    // A hit can be behind the eye or across a link. The camera's light grid and shadow slots don't cover it.
+    const auto shadow_reach = [](const auto& lamp) {
+        return lamp.shadow_enabled ? local_shadow_far(lamp.shadow_distance, lamp.radius) : 0.f;
+    };
+    auto add_lamps = [&](const auto& lamps) {
+        for (const auto& lamp : lamps) {
+            if (params.batch[2] == params.lamps.size())
+                break;
+            if (lamp.radius <= 0 || lamp.color.r + lamp.color.g + lamp.color.b <= 0 ||
+                (ctx.baked && lamp.bake == LightBake3D::Baked))
+                continue;
+            // The ray shader uses the shadow layer component for the shadow reach instead.
+            params.lamps[params.batch[2]++] = grid_light(lamp, shadow_reach(lamp));
+        }
+    };
+    add_lamps(lights.points);
+    add_lamps(lights.spots);
+    // As in voxel lighting, reserve the ordinary lights first and rank images without camera culling.
+    // If a non-finite transform was discarded, its link indices are no longer safe to use.
+    if (ctx.portal_sun.count && params.portal_count == ctx.portal_sun.count) {
+        // The projections can be disjoint even if the planes face each other.
+        // Reject impossible pairs here, then test the exact apertures at each hit.
+        const auto in_front = [](const PortalPose3D& plane, const PortalPose3D& rectangle) {
+            const auto normal = plane.rotation.rotate({0, 0, 1});
+            const auto local = rectangle.rotation.conjugate().rotate(normal);
+            return dot(normal, rectangle.position - plane.position) +
+                       .5f * (std::abs(local.x) * rectangle.size.x + std::abs(local.y) * rectangle.size.y) >
+                   1e-4f;
+        };
+        for (u32 i = 0; i < links.size(); ++i) {
+            u32 mask = 0;
+            for (u32 j = 0; j < links.size(); ++j)
+                if (i != j && in_front(links[i].exit, links[j].entry) && in_front(links[j].entry, links[i].exit))
+                    mask |= 1u << j;
+            params.portals[i].opening.z = f32(mask);
+        }
+        const auto spare = params.lamps.size() - params.batch[2];
+        const auto images = portal_lamps(scene, ctx.portal_sun, nullptr, ctx.baked != nullptr, spare);
+        const auto append = [&](const PortalLamp& lamp, u32 second) {
+            auto image = lamp.packed();
+            image.cone[1] = shadow_reach(lamp.image);
+            image.cone[3] = f32(second); // the native path has no shadow atlas or point-image flag
+            params.lamps[params.batch[2]++] = image;
+        };
+        for (const auto& lamp : images)
+            append(lamp, 0);
+        // Give the ordinary lamps and first images priority within the same 32 slots.
+        for (const auto& lamp : images) {
+            for (u32 i = 0; i < links.size() && params.batch[2] < params.lamps.size(); ++i) {
+                const auto& opening = params.portals[i].opening;
+                if (!(u32(opening.z) & (1u << lamp.link)))
+                    continue;
+                const auto& [entry, exit] = links[i];
+                const auto point = exit.rotation.conjugate().rotate(lamp.image.position - exit.position);
+                const Vec3f nearest{std::max(std::abs(point.x) - opening.x, 0.f),
+                                    std::max(std::abs(point.y) - opening.y, 0.f), point.z};
+                if (point.z <= 1e-4f || length_squared(nearest) >= lamp.image.radius * lamp.image.radius)
+                    continue;
+                auto twice = lamp;
+                twice.link = i;
+                twice.image.position = portal_point(exit, entry, lamp.image.position);
+                twice.image.direction = portal_rotation(exit, entry).rotate(lamp.image.direction);
+                append(twice, lamp.link + 1);
+            }
+        }
+    }
+    const auto& source = _gi_borrowed ? *_gi_borrowed : view;
+    const auto gi = gi_atlases(source, ctx.gi_lit);
+    const auto env = environment_maps(ctx);
+    lighting = {gi[0], gi[1], gi[2], reflection_map(ctx), env[1]};
+    if (ctx.reflections && ctx.probe_count) {
+        params.local_probes = {f32(ctx.probe_count), f32(_reflection_levels - 1), 0, 0};
+        std::copy_n(ctx.probe_records.begin(), ctx.probe_count * 24, params.probe_records.begin());
+    }
+    if (ctx.environment && !ctx.reflections)
+        throw std::runtime_error("reflection environment array unavailable");
+    if (ctx.environment) {
+        // Generated skies are already oriented in scene space, as in the main light pass.
+        const auto turn = Mat4f::rotation_y(ctx.sky_env_used ? 0.f : -lights.environment_rotation);
+        params.environment = {lights.environment_intensity, f32(ctx.environment->levels - 1), turn.at(0, 0),
+                              turn.at(0, 2)};
+    }
+    if (ctx.gi_lit) {
+        gi_uniforms(source, scene.global_illumination.probes.intensity, true, nullptr, &params.probes[0].x);
+        params.emission_scale = source._gi.emission_scale;
+    }
+    params.tuning = {settings.max_distance, .002f, .001f, 0};
 }
 
 bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
@@ -811,133 +944,10 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
     auto& stats = ctx.stats;
     auto& reason = stats.ray_reflections_fallback;
     try {
-        if (!SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(_device->handle()), "kin.vulkan.rt.enabled", false))
-            throw std::runtime_error("native ray queries were not enabled on this device");
-        if (_ao_depth_format != SDL_GPU_TEXTUREFORMAT_D32_FLOAT)
-            throw std::runtime_error("ray reflections require a D32F prepass");
-        if (!scene.decals().empty())
-            throw std::runtime_error("ray reflections do not support decals");
-        if (!(settings.max_distance > .001f && settings.max_distance <= 65504.f) ||
-            !std::isfinite(settings.intensity) || !std::isfinite(settings.max_roughness))
-            throw std::runtime_error("invalid ray reflection distance, intensity or roughness");
-        const auto& lights = scene.lights;
-        const auto& sun = lights.sun;
-        const auto toward = length_squared(sun.direction) > 0 ? normalize(sun.direction) : Vec3f{0, 1, 0};
-        const auto up = lights.ambient;
-        const auto down = lights.ground_ambient.enabled ? lights.ground_ambient.color : up;
-        const auto unproject = unproject_coefficients(ctx.main_projection);
         NativeRayReflections params{};
+        std::array<SDL_GPUTextureSamplerBinding, 5> lighting;
+        view_ray_params(ctx, params, lighting);
         params.batch[0] = settings.native_second_bounce;
-        // A projected lamp's link indexes the validated lighting plan. Unlit scenes still need ray portals.
-        std::span<const PortalLink3D> links = scene.portals;
-        if (ctx.portal_sun.count)
-            links = std::span{ctx.portal_sun.links}.first(ctx.portal_sun.count);
-        params.portal_count = pack_ray_portals(links, params.portals);
-        params.to_world = scene.camera.view().inverse();
-        params.unproject_xy = {unproject.xy[0], unproject.xy[1], unproject.xy[2], unproject.xy[3]};
-        params.unproject_zw = {unproject.zw[0], unproject.zw[1], unproject.zw[2], unproject.zw[3]};
-        const auto extent = view.extent();
-        params.sizes = {1.f / (ctx.main_projection.at(1, 1) * extent.y), 0, f32(extent.x), f32(extent.y)};
-        params.sun_direction = {toward.x, toward.y, toward.z, std::clamp(lights.sun_shadow_strength, 0.f, 1.f)};
-        const f32 sun_degrees = scene.sky.enabled ? std::clamp(scene.sky.sun_size, 0.f, 20.f) : .53f;
-        if (!(ctx.baked && sun.bake == LightBake3D::Baked))
-            params.sun_colour = {sun.color.r, sun.color.g, sun.color.b, sun_degrees * (3.14159265f / 360.f)};
-        params.ambient = {up.r, up.g, up.b, 0};
-        params.ground = {down.r, down.g, down.b, 0};
-        const auto& fill = lights.fill;
-        if (length_squared(fill.direction) > 0 && !(ctx.baked && fill.bake == LightBake3D::Baked)) {
-            const auto dir = normalize(fill.direction);
-            const auto& shadow = lights.fill_shadow;
-            params.fill_direction = {dir.x, dir.y, dir.z, shadow.enabled ? std::clamp(shadow.strength, 0.f, 1.f) : 0.f};
-            params.fill_colour = {fill.color.r, fill.color.g, fill.color.b, 0};
-        }
-        params.fill_colour.w = scene.specular_multiscatter ? 1.f : 0.f;
-        // A hit can be behind the eye or across a link. The camera's light grid and shadow slots don't cover it.
-        const auto shadow_reach = [](const auto& lamp) {
-            return lamp.shadow_enabled ? local_shadow_far(lamp.shadow_distance, lamp.radius) : 0.f;
-        };
-        auto add_lamps = [&](const auto& lamps) {
-            for (const auto& lamp : lamps) {
-                if (params.batch[2] == params.lamps.size())
-                    break;
-                if (lamp.radius <= 0 || lamp.color.r + lamp.color.g + lamp.color.b <= 0 ||
-                    (ctx.baked && lamp.bake == LightBake3D::Baked))
-                    continue;
-                // The ray shader uses the shadow layer component for the shadow reach instead.
-                params.lamps[params.batch[2]++] = grid_light(lamp, shadow_reach(lamp));
-            }
-        };
-        add_lamps(lights.points);
-        add_lamps(lights.spots);
-        // As in voxel lighting, reserve the ordinary lights first and rank images without camera culling.
-        // If a non-finite transform was discarded, its link indices are no longer safe to use.
-        if (ctx.portal_sun.count && params.portal_count == ctx.portal_sun.count) {
-            // The projections can be disjoint even if the planes face each other.
-            // Reject impossible pairs here, then test the exact apertures at each hit.
-            const auto in_front = [](const PortalPose3D& plane, const PortalPose3D& rectangle) {
-                const auto normal = plane.rotation.rotate({0, 0, 1});
-                const auto local = rectangle.rotation.conjugate().rotate(normal);
-                return dot(normal, rectangle.position - plane.position) +
-                           .5f * (std::abs(local.x) * rectangle.size.x + std::abs(local.y) * rectangle.size.y) > 1e-4f;
-            };
-            for (u32 i = 0; i < links.size(); ++i) {
-                u32 mask = 0;
-                for (u32 j = 0; j < links.size(); ++j)
-                    if (i != j && in_front(links[i].exit, links[j].entry) && in_front(links[j].entry, links[i].exit))
-                        mask |= 1u << j;
-                params.portals[i].opening.z = f32(mask);
-            }
-            const auto spare = params.lamps.size() - params.batch[2];
-            const auto images = portal_lamps(scene, ctx.portal_sun, nullptr, ctx.baked != nullptr, spare);
-            const auto append = [&](const PortalLamp& lamp, u32 second) {
-                auto image = lamp.packed();
-                image.cone[1] = shadow_reach(lamp.image);
-                image.cone[3] = f32(second); // the native path has no shadow atlas or point-image flag
-                params.lamps[params.batch[2]++] = image;
-            };
-            for (const auto& lamp : images)
-                append(lamp, 0);
-            // Give the ordinary lamps and first images priority within the same 32 slots.
-            for (const auto& lamp : images) {
-                for (u32 i = 0; i < links.size() && params.batch[2] < params.lamps.size(); ++i) {
-                    const auto& opening = params.portals[i].opening;
-                    if (!(u32(opening.z) & (1u << lamp.link)))
-                        continue;
-                    const auto& [entry, exit] = links[i];
-                    const auto point = exit.rotation.conjugate().rotate(lamp.image.position - exit.position);
-                    const Vec3f nearest{std::max(std::abs(point.x) - opening.x, 0.f),
-                                        std::max(std::abs(point.y) - opening.y, 0.f), point.z};
-                    if (point.z <= 1e-4f || length_squared(nearest) >= lamp.image.radius * lamp.image.radius)
-                        continue;
-                    auto twice = lamp;
-                    twice.link = i;
-                    twice.image.position = portal_point(exit, entry, lamp.image.position);
-                    twice.image.direction = portal_rotation(exit, entry).rotate(lamp.image.direction);
-                    append(twice, lamp.link + 1);
-                }
-            }
-        }
-        const auto& source = _gi_borrowed ? *_gi_borrowed : view;
-        const auto gi = gi_atlases(source, ctx.gi_lit);
-        const auto env = environment_maps(ctx);
-        const std::array lighting{gi[0], gi[1], gi[2], reflection_map(ctx), env[1]};
-        if (ctx.reflections && ctx.probe_count) {
-            params.local_probes = {f32(ctx.probe_count), f32(_reflection_levels - 1), 0, 0};
-            std::copy_n(ctx.probe_records.begin(), ctx.probe_count * 24, params.probe_records.begin());
-        }
-        if (ctx.environment && !ctx.reflections)
-            throw std::runtime_error("reflection environment array unavailable");
-        if (ctx.environment) {
-            // Generated skies are already oriented in scene space, as in the main light pass.
-            const auto turn = Mat4f::rotation_y(ctx.sky_env_used ? 0.f : -lights.environment_rotation);
-            params.environment = {lights.environment_intensity, f32(ctx.environment->levels - 1), turn.at(0, 0),
-                                  turn.at(0, 2)};
-        }
-        if (ctx.gi_lit) {
-            gi_uniforms(source, scene.global_illumination.probes.intensity, true, nullptr, &params.probes[0].x);
-            params.emission_scale = source._gi.emission_scale;
-        }
-        params.tuning = {settings.max_distance, .002f, .001f, 0};
         if (ctx.glossy) {
             params.sizes.y = f32(view._gpu_render_serial % 4096 + 1);
             params.batch[1] = ctx.glossy_history;
@@ -945,13 +955,17 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
         }
         // Borrowing probes only affects indirect lighting. The lender may have different draws or a different budget.
         const bool shared = stats.ray_gi_active && view._gi.ray_scene;
-        std::optional<Scene3D> rigid;
+        auto& geometry = _reflection_draws;
+        const struct Release {
+            NativeRayDraws& draws;
+            ~Release() { draws.clear(); } // it points into the scene, and holds stand-ins
+        } release{geometry};
         u32 proxies = 0;
         if (ctx.hybrid_reflections) {
             if (!shared)
-                reflection_geometry(scene, rigid.emplace(), proxies);
+                reflection_geometry(scene, geometry, proxies);
             if (screen) {
-                params.pyramid_word = ssr_layout(view._size, extent).pyramid_word;
+                params.pyramid_word = ssr_layout(view._size, view.extent()).pyramid_word;
                 params.prior_grid = view._ssr_prior_grid;
                 params.previous = view._ssr_prior;
                 params.local_probes.w = std::clamp(settings.intensity, 0.f, 1.f);
@@ -963,7 +977,8 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
                 params.ground.w = std::clamp(fog.max_opacity, 0.f, 1.f);
             }
         }
-        const auto& geometry = rigid ? *rigid : scene;
+        if (shared || !ctx.hybrid_reflections)
+            geometry.assign(scene);
         if (shared)
             view._reflection_scene.reset();
         else
@@ -995,6 +1010,102 @@ bool GpuRenderer3D::trace_ray_reflections(FrameCtx& ctx, bool screen) {
     } catch (const std::exception& e) {
         reason = e.what();
         return false;
+    }
+}
+
+void GpuRenderer3D::near_light(FrameCtx& ctx) {
+    auto& view = *ctx.view;
+    auto& g = view._gi;
+    auto& stats = ctx.stats;
+    const auto& scene = ctx.scene;
+    const f32 reach = scene.global_illumination.probes.native_near_reach;
+    g.near_lit = false;
+    if (!ctx.gi_resolved || !(reach > 0))
+        return;
+    auto& reason = stats.ray_near_fallback;
+    try {
+        // One ray a receiver is only worth having averaged over time, and the velocities are the whole view's.
+        if (!ctx.temporal || !ctx.previous_storage)
+            throw std::runtime_error("near light needs temporal anti-aliasing");
+        if (view.extent() != view._size || scene.camera.projection != Projection3D::Perspective || !(reach <= 65504.f))
+            throw std::runtime_error("near light needs a perspective view at its full size and a finite reach");
+        if (!_near_light_pipeline)
+            _near_light_pipeline = make_near_light_pipeline();
+        if (!_near_light_pipeline)
+            throw std::runtime_error("near light resolve unavailable");
+        const u32 w = (u32(view._size.x) + 1) / 2, h = (u32(view._size.y) + 1) / 2;
+        if (!g.near_light || g.near_light.width() != w || g.near_light.height() != h) {
+            g.near_serial = 0;
+            g.near_light =
+                _device->create_target(w, h, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                                       SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+            constexpr auto usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ;
+            for (auto* buffer : {&g.near_rays, &g.near_current, &g.near_previous})
+                buffer->reset();
+            // (The bridge asks this of any buffer that rays from the view write.)
+            ensure_buffer(g.near_rays, w * h * 16, 64, usage | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ);
+            ensure_buffer(g.near_current, w * h * 16, 64, usage);
+            ensure_buffer(g.near_previous, w * h * 16, 64, usage);
+        }
+        NativeRayReflections params{};
+        std::array<SDL_GPUTextureSamplerBinding, 5> lighting;
+        view_ray_params(ctx, params, lighting);
+        params.sizes.y = f32(view._gpu_render_serial % 4096);
+        params.tuning.w = reach;
+        const bool shared = stats.ray_gi_active && g.ray_scene;
+        auto& geometry = _reflection_draws;
+        const struct Release {
+            NativeRayDraws& draws;
+            ~Release() { draws.clear(); } // it points into the scene, and holds stand-ins
+        } release{geometry};
+        if (shared) {
+            geometry.assign(scene);
+        } else {
+            u32 proxies = 0;
+            reflection_geometry(scene, geometry, proxies);
+            select_reflection_scene(view, scene, geometry);
+        }
+        NativeRayArea area;
+        if (g.area_resolved)
+            area = {_area_ltc.get(), g.area_shading.get(), g.area_emitter_count};
+        {
+            const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.near_light"};
+            if (!(shared ? *g.ray_scene : *view._reflection_scene)
+                     .record_reflections(*_owner->_frame, *g.near_rays, view._ao_depth, view._ao_normals, nullptr,
+                                         geometry, *this, params, lighting, area, shared, reason, true))
+                return;
+        }
+        const bool history = !ctx.taa_reset && g.near_serial && g.near_serial + 1 == view._gpu_render_serial;
+        struct Uniforms {
+            Mat4f to_world;
+            Vec4f unproject_xy, unproject_zw, sizes, jitter;
+        } u{params.to_world,
+            params.unproject_xy,
+            params.unproject_zw,
+            {f32(w), f32(h), params.sizes.z, params.sizes.w},
+            {g.near_jitter.x - ctx.jitter.x, g.near_jitter.y - ctx.jitter.y, history ? 1.f : 0.f, 0}};
+        const PassMarker marker{ctx.commands, _gpu_markers, "kin3d.near_light_resolve"};
+        const SDL_GPUStorageTextureReadWriteBinding light{.texture = g.near_light.handle(), .cycle = true};
+        const SDL_GPUStorageBufferReadWriteBinding current{.buffer = g.near_current->handle()};
+        auto* pass = SDL_BeginGPUComputePass(ctx.commands, &light, 1, &current, 1);
+        if (!pass)
+            throw std::runtime_error("near light resolve pass unavailable");
+        SDL_BindGPUComputePipeline(pass, _near_light_pipeline);
+        const SDL_GPUTextureSamplerBinding maps[] = {{g.surface_light.handle(), _point_sampler},
+                                                     {view._ao_normals.handle(), _point_sampler}};
+        SDL_BindGPUComputeSamplers(pass, 0, maps, 2);
+        SDL_GPUBuffer* inputs[] = {g.near_rays->handle(), g.near_previous->handle()};
+        SDL_BindGPUComputeStorageBuffers(pass, 0, inputs, 2);
+        SDL_PushGPUComputeUniformData(ctx.commands, 0, &u, sizeof(u));
+        SDL_DispatchGPUCompute(pass, (w + 7) / 8, (h + 7) / 8, 1);
+        SDL_EndGPUComputePass(pass);
+        std::swap(g.near_current, g.near_previous);
+        g.near_serial = view._gpu_render_serial;
+        g.near_jitter = ctx.jitter;
+        g.near_lit = stats.ray_near_active = true;
+        stats.ray_near_history = history;
+    } catch (const std::exception& e) {
+        reason = e.what();
     }
 }
 #endif

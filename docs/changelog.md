@@ -34,9 +34,26 @@ releases may change APIs.
   before or after temporal resolve and reuse the view's depth and normals.
 - `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
   graph with per-operation CPU timings. The stock template remains available before rendering.
+- In native ray builds, [short rays](rendering_3d.md#experimental-vulkan-ray-reflections) can add the
+  bounce light that probes are too far apart to see, such as in a window's recess or at a kerb's
+  foot. Set `GiProbes3D::native_near_reach` in world units. The default of zero is off.
 
 ### Changed
 
+- 3D bounce light follows a changed sun, sky or lamp, or a door that has come to rest, within two
+  sweeps of the probe grid. Its voxel windows stay over `global_illumination.area` instead of
+  covering empty space outside it. Pictures of scenes with GI can differ slightly from before.
+- Moving scenes with GI cost less on the CPU and GPU: only changed blocks are voxelized, and the
+  lists behind them are kept between renders.
+- The main 3D pass drops the shader code for features a scene does not use (portals,
+  reflection probes, screen reflections, lamps and others). The leaner pipelines are
+  compiled in the background and give the same picture. Set
+  `Scene3D::debug.shaders_without_unused = false` to compare. Rebuild cooked materials
+  and custom surface shaders to benefit.
+- Ambient occlusion in views of 1.5 million pixels or more costs about a sixth less, with
+  the same picture.
+- Applying the probes' bounce light to a view costs 10-14% less, with the same picture, in
+  scenes without portal lamps or adaptive native-ray histories.
 - Vulkan warm-up builds up to four mesh pipelines concurrently and prepares the
   light variants needed when screen-space reflection history becomes available.
 - Native 3D views batch compatible meshes submitted individually each frame and do less work

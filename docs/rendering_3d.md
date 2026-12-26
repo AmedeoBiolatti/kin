@@ -562,6 +562,20 @@ surfaces retain the general shader. The four optional base/fog/light variants
 preserve shading arithmetic and fall back when unavailable. No early-fragment-test
 mode is forced, and no new quality setting or render target is introduced.
 
+The lit shaders carry every feature a frame may have: light through portals, soft
+sun shadows, screen-space and traced reflections, reflection probes, lamps, the
+fill light, area lights. Code that a frame never runs still costs each pixel, so
+a few renders into a scene the main pass moves to pipelines made without what the
+scene lacks. They are compiled in the background, one at a time; until one is
+ready its draws keep the whole shader, and a feature that is turned on is drawn by
+the whole shaders at once. The picture is the same. Material graphs, surface
+shaders and custom materials built with the current shader includes take part (up
+to 32 MB of their code is kept for it); older ones keep the whole shader. GLSL
+specialization constants 900 to 911 are reserved for this
+(`kin_features.inc.glsl`). `debug.shaders_without_unused = false` turns it off,
+and `shader_features_off` and `pipelines_pending` in the debug stats show its
+state. Builds without threads always use the whole shaders.
+
 `debug.cache_draw_commands = false` selects ordinary main draw preparation and
 submission; `debug.draw_command_budget` reduces the CPU and GPU-material caps,
 each clamped to 4 MiB (the material cap covers the records; surface-shader
@@ -1198,7 +1212,9 @@ the plan's G5b results.
 - **The GI scene:** voxels of `cell` units over `area`, in `levels` levels (3, up to `max_gi_levels`, 4), each a
   window of `side` x `height` x `side` voxels (128 x 64 x 128, rounded up to whole blocks of 8; at most `max_gi_side`,
   256, a side and `max_gi_voxels`, 4,194,304, in all) and each level's voxels twice the last's: windows round the
-  camera, near it fine and further out coarse, moved a block at a time as it moves. The first level whose window holds
+  camera, near it fine and further out coarse, moved a block at a time as it moves. A window stays over `area`, outside
+  which it would hold nothing: near the ground it starts at the area's bottom instead of half under it, and one larger
+  than the area along an axis stays round its middle there. The first level whose window holds
   the whole area stays over it, and is the last (the first level: a window just big enough). Every voxel holds its
   distance to the nearest voxel a surface is in (up to 8 voxels); each voxel a surface touches holds that surface's
   colour (the base colour, a metal's too: the material's, the copy's tint, the vertices' and the texture's at the
@@ -1398,6 +1414,17 @@ the plan's G5b results.
   feedback. The second and third lighting updates then retain at most one third and one half of
   the old light respectively. From the fourth visit they use the usual limit. Distance moments
   always use the usual limit. The configured hysteresis and shorter light-specific limits still apply.
+  When the lights change, the probes check that history (voxel rays only). It takes a sun, fill or ambient light, or an
+  environment's intensity, that changed by a tenth, a sun or fill turned three degrees, a lamp that came or went, moved
+  half a probe spacing, turned, or changed by more than half, or an emitter's strength that did (a flicker is less).
+  Then, for two sweeps of each level, a probe whose new light differs from its history by more than 5% plus one and a
+  half times its usual noise starts its lighting history again. Its distances average afresh from its next visit. Each
+  probe keeps that noise in its data's `w`, past 1. During those sweeps each column of the grid takes its turn apart
+  from its neighbours, so that the new light comes in evenly. The same check follows once something that spans two
+  probe spacings or more in two directions (a door, a wall) moved, came or went and has then been at rest for 8
+  renders. It does not run while that moves, and smaller things never start it: they wait for the usual history, as
+  does whatever changes behind something wide that never stops. A scene where none of this happens gives the same
+  picture as before.
   With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the
@@ -1546,7 +1573,8 @@ the plan's G5b results.
   and walking or a portal that carries the camera across does not start the probes over). It turns that light to the
   normal map's
   normal for the diffuse and to the reflection: a rough surface reflects
-  that, a smooth one the environment dimmed by the share of the sky's light that is. (Read by each fragment instead,
+  that, a smooth one the environment dimmed by the share of the sky's light that is, plus whatever the probes see that
+  is brighter than the sky (a metal at night over a lit floor). (Read by each fragment instead,
   the probes cost the Bistro 13 ms at 2844 x 1600, the overdraw's fragments too; read so, about 1.4.) Material occlusion
   maps still multiply both. GTAO keeps two visibility estimates from the same depth taps: the authored radius and
   the detail beneath the GI lookup's normal offset. Detail AO retains full weight out to that offset (0.3 finest
@@ -4162,6 +4190,11 @@ surfaces. In a uniform 2×2 block, roughness below 0.18 keeps four
 samples, 0.18 to below 0.32 uses two and 0.32 or above uses one.
 The positions rotate each frame. Thin details and surface boundaries
 can require extra rays. The first frame after a reset uses full sampling.
+While a pixel and its surface stay still it averages up to 64 frames. In
+motion it averages 20 or fewer, so that the reflection keeps up.
+A ray that is averaged reads the light of two of the eight GI probes round
+its hit, drawn by their weights from those that are awake.
+Mirrors, and reflections without this history, always read all eight.
 Call `view.reset_history()` when teleporting the camera,
 including on a portal crossing. Keep a separate view per portal camera.
 Check `debug_stats().ray_glossy_active` for the mode and
@@ -4176,10 +4209,35 @@ a few faces at a time retains glossy history. Replacing the probe or
 recapturing all six faces at once resets it.
 At 1080p the guide and both history buffers add about 71 MiB per active view.
 
+Probes are too far apart to see a window's recess, a kerb's foot or a fold in
+cloth. In a native build, short rays can look for these around each receiver:
+
+```cpp
+scene.taa.enabled = true;
+scene.global_illumination.probes.native_near_reach = 1.2f; // world units, 0 is off
+```
+
+One ray per 2×2 pixels replaces the part of the probes' light that comes from
+within that reach with the light of the surface it hits. The result is filtered
+over the receiver's surface and averaged over time, up to 96 frames at rest and
+32 or fewer in motion. Where nothing is near, the probes' light is unchanged.
+Ambient occlusion no longer darkens this light, since the rays find the
+occluders themselves. Light from exact area emitters is not counted again.
+It needs GI, TAA, a perspective camera at the view's full size and a device
+with ray queries. Decals and scenes that native reflections cannot hold keep the
+probes' light and ambient occlusion. Reflections need not be enabled, but
+`ssr.max_native_bytes` and `ssr.max_distance` still set the scene's memory and
+how far its sun shadows reach. Check `debug_stats().ray_near_active`,
+`ray_near_history` and `ray_near_fallback`.
+
 The [native reflection path](../experimental/vulkan_native_access/README.md#native-ray-reflections)
 shares geometry with native GI when active. Otherwise cameras rendering the
 same scene can share a native arena when their ordered reflection meshes
 and `scene.ssr.max_native_bytes` match (32 MiB per arena by default).
+An arena holds 2,048 copies and doubles as a scene needs more, up to 16,384;
+past that, or past its bytes, the view keeps screen-space reflections. A scene
+of thousands of copies needs a larger budget than the default (8,337 took
+121 MiB).
 Each camera keeps its own depth, material inputs and reflection history.
 Moving an instance updates the acceleration structure for its transform
 without rebuilding unchanged meshes. Unsupported scenes and devices retain

@@ -1,6 +1,6 @@
 // Material maps are the same SDL image views and samplers used by rasterisation.
-// Map indices start at one. The fixed descriptor count matches KIN_VK_PROBE_MAPS.
-layout(set = 0, binding = 10) uniform sampler2D maps[128];
+// Map indices start at one and pack into eight bits. The fixed descriptor count matches KIN_VK_PROBE_MAPS.
+layout(set = 0, binding = 10) uniform sampler2D maps[255];
 
 struct HitAttributes {
     vec2 uv;

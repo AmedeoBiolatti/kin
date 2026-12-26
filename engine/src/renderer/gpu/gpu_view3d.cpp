@@ -463,6 +463,11 @@ u64 GpuRenderer3D::feature_bytes(const GpuView3D& view) const {
          {gi.owners, gi.seeds, gi.rays, gi.place_list, gi.batch_list, gi.light_list}) {
         bytes += b ? b->size() : 0u;
     }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    bytes += gi.near_light ? static_cast<u64>(gi.near_light.width()) * gi.near_light.height() * 8 : 0u;
+    for (const auto* b : {&gi.near_rays, &gi.near_current, &gi.near_previous})
+        bytes += *b ? (*b)->size() : 0u;
+#endif
     // The area lights': each voxel's light from them, their light on the view and the render before's, and their
     // hierarchies, emitters and lists.
     bytes += gi.area_cache ? voxels * 8 : 0u;

@@ -54,10 +54,12 @@ renderer, window, jobs or GPU resources; it does not require `--metrics`.
 
 Native profiling controls (default rendering is unchanged):
 
-- `--cache-shadows 0|1` controls shadow-image reuse (default 0 preserves the
-  existing forced-redraw benchmark). Use 1 in both versions for a matched
-  cache-enabled comparison. Reports identify the policy; CSVs expose full-map
-  hits and static-depth builds/hits, skipped geometry and resident cache bytes.
+- `--cache-shadows 0|1` controls shadow-image reuse (default 1; the picture is
+  the same either way). Use 0 for the forced-redraw benchmark, as
+  `run_compare.py` and `tools/benchmark_render3d_direct_cache.py` do, and the
+  same value in both versions of a comparison. Reports identify the policy;
+  CSVs expose full-map hits and static-depth builds/hits, skipped geometry and
+  resident cache bytes.
 
 - `--retain-scene-instances 0|1` selects the streamed reference or automatic direct
   scene-record retention (default 1). This keeps independent draw order and scene

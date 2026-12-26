@@ -207,15 +207,17 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         if (kin_gi_light(p.probes, hit, shading, to_eye, vec3[4](shading, r, shading, shading),
                          2, irradiance, coverage)) {
             around = mix(around, irradiance[0] * p.probes.bias.z, coverage);
-            // Match the raster GI resolve. Keep sharp reflections only where the probes see the sky.
+            // Match the raster GI resolve. Keep sharp reflections only where the probes see the sky,
+            // plus what they see brighter than it.
             vec3 traced = irradiance[1] * p.probes.bias.z;
-            const vec3 luma = vec3(.2126, .7152, .0722);
-            float seen = clamp(dot(traced, luma) / max(dot(ambient_light(r), luma), 1e-6), 0.0, 1.0);
+            vec3 open = ambient_light(r);
+            vec3 seen = clamp(traced / max(open, vec3(1e-6)), 0.0, 1.0);
+            vec3 surfaces = max(traced - open, vec3(0));
             float smooth_share = (1.0 - roughness) * (1.0 - roughness);
-            above = mix(above, mix(traced, above * seen, smooth_share), coverage);
+            above = mix(above, mix(traced, above * seen + surfaces, smooth_share), coverage);
             if (coat > 0.0) {
                 float coat_smooth = (1.0 - coat_roughness) * (1.0 - coat_roughness);
-                coat_above = mix(coat_above, mix(traced, coat_above * seen, coat_smooth), coverage);
+                coat_above = mix(coat_above, mix(traced, coat_above * seen + surfaces, coat_smooth), coverage);
             }
         }
     }
@@ -312,5 +314,10 @@ vec3 reflected_lighting(Material m, vec3 hit, vec3 n, vec3 shading, vec3 to_eye,
         local.coat_alpha = max(s.coat_alpha, span);
         light += shade(local, toward, lamp.colour.rgb * (window * window / max(d2, lamp.colour.w)));
     }
+#ifdef KIN_NEAR_LIGHT
+    // The receiver already gets an exact emitter's light from the area lights. Those have no maps.
+    if (p.local.probes.z > 0.0 && (m.maps.x | m.maps.y) == 0u)
+        return light;
+#endif
     return m.emission.rgb + light;
 }

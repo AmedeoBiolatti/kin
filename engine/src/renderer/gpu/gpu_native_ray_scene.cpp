@@ -149,6 +149,7 @@ struct Dispatch {
     Range probe_input;
     NativeRayProbes probes;
     Vec2i reflection_extent{};
+    u64 reflection_bytes = 0;
     bool reuse_build = false;
     std::shared_ptr<NativeProbeQueryLog> query_log;
     u64 source_render = 0;
@@ -252,7 +253,7 @@ struct Dispatch {
         const auto levels = d.probes.probes[1].w;
         const bool reflection = !out->list;
         if (reflection) {
-            if (out->ray_bytes < u64(out->width) * out->height * 12)
+            if (out->ray_bytes < d.reflection_bytes)
                 return SDL_SetError("native reflection buffer too small");
         } else if (out->width != u32(c.x) || out->height != u32(c.y) || out->depth != u32(c.z * levels) ||
             out->ray_bytes < u64(d.probes.batch[1]) *
@@ -487,15 +488,16 @@ struct NativeRayScene::State {
     };
     float cutout_density = 0;
     std::vector<Copy> copies;
+    NativeRayDraws draws; // of the scene being prepared, read only then
     std::vector<MeshInput> wanted;
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     std::shared_ptr<Snapshot> current;
     std::shared_ptr<Pool> pool;
     std::shared_ptr<NativeGpuResource> pool_owner;
-    // Eight GI shader combinations, then plain and mapped reflections.
-    static constexpr u32 reflection_mode = 8;
-    std::array<Pipeline, reflection_mode + 2> probe_pipelines;
-    std::array<std::array<VkDescriptorSet, 64>, reflection_mode + 2> probe_sets{};
+    // Eight GI shader combinations, then plain and mapped reflections and near light.
+    static constexpr u32 reflection_mode = 8, near_mode = reflection_mode + 2;
+    std::array<Pipeline, near_mode + 2> probe_pipelines;
+    std::array<std::array<VkDescriptorSet, 64>, near_mode + 2> probe_sets{};
     std::vector<SDL_GPUTextureSamplerBinding> maps;
     std::vector<Texture> textures;
     std::vector<MapIdentity> map_ids, prior_map_ids;
@@ -675,21 +677,45 @@ NativeRaySceneStats NativeRayScene::stats() const {
     result.cached_meshes = static_cast<u32>(_state->cache.size());
     return result;
 }
-bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
-    return prepare_scene(scene, error, false);
+void NativeRayDraws::clear() {
+    draws.clear();
+    meshes.clear();
+    materials.clear();
+    scene = nullptr;
+    valid = true;
 }
-bool NativeRayScene::matches_reflection_meshes(const Scene3D& scene) const {
+void NativeRayDraws::assign(const Scene3D& source) {
+    clear();
+    scene = &source;
+    for (const auto& draw : source.draws()) {
+        if (!draw.count)
+            continue;
+        const auto rows = draw.batch ? draw.batch.instances() : source.instances();
+        if (draw.first > rows.size() || draw.count > rows.size() - draw.first) {
+            valid = false;
+            continue;
+        }
+        draws.push_back({&draw.mesh, &draw.material, rows.subspan(draw.first, draw.count), true, draw.skinned,
+                         draw.clip == DrawClip3D::whole_if_cut});
+    }
+}
+bool NativeRayScene::prepare(const Scene3D& scene, std::string& error) {
+    _state->draws.assign(scene);
+    return prepare_scene(_state->draws, error, false);
+}
+bool NativeRayScene::matches_reflection_meshes(const NativeRayDraws& geometry) const {
     // Keep distinct portal subsets from evicting each other's BLAS. This is only an arena selection hint.
     // prepare_scene still validates every mesh revision and compares the packed instances for TLAS reuse.
     const auto& state = *_state;
     if (!state.current)
         return false;
     std::size_t index = 0;
-    for (const auto& draw : scene.draws()) {
-        if (draw.count > state.copies.size() - index)
+    for (const auto& draw : geometry.draws) {
+        if (draw.rows.size() > state.copies.size() - index)
             return false;
-        for (u32 i = 0; i < draw.count; ++i)
-            if (state.copies[index++].entry->key != draw.mesh.backend().get())
+        const auto* mesh = draw.mesh->backend().get();
+        for (std::size_t i = 0; i < draw.rows.size(); ++i)
+            if (state.copies[index++].entry->key != mesh)
                 return false;
     }
     return index == state.copies.size();
@@ -706,7 +732,7 @@ bool NativeRayScene::has_reflection_slot() const {
     state.device->retire_native();
     return available();
 }
-bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, bool probes, bool reflections) {
+bool NativeRayScene::prepare_scene(const NativeRayDraws& geometry, std::string& error, bool probes, bool reflections) {
     KIN_PROFILE_SCOPE("ray.prepare");
     auto& state = *_state;
     error.clear();
@@ -721,34 +747,36 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
         native_require(state.valid(), "native scene device is unavailable or moved");
         state.device->retire_native();
         state.collect();
-        native_require(scene.diagnostics().empty(), "native scene has rejected source submissions");
+        const auto* scene = geometry.scene;
+        native_require(!scene || scene->diagnostics().empty(), "native scene has rejected source submissions");
+        native_require(geometry.valid, "native instance range");
         const bool reflection_maps =
             reflections &&
             SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(state.device->handle()), "kin.vulkan.rt.maps", false);
-        for (const auto& particles : scene.particle_draws())
-            native_require(!particles.count || !particles.look.casts_shadow, "native particle casters unsupported");
-        if (const auto* overlay = scene.overlay_if_any())
-            for (const auto& draw : overlay->draws())
-                native_require(!draw.count || !draw.material.casts_shadow, "native overlay casters unsupported");
-        for (const auto& draw : scene.draws()) {
-            if (!draw.material.casts_shadow || !draw.count)
+        if (scene) {
+            for (const auto& particles : scene->particle_draws())
+                native_require(!particles.count || !particles.look.casts_shadow, "native particle casters unsupported");
+            if (const auto* overlay = scene->overlay_if_any())
+                for (const auto& draw : overlay->draws())
+                    native_require(!draw.count || !draw.material.casts_shadow, "native overlay casters unsupported");
+        }
+        for (const auto& draw : geometry.draws) {
+            const auto& material = *draw.material;
+            if (!material.casts_shadow)
                 continue;
             native_require(
-                (draw.material.blend == Blend3D::Opaque || (probes && draw.material.blend == Blend3D::Mask)) &&
-                    !draw.material.shader && !draw.material.surface,
+                (material.blend == Blend3D::Opaque || (probes && material.blend == Blend3D::Mask)) &&
+                    !material.shader && !material.surface,
                 "native caster requires a stock opaque material (cutout/transparency/custom surfaces unsupported)");
-            native_require(!draw.skinned && !draw.mesh.skinned() && !draw.mesh.morph_target_count(),
+            native_require(!draw.skinned && !draw.mesh->skinned() && !draw.mesh->morph_target_count(),
                            "native skinned/morphed casters unsupported");
-            native_require(draw.clip != DrawClip3D::whole_if_cut, "native portal-conditional caster unsupported");
-            const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
+            native_require(!draw.whole_if_cut, "native portal-conditional caster unsupported");
+            const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh->backend().get());
             native_require(mesh && mesh->device && *mesh->device == *state.alive && !mesh->dynamic &&
                                !mesh->gi_triangles.empty(),
                            "native caster is foreign, dynamic or lacks retained level-zero triangles");
-            auto rows = draw.batch ? draw.batch.instances() : scene.instances();
-            native_require(draw.first <= rows.size() && draw.count <= rows.size() - draw.first,
-                           "native instance range");
-            native_require(draw.count <= state.limits.instances - copies.size(), "native instance budget exhausted");
-            const auto& material = draw.material;
+            native_require(draw.rows.size() <= state.limits.instances - copies.size(),
+                           "native instance budget exhausted");
             const bool mapped = probes && (material.texture || material.emissive_texture ||
                                            (reflections && (material.metallic_roughness || material.normal)) ||
                                            uses_occlusion(material, *mesh, reflection_maps));
@@ -759,7 +787,7 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
             if (cached.index >= wanted.size() || wanted[cached.index].entry != &entry) {
                 native_require(wanted.size() < state.limits.meshes, "native mesh budget exhausted");
                 if (entry.mesh.expired() || entry.serial != mesh->serial || entry.content != mesh->content) {
-                    entry = {mesh, draw.mesh.backend(), mesh->serial, mesh->content, {}, smooth_normals(*mesh)};
+                    entry = {mesh, draw.mesh->backend(), mesh->serial, mesh->content, {}, smooth_normals(*mesh)};
                     cached.uv_density = -1;
                 }
                 cached.index = wanted.size();
@@ -777,8 +805,8 @@ bool NativeRayScene::prepare_scene(const Scene3D& scene, std::string& error, boo
                     cached.uv_density = minimum_uv_density(*mesh);
                 density = cached.uv_density;
             }
-            for (u32 i = 0; i < draw.count; ++i) {
-                const auto& m = rows[draw.first + i].transform;
+            for (const auto& row : draw.rows) {
+                const auto& m = row.transform;
                 // Only group dense cutouts (at least one tile per square unit).
                 // Sparse UVs would push the shared split too far out to save traversal.
                 const float world_density = density > 0 ? density / area_expansion(m) : 0;
@@ -907,22 +935,23 @@ bool NativeRayScene::record(GpuFrame& frame, const GpuTexture& output, const Gpu
         return false;
     }
 }
-static bool validate_ray_materials(const Scene3D& scene, bool reflections, std::string& error) {
+static bool validate_ray_materials(const NativeRayDraws& geometry, bool reflections, std::string& error) {
     error.clear();
     try {
-        native_require(reflections || scene.global_illumination.emitters == GiEmitters3D::Probes,
-                       "native GI requires probe-only emitters");
-        native_require(!scene.lights.environment && !scene.sky.enabled && scene.lights.points.empty() &&
-                           scene.lights.spots.empty() && scene.lights.fill.color.r == 0 &&
-                           scene.lights.fill.color.g == 0 && scene.lights.fill.color.b == 0,
-                       "native GI supports sun/ambient without sky maps or local/fill lights");
-        native_require(scene.particle_draws().empty() && !scene.weather.active() && !scene.overlay_if_any(),
-                       "native GI particle/weather/overlay geometry unsupported");
-        for (const auto& draw : scene.draws()) {
-            if (!draw.count)
-                continue;
-            const auto& m = draw.material;
-            const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
+        if (const auto* scene = geometry.scene) {
+            const auto& lights = scene->lights;
+            native_require(reflections || scene->global_illumination.emitters == GiEmitters3D::Probes,
+                           "native GI requires probe-only emitters");
+            native_require(!lights.environment && !scene->sky.enabled && lights.points.empty() &&
+                               lights.spots.empty() && lights.fill.color.r == 0 && lights.fill.color.g == 0 &&
+                               lights.fill.color.b == 0,
+                           "native GI supports sun/ambient without sky maps or local/fill lights");
+            native_require(scene->particle_draws().empty() && !scene->weather.active() && !scene->overlay_if_any(),
+                           "native GI particle/weather/overlay geometry unsupported");
+        }
+        for (const auto& draw : geometry.draws) {
+            const auto& m = *draw.material;
+            const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh->backend().get());
             native_require(m.casts_shadow && m.receives_shadow && !m.unlit && !m.wireframe &&
                                (m.blend == Blend3D::Opaque || (m.blend == Blend3D::Mask && m.texture)) &&
                                !m.shader && !m.surface && !m.graph_maps && mesh && mesh->native_uniform_colour,
@@ -945,9 +974,11 @@ static bool validate_ray_materials(const Scene3D& scene, bool reflections, std::
     }
 }
 bool NativeRayScene::validate_probe_scene(const Scene3D& scene, std::string& error) {
-    return validate_ray_materials(scene, false, error);
+    NativeRayDraws draws;
+    draws.assign(scene);
+    return validate_ray_materials(draws, false, error);
 }
-bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* renderer, bool reflections,
+bool NativeRayScene::prepare_materials(const NativeRayDraws& geometry, GpuRenderer3D* renderer, bool reflections,
                                        std::string& error, bool reuse_gi) {
     auto& state = *_state;
     try {
@@ -958,8 +989,8 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
         state.textures.clear();
         // A shared gather has already recorded its descriptors and material upload. Keep its geometry and
         // history while preparing the reflection dispatch's own inputs, including maps unused by GI.
-        if (!reuse_gi &&
-            (!validate_ray_materials(scene, reflections, error) || !prepare_scene(scene, error, true, reflections)))
+        if (!reuse_gi && (!validate_ray_materials(geometry, reflections, error) ||
+                          !prepare_scene(geometry, error, true, reflections)))
             return false;
         const bool maps_enabled = SDL_GetBooleanProperty(SDL_GetGPUDeviceProperties(state.device->handle()),
                                                          "kin.vulkan.rt.maps", false);
@@ -1047,16 +1078,14 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                 return renderer->_srgb_to_linear[a] * renderer->_srgb_to_linear[b];
             return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
         };
-        const bool history = !reflections && scene.global_illumination.probes.native_adaptive_history;
+        const bool history =
+            !reflections && geometry.scene && geometry.scene->global_illumination.probes.native_adaptive_history;
         // Bind optional surface data last. Even a full descriptor table can still reflect the baked colour.
-        std::vector<std::pair<const Scene3D::Draw*, std::size_t>> finishes, occlusions;
+        std::vector<std::pair<const NativeRayDraw*, std::size_t>> finishes, occlusions;
         bool grouped = false;
         float min_density = std::numeric_limits<float>::max();
-        for (const auto& draw : scene.draws()) {
-            if (!draw.count)
-                continue;
-            const auto& m = draw.material;
-            const auto rows = draw.batch ? draw.batch.instances() : scene.instances();
+        for (const auto& draw : geometry.draws) {
+            const auto& m = *draw.material;
             // Every accepted GI draw contributes its instances in material order.
             const auto* entry = state.copies[state.materials.size()].entry;
             u32 decode = 0;
@@ -1083,11 +1112,11 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
                     state.pool->hit_attributes(*entry->blas, *entry->key);
             }
             float draw_density = std::numeric_limits<float>::max();
-            for (u32 i = 0; i < draw.count; ++i) {
+            for (const auto& row : draw.rows) {
                 const float density = state.copies[state.materials.size()].cutout_density;
                 if (density > 0)
                     draw_density = std::min(draw_density, density);
-                const auto tint = rows[draw.first + i].tint;
+                const auto tint = draw.tinted ? row.tint : colors::white;
                 ProbeMaterial material;
                 // Reflection-only attributes can be allocated after the first gather. Keep them out of GI history.
                 const bool need_attributes = base || emission || surface_maps || (reflections && entry->smooth);
@@ -1129,15 +1158,15 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             }
         }
         for (const auto& [draw, first] : finishes) {
-            const auto& m = draw->material;
+            const auto& m = *draw->material;
             u32 decode = 0;
             const auto finish = bind(m.metallic_roughness, m, 1, decode);
-            for (u32 i = 0; i < draw->count; ++i)
+            for (std::size_t i = 0; i < draw->rows.size(); ++i)
                 state.materials[first + i].triangles[3] = finish << 16;
         }
         // Preserve the existing map priority. A packed ORM shared with metallic-roughness reuses its slot.
         for (const auto& [draw, first] : occlusions) {
-            const auto& m = draw->material;
+            const auto& m = *draw->material;
             u32 decode = 0;
             const auto index = bind(m.occlusion, m, 3, decode);
             if (!index)
@@ -1147,7 +1176,7 @@ bool NativeRayScene::prepare_materials(const Scene3D& scene, GpuRenderer3D* rend
             if (reuse_gi)
                 state.pool->hit_attributes(*entry->blas, *entry->key);
             const u32 strength = u32(std::clamp(m.occlusion_strength, 0.f, 1.f) * 65535.f + .5f);
-            for (u32 i = 0; i < draw->count; ++i) {
+            for (std::size_t i = 0; i < draw->rows.size(); ++i) {
                 auto& material = state.materials[first + i];
                 material.triangles[2] = u32(entry->blas->attributes.offset / sizeof(f32));
                 material.triangles[3] |= index << 24;
@@ -1168,7 +1197,8 @@ bool NativeRayScene::prepare_probes(const Scene3D& scene, std::span<const u8> sh
     auto& state = *_state;
     error.clear();
     try {
-        if (!prepare_materials(scene, renderer, false, error))
+        state.draws.assign(scene);
+        if (!prepare_materials(state.draws, renderer, false, error))
             return false;
         const bool history = scene.global_illumination.probes.native_adaptive_history;
         const bool grouped = state.stats->emission_groups;
@@ -1323,29 +1353,33 @@ bool NativeRayScene::record_probes(GpuFrame& frame, const GpuBuffer& rays, const
     }
 }
 bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output, const GpuTexture& depth,
-                                        const GpuTexture& normals, const GpuTexture* material, const Scene3D& scene,
-                                        GpuRenderer3D& renderer, NativeRayReflections params,
+                                        const GpuTexture& normals, const GpuTexture* material,
+                                        const NativeRayDraws& geometry, GpuRenderer3D& renderer,
+                                        NativeRayReflections params,
                                         std::span<const SDL_GPUTextureSamplerBinding, 5> lighting, NativeRayArea area,
-                                        bool reuse_gi, std::string& error) {
+                                        bool reuse_gi, std::string& error, bool near_light) {
     auto& state = *_state;
     error.clear();
     try {
         if (reuse_gi) {
-            native_require(state.valid() && state.probes_ready && matches_reflection_meshes(scene),
+            native_require(state.valid() && state.probes_ready && matches_reflection_meshes(geometry),
                            "native GI scene unavailable or mismatched");
         }
-        if (!prepare_materials(scene, &renderer, true, error, reuse_gi)) {
+        if (!prepare_materials(geometry, &renderer, true, error, reuse_gi)) {
             return false;
         }
         const bool reuse_build = state.current->built || state.pending_in(frame, state.current->pending);
         native_require(!reuse_gi || reuse_build, "native GI scene has no recorded build");
         const bool mapped = !state.maps.empty();
-        const u32 mode = State::reflection_mode + u32(mapped);
-        state.ensure_pipeline(mode, native_probe_shader(mapped ? "reflection_maps.comp.spv" : "reflection.comp.spv"),
-                              false, false);
+        const u32 mode = (near_light ? State::near_mode : State::reflection_mode) + u32(mapped);
+        const auto* shader = near_light ? (mapped ? "near_light_maps.comp.spv" : "near_light.comp.spv")
+                                        : (mapped ? "reflection_maps.comp.spv" : "reflection.comp.spv");
+        state.ensure_pipeline(mode, native_probe_shader(shader), false, false);
         const u64 pixels = u64(depth.width()) * depth.height();
+        // Reflections keep three words a pixel, near light four for each 2 x 2.
+        const u64 needed = near_light ? u64((depth.width() + 1) / 2) * ((depth.height() + 1) / 2) * 16 : pixels * 12;
         native_require(params.sizes.z >= 1 && params.sizes.z <= depth.width() && params.sizes.w >= 1 &&
-                           params.sizes.w <= depth.height() && output.size() >= pixels * 12 &&
+                           params.sizes.w <= depth.height() && output.size() >= needed &&
                            output.size() <= state.pipeline.gpu->device_properties.limits.maxStorageBufferRange,
                        "native reflection output extent or storage range");
         if (params.pyramid_word) {
@@ -1360,6 +1394,9 @@ bool NativeRayScene::record_reflections(GpuFrame& frame, const GpuBuffer& output
         native_require(slot < state.pool->probe_inputs.size(), "native reflection recording slots exhausted");
         auto d = recording.dispatch;
         d->reflection_extent = {i32(params.sizes.z), i32(params.sizes.w)};
+        if (near_light)
+            d->reflection_extent = {(d->reflection_extent.x + 1) / 2, (d->reflection_extent.y + 1) / 2};
+        d->reflection_bytes = needed;
         d->probe_input = state.pool->probe_inputs[slot];
         native_require(d->probe_input.size != 0, "native reflection inputs unavailable");
         params.batch[3] = u32(state.materials.size());

@@ -1922,7 +1922,7 @@ arena per view, included in the allocation total above. Kin tracks buffers,
 textures and transfers. Driver overhead and actual residency can differ.
 The default stays at 32 MiB for small scenes. CPU copies of UVs
 and normals add 60 bytes per retained static triangle on mapped-capable devices.
-The hardware path shares the existing texture images and allows 128 distinct
+The hardware path shares the existing texture images and allows 255 distinct
 texture/sampler pairs. Unsupported scenes fall back to voxel GI.
 
 The prototype still approximates metals as diffuse for bounce lighting.

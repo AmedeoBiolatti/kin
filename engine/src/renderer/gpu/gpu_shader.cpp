@@ -32,7 +32,8 @@ GpuShader::~GpuShader() {
 
 GpuShader::GpuShader(GpuShader&& other) noexcept
     : _device(std::exchange(other._device, {})), _shader(std::exchange(other._shader, nullptr)),
-      _samplers(std::exchange(other._samplers, 0u)), _storage_buffers(std::exchange(other._storage_buffers, 0u)) {}
+      _samplers(std::exchange(other._samplers, 0u)), _storage_buffers(std::exchange(other._storage_buffers, 0u)),
+      _uniform_buffers(std::exchange(other._uniform_buffers, 0u)), _embedded(std::exchange(other._embedded, {})) {}
 
 GpuShader& GpuShader::operator=(GpuShader&& other) noexcept {
     if (this == &other) {
@@ -43,6 +44,8 @@ GpuShader& GpuShader::operator=(GpuShader&& other) noexcept {
     _shader = std::exchange(other._shader, nullptr);
     _samplers = std::exchange(other._samplers, 0u);
     _storage_buffers = std::exchange(other._storage_buffers, 0u);
+    _uniform_buffers = std::exchange(other._uniform_buffers, 0u);
+    _embedded = std::exchange(other._embedded, {});
     return *this;
 }
 
@@ -70,7 +73,9 @@ GpuShader GpuShader::from_bytes(GpuDevice& device, SDL_GPUShaderStage stage,
     if (!shader) {
         throw sdl_error("SDL_CreateGPUShader failed");
     }
-    return GpuShader{device.shared(), shader, samplers, storage_buffers};
+    GpuShader made{device.shared(), shader, samplers, storage_buffers};
+    made._uniform_buffers = uniform_buffers;
+    return made;
 }
 
 GpuShader GpuShader::from_file(GpuDevice& device, SDL_GPUShaderStage stage,
@@ -89,7 +94,10 @@ GpuShader GpuShader::from_embedded(GpuDevice& device, SDL_GPUShaderStage stage, 
         throw std::runtime_error("shader " + std::string{file_name} +
                                  " is not built into this engine (glslc was not found when it was built)");
     }
-    return from_bytes(device, stage, SDL_GPU_SHADERFORMAT_SPIRV, bytes, uniform_buffers, samplers, storage_buffers);
+    GpuShader made =
+        from_bytes(device, stage, SDL_GPU_SHADERFORMAT_SPIRV, bytes, uniform_buffers, samplers, storage_buffers);
+    made._embedded = bytes;
+    return made;
 }
 
 void GpuShader::release() {

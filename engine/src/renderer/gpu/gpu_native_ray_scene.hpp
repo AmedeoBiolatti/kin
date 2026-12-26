@@ -4,6 +4,7 @@
 #include "gpu_portal_rays3d.hpp"
 
 #include <algorithm>
+#include <deque>
 #include <kin/render3d/debug_stats3d.hpp>
 #include <kin/render3d/scene3d.hpp>
 #include <memory>
@@ -88,6 +89,23 @@ struct NativeRayReflections {
     std::array<f32, max_reflection_probes3d * 24> probe_records{};
 };
 static_assert(offsetof(NativeRayReflections, probe_records) == 512 + 32 * sizeof(GridLight) + sizeof(RayPortals));
+// What a ray scene is made of, read in place: the meshes, materials and copies stay the submitted scene's. Only a
+// stand-in (a posed mesh, a surface's baked material) is kept here. Valid while that scene is unchanged.
+struct NativeRayDraw {
+    const Mesh3D* mesh = nullptr;
+    const Material3D* material = nullptr;
+    std::span<const MeshInstance3D> rows;
+    bool tinted = true, skinned = false, whole_if_cut = false;
+};
+struct NativeRayDraws {
+    std::vector<NativeRayDraw> draws;
+    std::deque<Mesh3D> meshes;
+    std::deque<Material3D> materials;
+    const Scene3D* scene = nullptr; // set when it is all of a scene, whose lights and particles are then checked too
+    bool valid = true;              // false: a draw is outside its instances, and preparing it is refused
+    void clear();
+    void assign(const Scene3D&);
+};
 // Experimental static opaque caster snapshot. Bound to one fixed-address device on the renderer thread.
 // No camera/cluster culling. Changes use fence-retired slots in a fixed native memory arena.
 class NativeRayScene {
@@ -98,15 +116,15 @@ public:
     static bool validate_shadow(Vec2i extent, const NativeRayShadow&, std::string& error);
     NativeRayScene(const NativeRayScene&) = delete;
     bool prepare(const Scene3D&, std::string& error);
-    bool matches_reflection_meshes(const Scene3D&) const;
+    bool matches_reflection_meshes(const NativeRayDraws&) const;
     bool has_reflection_slot() const;
     static bool validate_probe_scene(const Scene3D&, std::string& error);
     bool prepare_probes(const Scene3D&, std::span<const u8> probe_shader, std::string& error, bool counted = false,
                         bool adaptive = false, GpuRenderer3D* renderer = nullptr);
     bool record_reflections(GpuFrame&, const GpuBuffer&, const GpuTexture& depth, const GpuTexture& normals,
-                            const GpuTexture* material, const Scene3D&, GpuRenderer3D&, NativeRayReflections,
+                            const GpuTexture* material, const NativeRayDraws&, GpuRenderer3D&, NativeRayReflections,
                             std::span<const SDL_GPUTextureSamplerBinding, 5> lighting, NativeRayArea area,
-                            bool reuse_gi, std::string& error);
+                            bool reuse_gi, std::string& error, bool near_light = false);
     bool recordable(std::string& error) const;
     bool record(GpuFrame&, const GpuTexture& output, const GpuTexture& depth, const GpuTexture& normals,
                 std::string& error, const NativeRayShadow& = {}, const std::shared_ptr<NativeGpuTimestamp>& = {});
@@ -119,8 +137,9 @@ public:
     NativeRaySceneStats stats() const;
 
 private:
-    bool prepare_materials(const Scene3D&, GpuRenderer3D*, bool reflections, std::string&, bool reuse_gi = false);
-    bool prepare_scene(const Scene3D&, std::string& error, bool probes, bool reflections = false);
+    bool prepare_materials(const NativeRayDraws&, GpuRenderer3D*, bool reflections, std::string&,
+                           bool reuse_gi = false);
+    bool prepare_scene(const NativeRayDraws&, std::string& error, bool probes, bool reflections = false);
     struct State;
     std::unique_ptr<State> _state;
 };

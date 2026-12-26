@@ -1,3 +1,4 @@
+#include "bridge.h"
 #include "gpu_renderer2d_backend.hpp"
 
 #include <algorithm>
@@ -140,6 +141,31 @@ void check_reflections(Fixture& f, bool native) {
     check(f.picture(view) == fallback && !stats.ray_reflections_active && !stats.ray_reflections_fallback.empty(),
           "exhausted native budget keeps SSR");
 
+    // A crowd out of the mirror's sight: past the smallest arena's 2,048 copies a larger one takes over, past 16,384 the
+    // view keeps SSR, and a small scene comes back.
+    f.scene.ssr.max_native_bytes = 128ull << 20;
+    const auto crowd = [&](u32 count) {
+        submit();
+        auto copies = f.scene.add_instances(f.blocker, count, lamp).value_or({});
+        check(copies.size() == count, "crowd");
+        for (u32 i = 0; i < count; ++i)
+            copies[i].transform = Mat4f::translation({40.f + float(i % 128), float(i / 128), 8}) * f.face;
+        return f.picture(view);
+    };
+    u64 small_bytes = 0;
+    for (const u32 count : {2046u, 2047u, 6000u, 16382u}) {
+        check(center(crowd(count), 1) > 160 && stats.ray_reflections_active,
+              "mirror with a crowd of " + std::to_string(count) + ": " + stats.ray_reflections_fallback);
+        if (count == 2046)
+            small_bytes = stats.ray_reflections_native_bytes;
+        else
+            check(stats.ray_reflections_native_bytes > small_bytes, "a crowd needs a larger arena");
+    }
+    check(crowd(16383) == fallback && !stats.ray_reflections_active && !stats.ray_reflections_fallback.empty(),
+          "a crowd past the limit keeps SSR");
+    submit();
+    check(center(f.picture(view), 1) > 160 && stats.ray_reflections_active, "a small scene after a crowd");
+
     // Queue three cameras before submission. The first two share the pending TLAS but have different
     // material uploads. Moving the lamp for the third needs a new TLAS over the same pending meshes.
     {
@@ -240,6 +266,34 @@ void check_reflections(Fixture& f, bool native) {
             check_patch(f.picture(view), center(first, 0) - 25);
             check(stats.ray_glossy_history, "warm reflection of a broad source");
         }
+    }
+    // Under a still camera a pixel keeps its own history, as TAA's jitter moves: its steps rounded to whole pixels
+    // would drag a nearly sharp reflection. The wall keeps every ray a hit, and so the history long.
+    {
+        Material3D wall = lamp;
+        wall.set_emission({0, 0, 0});
+        const auto row = [&](float roughness) {
+            mirror.roughness = roughness;
+            submit();
+            check(bool(f.scene.draw(f.blocker, Mat4f::translation({0, 0, 12}) * f.face * Mat4f::scaling({80, 1, 80}), wall)),
+                  "wall behind the lamp");
+            view.reset_history();
+            for (int i = 0; i < 63; ++i)
+                (void)f.picture(view);
+            const auto pixels = f.picture(view);
+            std::vector<int> red;
+            for (u32 x = 0; x < view.size().x; ++x)
+                red.push_back(pixels[(view.size().y / 2 * view.size().x + x) * 4]);
+            return red;
+        };
+        const bool frozen = std::exchange(f.scene.debug.freeze_jitter, false);
+        const auto crisp = row(0), nearly = row(.07f);
+        f.scene.debug.freeze_jitter = frozen;
+        int smear = 0;
+        for (std::size_t x = 0; x < crisp.size(); ++x)
+            smear += std::abs(nearly[x] - crisp[x]);
+        check(stats.ray_glossy_history && nearly[nearly.size() / 2] > 220 && smear < 900,
+              "a nearly sharp reflection stays in place, smear " + std::to_string(smear));
     }
     mirror.roughness = .32f;
     submit();
@@ -847,13 +901,13 @@ void check_reflection_materials(Fixture& f) {
 
             // Leave room for the graph's base colour alone. Later stock maps still have priority.
             submit();
-            for (int i = 0; i < 127; ++i) {
+            for (int i = 0; i < KIN_VK_PROBE_MAPS - 1; ++i) {
                 Material3D extra;
                 extra.texture = f.renderer.create_texture({1, 1}, TextureFormat::Rgba8, packed);
                 check(extra.texture && scene.draw(sample, Mat4f::translation({40.f + i, 0, 8}) * f.face, extra),
                       "fill reflection map table");
             }
-            check(matches(read(), plastic) && stats.ray_reflection_instances == 129,
+            check(matches(read(), plastic) && stats.ray_reflection_instances == KIN_VK_PROBE_MAPS + 1,
                   "full reflection map table keeps scalar shading and native rays");
             scene.time = 0;
             wall.shader_params[0] = 1;
@@ -1172,6 +1226,106 @@ void check_reflection_probes(Fixture& f) {
     shoot(true);
     check(stats.ray_glossy_active && !stats.ray_glossy_history, "changed local light resets glossy history");
     std::cout << "PASS reflected local probes, diffuse, parallax, blend, portal, budget and glossy history\n";
+}
+// A shelf over the floor, far nearer than a probe spacing. The probes light the floor at its edge as they do the open
+// floor; short rays find what hides the sky there.
+void check_near_light(Fixture& f, bool native) {
+    auto& scene = f.scene;
+    scene.clear();
+    scene.lights = {};
+    scene.lights.sun.color = scene.lights.fill.color = {0, 0, 0};
+    scene.lights.ambient = {.4f, .4f, .4f};
+    scene.ssr = {};
+    scene.taa.enabled = true;
+    auto& gi = scene.global_illumination;
+    gi = {};
+    gi.enabled = true;
+    gi.area = {{-4, -1, -4}, {4, 5, 6}};
+    gi.cell = .25f;
+    gi.levels = 1;
+    gi.side = 64;
+    gi.height = 32;
+    gi.probes.per_render = 0;
+    auto& reach = gi.probes.native_near_reach;
+    const auto floor = f.raster.create_mesh(meshes::plane({12, 12})).value_or({});
+    const auto shelf = f.raster.create_mesh(meshes::plane({2, 2})).value_or({});
+    auto view = f.raster.create_view({161, 97}, {.samples = 1}).value_or({});
+    check(floor && shelf && view, "near light setup");
+    const auto& stats = f.raster.debug_stats();
+    Material3D grey{.color = Color::rgb(188, 188, 188), .roughness = 1}; // half the light
+    auto top = grey;
+    const auto shoot = [&](float z, int frames) {
+        std::vector<u8> pixels;
+        for (int i = 0; i < frames; ++i) {
+            scene.clear();
+            scene.camera = Camera3D::look_at({0, 2, z + 2}, {0, 0, z}, 40);
+            // The shelf is single-sided: its back must block light as well.
+            check(bool(scene.draw(floor, Mat4f::identity(), grey)) &&
+                      bool(scene.draw(shelf, Mat4f::translation({0, .3f, 0}), top)),
+                  "near light scene");
+            pixels = f.picture(view);
+        }
+        return pixels;
+    };
+    const auto centre = [&](const std::vector<u8>& pixels) {
+        int sum = 0;
+        for (int y = -2; y <= 2; ++y)
+            for (int x = -2; x <= 2; ++x)
+                sum += pixels[((view.size().y / 2 + y) * view.size().x + view.size().x / 2 + x) * 4];
+        return sum / 25.f;
+    };
+    const auto settled = [&](float z, float distance) {
+        reach = distance;
+        view.reset_history();
+        return centre(shoot(z, 48));
+    };
+    const auto edge = settled(1.1f, 0), open = settled(3.5f, 0);
+    check(!stats.ray_near_active && stats.ray_near_fallback.empty(), "near light is off by default");
+    const auto near_edge = settled(1.1f, 1.2f);
+    check(stats.ray_near_active == native && stats.ray_near_history == native &&
+              stats.ray_near_fallback.empty() == native,
+          "near light " + stats.ray_near_fallback);
+    if (!native) {
+        check(near_edge == edge, "without ray queries the picture stays");
+    } else {
+        // Two frames in a row, once settled: one ray a receiver must not show as grain.
+        const auto before = shoot(1.1f, 1), after = shoot(1.1f, 1);
+        double moved = 0;
+        for (std::size_t i = 0; i < before.size(); ++i)
+            moved += std::abs(int(before[i]) - int(after[i]));
+        moved /= double(before.size());
+        const auto near_open = settled(3.5f, 1.2f);
+        std::cout << "near light: shelf's edge " << edge << " -> " << near_edge << ", open floor " << open << " -> "
+                  << near_open << ", frame to frame " << moved << '\n';
+        // Path traced, the edge is 105.8 and the open floor 123.5.
+        check(std::abs(near_edge - 105.8f) < std::abs(edge - 105.8f) / 2, "near light under a shelf's edge");
+        check(std::abs(near_open - open) <= 3, "near light leaves open ground alone");
+        check(moved < 1, "near light holds still");
+        view.reset_history();
+        shoot(1.1f, 1);
+        check(stats.ray_near_active && !stats.ray_near_history, "a cut starts near light again");
+        scene.taa.enabled = false;
+        shoot(1.1f, 1);
+        check(!stats.ray_near_active && !stats.ray_near_fallback.empty(), "near light needs temporal anti-aliasing");
+        scene.taa.enabled = true;
+        // An exact emitter lights the floor as an area light. A ray that meets it must not count it again.
+        scene.lights.ambient = {.02f, .02f, .02f};
+        top.double_sided = true;
+        top.set_emission({2, 2, 2});
+        settled(1.1f, 0); // the probes let go of the brighter sky first
+        const auto lamp = settled(1.1f, 0), near_lamp = settled(1.1f, 1.2f);
+        std::cout << "near light: below a lamp " << lamp << " -> " << near_lamp << '\n';
+        check(stats.ray_near_active && lamp > 60 && std::abs(near_lamp - lamp) <= 4, "near light and an exact emitter");
+        // With reflections as well, both ray passes record into the same frame and scene.
+        scene.ssr = {.enabled = true, .native_ray_query = true};
+        shoot(1.1f, 3);
+        check(stats.ray_near_active && stats.ray_reflections_active,
+              "near light with ray reflections " + stats.ray_near_fallback + stats.ray_reflections_fallback);
+        std::cout << "PASS near light: occlusion, open ground, stillness, history, emitters and shared rays\n";
+    }
+    gi = {};
+    scene.ssr = {};
+    scene.taa.enabled = false;
 }
 void check_second_bounce(Fixture& f) {
     // The mirror at z=0 sees a polished panel behind the eye. The panel turns +Z into +X toward a green lamp.
@@ -1780,6 +1934,7 @@ void check_native_stock(App& app, bool bench) {
             check_reflection_environment(f);
             check_reflection_probes(f);
             check_second_bounce(f);
+            check_near_light(f, true);
         }
     }
     if (!bench) {
@@ -1787,6 +1942,7 @@ void check_native_stock(App& app, bool bench) {
         check_stock(f, false);
         check_reflections(f, false);
         check_hybrid_reflections(f, false);
+        check_near_light(f, false);
         std::cout << "PASS stock ray shadows: sun replacement, raster parity fallback, AS reuse, resize, empty scene "
                      "and unavailable device\n";
     }

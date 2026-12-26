@@ -1,3 +1,5 @@
+#include "kin_features.inc.glsl"
+
 // The nearest opening owns the ray. A straight path (link 0) needs no crossing.
 // A linked path must reach its own entry first, approached from the front.
 // Return the crossing parameter, the limit for a clear straight path, or -1 for a blocked path.
@@ -7,7 +9,7 @@ float kin_light_path(vec3 world, vec3 to, int link, float limit) {
 #ifdef KIN_LAMP_RAYS
     const int count = int(KIN_LAMP_FRAME.portal_count);
 #else
-    const int count = int(KIN_LAMP_FRAME.portal_sun.x);
+    const int count = KIN_HAS_PORTALS ? int(KIN_LAMP_FRAME.portal_sun.x) : 0;
 #endif
     for (int i = 0; i < count; ++i) {
 #ifdef KIN_LAMP_RAYS

@@ -12,6 +12,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -49,7 +50,7 @@ struct LocalShadowDepthProbe {
                 bytes += renderer._local_cache[view.cache].payload.size();
         return {bytes, renderer._local_selection_list.size()};
     }
-    static std::vector<u8> read(GpuRenderer3D& renderer) {
+    static std::vector<u8> read(GpuRenderer3D& renderer, bool gi_sun = false) {
         auto& device = *renderer._device;
         const auto bytes = local_graph_shaders("shadow_cache_probe.frag.spv");
         auto shader = GpuShader::from_bytes(device, SDL_GPU_SHADERSTAGE_FRAGMENT, SDL_GPU_SHADERFORMAT_SPIRV,
@@ -67,7 +68,7 @@ struct LocalShadowDepthProbe {
         std::vector<u8> result;
         bool covered = false;
         for (const auto& view : renderer._local_views) {
-            if (!view.wanted || view.moon || view.gi_sun)
+            if (!view.wanted || view.moon || view.gi_sun != gi_sun)
                 continue;
             const std::array<u32, 4> metadata{view.layer, view.x, view.y, view.size};
             const auto* raw = reinterpret_cast<const u8*>(metadata.data());
@@ -85,7 +86,8 @@ struct LocalShadowDepthProbe {
                 SDL_SetGPUViewport(pass, &viewport);
                 SDL_SetGPUScissor(pass, &scissor);
                 SDL_BindGPUGraphicsPipeline(pass, pipeline);
-                const SDL_GPUTextureSamplerBinding source{renderer._local_map.handle(), sampler};
+                const SDL_GPUTextureSamplerBinding source{
+                    gi_sun ? renderer._gi_sun_map.handle() : renderer._local_map.handle(), sampler};
                 SDL_BindGPUFragmentSamplers(pass, 0, &source, 1);
                 const std::array<i32, 4> region{int(view.x), int(view.y), int(view.layer), shift};
                 SDL_PushGPUFragmentUniformData(frame.command_buffer(), 0, region.data(), sizeof(region));
@@ -96,6 +98,17 @@ struct LocalShadowDepthProbe {
                 assert(device.read_texture_rgba(colour, pixels));
                 for (std::size_t i = 0; i < pixels.size(); i += 4)
                     covered = covered || pixels[i] || pixels[i + 1] || pixels[i + 2];
+                if (gi_sun) { // 4096 a side: its hash, not its bytes
+                    std::array<u64, 2> hash{1469598103934665603ull, 1099511628211ull};
+                    for (std::size_t i = 0; i + 8 <= pixels.size(); i += 8) {
+                        u64 word;
+                        std::memcpy(&word, pixels.data() + i, sizeof(word));
+                        hash[0] = (hash[0] ^ word) * 1099511628211ull;
+                        hash[1] = std::rotl(hash[1] + word, 23) * 0x9e3779b97f4a7c15ull;
+                    }
+                    const auto* bits = reinterpret_cast<const u8*>(hash.data());
+                    pixels.assign(bits, bits + sizeof(hash));
+                }
                 result.insert(result.end(), pixels.begin(), pixels.end());
             }
         }
@@ -746,6 +759,93 @@ void static_shadow_depth(Fixture& f) {
                  "packed origins/reassignment and cache-off passed\n";
 }
 
+// The GI's sun map draws the same depth from its saved selection as from a fresh one, whatever moves or is edited, and
+// is kept while nothing does.
+void gi_sun_depth(Fixture& f) {
+    if (!f.r3d.capabilities().global_illumination)
+        return;
+    const auto lights = f.scene.lights;
+    const auto gi = f.scene.global_illumination;
+    const auto lod = f.scene.lod;
+    const auto debug = f.scene.debug;
+    f.scene.lod.enabled = false;
+    f.scene.debug.retain_scene_instances = true;
+    f.scene.lights.points.clear();
+    f.scene.lights.spots.clear();
+    f.scene.lights.sun.color = {1, 1, 1};
+    f.scene.lights.sun.direction = {.4f, 1, .3f};
+    f.scene.global_illumination = {.enabled = true, .area = {{-4, -1, -3}, {4, 3, 3}}, .cell = .2f};
+    // Enough still draws to be kept in a table, whose selection is what is saved (a colour each: alike they are one).
+    const auto grid = [&](f32 height) {
+        for (u32 i = 0; i < 320; ++i) {
+            const Vec3f at{-3.8f + .4f * f32(i % 20), height, -2.8f + .35f * f32(i / 20)};
+            assert(f.scene.draw(f.box, Mat4f::translation(at) * Mat4f::scaling({.1f, .3f, .1f}),
+                                {.color = Color::rgb(static_cast<u8>(80 + i % 40), 120, 160)}));
+        }
+    };
+    f.objects();
+    grid(.2f);
+    std::array moving{MeshInstance3D{.transform = Mat4f::translation({-.8f, .6f, .7f})}};
+    auto batch = InstanceBatch3D::create(f.box, {moving.begin(), moving.end()}).value_or({});
+    assert(batch && f.scene.draw_instanced(batch));
+    gpu::GpuRenderer3D* owner = nullptr;
+    {
+        const auto prepared = f.r3d.prepare(f.scene).value_or({});
+        const auto* backend = dynamic_cast<const gpu::GpuPreparedScene3D*>(prepared.backend());
+        assert(backend);
+        owner = backend->owner;
+    }
+    u32 frame = 0;
+    const auto render = [&](bool saved) {
+        f.scene.debug.cache_local_shadow_gather = saved;
+        f.r.clear(colors::black);
+        assert(f.r3d.render(f.view, f.scene));
+        f.r.present();
+        return f.r3d.debug_stats();
+    };
+    const auto check = [&] {
+        for (int i = 0; i < 6; ++i) { // the draws admitted, the view observed, its selection saved, then read
+            moving[0].transform = Mat4f::translation({-.8f + .02f * ++frame, .6f, .7f});
+            assert(batch.update(0, moving));
+            const auto stats = render(true);
+            assert(stats.gi_sun_map && stats.local_shadow_cached == 0 && stats.local_shadow_drawn == 1);
+            assert(i < 5 || (stats.local_gather_cache_hits == 1 && stats.local_gather_cached_copies > 0));
+        }
+        const auto kept = render(true);
+        assert(kept.local_shadow_cached == 1 && kept.local_shadow_draws == 0);
+        const auto depth = gpu::LocalShadowDepthProbe::read(*owner, true);
+        gpu::LocalShadowDepthProbe::invalidate_full(*owner);
+        const auto fresh = render(false);
+        assert(fresh.local_gather_cache_hits == 0 && fresh.local_shadow_cached == 0 && fresh.local_shadow_draws > 0);
+        assert(depth == gpu::LocalShadowDepthProbe::read(*owner, true));
+        return depth;
+    };
+    auto last = check();
+    const auto changed = [&] {
+        auto next = check();
+        const bool differs = next != last;
+        last = std::move(next);
+        return differs;
+    };
+    assert(f.scene.set_draw_material(1, {.casts_shadow = false}));
+    assert(changed());
+    assert(f.scene.set_draw_material(1, {}));
+    assert(changed());
+    f.scene.lights.sun.direction = {-.5f, 1, .2f};
+    assert(changed());
+    f.clear_draws();
+    assert(f.scene.draw(f.ground, Mat4f::translation({0, -.1f, 0})));
+    grid(.9f);
+    assert(f.scene.draw_instanced(batch));
+    assert(changed());
+    f.scene.lights = lights;
+    f.scene.global_illumination = gi;
+    f.scene.lod = lod;
+    f.scene.debug = debug;
+    f.objects();
+    std::cout << "GI sun map: depth matches a fresh selection through moves, edits, a turned sun and new draws\n";
+}
+
 void compact_shadow_preparation(Fixture& f) {
     const auto lights = f.scene.lights;
     const auto lod = f.scene.lod;
@@ -1330,6 +1430,7 @@ int main() {
     variants(f);
     shadow_position_depth(f);
     static_shadow_depth(f);
+    gi_sun_depth(f);
     compact_shadow_preparation(f);
     recording_ranges(f);
     cube_and_camera(f);

@@ -3984,6 +3984,306 @@ void test_gpu_gi_emitter_strength() {
                std::abs(green_at(both, other) - green * 3.0f) < green * 0.05f);
         twin = 4.0f;
         assert(made_within(view) && std::abs(green_at(voxels(view), other) - green * 4.0f) < green * 0.05f);
+
+        // One scene kept from render to render, whose unchanged draws are not looked at again: after every edit, what a
+        // view that followed them holds is what a new one makes.
+        kin::Scene3D kept = scene_of();
+        const kin::u32 count = static_cast<kin::u32>(kept.draws().size()), its_twin = count - 1;
+        kin::u32 its_wall = 0;
+        while (!kept.draws()[its_wall].material.emits_light())
+            ++its_wall;
+        assert(its_wall > 0 && its_wall < its_twin);
+        const auto follow = [&] {
+            bool any = false;
+            for (int i = 0; i < 8; ++i) {
+                render_ok(r3d, view, kept);
+                renderer.present();
+                any = r3d.debug_stats().gi_built || any;
+            }
+            kin::View3D made = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            render_ok(r3d, made, kept);
+            renderer.present();
+            const GiVoxels a = voxels(view), b = voxels(made);
+            assert(a.s.emission == b.s.emission && a.s.albedo == b.s.albedo && a.s.distance == b.s.distance);
+            return any;
+        };
+        const auto set = [&](kin::u32 draw, float strength) {
+            kin::Material3D m = kept.draws()[draw].material;
+            m.emissive = strength;
+            assert(kept.set_draw_material(draw, m));
+        };
+        (void)follow();
+        assert(!follow());
+        set(its_wall, 2.0f);
+        assert(!follow() && std::abs(green_at(voxels(view), wall) - green * 2.0f) < green * 0.02f);
+        set(its_twin, 2.0f); // as strong: one emitter for both
+        assert(follow() && std::abs(green_at(voxels(view), other) - green * 2.0f) < green * 0.02f);
+        assert(!follow());
+        set(its_wall, 6.0f); // and not again: the later one keeps its own
+        assert(follow() && std::abs(green_at(voxels(view), other) - green * 2.0f) < green * 0.02f);
+        const kin::Material3D first = kept.draws()[0].material;
+        assert(kept.set_draw_material(0, {.unlit = true})); // the draws after it move up in the list
+        assert(follow() && !follow());
+        assert(kept.set_draw_material(0, first));
+        assert(follow() && !follow());
+    });
+}
+
+// A scene kept from render to render, of which the GI takes in again only what changes without an edit, holds and
+// lights every frame what the same one submitted anew each time does (where every draw is taken in): still boxes, some
+// that glow (some of them alike, one alike but for its strength), some past the area's edge or outside it; a map whose
+// texels change at 9; two glowing batches whose copies move, at times out of the area, one of them alike but for its
+// strength too; a posed box, left out from 24 to 27 (skinned). One box's strength changes at 14 and another's colour at
+// 15, at 30 the scene is submitted again with a box moved and one more, and from 40 on it has copies that may be
+// written to unannounced. The camera moves, so that the first level's window does; the area lights come at 20 (from
+// then on two runs of one program can differ by a step in a few pixels: what is made of the scene is compared to the
+// bit, its picture to a step); and after frames 16 and 33 another view shows another scene, which takes the renderer's
+// lists.
+void test_gpu_gi_kept_scene() {
+    with_gpu("test_gpu_gi_kept_scene", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination, "global illumination")) {
+            return;
+        }
+        const GiLevel level{r3d, renderer};
+        const kin::Mesh3D box = make_box(r3d, {0.5f, 0.5f, 0.5f}), post = make_box(r3d, {0.3f, 1.6f, 0.3f});
+        const std::array<kin::u8, 16> dark{200, 40, 40, 255, 40, 40, 200, 255, 40, 200, 40, 255, 90, 90, 90, 255};
+        std::array<kin::u8, 16> light = dark;
+        for (std::size_t i = 0; i < light.size(); i += 4)
+            light[i] = static_cast<kin::u8>(255 - light[i]);
+        const auto lamp = [](float strength, kin::u8 blue = 120) {
+            return kin::Material3D{.color = Color::rgb(240, 200, blue), .emissive = strength};
+        };
+        const kin::Material3D cyan{.color = Color::rgb(20, 220, 220)};
+        const auto still = [](int i) {
+            return Mat4f::translation({-6.6f + 1.3f * float(i % 11), 0.3f, -6.6f + 1.4f * float(i / 11)});
+        };
+        const auto crowd = [](int f) {
+            std::vector<kin::MeshInstance3D> copies;
+            for (int i = 0; i < 5; ++i)
+                copies.push_back({Mat4f::translation(
+                    {-5.0f + 2.0f * float(i) + 0.13f * float(f), 1.3f, 1.7f + 0.2f * std::sin(0.4f * float(f + i))})});
+            return copies;
+        };
+        const auto lights = [](int f) {
+            std::vector<kin::MeshInstance3D> copies;
+            for (int i = 0; i < 2; ++i)
+                copies.push_back({Mat4f::translation({2.0f * float(i), 2.6f, -1.0f + 0.05f * float(f / 6 * 6)})});
+            return copies;
+        };
+        const auto pose = [](int f) {
+            return std::array<Mat4f, 1>{Mat4f::translation({0.0f, 0.4f + 0.3f * std::sin(0.3f * float(f)), 0.0f})};
+        };
+        // All the GI made of the scene, as one number each, what it says of that, and the picture.
+        struct Frame {
+            std::array<kin::u64, 5> made{};
+            std::array<kin::u64, 5> counted{};
+            Pixels picture;
+        };
+        const auto digest = [](const auto& values) {
+            const auto bytes = std::as_bytes(std::span{values});
+            kin::u64 h = 1469598103934665603ull;
+            for (const std::byte b : bytes)
+                h = (h ^ static_cast<kin::u64>(b)) * 1099511628211ull;
+            return h;
+        };
+        const auto shoot = [&](bool keep) {
+            std::array<kin::View3D, 2> views;
+            for (auto& view : views)
+                view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            kin::Texture map = renderer.create_texture_from_rgba(dark.data(), {2, 2});
+            kin::Scene3D scene;
+            std::array<kin::InstanceBatch3D, 2> moving;
+            std::span<kin::MeshInstance3D> written;
+            std::vector<Frame> frames;
+            std::size_t lit = 0, plain = 0;
+            const auto submit = [&](int f) {
+                level.draw(scene, 0.0f);
+                for (int i = 0; i < 99; ++i) {
+                    const kin::Material3D look = i == 40              ? lamp(f < 14 ? 2.0f : 5.0f, 60)
+                                                 : i % 18 == 4        ? lamp(i == 58 ? 1.0f : 3.0f)
+                                                 : i == 41 && f >= 15 ? cyan
+                                                 : i % 4 == 1         ? kin::Material3D{.texture = map}
+                                                              : kin::Material3D{.color = Color::rgb(170, 160, 150)};
+                    (void)scene.draw(i % 3 ? box : post, still(f >= 30 && i == 60 ? 38 : i), look);
+                    if (i == 40 || i == 41)
+                        (i == 40 ? lit : plain) = scene.draws().size() - 1;
+                    if (i == 50) {
+                        (void)scene.draw_instanced(moving[0], lamp(7.0f));
+                        (void)scene.draw_skinned(level.box, pose(f), Mat4f::translation({1.6f, 0.3f, 2.2f}));
+                    }
+                }
+                (void)scene.draw_instanced(moving[1], lamp(7.0f, 200));
+                if (f >= 30)
+                    (void)scene.draw(post, Mat4f::translation({0.4f, 1.0f, -2.0f}), {.color = Color::rgb(40, 60, 200)});
+            };
+            for (int f = 0; f < 52; ++f) {
+                if (f == 9)
+                    assert(renderer.update_texture(map, {0, 0}, {2, 2}, light.data()));
+                if (keep && f > 0 && f != 30) {
+                    assert(moving[0].update(0, crowd(f)).ok() && moving[1].update(0, lights(f)).ok());
+                    assert(scene.update_joint_matrices(1, pose(f)).ok());
+                    if (f == 14 || f == 15)
+                        assert(scene.set_draw_material(f == 14 ? lit : plain, f == 14 ? lamp(5.0f, 60) : cyan).ok());
+                } else {
+                    moving = {kin::InstanceBatch3D::create(box, crowd(f)).value_or({}),
+                              kin::InstanceBatch3D::create(box, lights(f)).value_or({})};
+                    if (keep)
+                        scene.clear();
+                    else
+                        scene = {};
+                    submit(f);
+                }
+                if (keep ? f == 40 : f >= 40)
+                    written = scene.add_instances(post, 2, {.color = Color::rgb(200, 90, 200)}).value_or({});
+                for (std::size_t i = 0; i < written.size() && f >= 40; ++i)
+                    written[i] = {Mat4f::translation({-2.0f + 3.0f * float(i) + 0.1f * float(f - 40), 0.9f, 0.4f})};
+                scene.lights.sun.direction = {-0.4f, 1.0f, 0.3f};
+                scene.global_illumination = {.enabled = true,
+                                             .area = {{-6.4f, -0.5f, -6.4f}, {6.4f, 3.5f, 6.4f}},
+                                             .cell = 0.1f,
+                                             .levels = 2,
+                                             .side = 64,
+                                             .height = 32,
+                                             .skinned = f < 24 || f > 27,
+                                             .emitters = f < 20 ? kin::GiEmitters3D::Probes : kin::GiEmitters3D::Exact};
+                scene.camera = kin::Camera3D::look_at({0.07f * float(f), 2.5f, 5.0f}, {0.0f, 0.8f, 0.0f}, 55.0f);
+                Frame& frame = frames.emplace_back();
+                frame.picture = shoot_view(renderer, r3d, views[0], scene);
+                const kin::RenderDebugStats3D& stats = r3d.debug_stats();
+                frame.counted = {stats.gi_built, stats.gi_blocks, stats.gi_copies, stats.gi_triangles,
+                                 stats.gi_prepared_blocks};
+                renderer.present();
+                GiVoxels g;
+                assert(r3d.read_gi_scene(views[0], g.s).value_or(false));
+                frame.made = {digest(g.s.distance), digest(g.s.albedo), digest(g.s.normal), digest(g.s.emission),
+                              digest(g.s.subcells)};
+                if (f == 16 || f == 33) {
+                    kin::Scene3D other;
+                    other.camera = scene.camera;
+                    other.global_illumination = GiLevel::settings();
+                    level.draw(other);
+                    render_ok(r3d, views[1], other);
+                    renderer.present();
+                }
+            }
+            return frames;
+        };
+        const std::vector<Frame> kept = shoot(true), anew = shoot(false);
+        assert(kept.size() == anew.size());
+        std::size_t built = 0;
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            const Frame &a = kept[i], &b = anew[i];
+            for (std::size_t k = 0; k < a.made.size(); ++k)
+                if (a.made[k] != b.made[k])
+                    std::cerr << "gi: kept scene, frame " << i << ": part " << k << " differs\n";
+            for (std::size_t k = 0; k < a.counted.size(); ++k)
+                if (a.counted[k] != b.counted[k])
+                    std::cerr << "gi: kept scene, frame " << i << ": count " << k << " is " << a.counted[k] << ", not "
+                              << b.counted[k] << '\n';
+            int off = 0;
+            for (std::size_t k = 0; k < a.picture.rgba.size(); ++k)
+                off = std::max(off, std::abs(int(a.picture.rgba[k]) - int(b.picture.rgba[k])));
+            if (off > (i < 20 ? 0 : 1))
+                std::cerr << "gi: kept scene, frame " << i << ": its picture is off by " << off << '\n';
+            assert(a.made == b.made && a.counted == b.counted && off <= (i < 20 ? 0 : 1));
+            built += a.counted[0] != 0;
+        }
+        std::cerr << "gi: kept scene: made something in " << built << " of " << kept.size() << " frames\n";
+        assert(built > 12 && built < kept.size() && kept[8].made != kept[16].made);
+
+        // A box moved above the ball and one below it: of the ball's triangles only its ends' are taken, not those
+        // between, and what is there is still what a new view makes.
+        kin::Scene3D ends;
+        ends.camera = kin::Camera3D::look_at({0.0f, 2.0f, 6.0f}, {0.0f, 1.0f, 0.0f}, 60.0f);
+        ends.global_illumination = GiLevel::settings();
+        level.draw(ends);
+        const kin::Mesh3D small = make_box(r3d, {0.3f, 0.2f, 0.3f});
+        const auto at = [](float x) {
+            std::vector<kin::MeshInstance3D> copies;
+            copies.push_back({Mat4f::translation({x, 2.75f, -1.8f})});
+            copies.push_back({Mat4f::translation({x, 0.36f, -1.8f})});
+            return copies;
+        };
+        kin::InstanceBatch3D two = kin::InstanceBatch3D::create(small, at(-1.6f)).value_or({});
+        assert(ends.draw_instanced(two, {.color = Color::rgb(200, 200, 60)}).ok());
+        std::array<GiVoxels, 2> voxels;
+        std::array<kin::u64, 2> triangles{};
+        for (std::size_t v = 0; v < 2; ++v) {
+            kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            if (v == 0) {
+                for (int f = 0; f < 6; ++f) {
+                    render_ok(r3d, view, ends);
+                    renderer.present();
+                }
+                assert(two.update(0, at(-1.4f)).ok());
+            }
+            render_ok(r3d, view, ends);
+            triangles[v] = r3d.debug_stats().gi_triangles;
+            renderer.present();
+            assert(r3d.read_gi_scene(view, voxels[v].s).value_or(false));
+        }
+        std::cerr << "gi: kept scene: triangles taken " << triangles[0] << ", by a new view " << triangles[1] << '\n';
+        assert(triangles[0] > 0 && triangles[0] < triangles[1] * 3 / 4);
+        assert(voxels[0].s.distance == voxels[1].s.distance && voxels[0].s.albedo == voxels[1].s.albedo &&
+               voxels[0].s.normal == voxels[1].s.normal && voxels[0].s.emission == voxels[1].s.emission &&
+               voxels[0].s.subcells == voxels[1].s.subcells);
+    });
+}
+
+// A GI window that follows the camera stays over the area. In a closed room under a black sun and a bright sky, seen
+// from near its floor, half the window would lie under the floor, and the sky light the upper walls past its top.
+void test_gpu_gi_window_in_area() {
+    with_gpu("test_gpu_gi_window_in_area", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        if (lacks(r3d.capabilities().global_illumination, "global illumination")) {
+            return;
+        }
+        const kin::Mesh3D cube = r3d.create_mesh(kin::meshes::box({1.0f, 1.0f, 1.0f})).value_or({});
+        const auto room = [&](Vec3f eye, Vec3f target) {
+            kin::Scene3D scene;
+            scene.camera = kin::Camera3D::look_at(eye, target, 60.0f);
+            scene.lights.sun.color = {0.0f, 0.0f, 0.0f};
+            scene.lights.fill.color = {0.0f, 0.0f, 0.0f};
+            scene.lights.ambient = {1.0f, 1.0f, 1.0f};
+            const auto slab = [&](Vec3f at, Vec3f size) {
+                (void)scene.draw(cube, Mat4f::translation(at) * Mat4f::scaling(size),
+                                 {.color = Color::rgb(200, 200, 200)});
+            };
+            // 6 x 5 x 6 inside, from y 0, its walls 0.4 thick.
+            slab({0.0f, -0.2f, 0.0f}, {6.8f, 0.4f, 6.8f});
+            slab({0.0f, 5.2f, 0.0f}, {6.8f, 0.4f, 6.8f});
+            for (const float side : {-3.2f, 3.2f}) {
+                slab({side, 2.5f, 0.0f}, {0.4f, 5.8f, 6.8f});
+                slab({0.0f, 2.5f, side}, {6.8f, 5.8f, 0.4f});
+            }
+            // One window of 12.8 x 6.4 x 12.8.
+            scene.global_illumination = {
+                .enabled = true, .area = {{-4.0f, -0.5f, -4.0f}, {4.0f, 7.5f, 4.0f}}, .cell = 0.1f, .levels = 1};
+            return scene;
+        };
+        const auto look = [&](kin::View3D& view, Vec3f eye, Vec3f target) {
+            const kin::Scene3D scene = room(eye, target);
+            for (int i = 0; i < 40; ++i) {
+                render_ok(r3d, view, scene);
+                renderer.present();
+            }
+            const Pixels seen = shoot_view(renderer, r3d, view, scene);
+            renderer.present();
+            kin::GiScene3D voxels;
+            assert(r3d.read_gi_scene(view, voxels).value_or(false));
+            std::cerr << "gi window in area: from y " << eye.y << ", first voxel " << voxels.origin.y << ", light "
+                      << int(seen.at(80, 60).g) << '\n';
+            return std::pair{voxels.origin.y, int(seen.at(80, 60).g)};
+        };
+        // Near the floor: held at the area's bottom (-0.5, in the block from -0.8) and not at -2.
+        kin::View3D view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+        const auto [low, wall] = look(view, {0.0f, 1.2f, 2.5f}, {0.0f, 3.0f, -3.0f});
+        assert(std::abs(low + 0.8f) < 1e-4f);
+        assert(wall < 40);
+        // Near the area's top: held a block past it (7.5, in the block to 8), not at 3.2. Between, round the camera.
+        assert(std::abs(look(view, {0.0f, 6.4f, 2.5f}, {0.0f, 4.0f, -3.0f}).first - 2.4f) < 1e-4f);
+        assert(std::abs(look(view, {0.0f, 3.9f, 2.5f}, {0.0f, 3.6f, -3.0f}).first - 0.8f) < 1e-4f);
     });
 }
 
@@ -4088,7 +4388,7 @@ void test_gpu_gi_without_skinned() {
 // The GI scene's windows round the camera (G5c): a corridor 40 long, more than a window holds, in two levels whose
 // windows follow the camera. A step makes again only the slabs the windows gain; a jump past a window makes all of it;
 // staying put makes nothing; and each time the first level's window holds, to the byte, what a view built afresh
-// there holds.
+// there holds. (The area reaches well past the corridor, so that it stops no window: test_gpu_gi_window_in_area.)
 void test_gpu_gi_scene_scrolls() {
     with_gpu("test_gpu_gi_scene_scrolls", [](kin::Renderer2D& renderer) {
         kin::Renderer3D r3d{renderer};
@@ -4106,7 +4406,7 @@ void test_gpu_gi_scene_scrolls() {
             kin::Scene3D scene;
             scene.camera = kin::Camera3D::look_at({x, 1.5f, camera_z}, {x + 1.0f, 1.5f, camera_z}, 60.0f);
             scene.global_illumination = {.enabled = true,
-                                         .area = {{-20.0f, -0.5f, -3.0f}, {20.0f, 3.5f, 3.0f}},
+                                         .area = {{-30.0f, -0.5f, -16.0f}, {30.0f, 3.5f, 16.0f}},
                                          .cell = 0.1f,
                                          .levels = 2,
                                          .side = side,
@@ -8213,6 +8513,125 @@ void test_gpu_taa_crowd() {
         // With the list changing, the edges are as soft as with it unchanged (without a match they would have no
         // history: none).
         assert(edge_levels[0] > 3.0 && edge_levels[1] > edge_levels[0] * 0.6);
+    });
+}
+
+// A scene kept from render to render, whose still copies are not matched with last frame's again, is every frame the
+// picture of the same one submitted anew each time (where every copy is): boxes that stay, some with ids; a batch that
+// moves, two of its copies changing places at times (found by where they were), and one whose copies, in turns first,
+// go by their ids; a posed box; glass whose look changes, for some frames only; an overlay. At frame 20 the camera
+// cuts, from 26 on there is a box more, and at 34 the scene is submitted again with one of its boxes elsewhere. Some
+// frames show it in a second view too. (The one submitted anew has another draw in turns, out of sight: its list of
+// draws is never the one before, so nothing of it can be kept by mistake.)
+void test_gpu_taa_kept_scene() {
+    with_gpu("test_gpu_taa_kept_scene", [](kin::Renderer2D& renderer) {
+        kin::Renderer3D r3d{renderer};
+        const kin::Mesh3D box = make_box(r3d, {0.5f, 0.5f, 0.5f}), post = make_box(r3d, {0.2f, 1.4f, 0.2f});
+        const kin::Mesh3D pane = r3d.create_mesh(kin::meshes::plane({1.5f, 1.5f})).value_or({});
+        const kin::Mesh3D unseen = make_box(r3d, {0.1f, 0.1f, 0.1f});
+        MeshData3D posed_data = kin::meshes::box({0.6f, 0.6f, 0.6f});
+        posed_data.skin.assign(posed_data.vertices.size(),
+                               kin::MeshSkinVertex3D{{0, 0, 0, 0}, {1.0f, 0.0f, 0.0f, 0.0f}});
+        const kin::Mesh3D posed = r3d.create_mesh(posed_data).value_or({});
+        const bool skinning = r3d.capabilities().skinning;
+        const auto still = [&](int i) {
+            return Mat4f::translation({-3.0f + 0.6f * float(i % 11), 0.25f, -3.0f + 0.7f * float(i / 11)});
+        };
+        const auto crowd = [&](int f) {
+            std::vector<kin::MeshInstance3D> copies;
+            for (int i = 0; i < 9; ++i) {
+                const float x = -3.2f + 0.8f * float(i) + 0.03f * float(f);
+                copies.push_back({Mat4f::translation({x, 1.1f + 0.1f * std::sin(0.4f * float(f + i)), 1.4f})});
+            }
+            if (f / 3 % 2)
+                std::swap(copies[0], copies[8]); // farther apart than a copy in the same place may have moved
+            return copies;
+        };
+        const auto named = [](int f) {
+            std::vector<kin::MeshInstance3D> copies;
+            for (kin::u32 i = 0; i < 2; ++i) {
+                const float z = 2.8f + 0.02f * float(f);
+                copies.push_back({Mat4f::translation({-2.4f + 1.1f * float(i), 0.3f, z}), kin::colors::white, 40 + i});
+            }
+            if (f % 2)
+                std::swap(copies[0], copies[1]);
+            return copies;
+        };
+        const auto pose = [](int f) {
+            return std::array<Mat4f, 1>{Mat4f::translation({0.0f, 0.4f + 0.15f * std::sin(0.5f * float(f)), 0.0f})};
+        };
+        const auto glass = [](int f) {
+            const int look = f < 14 ? f : f < 45 ? 14 : 5 + f / 5;
+            return kin::Material3D{
+                .color = Color::rgba(80, 90 + 3 * look, 230, 130), .double_sided = true, .blend = kin::Blend3D::Alpha};
+        };
+        const kin::Material3D grey{.color = Color::rgb(170, 160, 150)}, red{.color = Color::rgb(210, 70, 60)};
+        std::size_t glass_draw = 0;
+        const auto submit = [&](kin::Scene3D& scene, const std::array<kin::InstanceBatch3D, 2>& moving, int f) {
+            for (int i = 0; i < 66; ++i)
+                (void)scene.draw(i % 3 ? box : post, still(f >= 34 && i == 60 ? 72 : i), i % 2 ? grey : red,
+                                 kin::colors::white, i % 22 == 5 ? kin::u32(100 + i) : 0u);
+            for (const auto& batch : moving)
+                (void)scene.draw_instanced(batch, red);
+            if (skinning)
+                (void)scene.draw_skinned(posed, pose(f), Mat4f::translation({1.6f, 0.3f, 2.2f}));
+            glass_draw = scene.draws().size();
+            (void)scene.draw(pane, Mat4f::translation({-0.6f, 1.0f, 2.4f}) * Mat4f::rotation_x(90.0f), glass(f));
+            (void)scene.overlay().draw(box, Mat4f::translation({1.1f, -0.8f, -3.0f}), red);
+        };
+        const auto shoot = [&](bool keep) {
+            std::array<kin::View3D, 2> views;
+            for (auto& view : views)
+                view = r3d.create_view({160, 120}, {.samples = 1}).value_or({});
+            kin::Scene3D scene;
+            std::array<kin::InstanceBatch3D, 2> moving;
+            std::vector<Pixels> pictures;
+            for (int f = 0; f < 58; ++f) {
+                if (keep && f > 0 && f != 34) {
+                    assert(moving[0].update(0, crowd(f)).ok() && moving[1].update(0, named(f)).ok());
+                    if (skinning)
+                        assert(scene.update_joint_matrices(0, pose(f)).ok());
+                    assert(scene.set_draw_material(glass_draw, glass(f)).ok());
+                } else {
+                    moving = {kin::InstanceBatch3D::create(box, crowd(f)).value_or({}),
+                              kin::InstanceBatch3D::create(post, named(f)).value_or({})};
+                    if (keep)
+                        scene.clear();
+                    else
+                        scene = {};
+                    submit(scene, moving, f);
+                }
+                if (keep ? f == 26 || f == 34 : f >= 26)
+                    (void)scene.draw(post, Mat4f::translation({0.4f, 0.7f, 2.0f}), grey);
+                if (!keep && f % 2)
+                    (void)scene.draw(unseen, Mat4f::translation({0.0f, 0.0f, 90.0f}), grey);
+                scene.lights.sun.direction = {-0.4f, 1.0f, 0.3f};
+                scene.taa = {.enabled = true};
+                for (int v = 0; v < (f % 4 && (f < 27 || f > 29) ? 1 : 2); ++v) {
+                    const float x = (f < 20 ? 0.0f : 1.0f) + 0.02f * float(f) + 0.8f * float(v);
+                    scene.camera = kin::Camera3D::look_at({x, 2.5f, 6.0f}, {0.0f, 0.8f, 0.0f}, 55.0f);
+                    scene.overlay().camera = {};
+                    if (f == 20)
+                        views[v].reset_history();
+                    pictures.push_back(shoot_view(renderer, r3d, views[v], scene));
+                }
+                renderer.present();
+            }
+            return pictures;
+        };
+        const auto kept = shoot(true), anew = shoot(false);
+        if (lacks(r3d.capabilities().temporal_aa, "temporal anti-aliasing"))
+            return;
+        assert(kept.size() == anew.size());
+        for (std::size_t i = 0; i < kept.size(); ++i) {
+            std::size_t off = 0;
+            for (std::size_t b = 0; b < kept[i].rgba.size(); ++b)
+                off += kept[i].rgba[b] != anew[i].rgba[b];
+            if (off)
+                std::cerr << "taa: kept scene, picture " << i << ": " << off << " bytes differ\n";
+            assert(off == 0);
+        }
+        assert(kept[12].rgba != kept[13].rgba); // (something moves)
     });
 }
 
@@ -26298,6 +26717,7 @@ int main(int argc, char** argv) {
     RUN(test_gpu_depth_of_field());
     RUN(test_gpu_dof_blades());
     RUN(test_gpu_taa_crowd());
+    RUN(test_gpu_taa_kept_scene());
     RUN(test_gpu_taa_overlay());
     RUN(test_gpu_taa_main_velocity());
     RUN(test_gpu_shadow_cache());
@@ -26367,8 +26787,10 @@ int main(int argc, char** argv) {
     RUN(test_gpu_gi_scene());
     RUN(test_gpu_gi_proxy());
     RUN(test_gpu_gi_scene_builds());
+    RUN(test_gpu_gi_window_in_area());
     RUN(test_gpu_gi_submission_order());
     RUN(test_gpu_gi_emitter_strength());
+    RUN(test_gpu_gi_kept_scene());
     RUN(test_gpu_gi_without_skinned());
     RUN(test_gpu_gi_sun_map());
     RUN(test_gpu_gi_scene_scrolls());

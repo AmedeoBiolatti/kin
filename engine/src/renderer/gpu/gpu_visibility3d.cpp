@@ -841,6 +841,7 @@ void GpuRenderer3D::swap_layout(ParkedLayout& p) {
     std::swap(p.bound_spheres, _direct_bound_spheres);
     std::swap(p.local_static, _local_static_refs);
     std::swap(p.local_static_valid, _local_static_refs_valid);
+    std::swap(p.refs_serial, _refs_serial);
 }
 
 void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
@@ -949,6 +950,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
         // layout. Batch contents and poses remain live, and are never members.
         _local_static_refs_valid = false;
         _ref_update_valid = false;
+        _refs_serial = ++_refs_serials;
         _direct_bound_slots.fill(~0u);
         _direct_bound_spheres.fill(nullptr);
     }
@@ -1906,7 +1908,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
                 }
             }
         }
-        match_copies(*view, !ctx.taa_reset, jobs, any_skinned);
+        match_copies(ctx, jobs, any_skinned);
     }
     if (any_clusters) {
         ctx.gpu_clusters = _gpu_clusters && ctx.scene.debug.gpu_culling;

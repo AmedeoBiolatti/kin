@@ -35,6 +35,13 @@ struct KinGiProbes {
 };
 
 #include "kin_gi_address.inc.glsl"
+#include "kin_features.inc.glsl"
+#ifdef KIN_GI_PAIR
+// For a caller that averages many look-ups (a rough reflection's rays): two of a point's eight probes are read, chosen
+// as often as they count by the dice (in 0..1, new for each look-up).
+bool kin_gi_pair = false;
+float kin_gi_dice = 0.5;
+#endif
 
 vec2 kin_gi_sign(vec2 v) {
     return vec2(v.x >= 0.0 ? 1.0 : -1.0, v.y >= 0.0 ? 1.0 : -1.0);
@@ -208,7 +215,7 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
                         bool feedback, out vec3 light[4], out float coverage, out float support) {
     const ivec3 counts = ivec3(g.counts.xyz);
     const ivec2 extent = textureSize(uGiIrradiance, 0).xy;
-    const bool split = extent.x == counts.x * 16;
+    const bool split = KIN_HAS_GI_HISTORIES && extent.x == counts.x * 16;
     const bool groups = extent.y == counts.y * 16;
     const ivec3 base = clamp(ivec3(floor(grid)), ivec3(0), max(counts - 2, ivec3(0)));
     const vec3 alpha = clamp(grid - vec3(base), 0.0, 1.0);
@@ -219,14 +226,48 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
     float unoccluded_total = 0.0;
 #endif
     float ready = 0.0, possible = 0.0;
-    for (int i = 0; i < 8; ++i) {
-        const ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+#ifdef KIN_GI_PAIR
+    // Two of the probes awake (one asleep gives no light), drawn by their shares, half a turn of the dice apart.
+    int drawn[2] = int[2](0, 0);
+    float awake = 0.0, asked = 0.0;
+    if (kin_gi_pair) {
+        float upto[8];
+        for (int i = 0; i < 8; ++i) {
+            const ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+            const ivec3 st = kin_gi_wrap(base + offset + ivec3(g.level[k].xyz), counts);
+            const float state = texelFetch(uGiProbes, ivec3(st.xy, st.z + k * counts.z), 0).w;
+            const vec3 trilinear = mix(1.0 - alpha, alpha, vec3(offset));
+            const float share = trilinear.x * trilinear.y * trilinear.z;
+            asked += state > 0.0 ? share : 0.0;
+            awake += state < 0.5 ? 0.0 : share;
+            upto[i] = awake;
+        }
+        for (int j = 0; j < 2; ++j) {
+            const float at = fract(kin_gi_dice + 0.5 * float(j)) * awake;
+            for (int i = 0; i < 7 && upto[i] <= at; ++i)
+                drawn[j] = i + 1;
+        }
+    }
+    const int reads = !kin_gi_pair ? 8 : awake > 0.0 ? 2 : 0;
+#else
+    const int reads = 8;
+#endif
+    for (int i = 0; i < reads; ++i) {
+        ivec3 offset = ivec3(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+#ifdef KIN_GI_PAIR
+        if (kin_gi_pair)
+            offset = ivec3(drawn[i] & 1, (drawn[i] >> 1) & 1, (drawn[i] >> 2) & 1);
+#endif
         const ivec3 world = base + offset + ivec3(g.level[k].xyz);
         const ivec3 st = kin_gi_wrap(world, counts);
         const ivec3 stored = ivec3(st.xy, st.z + k * counts.z);
         const vec4 data = texelFetch(uGiProbes, stored, 0);
         const vec3 trilinear = mix(1.0 - alpha, alpha, vec3(offset));
-        const float share = trilinear.x * trilinear.y * trilinear.z;
+        float share = trilinear.x * trilinear.y * trilinear.z;
+#ifdef KIN_GI_PAIR
+        if (kin_gi_pair)
+            share = 0.5; // (the rest is in the choice)
+#endif
         // Sleeping/inside probes intentionally give no light. An untraced probe, however, is missing support:
         // normalizing its first ready neighbour to full strength makes a newly exposed slab pop into view.
         if (data.w > 0.0) {
@@ -298,7 +339,12 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
             if (groups) {
                 for (int bank = 0; bank < 2; ++bank) {
                     const vec4 gain = g.emission_scale[bank];
-                    const vec4 reference = textureLod(uGiIrradiance, uv + vec3(0.5 * bank, 0.5, 0), 0.0);
+                    // Without groups this never runs, yet the reads cost every probe. Only they go: with the whole
+                    // loop gone the sums around it round otherwise.
+                    vec4 reference = vec4(1.0, 1.0, 1.0, uv.x);
+                    if (KIN_HAS_GI_GROUPS) {
+                        reference = textureLod(uGiIrradiance, uv + vec3(0.5 * bank, 0.5, 0), 0.0);
+                    }
                     if (abs(reference.a - gain.w) < 0.25)
                         radiance += reference.rgb * gain.rgb;
                 }
@@ -317,6 +363,12 @@ bool kin_gi_level_light(KinGiProbes g, int k, vec3 p, vec3 biased, vec3 n, vec3 
 #endif
         total += weight;
     }
+#ifdef KIN_GI_PAIR
+    if (kin_gi_pair) {
+        ready = awake;
+        possible = asked;
+    }
+#endif
     for (int j = 0; j < 4; ++j) {
         light[j] = total > 0.0 ? sum[j] / total : vec3(0.0);
     }
@@ -381,8 +433,16 @@ bool kin_gi_blended_light(KinGiProbes g, vec3 p, vec3 n, vec3 to_eye, vec3 ways[
         // actual bounds instead. Without this guard a smooth spatial ramp still jumps whenever storage scrolls.
         const bool stationary = k == levels - 1 && g.centre.w < 0.0;
         const float guard = stationary ? 0.0 : abs(g.centre.w);
-        const vec3 fade_grid = stationary ? domain_grid : (biased - g.centre.xyz) / spacing + g.counts.xyz * 0.5;
-        const vec3 edge = min(fade_grid, last - fade_grid) - vec3(guard);
+        // A window kept over the area stops following the camera. Its far side then fades from where it really is.
+        // Its near side is the area's own edge, with no light missing beyond it: that keeps the fade it would have
+        // round the camera, past the edge, so that the light does not jump when the window lets go.
+        const vec3 middle = (g.level[k].xyz + g.counts.xyz * 0.5) * spacing;
+        const vec3 held = clamp(g.centre.xyz, middle - guard * spacing, middle + guard * spacing);
+        const vec3 low = stationary ? domain_grid
+                                    : (biased - min(g.centre.xyz, held)) / spacing + g.counts.xyz * 0.5;
+        const vec3 high = stationary ? domain_grid
+                                     : (biased - max(g.centre.xyz, held)) / spacing + g.counts.xyz * 0.5;
+        const vec3 edge = min(low, last - high) - vec3(guard);
         const float width = max(0.25, min(3.0, min(min(last.x, last.y), last.z) * 0.5 - guard));
         // A fixed outer level contains the whole requested scene: do not fade its floor/roof toward unoccluded
         // ambient. Feedback likewise keeps its outer light (the output fallback is not lost bounce energy).

@@ -4,9 +4,11 @@
 // the mean of the rays' distances and their squares, weighted by the cosine to the 50th (each texel sees a narrow
 // cone). Each update retains at most `hysteresis` of the previous result. Young probes limit that share by age,
 // with a shorter lighting history while bounce feedback builds up across batches. The irradiance's alpha counts
-// the updates (1 once traced). The border texels hold their octahedral
-// neighbours, so that filtering across a tile's edge reads the other side of the sphere. A probe whose rays meet
-// more than a quarter backs is inside something: it gives nothing until that changes.
+// the updates (1 once traced). While the sun or a lamp has lately changed, a probe whose light differs from its history
+// by more than its usual noise (kept in its data's w, past 1) starts its lighting history again.
+// The border texels hold their octahedral neighbours, so that filtering across a tile's edge reads the other side of
+// the sphere. A probe whose rays meet more than a quarter backs is inside something: it gives nothing until that
+// changes.
 layout(local_size_x = 16, local_size_y = 16) in;
 
 #ifdef KIN_GI_ADAPTIVE
@@ -34,7 +36,8 @@ struct Opening {
 };
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
-    uvec4 batch; // y: probes, z: lighting rays per probe, w: optional second answer offset in vec4s
+    uvec4 batch; // x: a bit for each level that checks its lighting history, y: probes, z: lighting rays per probe,
+                 // w: optional second answer offset in vec4s
     mat4 rotation;
     vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference, w: changing openings
     vec4 light_history;    // per-level sunlight cap, leaving visibility and probe age intact
@@ -55,6 +58,8 @@ shared uint unstable;
 shared uvec4 scheduling;
 #endif
 shared float updates; // the probe's updates so far
+shared float age;     // its lighting history's: the same, or 0 where that starts again
+shared float noise;   // how much one update's light usually differs from the history (a share of it)
 shared vec2 moments_inside[196];   // the moments' tile inside its border, after this update
 shared vec4 irradiance_inside[36]; // the irradiance's
 
@@ -75,6 +80,14 @@ bool changed(vec3 target, vec3 previous) {
     return any(greaterThan(abs(target - previous), tolerance));
 }
 #endif
+
+// The most of its lighting history a probe keeps after `count` updates. When the grid takes several batches to
+// fill, the first visits see incomplete bounce feedback. Weight the first three lighting samples 1:2:3, then use the
+// ordinary history limit. Distances are available immediately.
+float lighting_history(float count, bool partial_grid) {
+    const float keep = min(p.misc.x, count / (count + 1.0));
+    return partial_grid && count < 3.0 ? min(keep, count / (count + 2.0)) : keep;
+}
 
 // The texel of an n x n tile (a map inside a border of one) whose value texel `t` holds: itself inside, its octahedral
 // neighbour on the border.
@@ -136,7 +149,7 @@ void main() {
     }
     const uint local = gl_LocalInvocationIndex;
     const uint n = p.batch.z;
-    const bool split = p.batch.w != 0u;
+    const bool split = KIN_HAS_GI_HISTORIES && p.batch.w != 0u;
     const ivec3 non_solar_delta = ivec3(counts.x * 8, 0, 0);
     const bool groups = split && imageSize(uIrradiance).y == counts.y * 16;
     const ivec3 group_delta = ivec3(0, counts.y * 8, 0);
@@ -149,7 +162,7 @@ void main() {
     if (local == 0u) {
         backs = 0u;
         irradiance_history = vec3(p.misc.x);
-        if (p.misc.w > 0.0) {
+        if (KIN_HAS_GI_CHANGES && p.misc.w > 0.0) {
             const ivec3 first = ivec3(p.probes.level[k].xyz);
             const float spacing = p.probes.level[k].w;
             const vec3 at = vec3(first + kin_gi_wrap(st - first, counts)) * spacing + data.xyz;
@@ -207,12 +220,7 @@ void main() {
     memoryBarrierShared();
     barrier();
     const float keep = min(p.misc.x, updates / (updates + 1.0));
-    const float counted = min(updates + 1.0, 1024.0);
-    // When the grid takes several batches to fill, the first visits see incomplete
-    // bounce feedback. Weight the first three lighting samples 1:2:3, then use the
-    // ordinary history limit. Distances are available immediately.
     const bool partial_grid = int(p.batch.y) < counts.x * counts.y * counts.z * int(p.probes.bias.w);
-    const float lighting_keep = partial_grid && updates < 3.0 ? min(keep, updates / (updates + 2.0)) : keep;
 
     // Each thread one texel inside a tile: the moments' 14 x 14 first, then the irradiance's 6 x 6, each one walk over
     // the rays; then the borders copy them.
@@ -244,11 +252,15 @@ void main() {
     }
     memoryBarrierShared();
     barrier();
+    // The light each direction receives this update, before it joins the history.
+    ivec3 at = ivec3(0);
+    vec4 value = vec4(0.0), steady = vec4(0.0);
+    vec3 sum = vec3(0.0), non_solar_sum = vec3(0.0);
+    float total = 0.0;
     if (local < 36u) {
         const uint i = local;
         const ivec2 t = ivec2(1 + int(i % 6u), 1 + int(i / 6u));
         const vec3 dir = direction_of(t, 8);
-        vec3 sum = vec3(0.0), non_solar_sum = vec3(0.0);
         vec3 group_sum[2] = vec3[2](vec3(0), vec3(0));
         // A probe sits in front of the receiver by the lookup bias plus its relocation along this
         // direction. A nearby blocker then covers too much of the hemisphere. Only compensate forward
@@ -261,7 +273,6 @@ void main() {
         const ivec2 rear = clamp(ivec2((kin_gi_octahedral(-dir) + 1.0) * 7.0), ivec2(0), ivec2(13));
         const float gap = moments_inside[rear.y * 14 + rear.x].x;
         const float local_setback = min(setback, gap);
-        float total = 0.0;
         for (uint r = 0u; r < n; ++r) {
             // A one-sided back hit is invalid lighting, not a black surface. Keep it in moments/classification,
             // but exclude its weight here so it cannot darken a probe that remains active.
@@ -289,9 +300,9 @@ void main() {
             }
             total += w;
         }
-        const ivec3 at = ivec3(probe.xy * 8 + t, probe.z);
-        vec4 value = imageLoad(uIrradiance, at);
-        vec4 steady = split ? imageLoad(uIrradiance, at + non_solar_delta) : vec4(0);
+        at = ivec3(probe.xy * 8 + t, probe.z);
+        value = imageLoad(uIrradiance, at);
+        steady = split ? imageLoad(uIrradiance, at + non_solar_delta) : vec4(0);
 #ifdef KIN_GI_ADAPTIVE
         if (data.w < 0.0) {
             value = steady = vec4(0);
@@ -317,13 +328,43 @@ void main() {
 #ifdef KIN_GI_ADAPTIVE
                     if (changed(sample_light, bank.rgb)) atomicOr(unstable, 1u);
 #endif
-                    bank.rgb = mix(sample_light, bank.rgb, stale ? 0.0 : min(lighting_keep, p.emission_history[k]));
+                    const float bank_keep = min(lighting_history(updates, partial_grid), p.emission_history[k]);
+                    bank.rgb = mix(sample_light, bank.rgb, stale ? 0.0 : bank_keep);
                     bank.a = p.misc.z;
                 }
                 imageStore(uIrradiance, pos, bank);
                 group_inside[j][i] = bank;
             }
         }
+        const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
+        const float then = dot(value.rgb, luma);
+        irradiance_inside[i] = vec4(total > 1e-6 ? dot(sum / total, luma) : then, then, 0.0, 0.0);
+    }
+    memoryBarrierShared();
+    barrier();
+    if (local == 0u) {
+        float difference = 0.0, light = 1e-4;
+        for (int i = 0; i < 36; ++i) {
+            const vec2 v = irradiance_inside[i].xy;
+            difference += abs(v.x - v.y);
+            light += max(v.x, v.y);
+        }
+        difference /= light;
+        age = updates;
+        noise = max(data.w - 1.0, 0.0);
+        if ((p.batch.x >> k & 1u) != 0u && noise > 0.0 && difference > 0.05 + 1.5 * noise) {
+            age = 0.0;
+        } else if (updates >= 2.0) {
+            // (At least 0.002: less is lost in the data's half floats, and 0 is a probe that has not found it yet.)
+            noise = max(noise > 0.0 ? mix(noise, min(difference, 2.0 * noise + 0.02), 0.1) : difference, 0.002);
+        }
+    }
+    memoryBarrierShared();
+    barrier();
+    const float lighting_keep = lighting_history(age, partial_grid);
+    const float counted = min(age + 1.0, 1024.0);
+    if (local < 36u) {
+        const uint i = local;
         if (total > 1e-6) {
             const vec3 target = sum / total;
             const float light_keep = min(lighting_keep, p.light_history[k]);
@@ -389,7 +430,7 @@ void main() {
         answers[state_at] = scheduling;
         imageStore(uProbeData, probe, vec4(data.xyz, 1.0));
 #else
-        imageStore(uProbeData, probe, vec4(data.xyz, float(backs) > 0.25 * float(n) ? -1.0 : 1.0));
+        imageStore(uProbeData, probe, vec4(data.xyz, float(backs) > 0.25 * float(n) ? -1.0 : 1.0 + noise));
 #endif
     }
 }

@@ -330,7 +330,8 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(SDL_GPUTextureFormat format, u3
                              .wireframe = pass == Pass::Wire,
                              .depth_bias = pass == Pass::Wire,
                              .extra_format = velocity ? hdr_format : SDL_GPU_TEXTUREFORMAT_INVALID,
-                             .extra_write = velocity && pass == Pass::Opaque && !custom};
+                             .extra_write = velocity && pass == Pass::Opaque && !custom,
+                             .without = unlit == Unlit::Off ? _shader_without : 0};
     if (warm_key) {
         *warm_key = key;
         return nullptr;
@@ -389,7 +390,8 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
                 .cull = m.cull ? GpuCull::Back : GpuCull::None,
                 .samples = sample_count(request.samples),
                 .extra_format = request.velocity ? hdr_format : SDL_GPU_TEXTUREFORMAT_INVALID,
-                .extra_write = request.velocity});
+                .extra_write = request.velocity,
+                .without = _shader_without});
         }
         if (request.velocity) {
             // The velocity too (TAA with no pre-pass): only the discard-free opaque stock variants have velocity
@@ -407,7 +409,8 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
                                .cull = m.cull ? GpuCull::Back : GpuCull::None,
                                .samples = sample_count(request.samples),
                                .extra_format = hdr_format,
-                               .extra_write = true});
+                               .extra_write = true,
+                               .without = _shader_without});
         }
         const auto ordinary =
             (m.surface ? m.surface->variants[surface_required_variants3d + variant] : _draw_material_fragments[variant])
@@ -421,7 +424,8 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
                            .depth_stencil = _depth_format,
                            .depth = GpuDepthTest::TestWrite,
                            .cull = m.cull ? GpuCull::Back : GpuCull::None,
-                           .samples = sample_count(request.samples)};
+                           .samples = sample_count(request.samples),
+                           .without = _shader_without};
         auto* result = _owner->_pipelines.get(key);
         if (!result && opaque) {
             key.fragment = ordinary;
@@ -573,6 +577,7 @@ std::shared_ptr<IMaterialShaderBackend3D> GpuRenderer3D::create_material_shader(
         shader->device = _device->shared();
         shader->shader = GpuShader::from_bytes(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, SDL_GPU_SHADERFORMAT_SPIRV,
                                                spirv, 4, samplers, buffer_count);
+        _owner->_pipelines.offer(shader->shader, spirv, /*keep=*/true);
         _material_shaders.push_back(shader); // kept: pipelines name it for good
         return shader;
     } catch (const std::exception& e) {
@@ -692,6 +697,8 @@ GpuRenderer3D::create_surface_shader(std::span<const std::span<const u8>, surfac
                 shader->variants[i] =
                     GpuShader::from_bytes(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, SDL_GPU_SHADERFORMAT_SPIRV, spirv[i],
                                           uniforms, samplers, storage);
+                if (lights)
+                    _owner->_pipelines.offer(shader->variants[i], spirv[i], /*keep=*/true);
             }
         shader->device = _device->shared();
         shader->subsurface = subsurface;

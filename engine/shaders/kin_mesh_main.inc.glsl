@@ -36,7 +36,7 @@ void main() {
     vec3 c = material.params.y > 0.5
                  ? s.base_color + s.emission
                  : kin_lit_surface(s) + s.emission * kin_subsurface_keep(s.subsurface).y; // (as below)
-    if (frame.time.z > 0.5) {
+    if (KIN_HAS_CHANNELS && frame.time.z > 0.5) {
         c = kin_surface_channel(int(frame.time.z + 0.5), s.base_color, s.normal, s.occlusion, s.roughness, s.metallic,
                                 s.emission, material.params.y > 0.5, alpha);
         alpha = 1.0;
@@ -65,7 +65,7 @@ void main() {
         c = kin_lit(color.rgb, kin_normal(), mr.x, mr.y, kin_occlusion()) +
             kin_emissive(color.rgb) * kin_subsurface_keep(kin_subsurface_share).y;
     }
-    if (frame.time.z > 0.5) {
+    if (KIN_HAS_CHANNELS && frame.time.z > 0.5) {
         const vec2 mr = kin_metallic_roughness();
         c = kin_surface_channel(int(frame.time.z + 0.5), color.rgb, kin_normal(), kin_occlusion(), mr.y, mr.x,
                                 kin_emissive(color.rgb), material.params.y > 0.5, alpha);
@@ -76,7 +76,7 @@ void main() {
 #ifdef KIN_SURFACE
     // Only the private reflection bake consumes these alpha channels. An old shader writes
     // coverage (one) to both, which decodes to an uncoated surface.
-    if (frame.time.w > 0.5) {
+    if (KIN_HAS_CHANNELS && frame.time.w > 0.5) {
         if (frame.time.z == 2.0) {
             // The finish stores only tangent XZ. Reserve values below -1 in the unused
             // normal component so precompiled shaders still decode to the stock specular.

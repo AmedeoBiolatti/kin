@@ -36,6 +36,12 @@ public:
         const auto* begin = static_cast<const u8*>(data);
         _bytes.insert(_bytes.end(), begin, begin + size);
     }
+    // Room for `size` bytes more, for the caller to fill.
+    u8* extend(std::size_t size) {
+        const std::size_t at = _bytes.size();
+        _bytes.resize(at + size);
+        return _bytes.data() + at;
+    }
     template <class T> void value(T value) {
         static_assert(std::is_trivially_copyable_v<T>);
         append(&value, sizeof(value));
@@ -426,7 +432,7 @@ bool GpuRenderer3D::same_local_gather_key(const LocalGatherKey& a, const LocalGa
 GpuRenderer3D::LocalGatherCache* GpuRenderer3D::local_gather_plan(const FrameCtx& ctx, const LocalView& view, u32 refs,
                                                                   bool& ready) {
     ready = false;
-    if (ctx.public_local || view.moon || view.gi_sun || view.portal_sun || !view.wanted)
+    if (ctx.public_local || view.moon || view.portal_sun || !view.wanted)
         return nullptr;
     const auto& source = ctx.scene;
     const LocalGatherKey key{source.draw_identity(),
@@ -495,6 +501,15 @@ void GpuRenderer3D::clear_local_static() {
     _local_static_idle = 0;
     for (auto& cache : _local_static_cache)
         cache = {};
+}
+
+SDL_GPUGraphicsPipeline* GpuRenderer3D::shadow_restore_pipeline() {
+    return _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
+                                                 .fragment = _shadow_restore_shader.handle(),
+                                                 .layout = GpuVertexLayout::None,
+                                                 .depth_stencil = _shadow_format,
+                                                 .depth = GpuDepthTest::Overwrite,
+                                                 .depth_only = true});
 }
 
 bool GpuRenderer3D::ensure_local_static_map() {
@@ -658,9 +673,9 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
         // their content hash, including when history starts after admission.
         const auto& view = _local_views[v];
         const bool reusable = hits[v] && !ctx.shadow_history && !ctx.public_local;
-        const bool needs_key = cache_on || track(view);
+        const bool needs_key = cache_on || track(view) || view.gi_sun; // (the GI's sun map is always kept)
         compact[v] = reusable && needs_key && plans[v]->rigid && (!track(view) || plans[v]->fog_casters);
-        deferred[v] = reusable && (!needs_key || compact[v]) && !view.gi_sun;
+        deferred[v] = reusable && (!needs_key || compact[v]);
     }
     const GpuFrustum& camera = ctx.frustums[0];
     const bool culled = ctx.scene.cull;
@@ -1424,12 +1439,21 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                     payload.value(texture);
                     payload.value(texture ? texture->version() : u64{0});
                 }
-                for (const u32 i : f.copies) {
-                    payload.append(ref.instances[i].transform.m, sizeof(f32) * 16);
-                    if (m.blend == Blend3D::Mask)
-                        payload.value(ref.instances[i].tint.a);
-                    if (ref.skinned) {
-                        payload.append(ref.joints + ref.skin_first[i], ref.mesh->skin_bounds.size() * sizeof(Mat4f));
+                if (m.blend != Blend3D::Mask && !ref.skinned) {
+                    u8* out = payload.extend(f.copies.size() * sizeof(Mat4f));
+                    for (const u32 i : f.copies) {
+                        std::memcpy(out, ref.instances[i].transform.m, sizeof(Mat4f));
+                        out += sizeof(Mat4f);
+                    }
+                } else {
+                    for (const u32 i : f.copies) {
+                        payload.append(ref.instances[i].transform.m, sizeof(f32) * 16);
+                        if (m.blend == Blend3D::Mask)
+                            payload.value(ref.instances[i].tint.a);
+                        if (ref.skinned) {
+                            payload.append(ref.joints + ref.skin_first[i],
+                                           ref.mesh->skin_bounds.size() * sizeof(Mat4f));
+                        }
                     }
                 }
                 if (f.clustered) {
@@ -1484,7 +1508,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                     ++cache.revision;
                     cache.fingerprinted = false;
                 }
-                if (cache_on && same) {
+                if ((cache_on || view.gi_sun) && same) {
                     view.cached = true;
                     // Portal phases share one image. Keep both selections ready;
                     // the pair may only be reused when neither phase changed.
@@ -1519,7 +1543,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
     bool static_active = false, static_atlas = false;
     for (u32 v = 0; v < _local_views.size(); ++v) {
         LocalView& view = _local_views[v];
-        view.static_cached = view.static_build = false;
+        view.static_cached = view.static_build = view.static_skipped = false;
         if (ctx.public_local || !cache_on || !view.drawn || view.moon || view.gi_sun ||
             view.cache >= _local_static_cache.size() || !_shadow_restore_shader)
             continue;
@@ -1570,9 +1594,15 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             _local_static_idle = 0;
         else if (_local_static_map && ++_local_static_idle >= 120)
             clear_local_static();
-        if (static_atlas && !ensure_local_static_map())
+        if (static_atlas && (!ensure_local_static_map() || !shadow_restore_pipeline()))
             for (auto& view : _local_views)
                 view.static_cached = view.static_build = false;
+    }
+    // Which views' saved selections are listed for drawing: not those whose saved depth already holds them.
+    std::array<u8, view_limit> listed{};
+    for (u32 v = 0; v < _local_views.size(); ++v) {
+        _local_views[v].static_skipped = deferred[v] && _local_views[v].static_cached;
+        listed[v] = deferred[v] && !_local_views[v].static_skipped;
     }
     // The cuts of the clustered copies, for the maps to be drawn (a map kept has not had them made).
     std::size_t output_copies = 0;
@@ -1581,7 +1611,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
         if (!view.drawn) {
             continue;
         }
-        if (deferred[v])
+        if (listed[v])
             output_copies += plans[v]->copies.size();
         for (Found& f : found[v]) {
             if (!f.clustered) {
@@ -1657,7 +1687,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
     stats.local_slot_bytes = _local_slot.capacity() * sizeof(u32);
     _local_copies.clear();
     _local_joint_list.clear();
-    _local_list.resize(output_copies);
+    _local_list.resize(std::max<std::size_t>(output_copies, 1)); // (an empty one cannot be uploaded)
     if (_local_spans.capacity() > std::max<std::size_t>(4096, _local_spans.size() * 2))
         std::vector<LocalSpan>().swap(_local_spans);
     _local_spans.clear();
@@ -1747,7 +1777,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
         view.entry_count = 0;
         if (!view.drawn)
             continue;
-        const u32 row_count = static_cast<u32>(found[v].size() + (deferred[v] ? plans[v]->rows.size() : 0));
+        const u32 row_count = static_cast<u32>(found[v].size() + (listed[v] ? plans[v]->rows.size() : 0));
         LocalGatherCache* sort_plan = plans[v] && plans[v]->valid ? plans[v] : nullptr;
         if (row_count && sort_plan && sort_plan->sort_keys.empty()) {
             const u32 windows = (main_refs + batch_window - 1) / batch_window;
@@ -1764,7 +1794,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             sort_plan = nullptr;
         using Program = LocalGatherCache::Program;
         u32 prefix_rows = 0;
-        if (deferred[v] && sort_plan) {
+        if (listed[v] && sort_plan) {
             const auto& rows = sort_plan->rows;
             const u32 live = found[v].empty() ? ~0u : found[v].front().ref;
             const auto end = std::lower_bound(rows.begin(), rows.end(), live,
@@ -1887,7 +1917,7 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
             stats.local_sort_cached_entries += offset;
         }
         const auto append_cached = [&](u32 before) {
-            if (!deferred[v])
+            if (!listed[v])
                 return;
             const auto& plan = *plans[v];
             while (cached_row < plan.rows.size() && plan.rows[cached_row].ref < before) {
@@ -2108,8 +2138,8 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
         }
     }
     const u32 list_bytes = static_cast<u32>(_local_list.size() * sizeof(u32));
-    ensure_buffer(_local_lists, std::max(list_bytes, 4u), min_caster_list_buffer);
-    _device->upload_storage_buffer(_local_lists->handle(), 0, std::max(list_bytes, 4u), _local_list.data(),
+    ensure_buffer(_local_lists, list_bytes, min_caster_list_buffer);
+    _device->upload_storage_buffer(_local_lists->handle(), 0, list_bytes, _local_list.data(),
                                    /*cycle=*/true);
     if (!_local_cluster_indices.empty()) {
         const u32 index_bytes = static_cast<u32>(_local_cluster_indices.size() * sizeof(u32));

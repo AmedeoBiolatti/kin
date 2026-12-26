@@ -1492,6 +1492,10 @@ void GpuRenderer3D::push_frame_uniforms(FrameCtx& ctx, u32 s, u32 slot, bool rec
     // The probes are in the scene's world: the overlay keeps the sky's light.
     if (ctx.gi_resolved && s == 0) {
         f.gi[0] = 1.0f;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        if (ctx.view->_gi.near_lit)
+            f.gi[0] = 2.0f;
+#endif
         f.gi[1] = ctx.view->_gi.area_resolved ? 1.0f : 0.0f;
         f.gi[2] = ctx.view->_gi.area_resolved ? static_cast<f32>(ctx.view->_gi.area_emitter_count) : 0.0f;
         f.gi[3] = ctx.scene.global_illumination.probes.intensity;
@@ -1565,6 +1569,9 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     ctx.fog_sun = ctx.fog_sun_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_sun(commands, *view, ctx, stats);
     ctx.fog_volume =
         ctx.fog_volume_wanted && ctx.fog && (view->_hdr || ctx.taa) && fog_volume(commands, *view, ctx, stats);
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    near_light(ctx);
+#endif
     stats.ssr_traces = 0;
     ctx.ssr = ctx.ssr_wanted && ssr_trace(ctx);
     if (ctx.ssr)

@@ -169,6 +169,7 @@ layout(std430, set = 2, binding = 15 + KIN_STORAGE_SHIFT) readonly buffer KinGri
 
 const float PI = 3.14159265358979;
 #include "kin_material_uniforms.inc.glsl"
+#include "kin_features.inc.glsl"
 // kin's stock lit material's block and a surface shader's have subsurface scattering's (material.subsurface,
 // subsurface_radius); a custom shader's and the materials' table do not.
 #if !defined(KIN_DRAW_MATERIALS) && !defined(KIN_CUSTOM_MATERIAL)
@@ -1383,11 +1384,17 @@ vec3 kin_spot_light(Surface s, vec3 n, vec3 offset_normal, vec4 at, vec4 colour,
     float k = window * window * step_in_cone * step_in_cone / max(d2, colour.w);
     vec3 receiver = vWorld;
     KinShadowFootprint shadow = kin_plain_shadow;
-    if (k > 0.0 && frame.portal_sun.x > 0.0) {
-        if (more.z > 0.0)
-            k *= kin_slit_coverage(int(more.z) - 1, int(more.y), to, dx, dy, receiver, shadow);
-        if (k > 0.0)
-            k *= kin_lamp_aperture(receiver, at.xyz - receiver, more);
+    if (KIN_HAS_PORTALS) {
+        if (k > 0.0 && frame.portal_sun.x > 0.0) {
+            if (more.z > 0.0)
+                k *= kin_slit_coverage(int(more.z) - 1, int(more.y), to, dx, dy, receiver, shadow);
+            if (k > 0.0)
+                k *= kin_lamp_aperture(receiver, at.xyz - receiver, more);
+        }
+    } else if (frame.portal_sun.x > 0.0) {
+        // Never, but the compiler cannot tell: sure of a plain footprint, it would round the shadow's look-up another
+        // way than the whole shader does (a step of 255 in a pixel here and there).
+        shadow.span = at.xy;
     }
     if (k <= 0.0) {
         return vec3(0.0);
@@ -1544,7 +1551,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     }
 #endif
     // (A baked sun's light through them too: it is drawn nowhere, and has no shadow map.)
-    for (int i = 0; i < (frame.sun_color.w < 0.5 ? int(frame.portal_sun.x + frame.portal_sun.w) : 0); ++i) {
+    for (int i = 0; i < (KIN_HAS_PORTALS && frame.sun_color.w < 0.5 ? int(frame.portal_sun.x + frame.portal_sun.w) : 0); ++i) {
         const KinPortalSun p = frame.portal[i];
         const vec3 portal_offset = shadow_offset_normal(n);
         const vec3 offset = dot(n, p.direction.xyz) <= 0.0 && kin_backlit(s) ? -portal_offset : portal_offset;
@@ -1559,7 +1566,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         light += shade(sun_surface, p.direction.xyz, frame.sun_color.rgb * seen);
 #endif
     }
-    if (dot(frame.fill_color.rgb, vec3(1.0)) > 0.0) {
+    if (KIN_HAS_FILL && dot(frame.fill_color.rgb, vec3(1.0)) > 0.0) {
 #ifdef KIN_DIRECT_LIGHT
         light += kin_direct_light(s, frame.fill_direction.xyz, frame.fill_color.rgb, moonlight(offset_normal), KIN_LIGHT_FILL, vec3(0.0), 0.0);
 #elif defined(KIN_LIGHTS)
@@ -1568,6 +1575,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         light += shade(s, frame.fill_direction.xyz, frame.fill_color.rgb);
 #endif
     }
+    if (KIN_HAS_LAMPS) {
 #ifdef KIN_LIGHT_GRID
     if (frame.grid.x > 0.5) {
         // The cell: the fragment's tile, and its slice of the view depth (as the cascades measure it).
@@ -1583,7 +1591,7 @@ vec3 kin_lit_surface(KinSurface surface) {
             light += g.axis.w < -1.5 ? kin_point_light(s, n, offset_normal, g.at, g.colour, g.cone.y)
                                      : kin_spot_light(s, n, offset_normal, g.at, g.colour, g.axis, g.cone, world_dx, world_dy);
         }
-    } else {
+    } else if (KIN_HAS_LIGHT_LISTS) {
 #endif
     const int count = int(frame.flags.w);
     for (int i = 0; i < count; ++i) {
@@ -1619,6 +1627,7 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_LIGHT_GRID
     }
 #endif
+    }
 
     // Ambient, from the sky above to the ground below by which way a
     // direction looks: the diffuse by the normal, the specular by the
@@ -1654,7 +1663,7 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_LIGHT_GRID
     // The reflection probes' diffuse light, in place of the environment's or the hemisphere's where their boxes reach
     // (global illumination's probes, after, still win where they have light).
-    if (frame.probes.x > 0.5) {
+    if (KIN_HAS_REFLECTION_PROBES && frame.probes.x > 0.5) {
         const vec4 lit = kin_probe_irradiance(vWorld, n);
         around = lit.rgb + around * (1.0 - lit.a);
         if (backlit || wrap > 0.5) {
@@ -1684,12 +1693,15 @@ vec3 kin_lit_surface(KinSurface surface) {
             const vec3 open = frame.environment.w > 0.5
                                   ? textureLod(uEnvIrradiance, environment_uv(r), 0.0).rgb * frame.environment.x
                                   : mix(frame.ground_ambient.rgb, frame.ambient.rgb, r.y * 0.5 + 0.5);
-            const vec3 luma = vec3(0.2126, 0.7152, 0.0722);
-            const float seen = clamp(dot(traced, luma) / max(dot(open, luma), 1e-6), 0.0, 1.0);
+            // (Colour by colour: a brown wall in front of a blue sky reflects brown, not a dim blue.)
+            const vec3 seen = clamp(traced / max(open, vec3(1e-6)), 0.0, 1.0);
             const float smooth_share = (1.0 - roughness) * (1.0 - roughness);
-            above = mix(above, mix(traced, above * seen, smooth_share), coverage);
+            // What the probes see brighter than that sky is surfaces' light, which the sharp sky would leave out (a
+            // metal under a night sky, over a lit floor).
+            const vec3 surfaces = max(traced - open, vec3(0.0));
+            above = mix(above, mix(traced, above * seen + surfaces, smooth_share), coverage);
             const float coat_smooth = (1.0 - coat_roughness) * (1.0 - coat_roughness);
-            coat_above = mix(coat_above, mix(traced, coat_above * seen, coat_smooth), coverage);
+            coat_above = mix(coat_above, mix(traced, coat_above * seen + surfaces, coat_smooth), coverage);
         }
     }
 #endif
@@ -1720,7 +1732,7 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_LIGHT_GRID
     // The reflection probes', in place of the environment's (and the GI's) where their boxes reach.
     float own_probe = 0.0; // the share a thing's own probe took (the screen-space reflections leave it)
-    if (frame.probes.x > 0.5) {
+    if (KIN_HAS_REFLECTION_PROBES && frame.probes.x > 0.5) {
         const vec3 r = reflect(-v, n);
         const float footprint = kin_reflection_footprint(n);
         const vec4 probed = kin_probe_reflection(vWorld, r, max(roughness, footprint) * frame.probes.y, own_probe);
@@ -1741,7 +1753,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     // follows them). (Measured outside the branch: derivatives need every pixel of the quad.)
     const float bend = length(fwidth(dot(vNormal, vNormal) > 1e-20 ? normalize(vNormal) : vec3(0.0)));
     const vec3 flat_normal = kin_geometric_normal();
-    if (frame.ssr.x > 0.5 && roughness < frame.ssr.w) {
+    if (KIN_HAS_SCREEN_REFLECTIONS && frame.ssr.x > 0.5 && roughness < frame.ssr.w) {
         const float depth = dot(vWorld - frame.eye.xyz, frame.cascade_forward.xyz);
         const vec3 r = reflect(-v, n);
         const vec4 screen = frame.ssr.x > 1.5 ? kin_ray_reflection(depth, roughness)
@@ -1770,7 +1782,7 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_GI
     light += s.diffuse * (vec3(1.0) - dielectric) * area_light * keep.x;
 #ifdef KIN_LIGHT_GRID
-    if (frame.gi.y > 0.5 && frame.gi.z > 0.5) {
+    if (KIN_HAS_AREA_LIGHTS && frame.gi.y > 0.5 && frame.gi.z > 0.5) {
         light += kin_area_specular(s, n, roughness, area_light, vWorld, uint(frame.gi.z + 0.5), frame.gi.w) * keep.y;
     }
 #endif
@@ -1793,7 +1805,8 @@ vec3 kin_lit_surface(KinSurface surface) {
 #ifdef KIN_GI
         // GI already estimates bounced light. A pale receiver alone is not evidence of pale neighbours: use the
         // depth visibility for that share rather than inventing additional local bounce light from its albedo.
-        diffuse_visibility = mix(diffuse_visibility, vec3(ao), gi_share);
+        // Traced near light (frame.gi.x: 2) already holds what the short-range horizon estimates.
+        diffuse_visibility = mix(diffuse_visibility, vec3(frame.gi.x > 1.5 ? 1.0 : ao), gi_share);
 #endif
         const vec3 diffuse_light = s.diffuse * (vec3(1.0) - dielectric) * around * diffuse_visibility;
         const vec3 specular_light = reflectance * above * clamp(pow(s.n_v + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);

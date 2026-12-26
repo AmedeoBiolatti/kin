@@ -9,6 +9,7 @@
 #include "gpu_portal_rays3d.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
+#include "gpu_shader_features.hpp"
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
 #include "gpu_vulkan_timing.hpp"
 #include "native_probe_shader.hpp"
@@ -18,12 +19,15 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <bitset>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 #include <kin/platform/log.hpp>
 #include <kin/render3d/skeleton3d.hpp>
 #include <map>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -56,21 +60,51 @@ struct GiProbeUniforms {
 };
 static_assert(sizeof(GiProbeUniforms) == 112);
 
-// gi_voxelize.comp's and gi_voxelize_attributes.comp's Params.
+// gi_voxelize.comp's and gi_voxelize_attributes.comp's Level: a dispatch's.
 struct GiVoxelizeUniforms {
-    f32 origin[4];
-    u32 size[4];
+    u32 size[4]; // w: the dispatch's runs
+    i32 window[4];
+    i32 low[4], high[4]; // xyz: the box round the blocks to make; low.w: every block inside the box is dirty;
+                         // high.w: a triangle's threads, as a power of two (gi_lanes)
+    u32 first[4];        // words in the work buffer: the level's bits, the runs, the draws' records; w: sRGB textures
+    f32 grid[4];         // voxels per unit
+};
+static_assert(sizeof(GiVoxelizeUniforms) == 96);
+// And their Draw, in the work buffer.
+struct GiVoxelizeDraw {
     u32 mesh[4];
     u32 flags[4];
+    f32 origin[4];
     f32 material[4];
-    u32 first[4]; // the draw's first copy, the level's first word of the dirty blocks' bits
-    i32 window[4];
-    i32 low[4], high[4]; // xyz: the box round the blocks to make; low.w: every block inside the box is dirty
     f32 emission[4];
     f32 vertex[4];     // the vertex colour's share in the base colour (rgb) and alpha: 1, or 0 (a stand-in's surface's)
     f32 terrain[2][4]; // a terrain's (SurfaceGi3D::Terrain): its surface's parameters 0 and 1, the last 1
 };
-static_assert(sizeof(GiVoxelizeUniforms) == 208);
+static_assert(sizeof(GiVoxelizeDraw) == 32 * sizeof(u32));
+constexpr u32 gi_run_words = 3; // a run in the work buffer: its draw, its copy, itself
+// What a draw's dispatch binds. Draws alike in it share one.
+struct GiVoxelizeBinding {
+    SDL_GPUBuffer *vertices, *indices, *skin;
+    u32 lanes;
+    bool reads_base; // the base map decides which voxels it touches (a cut-out's holes, a terrain's heights)
+    SDL_GPUTexture* base;
+    SDL_GPUSampler* base_sampler;
+    SDL_GPUTexture* emission;
+    SDL_GPUSampler* emission_sampler;
+
+    auto key() const {
+        return std::tuple{vertices, indices, skin, lanes, reads_base, base, base_sampler, emission, emission_sampler};
+    }
+    // Whether `next` can go in a dispatch that binds this. The owners' pass reads no emissive map, and the base map of
+    // `reads_base` alone.
+    bool takes(const GiVoxelizeBinding& next, bool attributes) const {
+        return std::tie(vertices, indices, skin, lanes) ==
+                   std::tie(next.vertices, next.indices, next.skin, next.lanes) &&
+               ((!attributes && !next.reads_base) ||
+                std::tie(base, base_sampler) == std::tie(next.base, next.base_sampler)) &&
+               (!attributes || std::tie(emission, emission_sampler) == std::tie(next.emission, next.emission_sampler));
+    }
+};
 
 // gi_clear.comp's.
 struct GiClearUniforms {
@@ -192,22 +226,33 @@ constexpr u32 area_settle = 8;
 constexpr u32 max_gi_rays = 1u << 20;
 // The lit scene's turn: each render lights its blocks made again and an eighth of the rest.
 constexpr u32 gi_light_turns = 8;
+// The probe spacings a moved copy's box spans in at least two directions to have the probes check their histories.
+constexpr f32 gi_blocker_spacings = 2.0f;
 // The flood's rounds (the distances are kept to 8), a pass each.
 constexpr std::array<i32, 5> gi_flood_rounds{8, 4, 2, 1, 1};
 
-constexpr u32 gi_threads = 64;     // the GI compute shaders' workgroup (gi_probe_update's is 16 x 16)
-constexpr u32 gi_voxel_lanes = 16; // threads per triangle in kin_gi_voxelize.inc.glsl
-static_assert(gi_run_triangles == gi_threads && gi_threads % gi_voxel_lanes == 0);
+constexpr u32 gi_threads = 64;                 // the GI compute shaders' workgroup (gi_probe_update's is 16 x 16)
+static_assert(gi_run_triangles == gi_threads); // kin_gi_voxelize.inc.glsl's main() counts on it
+// How many threads share a triangle's columns of voxels, as a power of two, for triangles whose longest edge is `edge`
+// voxels. One thread each where they are about a voxel big (the coarse levels' millions: more would only find that
+// they have no column), a whole group where they span many. The voxels come out the same whatever this says.
+constexpr u32 gi_lane_kinds = 4;
+u32 gi_lanes(f32 edge) {
+    return edge <= 1.0f ? 0u : edge <= 3.0f ? 2u : edge <= 24.0f ? 4u : 6u; // (not finite: 6)
+}
 
 SDL_GPUComputePipeline* make_gi_compute(SDL_GPUDevice* device, std::string_view file, u32 samplers,
                                         u32 readonly_buffers, u32 readwrite_textures, u32 readwrite_buffers,
-                                        u32 threads_x = gi_threads, u32 threads_y = 1) {
+                                        u32 threads_x = gi_threads, u32 threads_y = 1, u32 without = 0) {
     const std::span<const unsigned char> code = embedded_gpu_shader(file);
     if (code.empty()) {
         return nullptr;
     }
+    std::vector<u8> edited; // without some of its features (gpu_shader_features.hpp)
+    if (without)
+        edited = shader_without(code, without);
     SDL_GPUComputePipelineCreateInfo info{};
-    info.code = code.data();
+    info.code = without ? edited.data() : code.data();
     info.code_size = code.size();
     info.entrypoint = "main";
     info.format = SDL_GPU_SHADERFORMAT_SPIRV;
@@ -359,9 +404,8 @@ u32 wrap(i32 v, i32 s) {
 
 // Paint the lookup footprint in wrapped probe storage. Bound the work on overlapping mesh bounds.
 template <typename T>
-bool mark_probe_bounds(std::span<T> values, T value, const std::array<u32, 3>& counts,
-                       const std::array<i32, 3>& origin, f32 pitch, f32 radius,
-                       std::span<const std::pair<u64, Bounds3D>> copies) {
+bool mark_probe_bounds(std::span<T> values, T value, const std::array<u32, 3>& counts, const std::array<i32, 3>& origin,
+                       f32 pitch, f32 radius, std::span<const std::pair<u64, Bounds3D>> copies) {
     std::size_t budget = 4 * values.size();
     for (const auto& [key, box] : copies) {
         std::array<i32, 3> lo{}, hi{};
@@ -491,6 +535,63 @@ bool overlaps(const Bounds3D& a, const Bounds3D& b) {
            b.min.z <= a.max.z;
 }
 
+// The box round `b`'s corners moved by `t`: the least and greatest of the eight, to the bit (a coordinate adds one term
+// an axis, and rounding keeps sums in order).
+Bounds3D moved_box(const Mat4f& t, const Bounds3D& b) {
+    std::array<f32, 3> lo{}, hi{};
+    for (int r = 0; r < 3; ++r) {
+        const f32 x0 = t.m[r] * b.min.x, x1 = t.m[r] * b.max.x;
+        const f32 y0 = t.m[4 + r] * b.min.y, y1 = t.m[4 + r] * b.max.y;
+        const f32 z0 = t.m[8 + r] * b.min.z, z1 = t.m[8 + r] * b.max.z;
+        lo[r] = std::min(x0, x1) + std::min(y0, y1) + std::min(z0, z1) + t.m[12 + r];
+        hi[r] = std::max(x0, x1) + std::max(y0, y1) + std::max(z0, z1) + t.m[12 + r];
+    }
+    return {{lo[0], lo[1], lo[2]}, {hi[0], hi[1], hi[2]}};
+}
+
+// The blocks of a level's window that are made again, a bit each. A box that lies in them alone reaches, with all its
+// parts, the regions a voxel wider than they are: no part of it needs a test of its own.
+struct GiCover {
+    std::array<i32, 3> first, blocks; // the window's first voxel, its size
+    f32 voxels;                       // a unit's
+    std::vector<u64> rows;            // a bit each x, by y and z
+    static_assert(max_gi_side / 8 <= 64);
+
+    GiCover(const std::array<i32, 3>& window, const std::array<i32, 3>& size, f32 cell, std::span<const GiBlocks> made)
+        : first(window), blocks(size), voxels(1.0f / cell), rows(static_cast<std::size_t>(size[1] * size[2]), 0u) {
+        for (const GiBlocks& b : made) {
+            for (i32 z = b.lo[2]; z < b.hi[2]; ++z) {
+                for (i32 y = b.lo[1]; y < b.hi[1]; ++y) {
+                    rows[static_cast<std::size_t>(z * blocks[1] + y)] |= bits(b.lo[0], b.hi[0] - 1);
+                }
+            }
+        }
+    }
+    static u64 bits(i32 from, i32 to) { return (~0ull >> (63 - (to - from))) << from; }
+    bool holds(const Bounds3D& b) const {
+        const f32 lo[3] = {b.min.x, b.min.y, b.min.z}, hi[3] = {b.max.x, b.max.y, b.max.z};
+        i32 from[3], to[3];
+        for (int a = 0; a < 3; ++a) {
+            const f32 l = (lo[a] * voxels - static_cast<f32>(first[a])) * 0.125f;
+            const f32 h = (hi[a] * voxels - static_cast<f32>(first[a])) * 0.125f;
+            if (!(l >= 0.0f && h >= l && h < static_cast<f32>(blocks[a]))) {
+                return false;
+            }
+            from[a] = static_cast<i32>(l);
+            to[a] = static_cast<i32>(h);
+        }
+        const u64 wanted = bits(from[0], to[0]);
+        for (i32 z = from[2]; z <= to[2]; ++z) {
+            for (i32 y = from[1]; y <= to[1]; ++y) {
+                if ((rows[static_cast<std::size_t>(z * blocks[1] + y)] & wanted) != wanted) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+
 // A changed object can shadow a linked lamp on either side of the opening. In each
 // room test its bounding sphere against the four planes from the lamp to the edges.
 bool portal_beam_changed(const PortalLamp& lamp, const PortalSunPlan& plan, std::span<const Bounds3D> changes) {
@@ -537,6 +638,65 @@ Mat4f ray_rotation(u64 n) {
 
 } // namespace
 
+// Whether the scene's lights differ from those held here (then replaced by them) by enough for the probes to check
+// their histories: a sun, fill or sky a tenth brighter, darker or of another colour, one turned three degrees; a lamp
+// more than half brighter or darker (less is a flicker, which the history is there to even out), moved by `step` or
+// turned; a lamp more or less. Small changes add up: they are measured from the lights last held, not the render
+// before's.
+bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const Vec4f> emitting, f32 step) {
+    const auto unit = [](Vec3f v) { return length_squared(v) > 0.0f ? normalize(v) : Vec3f{0.0f, 1.0f, 0.0f}; };
+    const auto turned = [](Vec3f a, Vec3f b) { return length_squared(a - b) > 0.003f; };
+    const auto differs = [](LinearRgb a, LinearRgb b, f32 share) {
+        const f32 most = std::max({a.r, a.g, a.b, b.r, b.g, b.b, 1e-4f});
+        return std::max({std::abs(a.r - b.r), std::abs(a.g - b.g), std::abs(a.b - b.b)}) > share * most;
+    };
+    const f32 sky = lights.environment_intensity;
+    const std::array<Vec3f, 2> new_ways{unit(lights.sun.direction), unit(lights.fill.direction)};
+    const std::array<LinearRgb, 5> new_colours{
+        lights.sun.color, lights.fill.color, lights.ambient,
+        lights.ground_ambient.enabled ? lights.ground_ambient.color : lights.ambient, LinearRgb{sky, sky, sky}};
+    const std::size_t points = lights.points.size(), count = points + lights.spots.size();
+    const auto lamp = [&](std::size_t i) {
+        if (i < points) {
+            return Lamp{lights.points[i].position, {}, lights.points[i].color};
+        }
+        const SpotLightSource3D& l = lights.spots[i - points];
+        return Lamp{l.position, unit(l.direction), l.color};
+    };
+    bool found = !valid || lamps.size() != count;
+    for (std::size_t i = 0; i < colours.size() && !found; ++i) {
+        found = differs(colours[i], new_colours[i], 0.1f);
+    }
+    for (std::size_t i = 0; i < ways.size() && !found; ++i) {
+        found = turned(ways[i], new_ways[i]) && differs(new_colours[i], {0.0f, 0.0f, 0.0f}, 0.1f);
+    }
+    for (std::size_t i = 0; i < count && !found; ++i) {
+        const Lamp was = lamps[i], now = lamp(i);
+        found = length_squared(was.at - now.at) > step * step || turned(was.way, now.way) ||
+                differs(was.colour, now.colour, 0.5f);
+    }
+    // (An emitter more is a copy more, not a light that changed.)
+    for (std::size_t i = 0; i < std::min(emitters.size(), emitting.size()) && !found; ++i) {
+        const Vec4f a = emitters[i], b = emitting[i];
+        found = differs({a.x, a.y, a.z}, {b.x, b.y, b.z}, 0.5f);
+    }
+    if (found) {
+        valid = true;
+        ways = new_ways;
+        colours = new_colours;
+        lamps.resize(count);
+        for (std::size_t i = 0; i < count; ++i) {
+            lamps[i] = lamp(i);
+        }
+        emitters.clear();
+    }
+    if (emitters.size() < emitting.size()) {
+        const auto held = static_cast<std::ptrdiff_t>(emitters.size());
+        emitters.insert(emitters.end(), emitting.begin() + held, emitting.end());
+    }
+    return found;
+}
+
 void GpuRenderer3D::make_gi() {
     SDL_GPUDevice* handle = _device->handle();
     // Bound where there are no probes (the light variants read three 3D textures whether or not): a probe asleep,
@@ -575,6 +735,11 @@ void GpuRenderer3D::make_gi() {
         _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 9, 3, 0, 1);
         _gi_update = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16);
         _gi_resolve = make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8);
+        // (Most frames': what the whole ones could do besides costs them time even where it is not asked for.)
+        _gi_update_plain = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16,
+                                           ShaderGiHistories | ShaderGiChanges);
+        _gi_resolve_plain =
+            make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8, ShaderGiHistories | ShaderGiGroups);
         _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 8, 0, 3, 0, 8, 8);
         _gi_area = make_gi_compute(handle, "gi_area.comp.spv", 3, 6, 1, 0, 8, 8);
         _gi_area_fill = make_gi_compute(handle, "gi_area_fill.comp.spv", 7, 0, 1, 2, 8, 8);
@@ -626,7 +791,7 @@ void GpuRenderer3D::release_gi_pipelines() {
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
           &_gi_update_adaptive,
 #endif
-          &_gi_resolve, &_gi_surface, &_gi_area, &_gi_area_fill}) {
+          &_gi_resolve, &_gi_surface, &_gi_area, &_gi_area_fill, &_gi_update_plain, &_gi_resolve_plain}) {
         if (*compute) {
             SDL_ReleaseGPUComputePipeline(handle, *compute);
             *compute = nullptr;
@@ -689,8 +854,7 @@ f32 gi_metal_share(const Material3D& m) {
 bool GpuRenderer3D::gi_proxied(const Material3D& m) {
     // As the GI scene takes draws in (gi_scene): lit, opaque or cut out. A custom shader stands in for a surface.
     return !m.shader.backend() && dynamic_cast<const GpuSurfaceShader3D*>(m.surface.backend().get()) &&
-           gi_stand_in(m) && !m.unlit && !m.wireframe &&
-           (m.blend == Blend3D::Opaque || m.blend == Blend3D::Mask);
+           gi_stand_in(m) && !m.unlit && !m.wireframe && (m.blend == Blend3D::Opaque || m.blend == Blend3D::Mask);
 }
 
 u64 GpuRenderer3D::gi_proxy_key(const Material3D& m) {
@@ -837,9 +1001,9 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
     if (!targets.depth) {
         try {
             for (Texture* scratch : {&targets.unlit, &targets.dark}) {
-                *scratch = Texture{std::make_shared<GpuTextureBackend>(
-                    _device->create_target(side, side, linear, target), false, ScaleMode::Nearest,
-                    TextureFormat::Rgba16Float)};
+                *scratch =
+                    Texture{std::make_shared<GpuTextureBackend>(_device->create_target(side, side, linear, target),
+                                                                false, ScaleMode::Nearest, TextureFormat::Rgba16Float)};
             }
             targets.depth = Texture{std::make_shared<GpuTextureBackend>(
                 _device->create_target(side, side, SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
@@ -915,8 +1079,7 @@ bool GpuRenderer3D::bake_gi_proxy(const Material3D& material, GiProxy& out, bool
         GpuTexture base = _device->create_target(side, side, colour, target, SDL_GPU_SAMPLECOUNT_1, levels);
         Texture lit = targets.dark;
         if (emits) {
-            GpuTexture emission = _device->create_target(side, side, linear, target,
-                                                         SDL_GPU_SAMPLECOUNT_1, levels);
+            GpuTexture emission = _device->create_target(side, side, linear, target, SDL_GPU_SAMPLECOUNT_1, levels);
             if (!emission) {
                 return false;
             }
@@ -1050,8 +1213,15 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     u32 levels = 0;
     bool fixed_outer = false;
     const Vec3f camera = scene.camera.position;
+    // A window stays over the area, outside which there is nothing to light: round a camera near the ground, half of it
+    // would be under it, and the tops of tall buildings left to the open sky's light. It goes one block past the area's
+    // far side, so that the last probes surround what is there. One larger than the area stays round its middle.
     const auto snap = [&](f32 position, f32 c, int a) {
-        return 8 * static_cast<i32>(std::lround((position / c - size[a] * 0.5f) / 8.0f));
+        const i32 around = 8 * static_cast<i32>(std::lround((position / c - size[a] * 0.5f) / 8.0f));
+        const i32 first = 8 * floor_div(static_cast<i32>(std::floor(axis_of(gi.area.min, a) / c)), 8);
+        const i32 end = 8 * (floor_div(static_cast<i32>(std::ceil(axis_of(gi.area.max, a) / c)) - 1, 8) + 1);
+        const i32 spare = static_cast<i32>(size[a]) - (end - first);
+        return spare >= 8 ? first - spare / 16 * 8 : std::clamp(around, first, first + 8 - spare);
     };
     for (u32 k = 0; k < wanted; ++k) {
         const f32 c = cell * static_cast<f32>(1u << k);
@@ -1156,26 +1326,21 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
 
     // The draws it takes in and their copies that reach into the area (the skinned in their pose), each with a hash of
     // all it is made of and its box.
-    struct Job {
-        const Scene3D::Draw* draw;
-        const GpuMesh3D* mesh;
-        u32 triangles, index_first, base_vertex;
-        bool skinned;
-        u32 emitter;          // its emitter's number, 0: none (its emission's strength is in its voxels)
-        bool live_tint;       // the emitter supplies the independent colour as well as strength
-        const GiProxy* proxy; // a surface material's stand-in (its maps' place), or null
-    };
-    struct Copy {
-        u32 job;
-        const MeshInstance3D* instance;
-        u32 skin; // its first joint matrix
-        Bounds3D box;
-        u64 hash;
-    };
-    std::vector<Job> jobs;
-    std::vector<Copy> copies;
-    jobs.reserve(scene.draws().size());
-    copies.reserve(g.copy_order.size());
+    using Job = GiJob;
+    using Copy = GiCopyRef;
+    std::vector<Job>& jobs = _gi_jobs;
+    std::vector<Copy>& copies = _gi_copy_refs;
+    // Whether the scene's draws are those of this view's last render. Its lists are worth keeping from the second
+    // render on: a scene submitted anew each render never pays for it.
+    using KeptLists = GpuView3D::Gi::KeptLists;
+    KeptLists& lists = g.kept_lists;
+    const bool unedited = !whole && !scene.instances_exposed() && g.draw_scene == scene.draw_identity() &&
+                          lists.revision == scene.draw_revision();
+    lists.revision = scene.draw_revision();
+    bool held = unedited && lists.serial != 0 && lists.serial == _gi_lists_serial &&
+                std::ranges::all_of(lists.maps, [](const KeptLists::Map& map) {
+                    return map.texture->version() == map.version && map.texture->scale_mode() == map.scale;
+                });
     if (whole || g.draw_scene != scene.draw_identity()) {
         g.static_draws.clear();
         g.draw_scene = scene.draw_identity();
@@ -1191,50 +1356,91 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     const std::span<const Mat4f> joints = scene.joint_matrices();
     const std::span<const u32> skin_offsets = scene.skin_offsets();
     bool any_skinned = false;
-    for (const Scene3D::Draw& draw : scene.draws()) {
+    // While the lists are made to be kept: the maps and the emitters noted (the last map with a hash; each number, and
+    // every draw that got none, as it may get one yet).
+    const bool noting = unedited;
+    std::array<const GpuTextureBackend*, 64> noted_maps{};
+    std::bitset<max_gi_emitters + 1> noted_emitters;
+    const auto note = [&](const Scene3D::Draw& draw, const GpuView3D::Gi::StaticDraw& saved,
+                          std::array<const GpuTextureBackend*, 2> maps, bool glows, u32 number) {
+        for (const GpuTextureBackend* map : maps) {
+            if (auto& last = noted_maps[(reinterpret_cast<std::uintptr_t>(map) >> 5) % noted_maps.size()];
+                map && last != map) {
+                last = map;
+                lists.maps.push_back({map, map->version(), map->scale_mode()});
+            }
+        }
+        if (glows && (number == 0 || !noted_emitters[number])) {
+            noted_emitters[number] = true;
+            lists.emitters.push_back(
+                {static_cast<u32>(&draw - scene.draws().data()), number, saved.emitter, saved.gain});
+        }
+    };
+    // Takes a draw in, its job (if any of its copies reach the area) and copies at the lists' ends: `job` is its
+    // number. Whether only an edit, or what is noted, can change what it gives.
+    const auto take = [&](const Scene3D::Draw& draw, std::vector<Job>& to_jobs, std::vector<Copy>& to_copies, u32 job) {
         const Material3D& m = draw.material;
-        if (draw.count == 0 || m.unlit || m.wireframe || (m.blend != Blend3D::Opaque && m.blend != Blend3D::Mask) ||
-            (draw.skinned && !gi.skinned) || (m.surface.backend() && m.surface.traits().gi == SurfaceGi3D::None)) {
-            continue;
+        if (draw.count == 0 || m.unlit || m.wireframe || (m.blend != Blend3D::Opaque && m.blend != Blend3D::Mask)) {
+            return true;
+        }
+        if ((draw.skinned && !gi.skinned) || (m.surface.backend() && m.surface.traits().gi == SurfaceGi3D::None)) {
+            return false;
         }
         const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
         if (!mesh || !mesh->vertices || !mesh->indices || mesh->levels.empty() || mesh->levels[0].index_count < 3) {
-            continue;
+            return false;
         }
         const bool skinned = draw.skinned && mesh->skin && !joints.empty();
         const MeshInstance3D* instances =
             draw.batch ? draw.batch.instances().data() : scene.instances().data() + draw.first;
-        const u32 job = static_cast<u32>(jobs.size());
         const auto add_job = [&](u32 emitter, bool live_tint, const GiProxy* proxy) {
-            jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
-                            static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
-                            static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter, live_tint,
-                            proxy});
+            to_jobs.push_back({&draw, mesh, mesh->levels[0].index_count / 3,
+                               static_cast<u32>(mesh->index_offset / sizeof(u32)) + mesh->levels[0].first_index,
+                               static_cast<u32>(mesh->vertex_offset / sizeof(GpuMeshVertex)), skinned, emitter,
+                               live_tint, proxy});
         };
 
         // Direct copies are immutable until their draw changes. An edit to another draw (e.g. a lamp
         // fading) leaves them alone. Read mutable texture state even when the draw itself is unchanged.
-        const std::size_t first_copy = copies.size();
+        const std::size_t first_copy = to_copies.size();
+        const bool glows = m.emits_light();
+        bool own_tint = false; // its emitter holds its colour too, which may change alone
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+        own_tint = glows && m.native_emission_group != Material3D::EmissionGroup::None;
+#endif
+        GpuView3D::Gi::StaticDraw* kept = nullptr;
+        std::array<const GpuTextureBackend*, 2> maps{};
         if (!g.static_draws.empty() && !draw.batch && !draw.skinned && !mesh->dynamic && !m.surface.backend() &&
-            !m.emits_light()) {
+            !own_tint) {
             auto& saved = g.static_draws[&draw - scene.draws().data()];
             const auto* base = gpu_texture(m.texture);
             const auto* emission = gpu_texture(m.emissive_texture);
             const auto stable = [](const GpuTextureBackend* texture) { return !texture || !texture->premultiplied(); };
+            maps = {base, emission};
             if (stable(base) && stable(emission)) {
                 const std::array<u64, 2> versions{base ? base->version() : 0, emission ? emission->version() : 0};
                 const std::array<ScaleMode, 2> scales{base ? base->scale_mode() : ScaleMode{},
                                                       emission ? emission->scale_mode() : ScaleMode{}};
-                if (saved.revision == draw.revision && saved.versions == versions && saved.scales == scales) {
+                // An emissive one asks for its number again, as every render does; without one, it is made anew below.
+                // (Field by field: thousands of draws come here each render, and an array's == is a call.)
+                const bool same = saved.revision == draw.revision && saved.versions[0] == versions[0] &&
+                                  saved.versions[1] == versions[1] && saved.scales[0] == scales[0] &&
+                                  saved.scales[1] == scales[1];
+                const u32 number = same && glows ? emitter_for(saved.emitter, saved.gain) : 0u;
+                if (same && (!glows || number != 0)) {
                     for (u32 i = 0; i < draw.count; ++i) {
                         const auto& [hash, box] = g.copy_order[saved.first + i];
-                        copies.push_back({job, &instances[i], 0, box, hash});
+                        to_copies.push_back({job, &instances[i], 0, box, hash});
                     }
                     saved.first = first_copy; // earlier draws may have entered or left the area
-                    add_job(0, false, nullptr);
-                    continue;
+                    add_job(number, false, nullptr);
+                    if (noting) {
+                        note(draw, saved, maps, glows, number);
+                    }
+                    return true;
                 }
                 saved = {draw.revision, first_copy, versions, scales};
+                kept = &saved;
             }
         }
         GiKey material;
@@ -1298,6 +1504,12 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         const Vec4f gain = live_tint ? Vec4f{colour.r * strength, colour.g * strength, colour.b * strength, strength}
                                      : Vec4f{strength, strength, strength, strength};
         const u32 emitter = emits ? emitter_for(material.value, gain) : 0u;
+        if (kept) {
+            kept->emitter = material.value;
+            kept->gain = gain;
+            if (emits && emitter == 0)
+                kept->revision = 0; // its strength is in its hashes: not kept
+        }
         if (emits && emitter == 0) {
             if (live_tint) {
                 material.add(colour);
@@ -1348,16 +1560,68 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 continue;
             }
             c.hash = key.value;
-            copies.push_back(c);
+            to_copies.push_back(c);
         }
-        if (!g.static_draws.empty() && copies.size() - first_copy != draw.count) {
+        if (!g.static_draws.empty() && to_copies.size() - first_copy != draw.count) {
             // A partial range would need a separate mapping back to the original instance indices.
             g.static_draws[&draw - scene.draws().data()].revision = 0;
         }
-        if (copies.size() != first_copy) {
+        if (to_copies.size() != first_copy) {
             any_skinned = any_skinned || skinned;
             add_job(emitter, live_tint, proxy);
         }
+        if (kept && noting) {
+            note(draw, *kept, maps, glows, emitter);
+        }
+        return kept != nullptr;
+    };
+    if (held) {
+        // In the order of the draws: of two that give one emitter two strengths, the first has its number. Lists that
+        // do not fit as they are (a copy that entered or left the area) are made anew below, which asks the same again.
+        std::vector<Job> job;
+        std::vector<Copy> taken;
+        auto emitter = lists.emitters.begin();
+        const auto same_numbers = [&](u32 end) {
+            for (; emitter != lists.emitters.end() && emitter->draw < end; ++emitter) {
+                if (emitter_for(emitter->key, emitter->strength) != emitter->number) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        for (const KeptLists::Awake& a : lists.awake) {
+            job.clear();
+            taken.clear();
+            held = held && same_numbers(a.draw);
+            if (held) {
+                take(scene.draws()[a.draw], job, taken, a.job);
+                held = taken.size() == a.copies;
+            }
+            if (!held) {
+                break;
+            }
+            std::copy(job.begin(), job.end(), jobs.begin() + a.job);
+            std::copy(taken.begin(), taken.end(), copies.begin() + a.first);
+        }
+        held = held && same_numbers(static_cast<u32>(scene.draws().size()));
+    }
+    if (!held) {
+        jobs.clear();
+        copies.clear();
+        jobs.reserve(scene.draws().size());
+        copies.reserve(g.copy_order.size());
+        lists.awake.clear();
+        lists.maps.clear();
+        lists.emitters.clear();
+        for (const Scene3D::Draw& draw : scene.draws()) {
+            const std::size_t job = jobs.size(), first = copies.size();
+            if (!take(draw, jobs, copies, static_cast<u32>(job)) && noting) {
+                lists.awake.push_back({static_cast<u32>(&draw - scene.draws().data()), static_cast<u32>(job),
+                                       static_cast<u32>(first), static_cast<u32>(copies.size() - first)});
+            }
+        }
+        ++_gi_lists_serial;
+        lists.serial = noting ? _gi_lists_serial : 0;
     }
     // A copy as the voxelizer reads it (made only for those voxelized).
     const auto record_of = [&](const Copy& c) {
@@ -1390,30 +1654,61 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         record.skin[0] = c.skin;
         return record;
     };
-    // What changed: the copies that came or went (a copy that moved or changed is one of each), by their hashes.
-    const bool same_copies = !whole && copies.size() == g.copy_order.size() &&
-                             std::equal(copies.begin(), copies.end(), g.copy_order.begin(),
-                                        [](const Copy& c, const auto& previous) { return c.hash == previous.first; });
-    std::vector<std::pair<u64, Bounds3D>> now;
+    // What changed: the copies that came or went (a copy that moved or changed is one of each), by their hashes. Most
+    // are where they were in the list: only the others are sorted, to find those that merely changed places.
+    std::vector<std::pair<u64, Bounds3D>> before, now;
+    const auto compare = [&](std::size_t from, std::size_t to) {
+        for (std::size_t i = from; i < to; ++i) {
+            const Copy& c = copies[i];
+            auto& previous = g.copy_order[i];
+            if (c.hash != previous.first) {
+                before.push_back(previous);
+                now.emplace_back(c.hash, c.box);
+                previous = now.back();
+            }
+        }
+    };
+    if (held) {
+        for (const KeptLists::Awake& a : lists.awake) {
+            compare(a.first, a.first + a.copies);
+        }
+    } else {
+        const std::size_t kept = std::min(copies.size(), g.copy_order.size());
+        compare(0, kept);
+        before.insert(before.end(), g.copy_order.begin() + static_cast<std::ptrdiff_t>(kept), g.copy_order.end());
+        g.copy_order.resize(kept);
+        for (std::size_t i = kept; i < copies.size(); ++i) {
+            now.emplace_back(copies[i].hash, copies[i].box);
+            g.copy_order.push_back(now.back());
+        }
+    }
+    const bool same_copies = !whole && before.empty() && now.empty();
     std::vector<Bounds3D> changed;
     if (!same_copies) {
-        now.reserve(copies.size());
-        for (const Copy& c : copies) {
-            now.emplace_back(c.hash, c.box);
-        }
-        g.copy_order = now;
-        std::sort(now.begin(), now.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         if (!whole) {
+            for (auto* list : {&before, &now}) {
+                std::sort(list->begin(), list->end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            }
             std::size_t i = 0, j = 0;
-            while (i < g.copies.size() || j < now.size()) {
-                if (j == now.size() || (i < g.copies.size() && g.copies[i].first < now[j].first)) {
-                    changed.push_back(g.copies[i++].second);
-                } else if (i == g.copies.size() || now[j].first < g.copies[i].first) {
+            while (i < before.size() || j < now.size()) {
+                if (j == now.size() || (i < before.size() && before[i].first < now[j].first)) {
+                    changed.push_back(before[i++].second);
+                } else if (i == before.size() || now[j].first < before[i].first) {
                     changed.push_back(now[j++].second);
                 } else {
                     ++i;
                     ++j;
                 }
+            }
+            // A door, a wall: wide enough in two directions to open or shut a room's light. Once it rests, the probes
+            // check their histories as after a changed light (gi_probes).
+            const f32 wide = gi_blocker_spacings * cell * static_cast<f32>(std::max(g.spacing, 1u));
+            if (std::ranges::any_of(changed, [&](const Bounds3D& b) {
+                    std::array<f32, 3> size{b.size().x, b.size().y, b.size().z};
+                    std::ranges::sort(size);
+                    return size[1] >= wide;
+                })) {
+                g.light_check.moving = gi_light_turns;
             }
             gather_boxes(changed, 64);
         }
@@ -1575,13 +1870,12 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     g.cell = cell;
     g.key = settings.value;
     if (!same_copies) {
-        g.copies = std::move(now);
         // Keep the original turn of any empty slot now within reach of a mesh. The distance flood
         // extends well beyond the changed surfaces. Using its whole region would cancel unrelated visits.
         if (!g.initial_revisits.empty()) {
             const u32 end = static_cast<u32>(g.initial_revisits.size());
             if (whole || !mark_probe_bounds(std::span{g.initial_revisits}, end, g.probe_counts, g.probe_origin[0],
-                                            g.cell * f32(g.spacing), 1.f + gi_normal_bias, g.copies))
+                                            g.cell * f32(g.spacing), 1.f + gi_normal_bias, g.copy_order))
                 g.initial_revisits.clear();
         }
     }
@@ -1654,11 +1948,24 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     if (exact) {
         u64 signature =
             0x2545f4914f6cdd1dull + std::bit_cast<u32>(smallest) * 0x9e3779b97f4a7c15ull + area_settings.max_emitters;
-        for (const Copy& c : copies) {
-            if (jobs[c.job].emitter != 0) {
-                signature += (c.hash * 0xff51afd7ed558ccdull) ^ (c.hash >> 29); // order does not matter
+        const auto emitting_sum = [&](std::size_t from, std::size_t to) {
+            u64 sum = 0; // order does not matter
+            for (std::size_t i = from; i < to; ++i) {
+                const u64 hash = jobs[copies[i].job].emitter != 0 ? copies[i].hash : 0;
+                sum += (hash * 0xff51afd7ed558ccdull) ^ (hash >> 29);
+            }
+            return sum;
+        };
+        u64 awake = 0;
+        if (lists.serial != 0) {
+            for (const KeptLists::Awake& a : lists.awake) {
+                awake += emitting_sum(a.first, a.first + a.copies);
             }
         }
+        if (!held || !g.area_scanned) {
+            lists.emitting_sum = emitting_sum(0, copies.size()) - awake; // the others', kept with the lists
+        }
+        signature += lists.emitting_sum + awake;
         if (!g.area_scanned || signature != g.area_emitter_signature) {
             g.area_lights = build_area_light_emitters(collect_emitting(), area_settings.max_emitters, smallest);
             g.area_emitting = g.area_lights.count > 0;
@@ -1900,12 +2207,16 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
     }
 
     // Each level's jobs: the copies that reach into one of its cores (a voxel more each way), numbered in draw order,
-    // and of each the runs of triangles that do (`pairs`: the copy in the job, the run; a skinned copy's all of them,
-    // its runs' boxes being at rest).
+    // and of each the runs of triangles that do (`spans`: the copy in the job, runs that follow each other; a skinned
+    // copy's all of them, its runs' boxes being at rest).
     using LevelJob = GpuView3D::Gi::LevelJob;
     std::array<std::vector<LevelJob>, max_gi_levels> level_jobs;
     std::vector<GiCopy> records;
-    std::vector<u32> pairs;
+    struct Span {
+        u32 copy, run, runs;
+    };
+    std::vector<Span> spans;
+    std::array<std::vector<Span>, gi_lane_kinds> spans_by_lanes; // a job's, apart by their triangles' threads
     u64 voxelized = 0;
     for (u32 k = 0; k < levels; ++k) {
         if (cores[k].empty()) {
@@ -1938,47 +2249,61 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             }
             regions.push_back({lo, hi});
         }
+        Bounds3D around = regions.front(); // (a level with a core has one)
+        for (const Bounds3D& r : regions) {
+            around.min = {std::min(around.min.x, r.min.x), std::min(around.min.y, r.min.y),
+                          std::min(around.min.z, r.min.z)};
+            around.max = {std::max(around.max.x, r.max.x), std::max(around.max.y, r.max.y),
+                          std::max(around.max.z, r.max.z)};
+        }
+        const GiCover cover{origin[k], blocks, c, cores[k]};
         u64 items = 0;
         std::size_t at = 0;
-        std::vector<Bounds3D> local;
+        std::vector<Bounds3D> met, local;
         while (at < copies.size()) {
             const u32 job = copies[at].job;
             const Job& j = jobs[job];
             const u32 runs = (j.triangles + gi_run_triangles - 1) / gi_run_triangles;
             const bool by_run = !j.skinned && j.mesh->gi_runs.size() == runs;
-            LevelJob lj{
-                job, static_cast<u32>(records.size()), 0, static_cast<u32>(items), static_cast<u32>(pairs.size() / 2),
-                0};
+            LevelJob lj{job, static_cast<u32>(records.size()), 0, static_cast<u32>(items), 0, 0};
             for (; at < copies.size() && copies[at].job == job; ++at) {
-                const bool reaches = std::any_of(regions.begin(), regions.end(),
-                                                 [&](const Bounds3D& r) { return overlaps(copies[at].box, r); });
-                if (!reaches || items + j.triangles >= 0x7fffffffull) {
+                if (!overlaps(copies[at].box, around)) {
+                    continue;
+                }
+                // The regions its box meets: no other can hold any of its triangles.
+                const bool covered = cover.holds(copies[at].box);
+                met.clear();
+                if (!covered) {
+                    std::copy_if(regions.begin(), regions.end(), std::back_inserter(met),
+                                 [&](const Bounds3D& r) { return overlaps(copies[at].box, r); });
+                }
+                if ((!covered && met.empty()) || items + j.triangles >= 0x7fffffffull) {
                     continue; // items are numbered in 31 bits (the owners' top bit puts the emissive first)
                 }
-                // The regions in the mesh's space (each its box's corners' box), to find the runs that reach in.
-                bool all = !by_run;
+                // Those in the mesh's space (each its box's corners' box), to find the runs that reach in.
+                bool all = covered || !by_run;
                 local.clear();
-                if (by_run) {
+                if (!all) {
                     const Mat4f to_mesh = copies[at].instance->transform.inverse();
-                    for (const Bounds3D& r : regions) {
-                        Bounds3D box{to_mesh.apply(r.min), to_mesh.apply(r.min)};
-                        for (int corner = 1; corner < 8; ++corner) {
-                            const Vec3f q =
-                                to_mesh.apply({corner & 1 ? r.max.x : r.min.x, corner & 2 ? r.max.y : r.min.y,
-                                               corner & 4 ? r.max.z : r.min.z});
-                            box.min = {std::min(box.min.x, q.x), std::min(box.min.y, q.y), std::min(box.min.z, q.z)};
-                            box.max = {std::max(box.max.x, q.x), std::max(box.max.y, q.y), std::max(box.max.z, q.z)};
-                        }
+                    for (const Bounds3D& r : met) {
+                        const Bounds3D box = moved_box(to_mesh, r);
                         all = all ||
                               !std::isfinite(box.min.x + box.min.y + box.min.z + box.max.x + box.max.y + box.max.z);
                         local.push_back(box);
                     }
                 }
+                const f32 to_cells = stretch_bound(copies[at].instance->transform) / c;
                 for (u32 r = 0; r < runs; ++r) {
                     if (all || std::any_of(local.begin(), local.end(),
                                            [&](const Bounds3D& b) { return overlaps(j.mesh->gi_runs[r], b); })) {
-                        pairs.push_back(lj.copies);
-                        pairs.push_back(r);
+                        const u32 lanes =
+                            r < j.mesh->gi_run_edges.size() ? gi_lanes(j.mesh->gi_run_edges[r] * to_cells) : 4u;
+                        std::vector<Span>& list = spans_by_lanes[lanes / 2];
+                        if (!list.empty() && list.back().copy == lj.copies && list.back().run + list.back().runs == r) {
+                            ++list.back().runs;
+                        } else {
+                            list.push_back({lj.copies, r, 1});
+                        }
                         voxelized += std::min(gi_run_triangles, j.triangles - r * gi_run_triangles);
                     }
                 }
@@ -1989,8 +2314,20 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
                 ++lj.copies;
                 items += j.triangles;
             }
-            lj.pairs = static_cast<u32>(pairs.size() / 2) - lj.pair_first;
-            if (lj.pairs > 0) {
+            for (u32 kind = 0; kind < gi_lane_kinds; ++kind) {
+                std::vector<Span>& list = spans_by_lanes[kind];
+                if (list.empty()) {
+                    continue;
+                }
+                lj.pair_first = static_cast<u32>(spans.size());
+                lj.spans = static_cast<u32>(list.size());
+                lj.lanes = kind * 2;
+                lj.pairs = 0;
+                for (const Span& span : list) {
+                    lj.pairs += span.runs;
+                    spans.push_back(span);
+                }
+                list.clear();
                 level_jobs[k].push_back(lj);
             }
         }
@@ -1998,10 +2335,74 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
 
     if (!prepare) {
         g.prepared.reset(); // the crossing consumed the selection or a different update overwrote scratch
-    } else if (pairs.empty()) {
+    } else if (spans.empty()) {
         made.clear();
         return true;
     }
+
+    // What a draw binds to be voxelized, and its record.
+    const auto binding_of = [&](const Job& job) {
+        const Material3D& m = job.draw->material;
+        const GiProxy* proxy = job.proxy;
+        const auto base = proxy ? texture_binding(proxy->base, Wrap3D::Repeat, Wrap3D::Repeat)
+                                : texture_binding(gi_base_map(m), m.wrap_u, m.wrap_v, m.texture_samplers[0]);
+        const auto emission = proxy && proxy->emission
+                                  ? texture_binding(proxy->emission, Wrap3D::Repeat, Wrap3D::Repeat)
+                                  : texture_binding(gi_emissive_map(m), m.wrap_u, m.wrap_v, m.texture_samplers[4]);
+        return GiVoxelizeBinding{job.mesh->vertices,
+                                 job.mesh->indices,
+                                 job.skinned ? job.mesh->skin : nullptr,
+                                 0,
+                                 m.blend == Blend3D::Mask || gi_terrain(m),
+                                 base.texture,
+                                 base.sampler,
+                                 emission.texture,
+                                 emission.sampler};
+    };
+    const auto draw_of = [&](const GpuView3D::Gi::LevelJob& lj) {
+        const Job& job = jobs[lj.job];
+        const Material3D& m = job.draw->material;
+        const GiProxy* proxy = job.proxy;
+        const bool proxy_emits = proxy && proxy->emission;
+        GiVoxelizeDraw u{};
+        u.mesh[0] = job.index_first;
+        u.mesh[1] = job.triangles;
+        u.mesh[2] = job.base_vertex;
+        u.mesh[3] = lj.copy_first;
+        u.flags[0] = job.skinned ? 1u : 0u;
+        u.flags[1] = m.blend == Blend3D::Mask ? 1u : 0u;
+        u.flags[2] = lj.item_first;
+        u.flags[3] = proxy_emits ? 2u : gi_emissive_map(m).backend() ? 1u : 0u; // (2: linear, not encoded)
+        u.material[0] = proxy_emits ? 1.0f : m.emits_light() ? m.emissive : 0.0f;
+        u.material[3] = static_cast<f32>(job.emitter);
+        u.material[1] = m.alpha_cutoff;
+        u.material[2] = m.double_sided ? 1.0f : 0.0f;
+        const bool unit_colour = proxy_emits || job.live_tint;
+        u.emission[0] = unit_colour ? 1.0f : m.emission_color.r;
+        u.emission[1] = unit_colour ? 1.0f : m.emission_color.g;
+        u.emission[2] = unit_colour ? 1.0f : m.emission_color.b;
+        u.emission[3] = proxy_emits || m.emission_mode == EmissionMode3D::Independent ? 1.0f : 0.0f;
+        const SurfaceTraits3D traits = proxy ? m.surface.traits() : SurfaceTraits3D{};
+        u.origin[0] = traits.gi == SurfaceGi3D::WorldXZ ? 1.0f / gi_proxy_extent : 0.0f;
+        u.origin[1] = proxy && !proxy_emits && m.blend == Blend3D::Opaque ? -1.0f : gi_metal_share(m);
+        u.vertex[0] = u.vertex[1] = u.vertex[2] = traits.vertex_color ? 1.0f : 0.0f;
+        u.vertex[3] = traits.vertex_alpha ? 1.0f : 0.0f;
+        if (gi_terrain(m)) {
+            for (int i = 0; i < 4; ++i) {
+                u.terrain[0][i] = m.shader_params[static_cast<std::size_t>(i)];
+                u.terrain[1][i] = m.shader_params[static_cast<std::size_t>(4 + i)];
+            }
+            u.terrain[1][3] = 1.0f;
+        }
+        return u;
+    };
+    struct Drawn {
+        u32 level, binding;
+        GpuView3D::Gi::LevelJob job;
+    };
+    std::vector<Drawn> drawn;                // every level's
+    std::vector<GiVoxelizeBinding> bindings; // those they use, each once
+    u32 records_first = 0;
 
     // The uploads: the copies, the poses, each level's dirty blocks' bits and the list of the blocks.
     if (!records.empty()) {
@@ -2015,18 +2416,80 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         _device->upload_storage_buffer(_gi_joints->handle(), 0, bytes, joints.data(), /*cycle=*/true);
     }
     {
-        if (!reuse_selection) {
-            const u32 pairs_first = static_cast<u32>(dirty.size());
-            dirty.insert(dirty.end(), pairs.begin(), pairs.end()); // the runs to voxelize, after the bits
-            for (auto& list : level_jobs) {
-                for (LevelJob& lj : list) {
-                    lj.pair_first = pairs_first + lj.pair_first * 2; // in words
+        // The draws in the order of what they bind, so that those alike share a dispatch (the voxels do not depend on
+        // the order: the items are numbered in draw order), their runs in theirs.
+        std::map<decltype(GiVoxelizeBinding{}.key()), u32> numbers;
+        std::vector<std::pair<u32, u32>> order; // a level's draws: what each binds, and its place in the list
+        for (u32 k = 0; k < levels; ++k) {
+            std::vector<LevelJob>& list = level_jobs[k];
+            const std::size_t first = drawn.size();
+            order.clear();
+            GiVoxelizeBinding binding{};
+            for (std::size_t i = 0; i < list.size(); ++i) {
+                if (i == 0 || list[i].job != list[i - 1].job) {
+                    binding = binding_of(jobs[list[i].job]);
+                }
+                binding.lanes = list[i].lanes;
+                if (order.empty() || bindings[order.back().first].key() != binding.key()) {
+                    const auto [at, made] = numbers.try_emplace(binding.key(), static_cast<u32>(bindings.size()));
+                    if (made) {
+                        bindings.push_back(binding);
+                    }
+                    order.push_back({at->second, static_cast<u32>(i)});
+                } else {
+                    order.push_back({order.back().first, static_cast<u32>(i)});
                 }
             }
+            if (reuse_selection) {
+                for (const auto& [number, i] : order) {
+                    drawn.push_back({k, number, list[i]});
+                }
+                continue;
+            }
+            // Each binding's together, in their order; the bindings in their keys' order.
+            std::vector<std::size_t> place(bindings.size());
+            std::size_t runs = 0;
+            for (const auto& [number, i] : order) {
+                ++place[number];
+                runs += list[i].pairs;
+            }
+            std::size_t next = first;
+            for (const auto& entry : numbers) {
+                const std::size_t own = place[entry.second];
+                place[entry.second] = next;
+                next += own;
+            }
+            drawn.resize(next);
+            for (const auto& [number, i] : order) {
+                drawn[place[number]++] = {k, number, list[i]};
+            }
+            std::size_t word = dirty.size();
+            dirty.resize(word + runs * 3);
+            for (std::size_t i = first; i < drawn.size(); ++i) {
+                LevelJob& lj = drawn[i].job;
+                const std::span<const Span> own{spans.data() + lj.pair_first, lj.spans};
+                lj.pair_first = static_cast<u32>(word); // in words
+                for (const Span& span : own) {
+                    for (u32 r = 0; r < span.runs; ++r, word += 3) {
+                        dirty[word] = static_cast<u32>(i);
+                        dirty[word + 1] = span.copy;
+                        dirty[word + 2] = span.run + r;
+                    }
+                }
+                list[i - first] = lj;
+            }
+        }
+        records_first = static_cast<u32>(dirty.size());
+        const std::size_t kept = dirty.size();
+        dirty.resize(kept + drawn.size() * sizeof(GiVoxelizeDraw) / sizeof(u32));
+        for (std::size_t i = 0; i < drawn.size(); ++i) {
+            const GiVoxelizeDraw record = draw_of(drawn[i].job);
+            std::memcpy(dirty.data() + kept + i * sizeof(record) / sizeof(u32), &record, sizeof(record));
         }
         const u32 bytes = static_cast<u32>(dirty.size() * sizeof(u32));
         ensure_buffer(_gi_dirty, bytes, 1024, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(_gi_dirty->handle(), 0, bytes, dirty.data(), /*cycle=*/true);
+        dirty.resize(kept); // a prediction keeps the runs; the draws' records are each render's
         const u32 list = static_cast<u32>(made.size() * sizeof(u32));
         ensure_buffer(_gi_blocks, list, 4096, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         _device->upload_storage_buffer(_gi_blocks->handle(), 0, list, made.data(), /*cycle=*/true);
@@ -2060,102 +2523,61 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         SDL_EndGPUComputePass(pass);
         ++dispatches;
     }
-    // 2 and 3. The owners, then their attributes: a dispatch a draw a level, with its buffers and textures, in the
-    // order of the buffers they read (SDL_GPU puts a barrier between dispatches each time another buffer is bound for
-    // reading; the voxels do not depend on the order: the items are numbered in draw order).
+    // 2 and 3. The owners, then their attributes: a dispatch for the draws of a level that bind the same (SDL_GPU puts
+    // a barrier between dispatches each time another buffer is bound for reading).
     std::array<GiBlocks, max_gi_levels> voxel_bounds{};
     for (u32 k = 0; k < levels; ++k) {
-        std::vector<LevelJob>& list = level_jobs[k];
-        if (!reuse_selection) {
-            std::stable_sort(list.begin(), list.end(), [&](const LevelJob& a, const LevelJob& b) {
-                const Job &x = jobs[a.job], &y = jobs[b.job];
-                return std::tuple{x.mesh->vertices, x.mesh->indices, x.skinned ? x.mesh->skin : nullptr} <
-                       std::tuple{y.mesh->vertices, y.mesh->indices, y.skinned ? y.mesh->skin : nullptr};
-            });
-        }
         GiBlocks& round = voxel_bounds[k];
         for (const GiBlocks& b : cores[k]) {
             round = round.empty() ? b : round_both(round, b);
         }
     }
     const auto voxelize = [&](SDL_GPUComputePass* pass, bool attributes) {
-        for (u32 k = 0; k < levels; ++k) {
-            const std::vector<LevelJob>& list = level_jobs[k];
-            const f32 c = cell * static_cast<f32>(1u << k);
+        for (std::size_t i = 0; i < drawn.size();) {
+            const Drawn& d = drawn[i];
+            const u32 k = d.level;
+            const GiVoxelizeBinding& bound = bindings[d.binding];
+            u32 runs = 0;
+            while (i < drawn.size() && drawn[i].level == k && bound.takes(bindings[drawn[i].binding], attributes)) {
+                runs += drawn[i++].job.pairs;
+            }
             const GiBlocks& round = voxel_bounds[k];
             const u32 box_blocks = static_cast<u32>((round.hi[0] - round.lo[0]) * (round.hi[1] - round.lo[1]) *
                                                     (round.hi[2] - round.lo[2]));
-            // The union fills its box on full builds and single slabs; only disjoint/concave unions need a mask.
-            const bool dense = made_per_level[k] == box_blocks;
-            for (const LevelJob& lj : list) {
-                const Job& job = jobs[lj.job];
-                const Material3D& m = job.draw->material;
-                const GiProxy* proxy = job.proxy;
-                const bool proxy_emits = proxy && proxy->emission;
-                const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
-                    proxy ? texture_binding(proxy->base, Wrap3D::Repeat, Wrap3D::Repeat)
-                          : texture_binding(gi_base_map(m), m.wrap_u, m.wrap_v, m.texture_samplers[0]),
-                    proxy_emits ? texture_binding(proxy->emission, Wrap3D::Repeat, Wrap3D::Repeat)
-                                : texture_binding(gi_emissive_map(m), m.wrap_u, m.wrap_v, m.texture_samplers[4])};
-                SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), 2);
-                const std::array<SDL_GPUBuffer*, 8> buffers{job.mesh->vertices,
-                                                            job.mesh->indices,
-                                                            job.skinned ? job.mesh->skin : _gi_empty->handle(),
-                                                            job.skinned ? _gi_joints->handle() : _gi_empty->handle(),
-                                                            _gi_copies->handle(),
-                                                            _gi_dirty->handle(),
-                                                            g.owners->handle(),
-                                                            g.seeds->handle()};
-                SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), attributes ? 8 : 6);
-                GiVoxelizeUniforms u{};
-                for (int a = 0; a < 3; ++a) {
-                    u.size[a] = size[a];
-                    u.window[a] = origin[k][a];
-                    u.low[a] = origin[k][a] + round.lo[a] * 8;
-                    u.high[a] = origin[k][a] + round.hi[a] * 8 - 1;
-                }
-                u.origin[3] = 1.0f / c;
-                u.low[3] = dense ? 1 : 0;
-                u.size[3] = lj.item_first;
-                u.window[3] = static_cast<i32>(k * size[2]);
-                u.mesh[0] = job.index_first;
-                u.mesh[1] = job.triangles;
-                u.mesh[2] = job.base_vertex;
-                u.mesh[3] = lj.copies;
-                u.flags[0] = job.skinned ? 1u : 0u;
-                u.flags[1] = m.blend == Blend3D::Mask ? 1u : 0u;
-                u.flags[2] = decode ? 1u : 0u;
-                u.flags[3] = proxy_emits ? 2u : gi_emissive_map(m).backend() ? 1u : 0u; // (2: linear, not encoded)
-                u.material[0] = proxy_emits ? 1.0f : m.emits_light() ? m.emissive : 0.0f;
-                u.material[3] = static_cast<f32>(job.emitter);
-                u.material[1] = m.alpha_cutoff;
-                u.material[2] = m.double_sided ? 1.0f : 0.0f;
-                const bool unit_colour = proxy_emits || job.live_tint;
-                u.emission[0] = unit_colour ? 1.0f : m.emission_color.r;
-                u.emission[1] = unit_colour ? 1.0f : m.emission_color.g;
-                u.emission[2] = unit_colour ? 1.0f : m.emission_color.b;
-                u.emission[3] = proxy_emits || m.emission_mode == EmissionMode3D::Independent ? 1.0f : 0.0f;
-                const SurfaceTraits3D traits = proxy ? m.surface.traits() : SurfaceTraits3D{};
-                u.origin[0] = traits.gi == SurfaceGi3D::WorldXZ ? 1.0f / gi_proxy_extent : 0.0f;
-                u.origin[1] = proxy && !proxy_emits && m.blend == Blend3D::Opaque ? -1.0f : gi_metal_share(m);
-                u.vertex[0] = u.vertex[1] = u.vertex[2] = traits.vertex_color ? 1.0f : 0.0f;
-                u.vertex[3] = traits.vertex_alpha ? 1.0f : 0.0f;
-                if (gi_terrain(m)) {
-                    for (int i = 0; i < 4; ++i) {
-                        u.terrain[0][i] = m.shader_params[static_cast<std::size_t>(i)];
-                        u.terrain[1][i] = m.shader_params[static_cast<std::size_t>(4 + i)];
-                    }
-                    u.terrain[1][3] = 1.0f;
-                }
-                u.first[0] = lj.copy_first;
-                u.first[1] = k * words;
-                u.first[2] = lj.pair_first;
-                u.first[3] = lj.pairs;
-                SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
-                const auto groups = gi_groups(static_cast<u64>(lj.pairs) * gi_run_triangles * gi_voxel_lanes);
-                SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
-                ++dispatches;
+            const std::array<SDL_GPUTextureSamplerBinding, 2> samplers{
+                SDL_GPUTextureSamplerBinding{bound.base, bound.base_sampler},
+                SDL_GPUTextureSamplerBinding{bound.emission, bound.emission_sampler}};
+            SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), 2);
+            const std::array<SDL_GPUBuffer*, 8> buffers{bound.vertices,
+                                                        bound.indices,
+                                                        bound.skin ? bound.skin : _gi_empty->handle(),
+                                                        bound.skin ? _gi_joints->handle() : _gi_empty->handle(),
+                                                        _gi_copies->handle(),
+                                                        _gi_dirty->handle(),
+                                                        g.owners->handle(),
+                                                        g.seeds->handle()};
+            SDL_BindGPUComputeStorageBuffers(pass, 0, buffers.data(), attributes ? 8 : 6);
+            GiVoxelizeUniforms u{};
+            for (int a = 0; a < 3; ++a) {
+                u.size[a] = size[a];
+                u.window[a] = origin[k][a];
+                u.low[a] = origin[k][a] + round.lo[a] * 8;
+                u.high[a] = origin[k][a] + round.hi[a] * 8 - 1;
             }
+            u.size[3] = runs;
+            u.window[3] = static_cast<i32>(k * size[2]);
+            // The union fills its box on full builds and single slabs; only disjoint/concave unions need a mask.
+            u.low[3] = made_per_level[k] == box_blocks ? 1 : 0;
+            u.high[3] = static_cast<i32>(bound.lanes);
+            u.first[0] = k * words;
+            u.first[1] = d.job.pair_first;
+            u.first[2] = records_first;
+            u.first[3] = decode ? 1u : 0u;
+            u.grid[0] = 1.0f / (cell * static_cast<f32>(1u << k));
+            SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
+            const auto groups = gi_groups((static_cast<u64>(runs) * gi_run_triangles) << bound.lanes);
+            SDL_DispatchGPUCompute(pass, groups[0], groups[1], 1);
+            ++dispatches;
         }
     };
     if (!records.empty()) {
@@ -2291,8 +2713,13 @@ std::array<SDL_GPUTextureSamplerBinding, 3> GpuRenderer3D::gi_bindings(const Gpu
         const SDL_GPUTextureSamplerBinding flat{_owner->_white.handle(), _owner->_sampler_linear};
         return {flat, flat, flat};
     }
+    SDL_GPUTexture* light = g.surface_light.handle();
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (g.near_lit)
+        light = g.near_light.handle();
+#endif
     return {
-        SDL_GPUTextureSamplerBinding{g.surface_light.handle(), _gi_linear},
+        SDL_GPUTextureSamplerBinding{light, _gi_linear},
         SDL_GPUTextureSamplerBinding{g.surface_slope.handle(), _gi_linear},
         SDL_GPUTextureSamplerBinding{g.area_resolved && g.area ? g.area.handle() : g.coverage.handle(), _gi_linear}};
 }
@@ -2628,7 +3055,10 @@ bool GpuRenderer3D::gi_resolve(SDL_GPUCommandBuffer* commands, GpuView3D& view, 
         keep ? SDL_GPUTextureSamplerBinding{g.last_light.handle(), _gi_linear} : flat,
         keep ? SDL_GPUTextureSamplerBinding{g.last_slope.handle(), _gi_linear} : flat,
         keep ? SDL_GPUTextureSamplerBinding{view._taa_motion.handle(), _gi_sampler} : flat};
-    SDL_BindGPUComputePipeline(pass, _gi_resolve);
+    const bool histories = probes.irradiance.width() == probes.probe_counts[0] * 16;
+    const bool groups = probes.irradiance.height() == probes.probe_counts[1] * 16;
+    const bool plain = _gi_resolve_plain && !histories && !groups;
+    SDL_BindGPUComputePipeline(pass, plain ? _gi_resolve_plain : _gi_resolve);
     SDL_BindGPUComputeSamplers(pass, 0, samplers.data(), static_cast<u32>(samplers.size()));
     SDL_PushGPUComputeUniformData(commands, 0, &u, sizeof(u));
     SDL_DispatchGPUCompute(pass, (pw + 7) / 8, (ph + 7) / 8, 1);
@@ -3218,14 +3648,35 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     g.previous_sun = sunlight;
     g.sun_history_valid = split_history;
 #endif
+    // Two sweeps for the probes to check their histories against a changed light: the first finds the change, the
+    // second its bounces. (Native rays shorten every probe's history instead, above.) New probes have nothing old to
+    // check.
+    bool check = !fresh;
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    check = check && !g.ray_selected;
+    g.light_check.valid = g.light_check.valid && !g.ray_selected;
+#endif
+    if (g.light_check.wait > 0)
+        --g.light_check.wait;
+    // The same once something wide has come to rest. Not while it moves: checking costs some flicker, and some things
+    // never stop.
+    const bool rested = g.light_check.moving > 0 && --g.light_check.moving == 0;
+    const bool relit = g.light_check.changed(lights, g.emitters.strength, 0.5f * g.cell * static_cast<f32>(spacing));
+    if ((relit || rested) && check) {
+        g.light_check.wait = relit ? gi_light_turns : g.light_check.wait;
+        g.light_check.left.fill(2 * per_level);
+    } else if (!check) {
+        g.light_check.left.fill(0);
+    }
+    u32 checking = 0; // a bit a level
     const u32 stride = rays + (adaptive ? 16u : 0u);
     const u32 most = std::max(1u, max_gi_rays / stride);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
     if (fresh && batch_size < per_level) {
         for (u32 k = 0; k < levels; ++k) {
             const f32 pitch = g.cell * f32(spacing << k);
-            const u32 receivers = order_initial_probes(std::span{g.pending}.subspan(k * per_level, per_level), mark,
-                                                      k, counts, probe_origin[k], pitch, gi_normal_bias, g.copies);
+            const u32 receivers = order_initial_probes(std::span{g.pending}.subspan(k * per_level, per_level), mark, k,
+                                                       counts, probe_origin[k], pitch, gi_normal_bias, g.copy_order);
             // Let the first bounce feed a second pass before the regular rotation. Only borrow empty slots
             // if the entire footprint fits again, so no part of the room gets preferential treatment.
             if (levels == 1 && g.fixed_outer && receivers >= batch_size && receivers <= per_level / 2) {
@@ -3283,8 +3734,20 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                 emission_history[k] = retain(g.emission_history);
             }
 #endif
+            // While they check, neighbours are visited apart (each column of the grid at its own turn): the new light
+            // comes in evenly, instead of a plane of probes at a time.
+            u32& left = g.light_check.left[k];
+            const bool apart = left > 0;
+            checking |= apart ? 1u << k : 0u;
+            if (g.light_check.wait == 0)
+                left -= std::min(left, std::max(share, 1u));
             for (u32 tried = 0; batch.size() < until && tried < per_level; ++tried) {
-                const u32 i = next;
+                u32 i = next;
+                if (apart) {
+                    const u32 plane = counts[0] * counts[1], column = next % plane;
+                    const u32 turn = 19 * (column % counts[0]) + 11 * (column / counts[0]);
+                    i = column + plane * ((next / plane + turn) % counts[2]);
+                }
                 next = (next + 1) % per_level;
                 if (g.waiting[k * per_level + i] == 0) {
                     batch.push_back(i | (k << 24));
@@ -3444,6 +3907,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         GiAdaptiveUpdateUniforms uniforms{};
         GiUpdateUniforms& u = uniforms.update;
         u.probes = probes_u;
+        u.batch[0] = checking;
         u.batch[1] = static_cast<u32>(batch.size());
         u.batch[2] = rays;
         u.batch[3] = secondary_offset;
@@ -3501,7 +3965,8 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         }
         const std::array<SDL_GPUBuffer*, 2> buffers{adaptive ? g.batch_list->handle() : g.rays->handle(),
                                                     g.batch_list->handle()};
-        auto* pipeline = _gi_update;
+        const bool plain = _gi_update_plain && u.batch[3] == 0 && changing == 0;
+        auto* pipeline = plain ? _gi_update_plain : _gi_update;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
         if (adaptive) {
             pipeline = _gi_update_adaptive;
