@@ -3,6 +3,8 @@
 #include <kin/core/json.hpp>
 #include <kin/core/profile.hpp>
 #include <kin/core/rng.hpp>
+#include <kin/platform/user_data.hpp>
+#include <kin/runtime/game_info.hpp>
 #include <kin/l10n/localization.hpp>
 #include <kin/ui2/context.hpp>
 #include <kin/ui2/geometry.hpp>
@@ -553,6 +555,26 @@ int main() {
             assert(code == 0);
             assert(std::filesystem::exists(file));
         }
+
+        // Told nothing: with the game's saves, or under the window's title for a game without an id.
+        const std::string id_before = kin::user_data_game_id();
+        kin::set_user_data_dir_override(dir / "data");
+        const auto run = [](const kin::GameInfo* game) {
+            kin::SceneManager windowed;
+            windowed.push(std::make_unique<SeededReportScene>());
+            assert(kin::run_scene_app({.window = {.title = "My Game", .width = 64, .height = 64, .hidden = true},
+                                       .headless = {.frames = 2},
+                                       .game = game},
+                                      windowed) == 0);
+        };
+        kin::set_user_data_game_id({});
+        run(nullptr);
+        assert(std::filesystem::exists(dir / "data" / "kin" / "my-game" / "pipelines.txt"));
+        const kin::GameInfo game{.id = "my_id"};
+        run(&game);
+        assert(std::filesystem::exists(kin::game_data_dir("my_id") / "pipelines.txt"));
+        kin::set_user_data_game_id(id_before);
+        kin::clear_user_data_dir_override();
         std::filesystem::remove_all(dir);
     }
 

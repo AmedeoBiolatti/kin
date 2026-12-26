@@ -129,7 +129,21 @@ void write_bindings(std::ostream& out, const std::vector<InputBinding>& bindings
     }
 }
 
-void configure_runtime_logging(const HeadlessOptions& options, const GameInfo* game) {
+// Where kin keeps this game's files (its log, its pipeline record): with its saves, under its id; under its window's
+// title if it has none.
+std::filesystem::path run_data_dir(std::string_view title) {
+    std::string folder = user_data_game_id();
+    if (folder.empty()) {
+        for (const char c : title) {
+            folder += std::isalnum(static_cast<unsigned char>(c))
+                          ? static_cast<char>(std::tolower(static_cast<unsigned char>(c)))
+                          : '-';
+        }
+    }
+    return game_data_dir(folder.empty() ? std::string_view{"game"} : std::string_view{folder});
+}
+
+void configure_runtime_logging(const HeadlessOptions& options, std::string_view title) {
     reset_logger_config_from_environment();
     LoggerConfig config = logger_config();
 
@@ -140,8 +154,8 @@ void configure_runtime_logging(const HeadlessOptions& options, const GameInfo* g
     // Players have no console: this run's log, and the one before, go with the
     // game's saves, where a bug report can find them. (A browser has one; its
     // storage keeps saves only.)
-    if (config.file_path.empty() && game && !game->id.empty()) {
-        const std::filesystem::path dir = user_data_dir(game->id);
+    if (config.file_path.empty()) {
+        const std::filesystem::path dir = run_data_dir(title);
         std::error_code error;
         std::filesystem::create_directories(dir, error);
         std::filesystem::rename(dir / "log.txt", dir / "log.previous.txt", error);
@@ -150,7 +164,7 @@ void configure_runtime_logging(const HeadlessOptions& options, const GameInfo* g
         config.max_file_bytes = 4u * 1024u * 1024u;
     }
 #else
-    (void)game;
+    (void)title;
 #endif
     if (options.log_level) {
         config.min_level = *options.log_level;
@@ -742,7 +756,7 @@ struct SceneAppSession::Impl {
 
     std::optional<int> dispatch() {
 
-        configure_runtime_logging(config.headless, config.game);
+        configure_runtime_logging(config.headless, title);
         install_terminate_logging();
 #ifndef KIN_EXPERIMENTAL_3D
         if (config.rendering_3d) {
@@ -993,14 +1007,7 @@ struct SceneAppSession::Impl {
             if (config.pipeline_record_path) {
                 pipeline_file = *config.pipeline_record_path;
             } else {
-                std::string folder;
-                for (const char c : std::string_view{config.window.title}) {
-                    folder += std::isalnum(static_cast<unsigned char>(c))
-                                  ? static_cast<char>(std::tolower(static_cast<unsigned char>(c)))
-                                  : '-';
-                }
-                pipeline_file =
-                    user_data_dir("kin") / (folder.empty() ? std::string{"game"} : folder) / "pipelines.txt";
+                pipeline_file = run_data_dir(title) / "pipelines.txt";
             }
         }
 

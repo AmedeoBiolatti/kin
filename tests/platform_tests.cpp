@@ -1,15 +1,18 @@
 #include <kin/platform/window.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/platform/user_data.hpp>
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <vector>
 
@@ -102,6 +105,25 @@ void test_logging() {
     assert(line.find("\"ok\":\"true\"") != std::string::npos);
     file.close();
     std::filesystem::remove(log_path);
+}
+
+// The player's data folder comes from the environment, whatever characters their name has.
+void test_user_data_dir_environment() {
+#if defined(_WIN32)
+    const std::wstring before = _wgetenv(L"APPDATA") ? _wgetenv(L"APPDATA") : L"";
+    const std::wstring folder = L"C:\\Users\\Zo\u00eb \u6771\u4eac\\AppData\\Roaming";
+    _wputenv_s(L"APPDATA", folder.c_str());
+    assert(kin::user_data_dir("game") == std::filesystem::path{folder} / "game");
+    _wputenv_s(L"APPDATA", before.c_str());
+#elif !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+    const char* set = std::getenv("XDG_DATA_HOME");
+    const std::optional<std::string> before = set ? std::optional<std::string>{set} : std::nullopt;
+    setenv("XDG_DATA_HOME", "/home/Zo\u00eb \u6771\u4eac/data", 1);
+    assert(kin::user_data_dir("game") == std::filesystem::path{"/home/Zo\u00eb \u6771\u4eac/data/game"});
+    setenv("XDG_DATA_HOME", "", 1); // empty is as unset, not the folder the game was started from
+    assert(kin::user_data_dir("game").is_absolute());
+    before ? setenv("XDG_DATA_HOME", before->c_str(), 1) : unsetenv("XDG_DATA_HOME");
+#endif
 }
 
 // A log file with a bound keeps the latest lines, in it and in the one before it.
@@ -704,6 +726,7 @@ int main() {
     assert(driver_set == 0);
     test_logging();
     test_log_file_bound();
+    test_user_data_dir_environment();
     test_frame_time_snapper();
     test_window_area_at();
     // Its own App, before the one below: each App inits and quits SDL.

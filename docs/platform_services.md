@@ -245,8 +245,10 @@ beside the executable, and shipping builds never have one.
   - Linux: `~/.local/share/kin/<game id>` (`XDG_DATA_HOME`);
   - Windows: `%APPDATA%\kin\<game id>`.
 
-  It holds `SaveStore`'s slots and the offline backend's `services/` file. No
-  code is needed.
+  It holds `SaveStore`'s slots and the offline backend's `services/` file, all
+  `.json`: give the pattern `*.json`, with subfolders. The `.txt` files beside
+  them (the log, the GPU pipeline record) belong to the one machine. No code is
+  needed.
 
 **Steam Deck:**
 

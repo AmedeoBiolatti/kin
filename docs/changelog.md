@@ -134,6 +134,13 @@ releases may change APIs.
   components an entity's `Saved` keeps (as its scene or prefab file has it), and reads scenes and prefabs only from the
   content. Entity scripts outside the content folder are not run, Lua files must be text rather than compiled chunks,
   and scene scripts lose `load`, `loadfile` and `dofile`, as the guide already said.
+- All kin writes for a game goes in one folder, `<user data>/kin/<GameInfo::id>`: the log of a shipping build was in
+  `<user data>/<id>`, the GPU pipeline record in `kin/<window title>`. Games without an id get a log too, under the
+  window's title. Old files stay where they were; the pipelines are recorded again at the next run. **Steam Auto-Cloud
+  needs the pattern `*.json`** ([platform services](platform_services.md)), or it uploads the log.
+- Games start on Windows whatever characters the player's name or the install folder has: `user_data_dir` reads the
+  environment as Unicode, and `kin_game` executables use UTF-8 for narrow text (and take long paths). An empty
+  `XDG_DATA_HOME` counts as unset.
 - Shipping builds ignore `--content` and `KIN_CONTENT` (`ContentSearch::allow_override` lets a game take them), and in
   the browser the options in the page's address.
 - A shipped game's log keeps to 8 MB (`LoggerConfig::max_file_bytes`), and a Lua script that fails at every step is

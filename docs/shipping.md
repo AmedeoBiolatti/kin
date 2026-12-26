@@ -211,7 +211,7 @@ new build folder):
 | `--probe-render`, `--check-determinism` | Built in | Left out |
 | Profiling in Release (`KIN_ENABLE_RELEASE_PROFILING`) | On | Off |
 | Content pack | Built on request (`<game>_content`) | Built with the game |
-| Log | The console | Also `log.txt` in the game's user data folder (the previous run's is kept as `log.previous.txt`), when the game sets `GameInfo::id`. Past 4 MB it goes on in a new `log.txt`, the lines before it in `log.older.txt` |
+| Log | The console | Also `log.txt` in the game's user data folder (the previous run's is kept as `log.previous.txt`), beside its saves: `kin/<GameInfo::id>`, or `kin/<window title>` without an id. Past 4 MB it goes on in a new `log.txt`, the lines before it in `log.older.txt` |
 | `--content`, `KIN_CONTENT` | Used | Ignored |
 | Arguments in a web page's address (`?arg=`) | Used | Ignored by kin |
 | GPU shaders (`KIN_REQUIRE_GPU_SHADERS`) | Optional | Required: glslc or `KIN_SPIRV_DIR` |
@@ -287,7 +287,10 @@ the graphs. Commit them, or ignore `*.kingraph.spv`, as the game prefers.
 
 **Windows.** The game is a windowed app (no console window) on the static C++
 runtime, so players need no Visual C++ redistributable. Its version info comes
-from `TITLE` and `VERSION`, and `ICON` sets its icon. The executable is not
+from `TITLE` and `VERSION`, and `ICON` sets its icon. Its manifest
+(`cmake/kin_windows.manifest`, MSVC builds) makes UTF-8 its narrow text, so
+player names and install folders may have any character (Windows 10 1903 on),
+and lets it use long paths. The executable is not
 code-signed, so SmartScreen warns about it until it is signed or has built up
 a reputation.
 

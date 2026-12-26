@@ -420,6 +420,9 @@ function(kin_game target)
 
     if(WIN32)
         _kin_game_windows_resource(${target} "${ARG_NAME}" "${ARG_TITLE}" "${ARG_VERSION}" "${ARG_ICON}")
+        if(MSVC)
+            target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/kin_windows.manifest")
+        endif()
         if(KIN_SHIPPING)
             # A windowed app: no console opens beside the game. Its log goes
             # with its saves instead (run_scene_app).

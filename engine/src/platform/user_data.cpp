@@ -41,18 +41,27 @@ bool fail(std::string* error, std::string message) {
     return false;
 }
 
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+// The folder an environment variable names, empty if it is not set (or set to nothing).
+#if defined(_WIN32)
+std::filesystem::path env_dir(const wchar_t* name) { // wide: a user's name may not fit the system's code page
+    const wchar_t* value = _wgetenv(name);
+#else
+std::filesystem::path env_dir(const char* name) {
+    const char* value = std::getenv(name);
+#endif
+    return value ? std::filesystem::path{value} : std::filesystem::path{};
+}
+
 std::filesystem::path home_dir() {
 #if defined(_WIN32)
-    if (const char* user_profile = std::getenv("USERPROFILE")) {
-        return std::filesystem::path{user_profile};
-    }
+    std::filesystem::path home = env_dir(L"USERPROFILE");
 #else
-    if (const char* home = std::getenv("HOME")) {
-        return std::filesystem::path{home};
-    }
+    std::filesystem::path home = env_dir("HOME");
 #endif
-    return std::filesystem::current_path();
+    return home.empty() ? std::filesystem::current_path() : home;
 }
+#endif
 
 std::filesystem::path platform_user_data_root() {
 #if defined(__EMSCRIPTEN__)
@@ -66,15 +75,11 @@ std::filesystem::path platform_user_data_root() {
     }
     return std::filesystem::current_path();
 #elif defined(_WIN32)
-    if (const char* app_data = std::getenv("APPDATA")) {
-        return std::filesystem::path{app_data};
-    }
-    return home_dir() / "AppData" / "Roaming";
+    const std::filesystem::path app_data = env_dir(L"APPDATA");
+    return app_data.empty() ? home_dir() / "AppData" / "Roaming" : app_data;
 #else
-    if (const char* xdg_data_home = std::getenv("XDG_DATA_HOME")) {
-        return std::filesystem::path{xdg_data_home};
-    }
-    return home_dir() / ".local" / "share";
+    const std::filesystem::path data_home = env_dir("XDG_DATA_HOME");
+    return data_home.empty() ? home_dir() / ".local" / "share" : data_home;
 #endif
 }
 
