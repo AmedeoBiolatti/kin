@@ -17,6 +17,7 @@
 #include <kin/core/math3d.hpp>
 #include <kin/core/types.hpp>
 #include <kin/render3d/skeleton3d.hpp>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -111,6 +112,28 @@ struct AnimClip3D {
 
     // The duration from the keys (the latest time of any track).
     f32 key_duration() const;
+};
+
+// What a foot does next by the clips that play (AnimationPlayer3D::foot_step): what it takes to put it down on ground
+// that is not the flat floor they were made on (plan_foot_placement in kin/render3d/ik3d.hpp).
+struct FootStep3D {
+    bool down = true; // it is on the ground
+    // Until it leaves the ground, or for one in the air until it comes down. A foot that is stood on stays.
+    f32 seconds = std::numeric_limits<f32>::infinity();
+    // For one in the air: where it comes down in the model's space, with the body going on the spot.
+    Vec3f place{};
+};
+
+// A speed without its bumps: a character's capsule stops at each stair and catches up, and its steps should not.
+// Changes that undo each other are bumps. That of a character that starts, stops or turns shows at once, or a little
+// later where it bumps along.
+struct SteadySpeed3D {
+    Vec3f now{};
+    Vec3f mean{};            // of late
+    Vec3f last{}, changed{}; // what it was given last, and by how much that has changed of late
+    f32 bumped = 0.0f;       // the same, back and forth
+    Vec3f ahead{};           // how far one that goes steadily has got ahead
+    void follow(Vec3f speed, f32 dt);
 };
 
 // Bounded action slots. Tokens identify a playback, never an entity/world;
@@ -245,6 +268,9 @@ struct BlendPlayback3D {
     // from sliding: faster past the last point, and with shorter and slower steps between a clip that stands and one
     // that walks, the standing one going on at its own pace.
     bool match_speed = false;
+    // How far the picture is behind the parameters, which jump when a character stops, or bumps into a stair: it eases
+    // to where they are. (The pace of match_speed goes by what they are now.)
+    f32 ease_seconds = 0.0f;
 };
 
 // A small animation player: a base layer with a clip and a transition to the next, and layers above it. Pointers to the
@@ -293,10 +319,11 @@ public:
     // base or the new one does not walk.
     f32 in_step(const AnimClip3D* clip) const;
     f32 in_step(std::span<const BlendPoint3D> points) const;
-    // Moves the base blend's parameters (the speed of a character): takes effect at the next update. Nothing for a
-    // plain clip.
+    // Moves the base blend's parameters (the speed of a character): takes effect from the next update, over the
+    // blend's `ease_seconds`. Nothing for a plain clip.
     void set_blend_parameter(f32 parameter, f32 across = 0.0f);
     f32 blend_parameter() const { return _base.parameter; }
+    f32 blend_across() const { return _base.across; }
     bool blending() const { return !_base.blend.empty(); }
     void set_speed(f32 speed) { _base.speed = speed; }
     f32 speed() const { return _base.speed; }
@@ -313,6 +340,10 @@ public:
         f32 weight = 0.0f;
     };
     std::vector<ClipShare> base_clips() const;
+    // What the foot with this ankle does, `ago` seconds before now, and where its joint `ball` comes down (the ankle
+    // again for a foot without toes). Nothing when the base does not walk by its clips' steps (AnimClip3D::gait), or a
+    // layer or an action over it has the leg.
+    std::optional<FootStep3D> foot_step(i32 ankle, i32 ball, f32 ago = 0.0f) const;
     const AnimClip3D* fading_from() const { return _fading ? _from.clip : nullptr; }
     // How far the crossfade or transition is, 0 to 1 (1 when there is none).
     f32 fade_progress() const {
@@ -398,6 +429,9 @@ private:
         bool loop = true;
         std::vector<BlendPoint3D> blend{}; // a blend (then `clip` is null), sorted by position
         f32 parameter = 0.0f, across = 0.0f;
+        Vec2f shown{}, easing{}; // the parameters in the picture (x across, y along), and how fast they go to those
+        f32 ease_seconds = 0.0f;
+        SteadySpeed3D pace{}; // the parameters again (x across, z along), as the speed that `match_speed` keeps to
         // Which of its points are blended with which: triangles between them, or the pairs side by side on a line (the
         // second twice).
         std::vector<std::array<u32, 3>> triangles{};
@@ -446,6 +480,8 @@ private:
     // starts later in its stride than the others.
     static f64 loops_into(const Playing& p, const AnimClip3D& clip, Clock at);
     static Clock now(const Playing& p) { return {p.time, p.standing}; }
+    // Takes the parameters that `p` shows on toward those that it has.
+    static void ease(Playing& p, f32 dt);
     // Where `p` is `dt` seconds on.
     static Clock after(const Playing& p, f32 dt);
     static void advance(Playing& p, f32 dt) {

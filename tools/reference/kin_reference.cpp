@@ -307,8 +307,9 @@ std::vector<kin::IKConstraint3D> parse_ik(const kin::JsonValue& list) {
             }
             numbers("toe_heights", k.toe_heights);
             k.foot.toe_max_tilt_degrees = static_cast<float>(j.number_at("toe_max_tilt", 40.0));
-            if (const kin::JsonValue* lock = j.find("lock")) {
-                k.foot.lock_feet = true;
+            const kin::JsonValue* lock = j.find("lock");
+            k.foot.lock_feet = lock != nullptr;
+            if (lock) {
                 k.foot.lock_height = static_cast<float>(lock->number_at("height", 0.02));
                 k.foot.lock_release_height = static_cast<float>(lock->number_at("release_height", 0.06));
                 k.foot.lock_release_distance = static_cast<float>(lock->number_at("release_distance", 0.15));

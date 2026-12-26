@@ -48,6 +48,11 @@ releases may change APIs.
   straps and tails [swing by themselves](rendering_3d.md#leaning-and-joints-that-swing) (`Animator3D::springs`).
 - An `Animator3D` layer can [show by a parameter](rendering_3d.md#layers-that-come-and-go), and one-shot actions play beside each
   other in [different slots](rendering_3d.md#one-shot-character-actions).
+- 3D characters [set their feet on stairs, slopes and rough ground](rendering_3d.md#inverse-kinematics): a foot
+  in the air is taken over what is on its way to where it lands, on one stair rather than across its edge, and the
+  hips climb evenly. One that is put down stays there, on a lift or a train too; a body that stops or turns makes it
+  take a step. Both need a `foot_placer`; `AnimationPlayer3D::foot_step` tells when and where each foot comes down. A
+  character that loses the ground for less than 0.05 s, as on steep stairs, is not shown falling.
 - Masks, IK chains, attachments and ragdoll subtrees take [parts of the body](rendering_3d.md#clips-from-other-files)
   (`"left_hand"`) as well as joints' names, and a `foot_placer` finds the hips and legs by itself.
 - `kin_asset_preview --animator` plays a model by its `.kinanimator` [over the ground](asset_preview.md#a-character-and-its-animator),
@@ -63,6 +68,9 @@ releases may change APIs.
 - 3D blends line up the steps of their clips, so a walk and a run that start on different feet no
   longer cross their legs, and an `Animator3D` changes between walking states without a skip. Feet are
   put where they are in the clips on average, so they stay on the floor.
+- 3D blends follow their parameters over a tenth of a second (`BlendSpace::ease_seconds`), so a character that
+  stops, turns or meets a stair does not jump to another pose. One that matches its speed sets off with a whole step.
+- `FootPlacementOptions3D::lock_feet` is on, and `max_pelvis_raise` 0.3 m, by default.
 - Giving an `Animator3D` layer another clip or mask changes the picture over the layer's
   `fade_seconds` instead of at once (0 is a cut).
 - 3D characters are drawn in a pose between the last two fixed steps, as their bodies already were,

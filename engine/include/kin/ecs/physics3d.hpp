@@ -192,10 +192,10 @@ struct ConstraintEvents3D {
 
 // Maps a character's state to an Animator3D on the same entity each step (set it up with `locomotion_animator`, or
 // make your own machine that reads the same parameters): `speed` the ground speed in m/s, `airborne` true when not on
-// the ground (a jump, a fall, a slide), `crouching`, `vertical` the speed up. The foot placer constraint `feet` (an
-// IKKind3D::FootPlacer) is given the physics world as its ground, ignoring the character's own capsule, and its weight
-// is 1 on the ground and 0 in the air (it fades by the constraint's own fade_seconds). Names that are empty are not
-// set.
+// the ground (a jump, a slide, a fall of 0.05 s or more), `crouching`, `vertical` the speed up. The foot placer
+// constraint `feet` (an IKKind3D::FootPlacer) is given the physics world as its ground, ignoring the character's own
+// capsule, and its weight is 1 on the ground and 0 in the air (it fades by the constraint's own fade_seconds). Names
+// that are empty are not set.
 struct CharacterAnimationLink3D {
     std::string speed = "speed";
     std::string airborne = "airborne";

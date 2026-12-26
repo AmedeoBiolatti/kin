@@ -454,7 +454,6 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
                         animator->applied_layers.clear();
                         animator->ik_pose = {};
                         animator->ik_world.clear();
-                        animator->ik_dt = 0;
                         animator->pose_override = {};
                         for (auto& constraint : animator->ik_constraints) {
                             constraint.current = 0;
