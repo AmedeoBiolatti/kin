@@ -419,7 +419,8 @@ public:
     // Whether present() waits for the display, for a settings menu to change
     // while the game runs (WindowedAppConfig::vsync sets how it starts). It
     // holds from the next present(); vsync() then says what the display gave,
-    // which may not have the other. Phones and browsers always wait.
+    // which may not have the other. Phones and browsers always wait; the
+    // compact CPU renderer never does.
     bool vsync() const;
     void set_vsync(bool on);
     // The pipelines (shader, blend mode, target, vertex layout) this run made, as

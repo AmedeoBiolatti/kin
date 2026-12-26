@@ -186,13 +186,15 @@ void test_frame_rate_cap() {
 // A settings menu turns vsync on and off while the game runs; the loop, which paces frames that wait for nothing, knows.
 void test_vsync_while_running() {
     std::vector<bool> waits;
+    bool has_vsync = true;
     kin::run_windowed_app({.title = "vsync-test", .width = 32, .height = 32, .vsync = false, .hidden = true},
                           [](kin::FrameContext&) {}, [&](kin::FrameContext& ctx) {
                               const std::size_t frame = waits.size();
+                              has_vsync = ctx.renderer.backend_name() != "compact";
                               assert(frame == 0 || ctx.app.vsync() == waits.back());
                               if (frame == 1 || frame == 3) {
                                   ctx.renderer.set_vsync(frame == 1);
-                                  assert(ctx.renderer.vsync() == (frame == 1)); // as asked, for the menu to show
+                                  assert(ctx.renderer.vsync() == (has_vsync && frame == 1)); // as asked, for the menu to show
                               }
                               ctx.renderer.clear(0, 0, 0);
                               ctx.renderer.present();
@@ -201,7 +203,7 @@ void test_vsync_while_running() {
                                   ctx.app.quit();
                               }
                           });
-    assert(waits[1] && waits[2]);
+    assert(waits[1] == has_vsync && waits[2] == has_vsync);
     assert(waits[3] == waits[0] && waits[4] == waits[0]); // off, or on still where the display has nothing else
 }
 

@@ -17,7 +17,6 @@ public:
     RendererBackendCapabilities capabilities() const override;
     RendererBackendStats stats() const override { return _stats; }
     void reset_stats() override { _stats = {}; }
-    bool vsync() const override { return _vsync; }
     void clear(Color color) override;
     void present() override;
     bool read_rgba(Rectf region, std::vector<u8>& out, Vec2i& size) override;
@@ -65,7 +64,6 @@ private:
     Vec2i _size{};
     Vec2i _logical{};
     bool _integer = false;
-    bool _vsync = false;
     View _view;
     std::vector<View> _view_stack, _clip_stack, _native_stack;
     std::vector<u8> _pixels;
