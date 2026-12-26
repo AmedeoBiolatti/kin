@@ -723,7 +723,7 @@ it. So:
   `prewarm_pipelines(record)` makes them while the next run loads: the engine's
   own at once, a game's as its shader is created (shaders are known across runs
   by their SPIR-V's hash). `run_scene_app` does this for windowed runs, keeping
-  the record in the user data folder (`kin/<window title>/pipelines.txt`, or
+  the record with the game's saves (`game_data_dir(id) / "pipelines.txt"`, or
   `SceneAppConfig::pipeline_record_path`; an empty path keeps none).
 
 On an RTX 4080 Laptop GPU with a cold driver cache, the first frame drawing a

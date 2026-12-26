@@ -123,7 +123,10 @@ report checks.
 ## The user's data
 
 `kin::user_data_dir(app_id)` (`kin/platform/user_data.hpp`) is the folder for
-settings and saves, per user and per app; `SaveStore` keeps its files there.
+settings and saves, per user and per app. All kin writes for a game goes in one
+folder, `game_data_dir(GameInfo::id)` (`<user data>/kin/<id>`): `SaveStore`'s
+files, input profiles, the GPU pipeline record and, in shipping builds, the log.
+A game without an id has the last two under its window's title instead.
 Tests point it elsewhere with `set_user_data_dir_override()`.
 
 ## Platform services

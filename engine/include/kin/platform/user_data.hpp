@@ -27,10 +27,12 @@ bool write_user_file(const std::filesystem::path& path, std::string_view text, s
 
 // The running game's id (GameInfo::id): the folder under user_data_dir("kin")
 // that the files kin keeps for it go in, as SaveStore keeps its saves there
-// (game_data_dir). Empty until the game sets it; input profiles need it.
+// (game_data_dir). Empty until the game sets it; input profiles need it, the
+// log and the pipeline record go under the window's title without it.
 void set_user_data_game_id(std::string game_id);
 const std::string& user_data_game_id();
-// user_data_dir("kin") / game_id: SaveStore's folder for that game.
+// user_data_dir("kin") / game_id: SaveStore's folder for that game, and the one
+// for everything else kin writes for it.
 std::filesystem::path game_data_dir(std::string_view game_id);
 
 } // namespace kin
