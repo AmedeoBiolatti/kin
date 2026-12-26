@@ -698,8 +698,8 @@ int cached(int frames) {
 #if defined(KIN_EXPERIMENTAL_3D)
 // 3D views (kin/render3d): `count` lit meshes in a 1280 x 720 view with 4x
 // MSAA, laid over the frame. Boxes and spheres in one instanced draw each;
-// then `count` draws that can't merge (two meshes in turn). With and without
-// worker threads filling the instances.
+// then `count` separate submissions (two meshes in turn). The main pass can
+// batch the sorted stream. With and without worker threads filling the instances.
 int meshes(int frames, int count) {
     using clock = std::chrono::steady_clock;
     const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
@@ -778,10 +778,11 @@ int meshes(int frames, int count) {
             }
             const auto median = [](const std::vector<double>& v) { return v.empty() ? 0.0 : v[v.size() / 2]; };
             std::printf("%d meshes, %-17s %-10s: scene %6.3f ms, render() %6.3f ms (min %6.3f), frame %6.3f ms, GPU %6.3f ms, "
-                        "%u draws, %llu triangles\n",
+                        "%u draws, %llu triangles, %u merged, %llu index bytes\n",
                         count, c.name, threads ? "(workers)" : "(1 thread)", median(fill), median(render),
                         render.empty() ? 0.0 : render.front(), per_frame, median(gpu), r3d.debug_stats().draws,
-                        static_cast<unsigned long long>(r3d.debug_stats().triangles));
+                        static_cast<unsigned long long>(r3d.debug_stats().triangles), r3d.debug_stats().main_merged_draws,
+                        static_cast<unsigned long long>(r3d.debug_stats().draw_index_upload_bytes));
         }
     }
     renderer->set_job_system(nullptr);

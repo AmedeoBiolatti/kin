@@ -489,6 +489,15 @@ bool Renderer3D::can_render_part(const View3D& view, const Scene3D& scene, const
            _backend->renders_part(*view.backend(), scene, lit_by.backend());
 }
 
+Status3D Renderer3D::set_view_effects(View3D& view, const ViewEffects3D& effects) {
+    _errors.clear();
+    const auto* error = _backend && view.backend() ? _backend->set_view_effects(*view.backend(), effects)
+                                                   : "missing backend or invalid view";
+    if (error)
+        fail3d(_errors, "Renderer3D::set_view_effects", error);
+    return status3d(!error, _errors);
+}
+
 Status3D Renderer3D::resize(View3D& view, Vec2i size) {
     auto value = resize_operation(view, size);
     return status3d(std::move(value), _errors);

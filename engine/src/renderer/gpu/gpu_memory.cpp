@@ -8,7 +8,7 @@
 
 namespace kin::gpu {
 namespace {
-enum class Kind { Texture, Buffer, Transfer };
+enum class Kind { Texture, Buffer, Transfer, NativeBuffer };
 struct Allocation {
     u64 bytes;
     Kind kind;
@@ -24,7 +24,7 @@ std::unordered_map<SDL_GPUDevice*, Ledger> devices;
 u64& category(GpuMemoryStats& s, Kind kind) {
     if (kind == Kind::Texture)
         return s.texture_bytes;
-    if (kind == Kind::Buffer)
+    if (kind == Kind::Buffer || kind == Kind::NativeBuffer)
         return s.buffer_bytes;
     return s.transfer_bytes;
 }
@@ -98,6 +98,8 @@ void release_device_allocations(SDL_GPUDevice* device) {
         case Kind::Transfer:
             SDL_ReleaseGPUTransferBuffer(device, static_cast<SDL_GPUTransferBuffer*>(handle));
             break;
+        case Kind::NativeBuffer:
+            break; // Explicit native owner; never pass a Vulkan allocation to SDL release functions.
         }
     }
     for (SDL_GPUShader* shader : shaders)
@@ -108,6 +110,12 @@ GpuMemoryStats gpu_memory_stats(SDL_GPUDevice* device) {
     auto found = devices.find(device);
     return found == devices.end() ? GpuMemoryStats{} : found->second.stats;
 }
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+void track_native_buffer(SDL_GPUDevice* device, void* owner, u64 bytes) {
+    created(device, owner, bytes, Kind::NativeBuffer);
+}
+void untrack_native_buffer(SDL_GPUDevice* device, void* owner) { released(device, owner); }
+#endif
 u64 texture_payload_bytes(const SDL_GPUTextureCreateInfo& info) {
     u32 bx = 1, by = 1;
     const auto format = info.format;

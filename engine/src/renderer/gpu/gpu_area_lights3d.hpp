@@ -93,8 +93,9 @@ AreaLightEmitters build_area_light_emitters(std::span<const AreaLightEmitterTria
 struct AreaLightPieces {
     f32 largest = 0.0f;
     u32 count = 0;
+    bool lower_bound = false; // too many to fit even in pairs; retry if the budget reaches count
 };
-AreaLightPieces area_light_pieces(std::span<const Vec3f> corners);
+AreaLightPieces area_light_pieces(std::span<const Vec3f> corners, u32 max_pieces);
 
 // Their reflections (kin_material.inc.glsl, kin_area_specular): linearly transformed cosines' two 64 x 64 RGBA tables
 // for GGX (gpu_area_lights_ltc.cpp), as a storage buffer.

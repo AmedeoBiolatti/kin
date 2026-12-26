@@ -7,6 +7,62 @@ releases may change APIs.
 
 ## [Unreleased]
 
+### Added
+
+- The opt-in [Vulkan experiment](../experimental/vulkan_native_access/README.md)
+  adds hardware ray queries for sun shadows, diffuse GI and glossy reflections.
+  Standard builds keep the existing rendering paths.
+- [Hybrid reflections](rendering_3d.md#experimental-vulkan-ray-reflections) combine
+  screen-space hits with hardware rays through linked portals. Reflected surfaces
+  receive local lighting and sunlight. Enable `scene.ssr.native_second_bounce`
+  for a second reflection on polished surfaces. Rebuild cooked materials and
+  surface shaders to include clear coat and dielectric specular in hardware reflections.
+  Hardware rays can now hit skinned meshes outside the camera view. Glossy history
+  supports mixed scenes with TAA, local lighting and fog.
+- Direct sunlight can cross two portal links in raster views, voxel lighting and
+  hardware reflections. Reflected point lights and spotlights can also cross two links.
+- Native 3D views can soften [sun shadows](rendering_quality.md#q1-sun-shadows)
+  with distance from the caster. Set `Lights3D::sun_shadow_angle` in degrees.
+  The default of zero keeps the fixed filter.
+- Point and spot lights can shine through [one linked portal](rendering_3d.md#mirrors-and-portals)
+  onto surfaces, into diffuse GI and through volumetric fog. Rebuild cooked materials
+  and custom surface shaders to include the new lighting path.
+- `kin_import_material godot --graphs` preserves [backlighting](rendering_quality.md#q4-materials)
+  from lit Standard and ORM materials and the VisualShader Backlight output.
+- Native 3D views can [replace bloom or filter camera colour](render_graph.md#customizing-a-stock-view)
+  with game-owned fragment shaders through `Renderer3D::set_view_effects`. A filter can run
+  before or after temporal resolve and reuse the view's depth and normals.
+- `RenderDebugStats3D::graph_plan` and the server's `render.graph` expose the compiled view
+  graph with per-operation CPU timings. The stock template remains available before rendering.
+- In native ray builds, [short rays](rendering_3d.md#experimental-vulkan-ray-reflections) can add the
+  bounce light that probes are too far apart to see, such as in a window's recess or at a kerb's
+  foot. Set `GiProbes3D::native_near_reach` in world units. The default of zero is off.
+
+### Changed
+
+- 3D bounce light follows a changed sun, sky or lamp, or a door that has come to rest, within two
+  sweeps of the probe grid. Its voxel windows stay over `global_illumination.area` instead of
+  covering empty space outside it. Pictures of scenes with GI can differ slightly from before.
+- Moving scenes with GI cost less on the CPU and GPU: only changed blocks are voxelized, and the
+  lists behind them are kept between renders.
+- The main 3D pass drops the shader code for features a scene does not use (portals,
+  reflection probes, screen reflections, lamps and others). The leaner pipelines are
+  compiled in the background and give the same picture. Set
+  `Scene3D::debug.shaders_without_unused = false` to compare. Rebuild cooked materials
+  and custom surface shaders to benefit.
+- Ambient occlusion in views of 1.5 million pixels or more costs about a sixth less, with
+  the same picture.
+- Applying the probes' bounce light to a view costs 10-14% less, with the same picture, in
+  scenes without portal lamps or adaptive native-ray histories.
+- Vulkan warm-up builds up to four mesh pipelines concurrently and prepares the
+  light variants needed when screen-space reflection history becomes available.
+- Native 3D views batch compatible meshes submitted individually each frame and do less work
+  for cascaded shadows and temporal anti-aliasing. See the [performance measurements](rendering_measurements.md#cascades-temporal-resolve-and-dynamic-submissions-2026-12-12)
+  for the tested scenes and the cost of the new index uploads.
+- Native 3D views reuse the last two frame plans at the same resolution. Glow reuses one
+  half-size RGBA16F texture. [Reference mode](rendering_validation.md#comparing-stock-frame-plans)
+  keeps a single plan, separate glow output and unfused screen-space blurs for comparisons.
+
 ### Fixed
 
 - Workers can wait for a queued child job even with a single background slot. Pathfinding reports exceptions
@@ -17,6 +73,16 @@ releases may change APIs.
   file. Driven servers finish loading assets before each tick even when drawing frames.
 - The caret in `ui2::TextEdit` can move across soft wraps with the arrow keys.
 - Terrain collision reports failed physics updates and retries them.
+- [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye
+  crosses the opening. Narrow beams flicker less as the opening turns, and fog follows
+  moving lamps more closely where their beams overlap.
+- 3D [screen-space reflections](rendering_quality.md#q3-reflections) fall back to local probes or the
+  environment when a newly visible surface would otherwise reflect the previous frame's blocker.
+- 3D: a new view with GI and exact area lights no longer starts with area light left in its memory by
+  an earlier view, and repeated runs of such a scene draw the same picture.
+- 3D GI probes now trace through empty parts of partially covered voxels on both sides of surfaces.
+  Local one-sided back hits no longer dim the irradiance of an active probe. See the
+  [quality and cost measurements](rendering_quality.md#q2-indirect-light).
 - 3D: a scene drawn with temporal anti-aliasing and then without it no longer draws its unskinned meshes with morph
   targets, and its materials whose surface shader moves vertices, with blank materials (black, no base map) until a draw
   was added or removed. The same held in reflection captures of a scene drawn with TAA.
