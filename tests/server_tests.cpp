@@ -1,6 +1,7 @@
 #include <kin/render3d/camera3d.hpp>
 #include <kin/anim/player.hpp>
 #include <kin/anim/anim_format.hpp>
+#include <kin/assets/asset_server.hpp>
 #include <kin/core/json.hpp>
 #include <kin/core/json_value.hpp>
 #include <kin/ecs/world.hpp>
@@ -1865,8 +1866,32 @@ void test_development_status_endpoints() {
 }
 #endif
 
+void test_driven_assets_ready_on_first_tick() {
+    kin::App app{{.mode = kin::AppMode::Headless}};
+    auto& window = app.create_window({.title = "assets", .width = 64, .height = 64, .hidden = true});
+    kin::Renderer2D renderer{window};
+    for (bool render : {false, true}) {
+        // A budgeted pump would commit the parent and leave the child for a later tick.
+        kin::JobSystem jobs{{.single_threaded = true}};
+        kin::AssetManager manager;
+        kin::AssetServer assets{manager, {.jobs = &jobs}};
+        assets.register_async_loader<int>([](const auto& path, kin::LoadContext& ctx) {
+            if (path.filename() == "parent") {
+                ctx.require<int>("child");
+            }
+            return 1;
+        });
+        kin::SceneManager scenes;
+        kin::ServerContext ctx{app, window, renderer, scenes, {}, kin::make_key(7), 1.0f / 60, render, &assets};
+        assets.load_async<int>("parent");
+        ctx.step();
+        assert(assets.ready<int>("parent"));
+    }
+}
+
 int main() {
     test_json_parser();
+    test_driven_assets_ready_on_first_tick();
     test_driven_server();
     test_world_snapshot_reports_animation_players();
     test_world_snapshot_escapes_flecs_paths();

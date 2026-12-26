@@ -103,7 +103,8 @@ calling thread runs queued loads too, so a busy job system cannot stall it.
 `AssetServer` is game-owned. Drive it yourself by calling `pump()` each frame, or
 let the runtime do it: set `SceneAppConfig::asset_server`, and `run_scene_app`
 pumps once per frame before `scenes.update` — `DrainToQuiescent` in headless mode,
-`Budgeted` when windowed.
+`Budgeted` when windowed. A driven server drains before every simulation tick,
+including ticks that render a frame.
 
 ```cpp
 kin::AssetServer server{assets};

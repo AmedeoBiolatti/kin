@@ -61,6 +61,9 @@ if (std::optional<std::string> slot = saves.take_read()) {
 - **`keep`** keeps what the scene's marked entities are now.
 - **`write(world, slot, title[, summary])`** keeps the scene, then writes a slot:
   the scene the player is in, the game's own values, and every scene kept.
+  An overwrite preserves the creation time and updates the modification time.
+  Before the first `enter`, or between `read` and the next `enter`, a write
+  fails and leaves the slot untouched.
 - **`read(slot, error)`** puts a slot's scenes and values in place of these, and
   returns the scene to read. The game reads it, then enters it.
 - **`value(name)` and `set_value(name, value)`** are the game's own values (a

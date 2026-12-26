@@ -499,10 +499,22 @@ void test_wrapped_lines_map_the_caret() {
     h.key(Key::Home, KeyModifiers::Ctrl);
     h.key(Key::End);
     assert(h.edit.state.caret == 11); // before the space the line wrapped after
+    h.key(Key::Right);
+    assert(h.edit.state.caret == 12);
+    h.key(Key::Left);
+    assert(h.edit.state.caret == 11);
     h.key(Key::Down);
     assert(h.edit.state.caret == 15); // "foo" has 3 columns: its end
     h.click(h.at(1, 1));
     assert(h.edit.state.caret == 13);
+
+    Harness word{editor("abcdefgh")};
+    word.edit.bounds.w = 8.0f + word.advance * 3.0f;
+    word.activate();
+    for (std::size_t i = 1; i <= word.text().size(); ++i) {
+        word.key(Key::Right, KeyModifiers::Shift);
+        assert(word.edit.state.caret == i && word.edit.state.selection_start() == 0);
+    }
 }
 
 void test_context_keeps_state() {

@@ -34,6 +34,9 @@ if (job.ready()) {
 ```
 
 `get()` waits if the job is not done, and rethrows any exception the work threw.
+When a worker calls `wait()` or `get()` on a queued job in its own pool, it runs
+that job itself. This lets a parent wait for its child even with one background
+slot. Keep dependencies acyclic. Completion callbacks still run in `pump()`.
 Work should capture copies or data nothing else writes while the job runs;
 the job system does not guard shared state.
 
@@ -98,6 +101,10 @@ jobs.
 A job system busy with other work never stalls a frame: `AssetServer::drain()`
 and `PathServer::drain()` do queued work on the calling thread while they wait,
 and apply results in request order whoever computed them.
+
+If a path cost or post-processing hook throws, `PathServer::drain()` delivers
+the successful paths, then rethrows the first failure in request order. Failed
+paths stay out of the cache. Cancelling a request also discards its error.
 
 To size the shared pool yourself, install one before creating worlds or servers
 (they keep the pool they started with) and keep it alive while they exist:

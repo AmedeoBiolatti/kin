@@ -185,7 +185,9 @@ std::size_t Editor::visual_step(i32 step, bool forward) {
     const std::optional<std::size_t> moved =
         caret_move(_w.text_style.font, view_of(_s.text, range), _s.caret - range.begin, step, _w.text_style.scale);
     if (moved) {
-        return std::min(range.begin + *moved, line_last_offset(line));
+        // The end boundary of a soft wrap belongs to the next line. Unlike
+        // End and pointer hits, an arrow is allowed to cross that boundary.
+        return range.begin + *moved;
     }
     return forward ? utf8_next_grapheme(_s.text, _s.caret) : utf8_prev_grapheme(_s.text, _s.caret);
 }

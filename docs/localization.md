@@ -244,7 +244,9 @@ localization (`Localization::localized_path`), so `assets.load<Image>("ui/title.
 and a voice cue's clip come in the player's language where the game has
 them. A load after a language change gets that language's file; handles kept
 from before still hold the old one, so load again when
-`Localization::generation()` changes.
+`Localization::generation()` changes. An async request finishes against the file
+selected when it was queued. `assets.unload(path)` releases the variant selected
+by the current language and leaves other cached variants alone.
 
 ## Text input
 

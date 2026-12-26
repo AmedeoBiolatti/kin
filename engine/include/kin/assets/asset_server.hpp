@@ -260,19 +260,7 @@ void AssetServer::commit(TypedLoadJob<T>& job) {
         return;
     }
 
-    if (job.error.has_value()) {
-        if (!_manager.is_current_storage<T>(job.path, job.storage)) {
-            if (!_manager.contains_key(job.key)) {
-                _assets.erase(record);
-            }
-            return;
-        }
-        record->second.state = LoadState::Failed;
-        _events.push_back({AssetEvent::Kind::Failed, job.path, infer_asset_type(job.path), job.request_id});
-        return;
-    }
-
-    if (!_manager.is_current_storage<T>(job.path, job.storage)) {
+    if (!_manager.is_current_storage_key(job.key, job.storage.get())) {
         // The request was unloaded or superseded while running. Its completion
         // must not repopulate a newer cache entry.
         if (!_manager.contains_key(job.key)) {
@@ -280,7 +268,12 @@ void AssetServer::commit(TypedLoadJob<T>& job) {
         }
         return;
     }
-    _manager.replace_loaded<T>(job.path, std::move(*job.staging));
+    if (job.error.has_value()) {
+        record->second.state = LoadState::Failed;
+        _events.push_back({AssetEvent::Kind::Failed, job.path, infer_asset_type(job.path), job.request_id});
+        return;
+    }
+    _manager.replace_loaded_key<T>(job.key, job.path, job.resolved, std::move(*job.staging));
     record->second.state = LoadState::Loaded;
     _events.push_back({AssetEvent::Kind::Added, job.path, infer_asset_type(job.path), job.request_id});
 

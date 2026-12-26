@@ -128,11 +128,20 @@ Status3D Terrains3D::update(EcsWorld& world, Scene3D& scene, World3D* physics) {
         }
         if (e.collision_dirty) {
             const Shape3D shape = terrain_shape3d(e.terrain);
-            if (e.body.valid())
-                (void)physics->set_shape(e.body, shape);
-            else
+            if (physics->contains(e.body)) {
+                if (!physics->set_shape(e.body, shape)) {
+                    errors.push_back(c.terrain.id + ": could not update terrain collision");
+                    return;
+                }
+            } else {
                 e.body = physics->create_body({.shape = shape, .motion = Body3DMotion::Static, .user_id = entity.id()});
+                if (!e.body.valid()) {
+                    errors.push_back(c.terrain.id + ": could not create terrain collision");
+                    return;
+                }
+            }
             e.physics = physics;
+            e.changed = {};
             e.collision_dirty = false;
         }
     });
@@ -143,7 +152,7 @@ Status3D Terrains3D::update(EcsWorld& world, Scene3D& scene, World3D* physics) {
         } else {
             ++it;
         }
-    return status3d(errors.empty(), std::move(errors));
+    return {errors.empty(), std::move(errors)};
 }
 
 Terrain3D* Terrains3D::terrain(EcsEntity entity) {

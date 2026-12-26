@@ -107,6 +107,14 @@ releases may change APIs.
 
 ### Fixed
 
+- Workers can wait for a queued child job even with a single background slot. Pathfinding reports exceptions
+  from cost and post-processing hooks without hanging, and direct paths respect diagonal and corner settings.
+- Scene saves preserve their creation time, refresh their update time and refuse to overwrite a slot during a
+  scene change before the new scene has entered.
+- Async assets finish loading in the language originally requested. Unloading selects the current language's
+  file. Driven servers finish loading assets before each tick even when drawing frames.
+- The caret in `ui2::TextEdit` can move across soft wraps with the arrow keys.
+- Terrain collision reports failed physics updates and retries them.
 - 3D: a state machine's `finished` condition fires for a state that does not repeat (it never did),
   and `.kinanimator` files accept it. A transition's `blend` time is used when the animator has no
   entry in `fades` for it, instead of being ignored.

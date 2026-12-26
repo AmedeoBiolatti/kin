@@ -272,10 +272,13 @@ const JsonValue* SceneSaves::kept(std::string_view scene) const {
 }
 
 SaveResult SceneSaves::write(EcsWorld& world, std::string_view slot, std::string title, std::string summary) {
+    if (_scene.empty()) {
+        return {.error = SaveErrorCode::SchemaMismatch, .message = "enter a scene before writing a scene save"};
+    }
     keep(world);
     SaveSlotInfo info;
     if (const SaveLoadResult earlier = _store.read_slot(slot); earlier.result.ok) {
-        info = earlier.info; // its creation time kept
+        info.created_at_unix = earlier.info.created_at_unix;
     }
     info.slot_id = std::string(slot);
     info.title = std::move(title);
