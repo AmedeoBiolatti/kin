@@ -134,6 +134,10 @@ releases may change APIs.
   components an entity's `Saved` keeps (as its scene or prefab file has it), and reads scenes and prefabs only from the
   content. Entity scripts outside the content folder are not run, Lua files must be text rather than compiled chunks,
   and scene scripts lose `load`, `loadfile` and `dofile`, as the guide already said.
+- Shipping builds ignore `--content` and `KIN_CONTENT` (`ContentSearch::allow_override` lets a game take them), and in
+  the browser the options in the page's address.
+- A shipped game's log keeps to 8 MB (`LoggerConfig::max_file_bytes`), and a Lua script that fails at every step is
+  logged once per message, as Python scripts are.
 - Scene saves preserve their creation time, refresh their update time and refuse to overwrite a slot during a
   scene change before the new scene has entered.
 - Async assets finish loading in the language originally requested. Unloading selects the current language's

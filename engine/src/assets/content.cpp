@@ -1025,6 +1025,11 @@ std::filesystem::path find_content_root(const ContentSearch& search, int argc, c
             override_source = "KIN_CONTENT";
         }
     }
+    if (override_path && !search.allow_override) {
+        KIN_LOG_WARN_F("content", "the game uses its own content only",
+                       (LogFields{{.name = "ignored", .value = std::string{override_source}}}));
+        override_path.reset();
+    }
     if (override_path) {
         std::filesystem::path root = use_content(*override_path, override_source);
         if (root.empty()) {

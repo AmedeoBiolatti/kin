@@ -356,6 +356,11 @@ void test_find_content_root(const fs::path& work, const fs::path& source) {
     char* split[] = {program, flag.data(), folder.data()};
     assert(kin::find_content_root({.name = "game", .dev_dir = {}}, 3, split) == source.lexically_normal());
 
+    // A shipping build's own content only, whatever the arguments say.
+    fs::create_directories(work / "own");
+    assert(kin::find_content_root({.name = "game", .dev_dir = work / "own", .allow_override = false}, 2, argv) ==
+           (work / "own").lexically_normal());
+
     // Nothing there: an empty root, the content not found.
     std::string missing = "--content=" + (work / "nowhere").string();
     char* none[] = {program, missing.data()};

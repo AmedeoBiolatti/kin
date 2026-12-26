@@ -55,6 +55,9 @@ struct LoggerConfig {
     bool sdl_sink = true;
     std::ostream* stream = nullptr;
     std::filesystem::path file_path;
+    // Where the file grows past this, it is renamed `<name>.older<extension>` (in place of the last one so named) and
+    // begun again: at most twice this is kept, with the latest lines. 0: no bound.
+    u64 max_file_bytes = 0;
     std::vector<LogEvent>* memory_events = nullptr;
 };
 

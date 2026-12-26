@@ -28,6 +28,7 @@ namespace {
 struct LoggerState {
     LoggerConfig config;
     std::ofstream file;
+    u64 file_bytes = 0;
     bool initialized = false;
 };
 
@@ -129,9 +130,39 @@ std::optional<LogEvent> apply_environment(LoggerConfig& config) {
 
 void open_file_sink(LoggerState& state) {
     state.file.close();
+    state.file.clear();
+    state.file_bytes = 0;
     if (!state.config.file_path.empty()) {
+        std::error_code error;
+        const std::uintmax_t bytes = std::filesystem::file_size(state.config.file_path, error);
+        state.file_bytes = error ? 0 : static_cast<u64>(bytes);
         state.file.open(state.config.file_path, std::ios::app);
     }
+}
+
+void write_file_line(LoggerState& state, const LogEvent& event) {
+    if (!state.file.is_open()) {
+        return;
+    }
+    const std::string line = format_log_json_line(event) + '\n';
+    const u64 limit = state.config.max_file_bytes;
+    if (limit > 0 && state.file_bytes > 0 && state.file_bytes + line.size() > limit) {
+        const std::filesystem::path& path = state.config.file_path;
+        std::filesystem::path older = path;
+        older.replace_filename(path.stem());
+        older += ".older";
+        older += path.extension();
+        state.file.close();
+        std::error_code error;
+        std::filesystem::rename(path, older, error);
+        if (error) {
+            std::filesystem::remove(path, error); // (its older lines are lost, not the bound)
+        }
+        open_file_sink(state);
+    }
+    state.file << line;
+    state.file.flush();
+    state.file_bytes += line.size();
 }
 
 void ensure_initialized_locked() {
@@ -162,10 +193,7 @@ void ensure_initialized_locked() {
         if (g_logger.config.stream) {
             *g_logger.config.stream << text << '\n';
         }
-        if (g_logger.file) {
-            g_logger.file << format_log_json_line(*warning) << '\n';
-            g_logger.file.flush();
-        }
+        write_file_line(g_logger, *warning);
         if (g_logger.config.memory_events) {
             g_logger.config.memory_events->push_back(*warning);
         }
@@ -191,10 +219,7 @@ void emit_locked(const LogEvent& event) {
     if (g_logger.config.stream) {
         *g_logger.config.stream << text << '\n';
     }
-    if (g_logger.file) {
-        g_logger.file << format_log_json_line(event) << '\n';
-        g_logger.file.flush();
-    }
+    write_file_line(g_logger, event);
     if (g_logger.config.memory_events) {
         g_logger.config.memory_events->push_back(event);
     }

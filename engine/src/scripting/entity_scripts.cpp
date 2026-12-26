@@ -56,10 +56,13 @@ std::unique_ptr<LuaScript> EntityScripts::Impl::make_script(const std::string& p
         .limits = config.runtime_limits,
         .on_error =
             [this, path](std::string_view message) {
+                std::string& kept = problems[path];
+                if (kept == message) {
+                    return; // told already: on_update fails at every step, for every entity that runs it
+                }
+                kept = std::string(message);
                 KIN_LOG_WARN_F("script", "script error",
-                               (LogFields{{.name = "script", .value = path},
-                                          {.name = "error", .value = std::string(message)}}));
-                problems[path] = std::string(message);
+                               (LogFields{{.name = "script", .value = path}, {.name = "error", .value = kept}}));
             },
     });
 }

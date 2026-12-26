@@ -182,6 +182,14 @@ struct ContentSearch {
     // The source content folder, read in place in development builds so edits
     // hot-reload. Empty in shipping builds.
     std::filesystem::path dev_dir;
+    // Whether --content and KIN_CONTENT may name other content. Not in a
+    // shipping build: it would bring its own scripts, and a link that starts
+    // the game can carry arguments.
+#if defined(KIN_SHIPPING)
+    bool allow_override = false;
+#else
+    bool allow_override = true;
+#endif
 };
 
 // kin_add_game sets KIN_GAME_CONTENT_NAME (and, outside shipping builds,

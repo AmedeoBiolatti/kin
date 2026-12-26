@@ -145,7 +145,9 @@ void configure_runtime_logging(const HeadlessOptions& options, const GameInfo* g
         std::error_code error;
         std::filesystem::create_directories(dir, error);
         std::filesystem::rename(dir / "log.txt", dir / "log.previous.txt", error);
+        std::filesystem::remove(dir / "log.older.txt", error);
         config.file_path = dir / "log.txt";
+        config.max_file_bytes = 4u * 1024u * 1024u;
     }
 #else
     (void)game;
@@ -209,6 +211,9 @@ ServicesConfig scene_app_services_config(const SceneAppConfig& config) {
 HeadlessOptions parse_headless_options(int argc, char** argv) {
     HeadlessOptions options;
     bool invalid_log_option = false;
+#if defined(KIN_SHIPPING) && defined(__EMSCRIPTEN__)
+    argc = std::min(argc, 1); // the page's address gives the rest (web/shell.html): anyone's link to the game
+#endif
     options.args.assign(argv, argv + argc);
 
     for (int i = 1; i < argc; ++i) {
