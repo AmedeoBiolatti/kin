@@ -153,6 +153,22 @@ void player_morphs() {
     player.update(0.5f); // rise at 0.5: +0.5 from its first frame, at half weight
     assert(near(player.morph_weights()[2][0], 1.25f, 1e-4f));
     player.clear_layers();
+    // A transition: from the weight there was to the new clip's, and to 0 into one that moves none.
+    player.play(&low);
+    player.transition_to(&high, 1.0f);
+    f32 before = 0;
+    for (int i = 0; i < 9; ++i) {
+        player.update(0.1f);
+        assert(player.morph_weights()[2][0] >= before && player.morph_weights()[2][0] <= 1);
+        before = player.morph_weights()[2][0];
+    }
+    player.update(0.2f);
+    assert(before > 0.9f && near(player.morph_weights()[2][0], 1));
+    player.transition_to(nullptr, 1.0f);
+    player.update(0.1f);
+    assert(player.morph_weights()[2][0] > 0.8f && player.morph_weights()[2][0] < 1);
+    player.update(1.0f);
+    assert(player.morph_weights().empty());
     player.play(nullptr);
     player.update(0.1f);
     assert(player.morph_weights().empty());

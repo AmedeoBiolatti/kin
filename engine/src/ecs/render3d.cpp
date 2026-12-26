@@ -42,7 +42,7 @@ Animated animated(const SkinnedMeshRenderer3D* skin, const ModelRenderer3D* rigi
 
 void bind_animator(Animator3D& a, const std::shared_ptr<const Model3D>& model, u32 index) {
     const auto& skeleton = model->skeletons[index];
-    if (a.bound_to(model) && a.player.skeleton() == &skeleton)
+    if (a.bound_to(model) && a.player.skeleton() == &skeleton && a.bound_library == a.library)
         return;
     a.events.clear();
     a.player.set_skeleton(&skeleton);
@@ -50,11 +50,70 @@ void bind_animator(Animator3D& a, const std::shared_ptr<const Model3D>& model, u
     a.player.clear_layers();
     a.bound = model.get();
     a.bound_model = model;
+    a.bound_library = a.library;
     a.applied.clear();
     a.applied_layers.clear();
+    a.layer_shares.clear();
     // The constraints' joints were looked up in the old skeleton, whose address a new one can take.
     for (IKConstraint3D& k : a.ik_constraints)
         k.resolved_for = nullptr;
+    for (SpringJoints3D& springs : a.springs)
+        springs.resolved_for = nullptr;
+    a.leaning = {};
+}
+
+// Leans `a` on by a step that took its entity from `was` to `place`.
+void lean_on(Animator3D& a, const Mat4f& was, const Mat4f& place, f32 dt) {
+    Animator3D::Leaning& l = a.leaning;
+    l.before = l.now;
+    if (!a.lean || !(dt > 0.0f))
+        return;
+    const auto at = [](const Mat4f& m) { return Vec3f{m.m[12], m.m[13], m.m[14]}; };
+    const Vec3f up = normalize(place.apply_vector({0, 1, 0})), pace = (at(place) - at(was)) / dt;
+    Vec3f push = (pace - l.pace) / dt;
+    l.pace = pace;
+    push = push - up * dot(push, up);
+    // (Nothing speeds up like that: it was put there.)
+    const f32 hard = length(push);
+    Vec3f want = hard < 200.0f ? push * (a.lean->amount / 9.81f) : Vec3f{};
+    const f32 most = std::tan(std::clamp(a.lean->max_degrees, 0.0f, 60.0f) * 0.017453293f);
+    if (const f32 far = length(want); far > most)
+        want = want * (most / far);
+    // Without swinging past; nine tenths of the way there after `seconds`.
+    const f32 w = 3.9f / std::max(a.lean->seconds, 1e-3f), fade = std::exp(-w * dt);
+    const Vec3f off = l.now - want, rush = l.rate + off * w;
+    l.now = want + (off + rush * dt) * fade;
+    l.rate = (l.rate - rush * (w * dt)) * fade;
+}
+
+// `pose` tipped over by `lean` (Animator3D::Leaning) about the model's origin, its entity standing at `placement`.
+void lean_over(Animator3D& a, const Skeleton3D& sk, const Mat4f& placement, Vec3f lean, Pose3D& pose) {
+    const Quatf stands = rotation_of(placement);
+    const Vec3f up{0, 1, 0};
+    const Quatf tip = rotation_between(up, up + stands.conjugate().rotate(lean));
+    const Mat4f over = sk.root_transform.inverse() * Mat4f::trs({}, tip) * sk.root_transform;
+    for (std::size_t j = 0; j < pose.joints.size(); ++j)
+        if (sk.parents[j] < 0) {
+            pose.joints[j].translation = over.apply(pose.joints[j].translation);
+            pose.joints[j].rotation = (rotation_of(over) * pose.joints[j].rotation).normalized();
+        }
+    if (a.leaning.head == -2)
+        a.leaning.head = find_joint(sk, human_joint_name(HumanJoint3D::Head));
+    if (a.leaning.head < 0)
+        return;
+    Quatf neck; // what the head hangs from, in the model's space
+    for (i32 j = sk.parents[static_cast<std::size_t>(a.leaning.head)]; j >= 0;
+         j = sk.parents[static_cast<std::size_t>(j)])
+        neck = pose.joints[static_cast<std::size_t>(j)].rotation * neck;
+    neck = rotation_of(sk.root_transform) * neck;
+    const Quatf back = slerp({}, tip.conjugate(), std::clamp(a.lean->level_head, 0.0f, 1.0f));
+    Quatf& head = pose.joints[static_cast<std::size_t>(a.leaning.head)].rotation;
+    head = (neck.conjugate() * back * neck * head).normalized();
+}
+
+const AnimClip3D* find_clip(const Model3D& model, u32 skeleton, const ClipLibrary3D* library, std::string_view name) {
+    const AnimClip3D* own = model.find_clip(name, skeleton);
+    return own || !library || name.empty() ? own : library->find(name, model.skeletons[skeleton]);
 }
 
 // Whether `key` is `parts` end to end: what the animators ask every frame, without building the string (the key is made
@@ -81,17 +140,17 @@ const std::string& clip_of_state(const Animator3D& a, const std::string& state) 
     return state;
 }
 
-f32 fade_for(const Animator3D& a, const std::string& from, const std::string& to) {
+f32 fade_for(const Animator3D& a, const std::string& from, const AnimTransition& taken) {
     for (const Animator3D::Fade& fade : a.fades) {
-        if ((fade.from.empty() || fade.from == from) && (fade.to.empty() || fade.to == to)) {
+        if ((fade.from.empty() || fade.from == from) && (fade.to.empty() || fade.to == taken.to)) {
             return fade.seconds;
         }
     }
-    return a.fade_seconds;
+    return taken.blend > 0.0f ? taken.blend : a.fade_seconds;
 }
 
 // What the base layer should be playing: the machine's state (stepped by one transition), or the clip named. `kind` and
-// `name` make the key that identifies it (a change of key crossfades); `blend` is the state's blend space, if any.
+// `name` make the key that identifies it (a change of key is a transition); `blend` is the state's blend space, if any.
 struct Wanted {
     std::string_view kind;
     const std::string* name = nullptr;
@@ -384,6 +443,30 @@ bool WorldRenderState3D::apply_time_of_day(Scene3D& scene) const {
     return applied;
 }
 
+const AnimClip3D* find_clip3d(EcsEntity actor, std::string_view name) {
+    if (!actor)
+        return nullptr;
+    const Animated target = animated(actor.get<SkinnedMeshRenderer3D>(), actor.get<ModelRenderer3D>());
+    const auto* animator = actor.get<Animator3D>();
+    return target.model ? find_clip(**target.model, target.skeleton, animator ? animator->library.get() : nullptr, name)
+                        : nullptr;
+}
+
+bool Animator3D::BlendSpace::matches_speed() const {
+    return match_speed.value_or(
+        std::none_of(entries.begin(), entries.end(), [](const BlendEntry& e) { return e.position.has_value(); }));
+}
+
+BlendPoint3D blend_point3d(const Animator3D::BlendSpace& space, const Animator3D::BlendEntry& entry,
+                           const AnimClip3D* clip) {
+    if (entry.position || entry.across || !clip)
+        return {clip, entry.position.value_or(0.0f), entry.across.value_or(0.0f)};
+    const ClipGait3D& gait = clip->gait;
+    if (!space.across.empty())
+        return {clip, gait.ahead, gait.across};
+    return {clip, gait.ahead < -0.5f * gait.speed() ? -gait.speed() : gait.speed()};
+}
+
 ActionToken3D play_action3d(EcsEntity actor, std::string_view name, ActionStart3D start) {
     if (!actor)
         return {};
@@ -397,9 +480,10 @@ ActionToken3D play_action3d(EcsEntity actor, std::string_view name, ActionStart3
         std::find_if(definitions->begin(), definitions->end(), [&](const auto& d) { return d.name == name; });
     if (found == definitions->end())
         return {};
-    const auto* clip = model->find_clip(found->clip, target.skeleton);
+    const auto* clip = find_clip(*model, target.skeleton, animator->library.get(), found->clip);
     auto options = found->playback;
-    options.mask_joint = found->mask_joint.empty() ? -1 : model->skeletons[target.skeleton].find(found->mask_joint);
+    options.mask_joint =
+        found->mask_joint.empty() ? -1 : find_joint(model->skeletons[target.skeleton], found->mask_joint);
     if (!clip || (!found->mask_joint.empty() && options.mask_joint < 0))
         return {};
     auto* own = actor.get_mut<Animator3D>();
@@ -439,6 +523,9 @@ u32 dispatch_animation_events3d(EcsWorld& world, const AnimationEventDispatch& d
 
 void WorldRenderState3D::animate(f32 dt) {
     ++_epoch;
+    ++_step;
+    _clock += dt;
+    _step_seconds = dt;
     const auto advance = [&](flecs::iter& it, size_t row, const SkinnedMeshRenderer3D* renderer,
                              const ModelRenderer3D* rigid, Animator3D& a, Transform3D* own) {
         a.events.clear();
@@ -451,8 +538,10 @@ void WorldRenderState3D::animate(f32 dt) {
                 a.player.clear_layers();
                 a.bound = nullptr;
                 a.bound_model.reset();
+                a.bound_library.reset();
                 a.applied.clear();
                 a.applied_layers.clear();
+                a.layer_shares.clear();
             }
             return;
         }
@@ -463,16 +552,20 @@ void WorldRenderState3D::animate(f32 dt) {
         // state it is in.
         Wanted want;
         f32 fade = a.fade_seconds;
+        bool loop = a.loop;
         if (a.machine) {
             if (a.state.empty()) {
                 a.state = a.machine->initial;
             }
-            if (const AnimTransition* t = evaluate(*a.machine, a.state, a.params)) {
+            // (The player may still hold the clip of another state, when the game has just set this one.)
+            const bool finished = a.player.finished() && key_is(a.applied, {"state:", a.state});
+            if (const AnimTransition* t = evaluate(*a.machine, a.state, a.params, finished)) {
                 if (t->to != a.state && !t->to.empty()) {
-                    fade = fade_for(a, a.state, t->to);
+                    fade = fade_for(a, a.state, *t);
                     a.state = t->to;
                 }
             }
+            loop = loop && std::find(a.once.begin(), a.once.end(), a.state) == a.once.end();
             const auto space = a.blend_spaces.find(a.state);
             want.kind = "state:";
             want.name = &a.state;
@@ -486,48 +579,95 @@ void WorldRenderState3D::animate(f32 dt) {
             want.name = &a.clip;
             want.clip = a.clip;
         }
+        a.player.set_root_motion(a.apply_root_motion || a.remove_root_motion, a.root_motion_axes);
+        const auto* world = it.entity(row).get<WorldTransform3D>();
+        const Mat4f place = world ? world->matrix : Mat4f{};
+        BlendPlayback3D blend{.loop = loop};
+        if (want.blend) {
+            blend.match_speed = want.blend->matches_speed();
+            blend.parameter = a.params.get_float(want.blend->parameter);
+            blend.across = want.blend->across.empty() ? 0.0f : a.params.get_float(want.blend->across);
+            // The steps of a character drawn twice as large are twice as long.
+            if (const f32 size = length(place.apply_vector({0, 0, 1})); blend.match_speed && size > 0.0f) {
+                blend.parameter /= size;
+                blend.across /= size;
+            }
+        }
         const bool first = a.applied.empty();
         if (!key_is(a.applied, {want.kind, *want.name})) {
             a.applied = std::string(want.kind) + *want.name;
             const f32 seconds = first ? 0.0f : fade;
+            // From a walk to a run, or to a crouch: with the foot it is on.
             if (want.blend) {
                 std::vector<BlendPoint3D> points;
                 for (const Animator3D::BlendEntry& e : want.blend->entries) {
-                    points.push_back({model->find_clip(e.clip, index), e.position});
+                    points.push_back(blend_point3d(*want.blend, e, find_clip(*model, index, a.library.get(), e.clip)));
                 }
-                a.player.crossfade_to_blend(points, a.params.get_float(want.blend->parameter), seconds, a.loop);
+                blend.phase = loop ? a.player.in_step(points) : 0.0f;
+                a.player.transition_to_blend(points, blend, seconds);
             } else {
-                a.player.crossfade_to(model->find_clip(want.clip, index), seconds, a.loop);
+                const AnimClip3D* clip = find_clip(*model, index, a.library.get(), want.clip);
+                a.player.transition_to(clip, seconds, loop, loop ? a.player.in_step(clip) : 0.0f);
             }
         }
-        if (a.machine && want.blend) {
-            a.player.set_blend_parameter(a.params.get_float(want.blend->parameter));
-        }
+        if (want.blend)
+            a.player.set_blend_parameter(blend.parameter, blend.across);
         a.player.set_speed(a.speed);
-        a.player.set_loop(a.loop);
-        a.player.set_root_motion(a.apply_root_motion || a.remove_root_motion, a.root_motion_axes);
-        // Layers over the base, as data: the clip by name and the mask by its joint, looked up when they change.
+        a.player.set_loop(loop);
+        // Layers over the base, as data: the clip by name and the mask by its joint, looked up when they change. What
+        // the picture differs by then is carried over, as with a change of state.
+        std::optional<f32> easing;
+        const auto change = [&](f32 seconds) {
+            if (!easing)
+                a.player.begin_change();
+            easing = std::max(easing.value_or(0.0f), seconds);
+        };
         a.applied_layers.resize(a.layers.size());
+        a.layer_shares.resize(a.layers.size(), 0.0f);
         for (std::size_t i = 0; i < a.layers.size(); ++i) {
             const Animator3D::LayerConfig& config = a.layers[i];
             AnimationPlayer3D::Layer& layer = a.player.layer(static_cast<u32>(i));
             if (!key_is(a.applied_layers[i], {config.clip, "|", config.mask_joint, config.include_root ? "+" : "-"})) {
                 a.applied_layers[i] = config.clip + "|" + config.mask_joint + (config.include_root ? "+" : "-");
-                layer.clip = config.clip.empty() ? nullptr : model->find_clip(config.clip, index);
+                change(config.fade_seconds);
+                layer.clip = config.clip.empty() ? nullptr : find_clip(*model, index, a.library.get(), config.clip);
                 layer.time = 0.0f;
-                const i32 joint = config.mask_joint.empty() ? -1 : skeleton.find(config.mask_joint);
+                const i32 joint = config.mask_joint.empty() ? -1 : find_joint(skeleton, config.mask_joint);
                 layer.mask =
                     joint >= 0 ? PoseMask3D::subtree(skeleton, joint, 1.0f, config.include_root) : PoseMask3D{};
             }
-            layer.weight = config.weight;
+            f32 share = 1.0f;
+            if (!config.parameter.empty()) {
+                const f32 asked = a.params.get_bool(config.parameter)
+                                      ? 1.0f
+                                      : std::clamp(a.params.get_float(config.parameter), 0.0f, 1.0f);
+                const f32 step = !a.playing                               ? 0.0f
+                                 : first || !(config.fade_seconds > 0.0f) ? 1.0f
+                                                                          : dt / config.fade_seconds;
+                f32& now = a.layer_shares[i];
+                if (now <= 0.0f && asked > 0.0f)
+                    layer.time = 0.0f;
+                now += std::clamp(asked - now, -step, step);
+                share = now;
+            }
+            layer.weight = config.weight * share;
             layer.speed = config.speed;
             layer.loop = config.loop;
             layer.additive = config.additive;
         }
         for (std::size_t i = a.layers.size(); i < a.player.layer_count(); ++i) {
-            a.player.layer(static_cast<u32>(i)).clip = nullptr;
+            AnimationPlayer3D::Layer& layer = a.player.layer(static_cast<u32>(i));
+            if (layer.clip)
+                change(a.fade_seconds);
+            layer.clip = nullptr;
         }
+        if (easing)
+            a.player.end_change(*easing);
         if (a.playing) {
+            a.step_moved = !(place == a.step_place);
+            lean_on(a, a.step && a.step + 1 == _step ? a.step_place : place, place, dt);
+            a.step_place = place;
+            a.step = _step;
             a.player.update(dt,
                             a.event_tracks ? std::span<const ClipEventTrack3D>{*a.event_tracks}
                                            : std::span<const ClipEventTrack3D>{},
@@ -609,11 +749,11 @@ void WorldRenderState3D::solve_ik(Animator3D& a, const Skeleton3D& sk, const Pos
         if (k.resolved_for != &sk) {
             k.resolved.clear();
             for (const std::string& name : k.joints) {
-                k.resolved.push_back(sk.find(name));
+                k.resolved.push_back(find_joint(sk, name));
             }
             k.resolved_toes.clear();
             for (const std::string& name : k.toe_joints) {
-                k.resolved_toes.push_back(name.empty() ? -1 : sk.find(name));
+                k.resolved_toes.push_back(name.empty() ? -1 : find_joint(sk, name));
             }
             k.resolved_for = &sk;
         }
@@ -804,8 +944,15 @@ void WorldRenderState3D::solve_ik(Animator3D& a, const Skeleton3D& sk, const Pos
     a.ik_dt = 0.0f;
 }
 
-void WorldRenderState3D::solve_pose(Animator3D& a, const Skeleton3D& sk, const Pose3D& base, const Mat4f& entity_matrix,
-                                    const flecs::world& ecs, u64 epoch, const PoseOverride3D* presented) {
+void WorldRenderState3D::solve_pose(Animator3D& a, const Skeleton3D& sk, const Pose3D& clips,
+                                    const Mat4f& entity_matrix, const flecs::world& ecs, u64 epoch, f32 alpha,
+                                    const PoseOverride3D* presented) {
+    const Vec3f lean = a.lean ? lerp(a.leaning.before, a.leaning.now, alpha) : Vec3f{};
+    if (length_squared(lean) > 1e-10f) {
+        _leaning_pose = clips;
+        lean_over(a, sk, entity_matrix, lean, _leaning_pose);
+    }
+    const Pose3D& base = length_squared(lean) > 1e-10f ? _leaning_pose : clips;
     if (!a.ik_constraints.empty()) {
         solve_ik(a, sk, base, entity_matrix, ecs, epoch);
     } else {
@@ -814,10 +961,23 @@ void WorldRenderState3D::solve_pose(Animator3D& a, const Skeleton3D& sk, const P
     }
     const PoseOverride3D& o = presented ? *presented : a.pose_override;
     const u32 n = sk.joint_count();
-    if (o.weights.size() != n || o.position.size() != n || o.rotation.size() != n) {
-        return;
+    const bool overridden = o.weights.size() == n && o.position.size() == n && o.rotation.size() == n;
+    if (overridden)
+        apply_override(a, sk, o, entity_matrix.inverse());
+    if (!a.springs.empty()) {
+        // By the time this picture is of; one of a time already drawn has them as they were.
+        const f64 now = _clock - f64(1.0f - alpha) * _step_seconds;
+        const f32 dt = std::max(f32(now - a.sprung), 0.0f);
+        a.sprung = std::max(a.sprung, now);
+        for (SpringJoints3D& springs : a.springs)
+            swing_joints(springs, sk, entity_matrix, dt, a.ik_pose, a.ik_world,
+                         overridden ? std::span<const f32>{o.weights} : std::span<const f32>{});
     }
-    const Mat4f to_model = entity_matrix.inverse();
+}
+
+void WorldRenderState3D::apply_override(Animator3D& a, const Skeleton3D& sk, const PoseOverride3D& o,
+                                        const Mat4f& to_model) {
+    const u32 n = sk.joint_count();
     // Parent first. A joint with a share takes the body's rotation (more or less of it), and the body's place when its
     // parent has less share than it does: the top of the ragdolled part. The rest of the part keeps the pose's bone
     // lengths.
@@ -845,26 +1005,26 @@ void WorldRenderState3D::apply_ik() {
     _skinned.each([&](flecs::iter& it, size_t, const WorldTransform3D& world, const SkinnedMeshRenderer3D& renderer,
                       Animator3D* animator, const RenderTransform3D*) {
         const Model3D* model = renderer.model.get();
-        if (!animator || (animator->ik_constraints.empty() && animator->pose_override.empty()) || !model ||
+        if (!animator || (!animator->adjusts_pose() && animator->pose_override.empty()) || !model ||
             !has_skin(*model)) {
             return;
         }
         const Skeleton3D& skeleton = model->skeletons[0];
         if (animator->bound_to(renderer.model) && animator->player.skeleton() == &skeleton) {
-            solve_pose(*animator, skeleton, animator->player.pose(), world.matrix, it.world(), _epoch);
+            solve_pose(*animator, skeleton, animator->player.pose(), world.matrix, it.world(), _epoch, 1.0f);
         }
     });
     // Models whose animated nodes an animator plays, with constraints on those nodes (a turret's look-at).
     _models.each([&](flecs::entity entity, const WorldTransform3D& world, const ModelRenderer3D& renderer,
                      const RenderTransform3D*, Animator3D* animator) {
         const Model3D* model = renderer.model.get();
-        if (!animator || (animator->ik_constraints.empty() && animator->pose_override.empty()) || !model ||
+        if (!animator || (!animator->adjusts_pose() && animator->pose_override.empty()) || !model ||
             model->node_skeleton < 0 || static_cast<std::size_t>(model->node_skeleton) >= model->skeletons.size()) {
             return;
         }
         const Skeleton3D& skeleton = model->skeletons[static_cast<std::size_t>(model->node_skeleton)];
         if (animator->bound_to(renderer.model) && animator->player.skeleton() == &skeleton) {
-            solve_pose(*animator, skeleton, animator->player.pose(), world.matrix, entity.world(), _epoch);
+            solve_pose(*animator, skeleton, animator->player.pose(), world.matrix, entity.world(), _epoch, 1.0f);
         }
     });
 }
@@ -1173,8 +1333,25 @@ void WorldRenderState3D::apply_morphs(Renderer3D& renderer) {
     });
 }
 
+f32 WorldRenderState3D::drawn_alpha(const Animator3D& a, const Mat4f& world, const Mat4f& placement) const {
+    const bool moved = a.step_moved || !(world == a.step_place);
+    return a.step != _step || (moved && placement == world) ? 1.0f : std::clamp(_alpha, 0.0f, 1.0f);
+}
+
+const Pose3D& WorldRenderState3D::drawn_pose(const Animator3D& a, f32 alpha) {
+    if (!(alpha < 1.0f))
+        return a.player.pose();
+    blend_poses(a.player.previous_pose(), a.player.pose(), alpha, _drawn_pose);
+    return _drawn_pose;
+}
+
 void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentation, const PosePresentation3D& poses,
                                  const IKPresentation3D& ik, f32 alpha) {
+    struct AlphaGuard {
+        f32& value;
+        ~AlphaGuard() { value = 1.0f; }
+    } alpha_guard{_alpha};
+    _alpha = alpha;
     struct Guard {
         const Presentation3D*& value;
         ~Guard() { value = nullptr; }
@@ -1277,9 +1454,10 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
             if (playing || (override && !override->empty())) {
                 if (!playing)
                     _rest_pose.joints = skeleton.rest;
-                const Pose3D& base = playing ? animator->player.pose() : _rest_pose;
-                if (animator->ik_constraints.empty() && override->empty()) {
-                    animator->player.joint_matrices(_pose_scratch);
+                const f32 between = playing ? drawn_alpha(*animator, world.matrix, *placement) : 1.0f;
+                const Pose3D& base = playing ? drawn_pose(*animator, between) : _rest_pose;
+                if (!animator->adjusts_pose() && override->empty()) {
+                    compute_joint_matrices(skeleton, base, _pose_scratch);
                     if (!animator->ik_world.empty()) {
                         animator->ik_world.clear();
                         animator->ik_pose.joints.clear();
@@ -1288,7 +1466,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
                     // The clips' pose with the constraints solved on it (and the physics override over that), in this
                     // frame's place of the entity.
                     if (!attachment_pose_prepared(it.entity(row).id()))
-                        solve_pose(*animator, skeleton, base, *placement, it.world(), _epoch,
+                        solve_pose(*animator, skeleton, base, *placement, it.world(), _epoch, between,
                                    &pose_override_for(it.entity(row), *animator));
                     world_to_joint_matrices(skeleton, animator->ik_world, _pose_scratch);
                 }
@@ -1488,8 +1666,10 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
             static_cast<std::size_t>(model.node_skeleton) < model.skeletons.size()) {
             const Skeleton3D& skeleton = model.skeletons[static_cast<std::size_t>(model.node_skeleton)];
             if (animator->bound_to(renderer.model) && animator->player.skeleton() == &skeleton) {
-                if (animator->ik_constraints.empty() && animator->pose_override.empty()) {
-                    compute_world_matrices(skeleton, animator->player.pose(), _pose_scratch);
+                const f32 between = drawn_alpha(*animator, world.matrix, *placement);
+                const Pose3D& pose = drawn_pose(*animator, between);
+                if (!animator->adjusts_pose() && animator->pose_override.empty()) {
+                    compute_world_matrices(skeleton, pose, _pose_scratch);
                     if (!animator->ik_world.empty()) {
                         animator->ik_world.clear();
                         animator->ik_pose.joints.clear();
@@ -1497,7 +1677,7 @@ void WorldRenderState3D::collect(Scene3D& scene, const Presentation3D& presentat
                     nodes = _pose_scratch;
                 } else {
                     if (!attachment_pose_prepared(entity.id()))
-                        solve_pose(*animator, skeleton, animator->player.pose(), *placement, entity.world(), _epoch,
+                        solve_pose(*animator, skeleton, pose, *placement, entity.world(), _epoch, between,
                                    &pose_override_for(entity, *animator));
                     nodes = animator->ik_world;
                 }

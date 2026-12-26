@@ -274,7 +274,7 @@ inline void install(SceneSession3DContext& scene) {
         velocity.y = 0;
         if (length_squared(velocity) < .04f)
             return;
-        const float side = event.value == "left" ? -.12f : .12f;
+        const float side = event.value == "left" ? .12f : -.12f; // it faces +Z, with +X to its left
         const auto position = controller->state.position + controller->facing.rotate({side, .04f, 0});
         dust.get_mut<ParticleEmitter3D>()->system.burst_at(position, 3);
         if (game->footstep_count < game->footstep_positions.size())

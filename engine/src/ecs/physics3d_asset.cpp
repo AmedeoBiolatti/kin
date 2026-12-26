@@ -67,6 +67,8 @@ void register_character3d_components(EcsWorld& world) {
     if (!registry.find("CharacterAnimationLink3D"))
         registry.native<CharacterAnimationLink3D>("CharacterAnimationLink3D")
             .field("speed", &CharacterAnimationLink3D::speed)
+            .field("forward", &CharacterAnimationLink3D::forward)
+            .field("sideways", &CharacterAnimationLink3D::sideways)
             .field("airborne", &CharacterAnimationLink3D::airborne)
             .field("crouching", &CharacterAnimationLink3D::crouching)
             .field("vertical", &CharacterAnimationLink3D::vertical)
@@ -98,7 +100,7 @@ Vec3f world_scale(EcsEntity entity) {
 }
 } // namespace
 std::vector<std::string> resolve_physics3d_assets_impl(EcsWorld& world, PhysicsAssets3D& assets,
-                                                  std::span<const EcsId> selected) {
+                                                       std::span<const EcsId> selected) {
     std::vector<std::string> errors;
     std::vector<EcsEntity> colliders, characters;
     if (selected.empty()) {
@@ -171,8 +173,7 @@ std::vector<std::string> resolve_physics3d_assets_impl(EcsWorld& world, PhysicsA
         }
     return errors;
 }
-Status3D resolve_physics3d_assets(EcsWorld& world, PhysicsAssets3D& assets,
-                                                  std::span<const EcsId> selected) {
+Status3D resolve_physics3d_assets(EcsWorld& world, PhysicsAssets3D& assets, std::span<const EcsId> selected) {
     auto errors = resolve_physics3d_assets_impl(world, assets, selected);
     const bool accepted = errors.empty();
     return status3d(accepted, std::move(errors));

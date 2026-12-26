@@ -1,3 +1,4 @@
+#include "../assets/source_stamp.hpp"
 #include "../scripting/lua_scene3d.hpp"
 #include "scene_identity3d.hpp"
 
@@ -391,27 +392,8 @@ bool runtime_script_field(std::string_view component, std::string_view field) {
         "Collider3D",  "RigidBody3D",     "CharacterController3D", "CharacterAnimationLink3D", "ParticleEmitter3D"};
     return std::ranges::find(configuration, component) == std::end(configuration);
 }
-struct SourceStamp {
-    std::optional<std::filesystem::file_time_type> time;
-    std::optional<u64> size;
-    std::weak_ptr<const ContentPack> pack; // identity only; does not pin archive mappings
-    bool operator==(const SourceStamp& other) const {
-        return time == other.time && size == other.size && !pack.owner_before(other.pack) &&
-               !other.pack.owner_before(pack);
-    }
-};
-SourceStamp stamp(const std::filesystem::path& source) {
-    const auto pack = content_pack_for(source);
-    const auto disk = pack ? pack->file() : source;
-    std::error_code error;
-    const auto time = std::filesystem::last_write_time(disk, error);
-    SourceStamp result;
-    if (!error)
-        result.time = time;
-    result.size = content_file_size(source);
-    result.pack = pack;
-    return result;
-}
+using detail::SourceStamp;
+using detail::stamp;
 void append(std::vector<std::string>& to, const std::vector<std::string>& from) {
     to.insert(to.end(), from.begin(), from.end());
 }
@@ -750,8 +732,12 @@ struct SceneSession3D::Data {
         inspect_components<AnimatorAsset3D>(state.world.raw(), [&](flecs::entity, const AnimatorAsset3D& animator) {
             if (!animator.asset.id.empty())
                 watch(state, animator.asset.id);
-            if (animator.configuration)
+            if (animator.configuration) {
                 watch(state, animator.configuration->machine_asset);
+                if (const auto& library = animator.configuration->library)
+                    for (const auto& source : library->source_files())
+                        watch(state, source);
+            }
         });
         inspect_components<Animator>(state.world.raw(), [&](flecs::entity, const Animator& animator) {
             if (!animator.asset.id.empty())
@@ -789,8 +775,12 @@ struct SceneSession3D::Data {
         }
         if (const auto* c = entity.get<AnimatorAsset3D>()) {
             watch(state, c->asset.id);
-            if (c->configuration)
+            if (c->configuration) {
                 watch(state, c->configuration->machine_asset);
+                if (const auto& library = c->configuration->library)
+                    for (const auto& source : library->source_files())
+                        watch(state, source);
+            }
         }
         if (const auto* c = entity.get<Animator>(); c && !c->asset.id.empty())
             watch(state, c->asset.id);

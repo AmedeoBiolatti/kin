@@ -21,6 +21,7 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--binary',type=Path,required=True)
     parser.add_argument('--model',type=Path,required=True)
+    parser.add_argument('--character',type=Path,help='content with a survivor.glb and its animations')
     parser.add_argument('--output',type=Path,required=True)
     args=parser.parse_args()
     if available_mib()<2048:
@@ -40,9 +41,11 @@ def main():
         if candidates:env['XAUTHORITY']=str(max(candidates,key=lambda p:p.stat().st_mtime_ns))
     peak=0;started=time.monotonic();serial=0;transcript=[]
     with (output/'stderr.log').open('w') as log:
-        process=subprocess.Popen([str(args.binary.resolve()),'--root',str(root),'--model','crate.glb',
-                                  '--width=640','--height=480','--server'],cwd=output,env=env,
-                                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log)
+        def start(*what):
+            return subprocess.Popen([str(args.binary.resolve()),*what,
+                                     '--width=640','--height=480','--server'],cwd=output,env=env,
+                                    stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log)
+        process=start('--root',str(root),'--model','crate.glb')
         def rpc(method,**params):
             nonlocal serial,peak
             serial+=1;request={'id':serial,'method':method,'params':params}
@@ -128,6 +131,25 @@ def main():
             timings=json.loads((output/'timings.json').read_text())
             assert any(row['name']=='render3d.cpu' and row['calls']>0 for row in timings['summary'])
             assert 'render3d.cpu' in (output/'profile.log').read_text()
+            if args.character:
+                # A character played by its animator: what moves it, and a mistake in its file. The animator is in a
+                # folder with the model, and names its machine from the one above.
+                cast=root/'animations';cast.mkdir()
+                for name in ['kenney-character/survivor.glb','animations/survivor.kinanimator','animations/survivor.kinanim']:
+                    shutil.copyfile(args.character/name,cast/Path(name).name)
+                animator=cast/'survivor.kinanimator';good_animator=animator.read_text()
+                process=start('--model',str(cast/'survivor.glb'),'--animator',str(animator),'--set','speed=4')
+                rpc('sim.tick',count=60)
+                now=state()['animator'];first=now['position'][2]
+                assert now['state']=='ground' and now['clips'].get('Run',0)>.5 and 3.5<first<4.5,now
+                plain=shot('character');assert action('skeleton')['skeleton'] and shot('character-joints')!=plain
+                assert action('action1')['animator']['actions_playing']==1
+                animator.write_text('{')
+                failed=action('reload');assert failed['reloads']==1 and failed['reload_error'] and failed['animator']['position'][2]>first
+                animator.write_text(good_animator.replace('{"clip": "Idle"}, {"clip": "Run"}','{"clip": "Idle"}, {"clip": "Walk"}'))
+                changed=action('reload');now=changed['animator'];assert changed['reloads']==2 and not changed['reload_error']
+                assert now['clips'].get('Walk',0)>.5 and now['parameters']['speed']==4 and now['position'][2]>first,now
+                rpc('server.shutdown');assert process.wait(timeout=5)==0
             report={'passed':True,'peak_preview_rss_mib':peak,'elapsed_seconds':time.monotonic()-started,'inspection_modes':list(images)}
             (output/'result.json').write_text(json.dumps(report,indent=2)+'\n')
             print(json.dumps(report));print('Artifacts: '+str(output));return 0

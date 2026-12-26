@@ -12,6 +12,7 @@
 #include <kin/render3d/model3d.hpp>
 #include <kin/render3d/model_geometry3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
+#include <kin/render3d/retarget3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
 
 #define CGLTF_IMPLEMENTATION
@@ -304,6 +305,16 @@ public:
         return std::move(_out);
     }
 
+    // The skeletons and clips alone. In a file without a skin (an armature exported with nothing on it) the nodes its
+    // animations move are the skeleton.
+    ModelData3D read_clips() {
+        build_skins();
+        if (_out.skeletons.empty())
+            build_node_skeleton(_data->scene ? _data->scene : _data->scenes_count ? &_data->scenes[0] : nullptr);
+        build_clips();
+        return std::move(_out);
+    }
+
 private:
     struct SkinInfo {
         bool ok = false;
@@ -526,6 +537,19 @@ private:
         }
         if (marked == 0) {
             return;
+        }
+        if (!_sink) {
+            // The clips alone, for another skeleton: which joints these are is told by all of them, and exporters leave
+            // out the keys of those that keep still. (A tree's top is marked when any of it is.)
+            for (std::size_t i = 0; i < count; ++i) {
+                const cgltf_node* top = &_data->nodes[i];
+                while (top->parent)
+                    top = top->parent;
+                if (!moved[i] && moved[static_cast<std::size_t>(top - _data->nodes)]) {
+                    moved[i] = 1;
+                    ++marked;
+                }
+            }
         }
         if (marked > max_skin_joints) {
             unsupported("animated node hierarchy exceeds the joint limit; split the model",
@@ -1040,6 +1064,8 @@ private:
             for (cgltf_size ci = 0; ci < animation.channels_count; ++ci) {
                 const cgltf_animation_channel& channel = animation.channels[ci];
                 if (channel.target_path == cgltf_animation_path_type_weights) {
+                    if (!_sink)
+                        continue; // the clips alone: there are no parts
                     const auto parts =
                         channel.target_node ? _morph_parts.find(channel.target_node) : _morph_parts.end();
                     if (parts == _morph_parts.end()) {
@@ -1115,6 +1141,12 @@ private:
         }
         for (AnimClip3D& clip : node_clips) {
             _out.clips.push_back(std::move(clip));
+        }
+        for (u32 index = 0; index < _out.skeletons.size(); ++index) {
+            if (const Humanoid3D body = find_humanoid(_out.skeletons[index]))
+                for (AnimClip3D& clip : _out.clips)
+                    if (clip.skeleton == index)
+                        clip.gait = measure_gait(clip, _out.skeletons[index], body);
         }
     }
 
@@ -1273,6 +1305,17 @@ GltfData parse_gltf(std::string_view bytes, const std::filesystem::path& path, s
     return owned;
 }
 
+// A file that the glTF at `path` names, as a source of what is made from it; not when it is not read: a data: URI, or
+// one that leads out of the content (see texture()).
+void add_source(std::vector<std::filesystem::path>& files, const std::filesystem::path& path, const char* uri) {
+    if (!uri || std::strncmp(uri, "data:", 5) == 0 || outside_content(path, uri))
+        return;
+    std::string decoded = uri;
+    cgltf_decode_uri(decoded.data());
+    decoded.resize(std::strlen(decoded.c_str()));
+    files.push_back((path.parent_path() / decoded).lexically_normal());
+}
+
 class Loader {
 public:
     using TextureResolver =
@@ -1294,18 +1337,10 @@ public:
         _data = owned.get();
         Model3D model;
         model.source_files.push_back(_path.lexically_normal());
-        const auto dependency = [&](const char* uri) {
-            if (!uri || std::strncmp(uri, "data:", 5) == 0 || outside_content(_path, uri))
-                return; // not read: see texture()
-            std::string decoded = uri;
-            cgltf_decode_uri(decoded.data());
-            decoded.resize(std::strlen(decoded.c_str()));
-            model.source_files.push_back((_path.parent_path() / decoded).lexically_normal());
-        };
         for (cgltf_size i = 0; i < _data->buffers_count; ++i)
-            dependency(_data->buffers[i].uri);
+            add_source(model.source_files, _path, _data->buffers[i].uri);
         for (cgltf_size i = 0; i < _data->images_count; ++i)
-            dependency(_data->images[i].uri);
+            add_source(model.source_files, _path, _data->images[i].uri);
         std::ranges::sort(model.source_files);
         model.source_files.erase(std::unique(model.source_files.begin(), model.source_files.end()),
                                  model.source_files.end());
@@ -1767,6 +1802,28 @@ Result3D<ModelData3D> read_model_data(std::string_view bytes, const std::filesys
     std::string why;
     if (!read_model_data_impl(bytes, path, value, &why))
         return {std::nullopt, {"read_model_data: " + why}};
+    return result3d(std::move(value));
+}
+
+Result3D<ModelData3D> read_model_clips(const std::filesystem::path& path) {
+    const auto fail = [&](const std::string& why) {
+        return Result3D<ModelData3D>{std::nullopt, {"read_model_clips(" + path.string() + "): " + why}};
+    };
+    const std::optional<std::string> bytes = read_content_file(path);
+    if (!bytes)
+        return fail("cannot be read");
+    std::string why;
+    const auto owned = parse_gltf(*bytes, path, why);
+    if (!owned)
+        return fail(why);
+    ModelData3D value = GltfReader{owned.get(), path.string()}.read_clips();
+    if (value.clips.empty())
+        return fail(value.asset_diagnostics.empty() ? "it has no animation of a skeleton"
+                                                    : value.asset_diagnostics.front());
+    value.asset_diagnostics.clear(); // of a skin no clip needs
+    value.source_files.push_back(path.lexically_normal());
+    for (cgltf_size i = 0; i < owned->buffers_count; ++i)
+        add_source(value.source_files, path, owned->buffers[i].uri);
     return result3d(std::move(value));
 }
 

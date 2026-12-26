@@ -970,7 +970,7 @@ void WorldPhysicsState3D::characters_from_world() {
         const CharacterAnimationLink3D* link = e.get<CharacterAnimationLink3D>();
         if (link != nullptr) {
             if (Animator3D* animator = e.get_mut<Animator3D>()) {
-                drive_character_animator(*animator, state, _physics, *link);
+                drive_character_animator(*animator, state, _physics, *link, c.rotation);
                 if (traversal.enabled) {
                     drive_traversal_animator(*animator, traversal, *link, state.up);
                     sample_hands(c, traversal, *link, *animator);
@@ -2028,7 +2028,7 @@ bool WorldPhysicsState3D::set_ragdoll_subtree(flecs::entity entity, std::string_
     if (r == nullptr || renderer == nullptr || !renderer->model || renderer->model->skeletons.empty()) {
         return false;
     }
-    const i32 joint = renderer->model->skeletons[0].find(joint_name);
+    const i32 joint = find_joint(renderer->model->skeletons[0], joint_name);
     for (std::size_t k = 0; k < r->joint.size(); ++k) {
         if (r->joint[k] == joint) {
             _physics.set_ragdoll_subtree(r->ragdoll, static_cast<i32>(k), weight);
@@ -2454,15 +2454,13 @@ Animator3D locomotion_animator(const LocomotionClips3D& clips) {
     a.machine = machine;
     Animator3D::BlendSpace space;
     space.parameter = clips.speed_param;
-    if (!clips.idle.empty()) {
-        space.entries.push_back({clips.idle, 0.0f});
-    }
-    if (!clips.walk.empty()) {
-        space.entries.push_back({clips.walk, clips.walk_speed});
-    }
-    if (!clips.run.empty()) {
-        space.entries.push_back({clips.run, clips.run_speed});
-    }
+    const auto add = [&](const std::string& clip, f32 speed) {
+        if (!clip.empty())
+            space.entries.push_back({clip, clips.match_speed ? std::nullopt : std::optional{speed}});
+    };
+    add(clips.idle, 0.0f);
+    add(clips.walk, clips.walk_speed);
+    add(clips.run, clips.run_speed);
     a.blend_spaces["ground"] = space;
     a.fade_seconds = clips.fade_seconds;
     a.remove_root_motion = true;
@@ -2470,11 +2468,19 @@ Animator3D locomotion_animator(const LocomotionClips3D& clips) {
 }
 
 void drive_character_animator(Animator3D& animator, const CharacterState3D& state, const World3D& world,
-                              const CharacterAnimationLink3D& link) {
+                              const CharacterAnimationLink3D& link, Quatf facing) {
     const bool on_ground = state.ground == CharacterGround3D::OnGround;
     if (!link.speed.empty()) {
         animator.params.set_float(link.speed, on_ground ? state.ground_speed
                                                         : length(Vec3f{state.velocity.x, 0.0f, state.velocity.z}));
+    }
+    // Over the ground, as the character sees it: it faces +Z, with +X to its left.
+    const Vec3f way = state.velocity - state.ground_velocity, flat = way - state.up * dot(way, state.up);
+    if (!link.forward.empty()) {
+        animator.params.set_float(link.forward, dot(flat, facing.rotate({0, 0, 1})));
+    }
+    if (!link.sideways.empty()) {
+        animator.params.set_float(link.sideways, -dot(flat, facing.rotate({1, 0, 0})));
     }
     if (!link.airborne.empty()) {
         animator.params.set_bool(link.airborne, !on_ground);
