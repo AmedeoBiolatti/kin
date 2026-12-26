@@ -84,7 +84,7 @@ std::unique_ptr<LuaVm> LuaScript::make_vm(const Dependencies& dependencies) cons
                 throw std::runtime_error("module '" + module + "' could not be read");
             }
             const std::string chunk_name = "@" + path->lexically_relative(root).generic_string();
-            sol::load_result chunk = view.load(*code, chunk_name);
+            sol::load_result chunk = view.load(*code, chunk_name, sol::load_mode::text);
             if (!chunk.valid()) {
                 const sol::error error = chunk;
                 throw std::runtime_error(error.what());
@@ -144,7 +144,8 @@ bool LuaScript::run(std::string_view code, const std::string& chunk_name, std::v
     std::unique_ptr<LuaVm> fresh = make_vm(fresh_dependencies);
     {
         LuaCall call{fresh->runtime, fresh->state(), "script.load"};
-        sol::load_result chunk = call.compile([&] { return fresh->lua->load(code, chunk_name); });
+        // Text only: Lua does not check compiled chunks, which can break out of the sandbox.
+        sol::load_result chunk = call.compile([&] { return fresh->lua->load(code, chunk_name, sol::load_mode::text); });
         if (!chunk.valid()) {
             const sol::error error = chunk;
             fail(error.what());
@@ -269,7 +270,8 @@ void LuaScript::rewatch() {
 
 bool check_lua_syntax(std::string_view code, std::string_view name, std::string& error) {
     sol::state lua;
-    const sol::load_result loaded = lua.load(code, "=" + std::string(name)); // "=": named as it is, not [string "..."]
+    // "=": named as it is, not [string "..."]
+    const sol::load_result loaded = lua.load(code, "=" + std::string(name), sol::load_mode::text);
     if (loaded.valid()) {
         error.clear();
         return true;

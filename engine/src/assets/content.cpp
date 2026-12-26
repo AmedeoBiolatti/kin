@@ -800,6 +800,14 @@ bool content_file_exists(const std::filesystem::path& path) {
     return std::filesystem::is_regular_file(path, error);
 }
 
+bool is_content_path(const std::filesystem::path& path) {
+    if (path.empty() || path.has_root_path()) {
+        return false;
+    }
+    const std::filesystem::path normal = path.lexically_normal();
+    return normal != "." && *normal.begin() != "..";
+}
+
 bool content_directory_exists(const std::filesystem::path& path) {
     if (const std::optional<PackLocation> location = locate(path)) {
         if (location->inner.empty()) {

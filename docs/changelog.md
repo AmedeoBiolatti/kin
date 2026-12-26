@@ -130,6 +130,10 @@ releases may change APIs.
 
 - Workers can wait for a queued child job even with a single background slot. Pathfinding reports exceptions
   from cost and post-processing hooks without hanging, and direct paths respect diagonal and corner settings.
+- A save made by someone else can no longer make a game run a script of its choosing. `SceneSaves` puts back only the
+  components an entity's `Saved` keeps (as its scene or prefab file has it), and reads scenes and prefabs only from the
+  content. Entity scripts outside the content folder are not run, Lua files must be text rather than compiled chunks,
+  and scene scripts lose `load`, `loadfile` and `dofile`, as the guide already said.
 - Scene saves preserve their creation time, refresh their update time and refuse to overwrite a slot during a
   scene change before the new scene has entered.
 - Async assets finish loading in the language originally requested. Unloading selects the current language's

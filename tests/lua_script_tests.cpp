@@ -85,6 +85,17 @@ void test_sandbox_is_deterministic() {
     assert(script.call_for<bool>("probe") == true);
 }
 
+// Lua does not check compiled chunks: a script's file is its text.
+void test_compiled_chunks_are_refused() {
+    kin::LuaScript script;
+    assert(script.load_string("function compiled() return string.dump(function() return 1 end) end"));
+    const std::optional<std::string> chunk = script.call_for<std::string>("compiled");
+    assert(chunk && chunk->starts_with("\x1bLua"));
+    assert(!script.load_string(*chunk) && contains(script.error(), "binary"));
+    std::string error;
+    assert(!kin::check_lua_syntax(*chunk, "chunk", error) && contains(error, "binary"));
+}
+
 void test_print_goes_to_the_log(const std::vector<kin::LogEvent>& events) {
     kin::LuaScript script;
     assert(script.load_string("print('hello', 3, true)"));
@@ -325,6 +336,7 @@ int main() {
     test_errors_name_the_line();
     test_native_errors_name_the_line();
     test_sandbox_is_deterministic();
+    test_compiled_chunks_are_refused();
     test_print_goes_to_the_log(log_events);
     test_instruction_limit_stops_runaway_scripts();
     test_a_failed_load_keeps_the_last_good_script();

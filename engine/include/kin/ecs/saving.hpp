@@ -29,6 +29,10 @@
 // world.spawn) are kept with the prefab they came from (SpawnedPrefab), and
 // made again. What is kept of a component is all its fields; a component
 // kept that the entity no longer has is taken away again.
+//
+// A slot may come from someone else. Only the components an entity's Saved
+// names, as the scene or prefab file has it, are put back, and scenes and
+// prefabs only from the content.
 
 #include <kin/core/json_value.hpp>
 #include <kin/ecs/world.hpp>
@@ -119,7 +123,8 @@ public:
     void set_scripts(SavedScripts scripts) { _scripts = std::move(scripts); }
 
     // What went wrong putting kept things back at the last enter (a component
-    // or prefab no longer there, a field that doesn't read); empty: nothing.
+    // or prefab no longer there, one its entity does not keep now, a field that
+    // doesn't read); empty: nothing.
     const std::vector<std::string>& problems() const { return _problems; }
 
 private:

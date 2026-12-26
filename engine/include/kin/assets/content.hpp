@@ -162,6 +162,11 @@ struct ContentBytes {
 };
 std::optional<ContentBytes> view_content_file(const std::filesystem::path& path);
 bool content_file_exists(const std::filesystem::path& path);
+// Whether `path`, relative to a content folder, stays in it: neither absolute
+// (a drive, a network share) nor led out by "..". For paths read from files a
+// player may have been given, such as saves. Told from the path's text alone,
+// without looking at the disk; links in the content are not followed.
+bool is_content_path(const std::filesystem::path& path);
 // True for a folder on disk, and for a folder inside a mounted pack (a mount
 // point, or a prefix of one of its files).
 bool content_directory_exists(const std::filesystem::path& path);

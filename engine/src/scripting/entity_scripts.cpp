@@ -4,6 +4,7 @@
 #include "lua_state_copy.hpp"
 #include "lua_vm.hpp"
 
+#include <kin/assets/content.hpp>
 #include <kin/ecs/dialogue.hpp>
 #include <kin/ecs/render.hpp>
 #include <kin/ecs/saving.hpp>
@@ -79,6 +80,12 @@ EntityScripts::Impl::File& EntityScripts::Impl::file(const std::string& path) {
     File& made = found->second;
     if (fresh) {
         made.script = make_script(path);
+        if (!is_content_path(path)) { // a save may name it
+            problems[path] = "the script is outside the content folder";
+            KIN_LOG_WARN_F("script", "script outside the content not run",
+                           (LogFields{{.name = "script", .value = path}}));
+            return made;
+        }
         if (made.script->load_file(config.content / path)) {
             problems.erase(path);
             ++made.generation;

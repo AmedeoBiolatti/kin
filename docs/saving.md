@@ -58,6 +58,11 @@ if (std::optional<std::string> slot = saves.take_read()) {
   entities marked `Saved`, so that `keep` knows which have gone since.
   `problems()` lists what could not be put back (a component or field renamed
   since, a prefab gone).
+
+  A slot may come from another player, so `enter` puts back only what the
+  entity's `Saved` keeps, as its scene or prefab file has it. A `Saved` that a
+  script adds or widens while the game runs does not count when the slot is
+  read. Scenes and prefabs are read only from the content.
 - **`keep`** keeps what the scene's marked entities are now.
 - **`write(world, slot, title[, summary])`** keeps the scene, then writes a slot:
   the scene the player is in, the game's own values, and every scene kept.

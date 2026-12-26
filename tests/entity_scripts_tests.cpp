@@ -138,6 +138,30 @@ end
 
 // The same prefab spawned again while the last is there (a horde): each
 // instance, its children too, named apart (flecs aborts on two the same).
+// A script named outside the content (a save may) is not run, and is told once.
+void test_scripts_outside_the_content() {
+    const fs::path root = fs::temp_directory_path() / "kin_entity_scripts_outside_test";
+    fs::remove_all(root);
+    const char* script = "function on_start(self) self:set_position(1, 1) end\n";
+    write(root / "outside.lua", script);
+    write(root / "content/scripts/inside.lua", script);
+    const std::string absolute = (root / "outside.lua").generic_string();
+    kin::EcsWorld world;
+    kin::register_builtin_editor_components(world);
+    std::vector<kin::EcsEntity> entities;
+    for (const std::string& path : {std::string{"scripts/inside.lua"}, std::string{"../outside.lua"}, absolute}) {
+        entities.push_back(world.entity().set(kin::Transform2D{}).set(kin::ScriptComponent{.asset = {.id = path}}));
+    }
+    kin::Input input;
+    kin::EntityScripts scripts{{.content = root / "content", .check_frames = 1}};
+    scripts.update(world, input, 0.1f);
+    scripts.update(world, input, 0.1f);
+    assert(entities[0].get<kin::Transform2D>()->pos == (kin::Vec2f{1, 1}));
+    assert(entities[1].get<kin::Transform2D>()->pos == kin::Vec2f{} && entities[2].get<kin::Transform2D>()->pos == kin::Vec2f{});
+    assert(scripts.running() == 1 && scripts.problems().size() == 2 && scripts.problems().contains("../outside.lua"));
+    fs::remove_all(root);
+}
+
 void test_spawn_many() {
     const fs::path dir = fs::temp_directory_path() / "kin_entity_scripts_spawn_test";
     fs::remove_all(dir);
@@ -613,6 +637,7 @@ end
 int main() {
     test_entity_userdata_registry_keys_stay_short();
     test_entity_scripts();
+    test_scripts_outside_the_content();
     test_spawn_many();
     test_player_scripts();
     test_entity_emit();
