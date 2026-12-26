@@ -35,8 +35,8 @@ PortalSunPlan portal_sun_plan(const Scene3D& scene, u32 resolution) {
     const Vec3f size = area.size();
     const bool maps = finite(area.min) && finite(area.max) && size.x > 0 && size.y >= 0 && size.z > 0;
     const f32 side = f32(std::clamp(resolution, 64u, 8192u));
-    const auto fit = [&](u32 index, const PortalPose3D& entry, const PortalPose3D& exit,
-                         Vec3f incoming, bool enters_sun) {
+    const auto fit = [&](u32 index, const PortalPose3D& entry, const PortalPose3D& exit, Vec3f incoming,
+                         bool enters_sun) {
         const f32 width = std::min(entry.size.x, exit.size.x);
         const f32 height = std::min(entry.size.y, exit.size.y);
         const auto receiver = entry.rotation;
@@ -132,8 +132,8 @@ PortalSunPlan portal_sun_plan(const Scene3D& scene, u32 resolution) {
             Vec2f lo{1e30f, 1e30f}, hi{-1e30f, -1e30f};
             f32 farthest = 0;
             for (int k = 0; k < 4; ++k) {
-                const auto offset = next.rotation.rotate({(k & 1 ? 1.f : -1.f) * second.direction[3],
-                                                          (k & 2 ? 1.f : -1.f) * second.aperture[0], 0});
+                const auto offset = next.rotation.rotate(
+                    {(k & 1 ? 1.f : -1.f) * second.direction[3], (k & 2 ? 1.f : -1.f) * second.aperture[0], 0});
                 const Vec3f corner = inverse.rotate(next.position + offset - exit.position);
                 const Vec3f at = corner - d * (corner.z / d.z);
                 farthest = std::max(farthest, corner.z);

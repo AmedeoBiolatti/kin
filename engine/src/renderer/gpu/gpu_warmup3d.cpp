@@ -131,11 +131,11 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         lights.fill_shadow.enabled && lights.fill_shadow.strength > 0.0f && area_size.x > 0 && area_size.z > 0;
     // SSR starts consuming the lit variant on the second picture. A probe or a projected
     // lamp can also become visible well after warm-up.
-    const bool lights_on = _lights_available &&
-                           (baked || !lights.spots.empty() || point_shadows || moon_shadow ||
-                            lights.sun_shadow_strength < 1.0f || (shadows && lights.sun_shadow_angle > 0.0f) ||
-                            gi_wanted || ssr_wanted || !lights.reflection_probes.empty() ||
-                            lights.points.size() > max_lights || (!scene.portals.empty() && !lights.points.empty()));
+    const bool lights_on =
+        _lights_available &&
+        (baked || !lights.spots.empty() || point_shadows || moon_shadow || lights.sun_shadow_strength < 1.0f ||
+         (shadows && lights.sun_shadow_angle > 0.0f) || gi_wanted || ssr_wanted || !lights.reflection_probes.empty() ||
+         lights.points.size() > max_lights || (!scene.portals.empty() && !lights.points.empty()));
     if (lights_on && (spot_shadows || point_shadows) && _shadow_shader && _shadow_vertex_shader) {
         u32 side = 0;
         for (const SpotLightSource3D& l : lights.spots) {
@@ -368,7 +368,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             const bool opaque = pass_of(m) == Pass::Opaque;
             const bool cutout = m.blend == Blend3D::Mask;
             if (guide && !index && opaque && !custom)
-                velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, draw.skinned, nullptr, false, false, guide);
+                velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, draw.skinned, nullptr, false, false,
+                                  guide);
             if (taa && (!opaque || custom)) {
                 pipeline(hdr_format, 1, !m.double_sided, m.wireframe ? Pass::ReactiveWire : Pass::Reactive, false,
                          nullptr, false, draw.skinned);

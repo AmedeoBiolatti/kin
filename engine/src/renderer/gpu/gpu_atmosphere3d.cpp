@@ -171,16 +171,16 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::sky_velocity_pipeline(SDL_GPUTextureForm
     if (!_sky_velocity_only_shader) {
         return nullptr;
     }
-    return _owner->_pipelines.get(GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
-                                                 .fragment = _sky_velocity_only_shader.handle(),
-                                                 .blend = GpuBlendMode::Replace,
-                                                 .format = hdr_format,
-                                                 .layout = GpuVertexLayout::None,
-                                                 .depth_stencil = depth,
-                                                 .depth = GpuDepthTest::Test,
-                                                 // The sky writes velocity only. Depth zero excludes it from rays.
-                                                 .extra_format = glossy ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM
-                                                                        : SDL_GPU_TEXTUREFORMAT_INVALID});
+    return _owner->_pipelines.get(
+        GpuPipelineKey{.vertex = _fullscreen_shader.handle(),
+                       .fragment = _sky_velocity_only_shader.handle(),
+                       .blend = GpuBlendMode::Replace,
+                       .format = hdr_format,
+                       .layout = GpuVertexLayout::None,
+                       .depth_stencil = depth,
+                       .depth = GpuDepthTest::Test,
+                       // The sky writes velocity only. Depth zero excludes it from rays.
+                       .extra_format = glossy ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM : SDL_GPU_TEXTUREFORMAT_INVALID});
 }
 
 void GpuRenderer3D::fog_under_clouds(FrameCtx& ctx) {
