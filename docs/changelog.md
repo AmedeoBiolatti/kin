@@ -65,6 +65,8 @@ releases may change APIs.
 
 ### Fixed
 
+- [3D warm-up](rendering_3d.md#memory-and-warm-up) now prepares depth and velocity pre-pass pipelines for
+  surfaces that move vertices or cut holes. This prevents a first-draw stall on a cold driver cache.
 - GPU: keep upload staging reusable across frames. `Renderer2D::trim_upload_staging()` moves optional shrinking to
   app-selected loading boundaries, where a submission can reclaim the old Vulkan allocations.
 - [Linked portals](rendering_quality.md#q5-linked-portals) keep the exit visible as the eye

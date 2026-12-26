@@ -4729,6 +4729,11 @@ the features on, or when a game turns one on. Nothing is warmed at start-up by i
 history: the first frame with levels or clusters on still takes about 2 ms, and with occlusion culling about 6 ms, for those buffers.
 Sponza Walk warms everything up once when it starts and again when a switch that needs it is turned.
 
+For a surface that moves vertices or cuts holes, include a draw with that surface in the warm-up scene.
+For example, if grass bends only when a vehicle passes, warm both the upright and bent materials before play.
+The depth and velocity pre-passes use the surface's own shaders. Include a batch if the game uses retained instances
+so warm-up can also prepare the indexed variant where supported.
+
 On threaded Vulkan builds, warm-up creates up to four missing mesh pipelines concurrently.
 The render thread publishes the results before returning. A cooperative job system keeps
 creation serial. Warm-up includes variants that first become necessary when the previous
