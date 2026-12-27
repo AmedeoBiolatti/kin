@@ -61,47 +61,6 @@ u32 max_samples(SDL_GPUDevice* device, SDL_GPUTextureFormat colour, SDL_GPUTextu
     return 1;
 }
 
-// The compute pipelines made with the renderer, the slowest first (ComputeBatch); the constructor takes each where the
-// device has the formats it needs.
-constexpr ComputeShader start_compute[] = {
-    {.file = "fog_volume.comp.spv",
-     .spec =
-         {.samplers = 6, .readonly_buffers = 1, .threads_x = 4, .threads_y = 4, .threads_z = 4, .uniform_buffers = 2}},
-    {.file = "cluster_cull_occ.comp.spv",
-     .spec = {.samplers = 12,
-              .readonly_buffers = 5,
-              .readwrite_buffers = 4,
-              .readwrite_textures = 0,
-              .threads_x = 64,
-              .threads_y = 1}},
-    {.file = "probe_copies.comp.spv",
-     .spec = {.samplers = 1,
-              .readonly_buffers = 1,
-              .readwrite_buffers = 1,
-              .readwrite_textures = 0,
-              .threads_x = 64,
-              .threads_y = 1}},
-    {.file = "cluster_cull.comp.spv",
-     .spec = {.readonly_buffers = 3, .readwrite_buffers = 3, .readwrite_textures = 0, .threads_x = 64, .threads_y = 1}},
-    {.file = "ssr_trace.comp.spv", .spec = {.samplers = 2, .readwrite_buffers = 1, .readwrite_textures = 0}},
-    {.file = "morph_blend.comp.spv",
-     .spec = {.readonly_buffers = 2, .readwrite_buffers = 1, .readwrite_textures = 0, .threads_x = 64, .threads_y = 1}},
-    {.file = "fog_sun.comp.spv", .spec = {.samplers = 3}},
-    {.file = "fog_volume_integrate.comp.spv", .spec = {.samplers = 2}},
-    {.file = "fog_volume_depth.comp.spv", .spec = {.samplers = 1}},
-    {.file = "cluster_scan.comp.spv",
-     .spec = {.readwrite_buffers = 2, .readwrite_textures = 0, .threads_x = 256, .threads_y = 1}},
-    {.file = "cluster_args.comp.spv",
-     .spec = {.readonly_buffers = 2, .readwrite_buffers = 1, .readwrite_textures = 0, .threads_x = 64, .threads_y = 1}},
-    {.file = "cluster_gather.comp.spv",
-     .spec = {.readonly_buffers = 5, .readwrite_buffers = 2, .readwrite_textures = 0, .threads_x = 64, .threads_y = 1}},
-    {.file = "hiz_depth.comp.spv", .spec = {.samplers = 1}},
-    {.file = "hiz_reduce.comp.spv", .spec = {.samplers = 1, .readwrite_textures = 4, .threads_x = 16, .threads_y = 16}},
-    {.file = "env_filter.comp.spv", .spec = {.samplers = 1}},
-    {.file = "probe_panorama.comp.spv", .spec = {.samplers = 1}},
-    {.file = "ssr_pyramid.comp.spv", .spec = {.samplers = 2, .readwrite_buffers = 1, .readwrite_textures = 0}},
-};
-
 // A family is usable only if the driver accepts every required pipeline. Keep
 // unrelated effects out of the batch and release partial results on failure.
 struct ComputeTarget {
@@ -189,6 +148,189 @@ void GpuRenderer3D::ensure_effect_pipelines(const GpuView3D& view, const Scene3D
     ensure_camera_pipelines(view, scene);
     if (!_tried_clouds && clouds_possible(scene.clouds, scene.camera))
         ensure_cloud_pipelines();
+}
+
+// The GPU cut needs storage-compatible buffers from mesh creation. Delay the
+// pipelines until a clustered draw actually requests a GPU cut.
+void GpuRenderer3D::ensure_cluster_pipelines(bool occlusion) {
+    auto* handle = _device->handle();
+    if (_gpu_clusters && !_gc_cull &&
+        !make_group(handle,
+                    {
+                        {_gc_cull,
+                         {.file = "cluster_cull.comp.spv",
+                          .spec = {.readonly_buffers = 3,
+                                   .readwrite_buffers = 3,
+                                   .readwrite_textures = 0,
+                                   .threads_x = 64,
+                                   .threads_y = 1}}},
+                        {_gc_scan,
+                         {.file = "cluster_scan.comp.spv",
+                          .spec = {.readwrite_buffers = 2, .readwrite_textures = 0, .threads_x = 256, .threads_y = 1}}},
+                        {_gc_args,
+                         {.file = "cluster_args.comp.spv",
+                          .spec = {.readonly_buffers = 2,
+                                   .readwrite_buffers = 1,
+                                   .readwrite_textures = 0,
+                                   .threads_x = 64,
+                                   .threads_y = 1}}},
+                        {_gc_gather,
+                         {.file = "cluster_gather.comp.spv",
+                          .spec = {.readonly_buffers = 5,
+                                   .readwrite_buffers = 2,
+                                   .readwrite_textures = 0,
+                                   .threads_x = 64,
+                                   .threads_y = 1}}},
+                    })) {
+        _gpu_clusters = _capabilities.gpu_driven_clusters = false;
+        _occlusion_available = _capabilities.occlusion_culling = false;
+    }
+    if (!occlusion || !_occlusion_available || _gc_cull_occ)
+        return;
+    _occlusion_available = _capabilities.occlusion_culling = false;
+    if (!make_group(handle, {
+                                {_gc_cull_occ,
+                                 {.file = "cluster_cull_occ.comp.spv",
+                                  .spec = {.samplers = 12,
+                                           .readonly_buffers = 5,
+                                           .readwrite_buffers = 4,
+                                           .readwrite_textures = 0,
+                                           .threads_x = 64,
+                                           .threads_y = 1}}},
+                                {_hiz_depth_pipeline, {.file = "hiz_depth.comp.spv", .spec = {.samplers = 1}}},
+                                {_hiz_reduce_pipeline,
+                                 {.file = "hiz_reduce.comp.spv",
+                                  .spec = {.samplers = 1, .readwrite_textures = 4, .threads_x = 16, .threads_y = 16}}},
+                            }))
+        return;
+    try {
+        for (GpuTexture& spare : _hiz_spare)
+            spare = _device->create_target(1, 1, hiz_format,
+                                           SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
+        _occlusion_available = _capabilities.occlusion_culling = true;
+    } catch (const std::exception&) {
+        _hiz_spare = {};
+    }
+}
+
+void GpuRenderer3D::ensure_fog_and_reflections(const Scene3D& scene, bool float_picture) {
+    if (!_prepass_available || scene.camera.projection != Projection3D::Perspective)
+        return;
+    auto& device = *_device;
+    auto* handle = device.handle();
+    if (!_tried_ssr && scene.ssr.enabled && _ssr_dummy && _lights_available) {
+        _tried_ssr = true;
+        _ssr_pipeline =
+            make_compute(handle, {.file = "ssr_trace.comp.spv",
+                                  .spec = {.samplers = 2, .readwrite_buffers = 1, .readwrite_textures = 0}});
+        if (_ssr_pipeline)
+            _ssr_pyramid_pipeline =
+                make_compute(handle, {.file = "ssr_pyramid.comp.spv",
+                                      .spec = {.samplers = 2, .readwrite_buffers = 1, .readwrite_textures = 0}});
+    }
+    if (!float_picture || !_fog_available)
+        return;
+    // The fog's sunlight through the sun's shadows (Fog3D::sun_shadows), on what the pre-pass drew: without it, the
+    // sun's in-scattering stays unshadowed.
+    if (!_tried_fog_sun && scene.fog.enabled && scene.fog.sun_shadows && scene.fog.sun_scatter > 0.0f) {
+        _tried_fog_sun = true;
+        try {
+            _fog_sun_apply_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                             "fog_sun_apply.frag.spv", /*uniform_buffers=*/1,
+                                                             /*samplers=*/2);
+            _fog_sun_pipeline = make_compute(handle, {.file = "fog_sun.comp.spv", .spec = {.samplers = 3}});
+        } catch (const std::exception& e) {
+            KIN_LOG_INFO_F("render", "3D: the fog's shadowed sunlight not available",
+                           (LogFields{{.name = "reason", .value = e.what()}}));
+        }
+    }
+    // The lights' light in the fog's air (Fog3D::volumetric): two volumes of RGBA16F written and sampled.
+    if (!_tried_fog_volume && fog_volume_possible(scene.fog, scene.camera)) {
+        _tried_fog_volume = true;
+        try {
+            constexpr SDL_GPUTextureUsageFlags usage =
+                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+            if (!SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_3D,
+                                              usage)) {
+                throw std::runtime_error("no RGBA16F storage volume");
+            }
+            _fog_volume_apply_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                                "fog_volume_apply.frag.spv", /*uniform_buffers=*/1,
+                                                                /*samplers=*/2);
+            if (!make_group(handle, {
+                                        {_fog_volume_pipeline,
+                                         {.file = "fog_volume.comp.spv",
+                                          .spec = {.samplers = 6,
+                                                   .readonly_buffers = 1,
+                                                   .threads_x = 4,
+                                                   .threads_y = 4,
+                                                   .threads_z = 4,
+                                                   .uniform_buffers = 2}}},
+                                        {_fog_volume_integrate_pipeline,
+                                         {.file = "fog_volume_integrate.comp.spv", .spec = {.samplers = 2}}},
+                                        {_fog_volume_depth_pipeline,
+                                         {.file = "fog_volume_depth.comp.spv", .spec = {.samplers = 1}}},
+                                    })) {
+                throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
+            }
+        } catch (const std::exception& e) {
+            KIN_LOG_INFO_F("render", "3D: the lights' light in the fog not available",
+                           (LogFields{{.name = "reason", .value = e.what()}}));
+        }
+    }
+}
+
+void GpuRenderer3D::ensure_morph_pipeline() {
+    if (!_tried_morph) {
+        _tried_morph = true;
+        auto* handle = _device->handle();
+        _morph_pipeline = make_compute(handle, {.file = "morph_blend.comp.spv",
+                                                .spec = {.readonly_buffers = 2,
+                                                         .readwrite_buffers = 1,
+                                                         .readwrite_textures = 0,
+                                                         .threads_x = 64,
+                                                         .threads_y = 1}});
+    }
+}
+
+bool GpuRenderer3D::ensure_probe_copy_pipeline() {
+    if (!_tried_probe_copy) {
+        _tried_probe_copy = true;
+        auto* handle = _device->handle();
+        _probe_copy_pipeline = make_compute(handle, {.file = "probe_copies.comp.spv",
+                                                     .spec = {.samplers = 1,
+                                                              .readonly_buffers = 1,
+                                                              .readwrite_buffers = 1,
+                                                              .readwrite_textures = 0,
+                                                              .threads_x = 64,
+                                                              .threads_y = 1}});
+    }
+    return _probe_copy_pipeline != nullptr;
+}
+
+bool GpuRenderer3D::ensure_environment_filter() {
+    if (!_tried_filter && _environment_sampler) {
+        _tried_filter = true;
+        auto* handle = _device->handle();
+        if (SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
+                                         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE))
+            _filter_pipeline = make_compute(handle, {.file = "env_filter.comp.spv", .spec = {.samplers = 1}});
+    }
+    return _filter_pipeline != nullptr;
+}
+
+bool GpuRenderer3D::ensure_panorama_pipeline() {
+    if (!_tried_panorama && _lights_available && ensure_environment_filter()) {
+        _tried_panorama = true;
+        auto* handle = _device->handle();
+        if (SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
+                                         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
+                                             SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) &&
+            SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D_ARRAY,
+                                         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE))
+            _panorama_pipeline = make_compute(handle, {.file = "probe_panorama.comp.spv", .spec = {.samplers = 1}});
+    }
+    return _panorama_pipeline != nullptr;
 }
 
 void GpuRenderer3D::ensure_camera_pipelines(const GpuView3D& view, const Scene3D& scene) {
@@ -446,12 +588,9 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                                               /*uniform_buffers=*/1, /*samplers=*/0, /*storage_buffers=*/1);
     _fragment_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "mesh.frag.spv",
                                                 /*uniform_buffers=*/2, /*samplers=*/10);
-    ComputeBatch compute{handle, start_compute};
     _depth_format = depth->format;
     _capabilities.depth_bits = depth->bits;
     _capabilities.morph_targets = true; // a vertex buffer rewritten by an upload: every device
-    // And blended on the GPU where compute can write a vertex buffer: morph_blend.comp (else blended on the CPU).
-    _morph_pipeline = compute.take("morph_blend.comp.spv");
     _capabilities.depth_float = depth->floating;
     _capabilities.max_samples = max_samples(handle, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, _depth_format);
     _capabilities.max_samples_hdr = max_samples(handle, hdr_format, _depth_format);
@@ -692,47 +831,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         KIN_LOG_INFO_F("render", "3D: depth and normal prepass not available",
                        (LogFields{{.name = "reason", .value = e.what()}}));
     }
-    // The fog's sunlight through the sun's shadows (Fog3D::sun_shadows), on what the pre-pass drew: without it, the
-    // sun's in-scattering stays unshadowed.
-    if (_prepass_available) {
-        try {
-            _fog_sun_apply_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                                                             "fog_sun_apply.frag.spv", /*uniform_buffers=*/1,
-                                                             /*samplers=*/2);
-            _fog_sun_pipeline = compute.take("fog_sun.comp.spv");
-        } catch (const std::exception& e) {
-            KIN_LOG_INFO_F("render", "3D: the fog's shadowed sunlight not available",
-                           (LogFields{{.name = "reason", .value = e.what()}}));
-        }
-        // The lights' light in the fog's air (Fog3D::volumetric): two volumes of RGBA16F written and sampled.
-        try {
-            constexpr SDL_GPUTextureUsageFlags usage =
-                SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
-            if (!SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_3D,
-                                              usage)) {
-                throw std::runtime_error("no RGBA16F storage volume");
-            }
-            _fog_volume_apply_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                                                                "fog_volume_apply.frag.spv", /*uniform_buffers=*/1,
-                                                                /*samplers=*/2);
-            _fog_volume_pipeline = compute.take("fog_volume.comp.spv");
-            _fog_volume_integrate_pipeline = compute.take("fog_volume_integrate.comp.spv");
-            _fog_volume_depth_pipeline = compute.take("fog_volume_depth.comp.spv");
-            if (!_fog_volume_pipeline || !_fog_volume_integrate_pipeline || !_fog_volume_depth_pipeline) {
-                throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
-            }
-        } catch (const std::exception& e) {
-            KIN_LOG_INFO_F("render", "3D: the lights' light in the fog not available",
-                           (LogFields{{.name = "reason", .value = e.what()}}));
-            for (SDL_GPUComputePipeline** p :
-                 {&_fog_volume_pipeline, &_fog_volume_integrate_pipeline, &_fog_volume_depth_pipeline}) {
-                if (*p) {
-                    SDL_ReleaseGPUComputePipeline(handle, *p);
-                    *p = nullptr;
-                }
-            }
-        }
-    }
     // HDR post effects can use the regular depth prepass even without a temporal resolve.
     const bool hdr_storage =
         SDL_GPUTextureSupportsFormat(handle, hdr_format, SDL_GPU_TEXTURETYPE_2D,
@@ -922,11 +1020,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     // that are storage and index or indirect arguments at once. Unsupported devices use the CPU cut.
     {
         {
-            _gc_cull = compute.take("cluster_cull.comp.spv");
-            _gc_scan = compute.take("cluster_scan.comp.spv");
-            _gc_args = compute.take("cluster_args.comp.spv");
-            _gc_gather = compute.take("cluster_gather.comp.spv");
-            bool usable = _gc_cull && _gc_scan && _gc_args && _gc_gather;
+            bool usable = true;
             for (const SDL_GPUBufferUsageFlags usage :
                  {SDL_GPU_BUFFERUSAGE_INDEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
                   SDL_GPU_BUFFERUSAGE_INDIRECT | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE,
@@ -960,20 +1054,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         if (_gpu_clusters && _prepass_available &&
             SDL_GPUTextureSupportsFormat(handle, hiz_format, SDL_GPU_TEXTURETYPE_2D,
                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
-            _gc_cull_occ = compute.take("cluster_cull_occ.comp.spv");
-            _hiz_depth_pipeline = compute.take("hiz_depth.comp.spv");
-            _hiz_reduce_pipeline = compute.take("hiz_reduce.comp.spv");
-            try {
-                if (_gc_cull_occ && _hiz_depth_pipeline && _hiz_reduce_pipeline) {
-                    for (GpuTexture& spare : _hiz_spare) {
-                        spare = device.create_target(1, 1, hiz_format,
-                                                     SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                                                         SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
-                    }
-                    _occlusion_available = true;
-                }
-            } catch (const std::exception&) {
-            }
+            _occlusion_available = true;
         }
         _capabilities.occlusion_culling = _occlusion_available;
         if (!_gpu_clusters) {
@@ -992,21 +1073,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         info.address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         info.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         _environment_sampler = SDL_CreateGPUSampler(handle, &info);
-        const std::span<const unsigned char> code = embedded_gpu_shader("env_filter.comp.spv");
-        if (!code.empty() &&
-            SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
-                                         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
-            _filter_pipeline = compute.take("env_filter.comp.spv");
-            if (SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
-                                             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
-                                                 SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE) &&
-                SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
-                                             SDL_GPU_TEXTURETYPE_2D_ARRAY,
-                                             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE))
-                _panorama_pipeline = compute.take("probe_panorama.comp.spv");
-        }
-        _ssr_pipeline = compute.take("ssr_trace.comp.spv");
-        _ssr_pyramid_pipeline = compute.take("ssr_pyramid.comp.spv");
     }
     if (_shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID) {
         // Bilinear comparisons: each tap is itself four, softening the edge.
@@ -1085,7 +1151,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                 no_copy.fill(-1.0f);
                 _probe_copy_dummy = std::make_shared<GpuBuffer>(
                     device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, no_copy.data(), sizeof(no_copy)));
-                _probe_copy_pipeline = compute.take("probe_copies.comp.spv");
                 _baked_available = true;
             } catch (const std::exception& e) {
                 KIN_LOG_WARN_F("render", "3D: baked lighting unavailable",

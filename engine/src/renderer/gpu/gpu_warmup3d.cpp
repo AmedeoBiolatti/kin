@@ -40,8 +40,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     ensure_effect_pipelines(*view, scene, request_contact);
     const bool ao = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
     const bool contact = request_contact && _capabilities.contact_shadows;
-    const bool occlusion = scene.lod.enabled && scene.debug.gpu_culling && scene.lod.occlusion.enabled &&
-                           _occlusion_available && _gpu_clusters;
+    bool clustered = false;
     const std::array<const Scene3D*, 2> scenes{&scene, scene.overlay_if_any()};
     const auto custom_of = [](const Material3D& m) {
         return dynamic_cast<const GpuMaterialShader3D*>(m.shader.backend().get());
@@ -53,8 +52,16 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         }
         for (const Scene3D::Draw& draw : s->draws()) {
             custom_shader = custom_shader || custom_of(draw.material);
+            if (!clustered && s->lod.enabled && scene.debug.gpu_culling && _gpu_clusters &&
+                (draw.material.blend == Blend3D::Opaque || draw.material.blend == Blend3D::Mask)) {
+                const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
+                clustered = mesh && mesh->clusters;
+            }
         }
     }
+    if (clustered)
+        ensure_cluster_pipelines(scene.lod.occlusion.enabled);
+    const bool occlusion = clustered && scene.lod.occlusion.enabled && _occlusion_available;
     bool taa =
         (scene.taa.enabled || (_capabilities.motion_blur && blur_without_taa(scene, view->_options.render_scale))) &&
         _capabilities.temporal_aa;
@@ -75,7 +82,12 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         return mesh && mesh->dynamic; // (its velocity is the pre-pass's, once it has moved)
     });
     const GpuBakedLighting3D* baked = baked_lighting(scene);
+    if (baked && baked->probe_depth > 0 && scene.baked_probes_per_copy > 0.0f)
+        ensure_probe_copy_pipeline();
+    if (scene.lights.sky_lights_scene && scene.sky.mode == SkyMode3D::Procedural && _sky_env_shader)
+        ensure_environment_filter();
     const bool float_picture = taa || view->_hdr;
+    ensure_fog_and_reflections(scene, float_picture);
     const bool fog_sun_wanted = float_picture && _fog_sun_pipeline && scene.fog.enabled && scene.fog.sun_shadows &&
                                 scene.fog.sun_scatter > 0.0f && scene.camera.projection == Projection3D::Perspective;
     const bool fog_volume_wanted =

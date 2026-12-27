@@ -223,6 +223,7 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     const Fog3D& asked_fog = scene.fog;
     // (Added to a float picture: without one, the pre-pass they need is not drawn for them.)
     const bool float_picture = ctx.taa || view->_hdr;
+    ensure_fog_and_reflections(scene, float_picture);
     ctx.fog_sun_wanted = float_picture && _fog_sun_pipeline && _fog_available && asked_fog.enabled &&
                          asked_fog.sun_shadows && asked_fog.sun_scatter > 0.0f && asked_fog.max_opacity > 0.0f &&
                          (asked_fog.density > 0.0f || asked_fog.height_density > 0.0f) &&

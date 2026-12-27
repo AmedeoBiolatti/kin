@@ -1261,6 +1261,12 @@ private:
     void ssr_pyramid(FrameCtx& ctx, bool reflection);
     // Optional pipelines are shared by all views, including those prepared by warm_up.
     void ensure_effect_pipelines(const GpuView3D&, const Scene3D&, bool contact);
+    void ensure_cluster_pipelines(bool occlusion);
+    void ensure_fog_and_reflections(const Scene3D&, bool float_picture);
+    void ensure_morph_pipeline();
+    bool ensure_environment_filter();
+    bool ensure_panorama_pipeline();
+    bool ensure_probe_copy_pipeline();
     void ensure_camera_pipelines(const GpuView3D&, const Scene3D&);
     void ensure_temporal_pipeline();
     bool ensure_upscaling_pipelines();
@@ -1817,6 +1823,8 @@ private:
     bool _prepass_available = false;
     bool _tried_upsample = false, _tried_ao_chain = false, _tried_joint_blur = false, _tried_joint_chain = false;
     bool _tried_clouds = false;
+    bool _tried_fog_sun = false, _tried_fog_volume = false, _tried_ssr = false;
+    bool _tried_morph = false, _tried_probe_copy = false, _tried_filter = false, _tried_panorama = false;
     bool _ao_warned = false;
     bool _contact_warned = false;
     SDL_GPUComputePipeline* _contact_blur_pipeline = nullptr;       // R8 contact blur (AO holds two channels)

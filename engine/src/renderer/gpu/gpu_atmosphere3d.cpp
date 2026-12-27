@@ -220,8 +220,8 @@ void GpuRenderer3D::sky_environment(FrameCtx& ctx) {
     RenderDebugStats3D& stats = ctx.stats;
     const Sky3D& sky = scene.sky;
     stats.sky_env_generations = _sky_env_generations;
-    if (!scene.lights.sky_lights_scene || sky.mode != SkyMode3D::Procedural || !_sky_env_shader || !_filter_pipeline ||
-        !_environment_sampler) {
+    if (!scene.lights.sky_lights_scene || sky.mode != SkyMode3D::Procedural || !_sky_env_shader ||
+        !ensure_environment_filter()) {
         return;
     }
     // What the panorama is a function of: the sun and moon, the haze, the intensities and the colours. It is made again

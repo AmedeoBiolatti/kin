@@ -4941,12 +4941,12 @@ feature toggled at least every 119 renders never lets go, so toggling does not t
 hold now (1280 x 720, everything on: Sponza 45.7 MiB, the kiln with occlusion culling 93.2 MiB; nothing when off) and `debug_stats().targets_released`
 the groups given back this render. Nothing else is released (the shadow map, MSAA and HDR targets stay).
 
-**Warm-up.** Native rendering creates the compute pipelines for ambient occlusion,
-contact shadows, temporal AA, motion blur, depth of field, glow, auto exposure,
-subsurface scattering and clouds when a scene requests them. Call
-`r3d.warm_up(view, scene)` with those features enabled during loading to prepare
-them ahead of time. An upscaled view prepares upscaling during creation, and
-`create_gpu_particles` prepares GPU particle simulation and sorting.
+**Warm-up.** Native renderer construction and a plain mesh draw need no compute
+pipelines. Call `r3d.warm_up(view, scene)` during loading with representative
+meshes and effects to prepare the pipelines for that scene, including cluster
+culling, fog, reflections, occlusion, temporal AA and post-processing.
+Resource creation prepares pipelines for morph targets, filtered environments,
+reflection captures, upscaled views and GPU particle simulation as needed.
 Pipelines are shared across views on the same renderer. Capabilities initially
 reflect device support. If the driver rejects a required pipeline on first use,
 the affected capability becomes false and stays off for that renderer.
