@@ -35,14 +35,13 @@ struct AssetPreload3D::Impl {
     std::shared_ptr<const LightmapLayouts3D> layouts;
     std::vector<std::unique_ptr<Item>> items;
     std::size_t first_open = 0; // all before it are loaded or failed
-    std::size_t ended = 0, good = 0;
+    std::size_t ended = 0;
     std::vector<std::string> errors;
 
     void end(Item& item, State state) {
         item.state = state;
         item.model.reset();
         ++ended;
-        good += state == State::Done;
     }
     void fail(Item& item, const std::string& why) {
         errors.push_back(item.path.string() + ": " + why);
@@ -210,8 +209,12 @@ f32 AssetPreload3D::progress() const {
 const std::vector<std::string>& AssetPreload3D::errors() const {
     return _impl->errors;
 }
-std::size_t AssetPreload3D::loaded() const {
-    return _impl->good;
+std::vector<AssetHandle<Model3D>> AssetPreload3D::models() const {
+    std::vector<AssetHandle<Model3D>> out;
+    for (const auto& item : _impl->items)
+        if (item->state == Impl::State::Done)
+            out.push_back(item->handle);
+    return out;
 }
 
 } // namespace kin

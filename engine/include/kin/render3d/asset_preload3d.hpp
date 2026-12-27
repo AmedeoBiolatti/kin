@@ -37,7 +37,8 @@ public:
     f32 progress() const; // 0 to 1
     // Those that failed: assets.load_model says the same of them.
     const std::vector<std::string>& errors() const;
-    std::size_t loaded() const;
+    // Those that are loaded, in the order they were added.
+    std::vector<AssetHandle<Model3D>> models() const;
 
 private:
     struct Impl;

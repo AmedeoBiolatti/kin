@@ -5125,8 +5125,9 @@ Its models are read and made ready on the threads of `jobs`, which must outlive 
 sent to the GPU a little a frame
 ([`AssetPreload3D`](#loading-in-the-background)). When they are all there, one
 `pump_prepare` does the rest at once: materials, bodies, the script's `on_load`, and
-shaders. That frame is longer, so show something that stands still well. The result is
-the same scene `prepare` makes, and it fails for the same reasons, leaving the active
+shaders. That frame is longer (20 to 35 ms for the Bistro's 151 static models, without
+bodies or a script; more on a player's first start, when the driver compiles shaders).
+The result is the same scene `prepare` makes, and it fails for the same reasons, leaving the active
 one as it is. One scene is prepared at a time: another `begin_prepare`, a `prepare` or
 `load`, `cancel` and `unload` drop it.
 

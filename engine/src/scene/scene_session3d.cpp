@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <kin/assets/content.hpp>
 #include <kin/ecs/animator.hpp>
@@ -448,6 +449,7 @@ struct SceneSession3D::Data {
         f64 clock = 0;                               // seconds stepped: Scene3D::time (a material graph's `time`)
         std::vector<std::filesystem::path> dependencies;
         std::map<std::filesystem::path, SourceStamp> watches;
+        std::map<std::filesystem::path, SourceStamp> stamped; // taken ahead (begin_prepare), for the first gather
         std::map<u64, Spawned> spawned;
         std::unordered_map<EcsId, u64> owners;
         std::map<u64, Prepared> prepared;
@@ -485,6 +487,9 @@ struct SceneSession3D::Data {
     struct Preparing {
         std::unique_ptr<State> candidate;
         AssetPreload3D models;
+        // The models' files, whose state is noted for hot reload once they are loaded: a look at the disk each.
+        std::optional<std::vector<std::filesystem::path>> sources;
+        std::size_t noted = 0;
         Preparing(Assets3D& assets, JobSystem& jobs) : models(assets, jobs) {}
     };
     std::unique_ptr<Preparing> preparing;
@@ -679,7 +684,13 @@ struct SceneSession3D::Data {
             throw std::runtime_error("scene exceeds dependency limit");
         watches[path] = stamp(path);
     }
-    void watch(State& state, const std::filesystem::path& source) { watch(state.watches, source); }
+    void watch(State& state, const std::filesystem::path& source) {
+        if (const auto known = state.stamped.find((assets.root() / source).lexically_normal());
+            known != state.stamped.end() && state.watches.size() < options.max_dependencies)
+            state.watches[known->first] = known->second;
+        else
+            watch(state.watches, source);
+    }
     void watch_new_script_sources(State& state) {
         if (!state.script)
             return;
@@ -691,6 +702,15 @@ struct SceneSession3D::Data {
     }
 
     void gather(State& state) {
+        // Each file once, however many models and materials name it: a look at the disk for each of a large scene's
+        // textures, for each of its models, took half a second.
+        std::set<std::filesystem::path> seen;
+        const auto watch = [&](State& to, const std::filesystem::path& source) {
+            const bool first = seen.insert(source).second;
+            if (first)
+                this->watch(to, source);
+            return first;
+        };
         watch(state, state.asset.scene_path());
         for (const auto& prefab : state.asset.scene()->prefabs)
             watch(state, prefab.asset);
@@ -702,8 +722,8 @@ struct SceneSession3D::Data {
                     watch(state, renderer.asset.id);
                 if (renderer.model) {
                     for (const auto& source : renderer.model->source_files) {
-                        watch(state, source);
-                        if (!content_file_exists(source))
+                        if (watch(state, source) &&
+                            !state.watches[(assets.root() / source).lexically_normal()].size) // (no such file)
                             errors.push_back("missing model dependency: " + source.string());
                     }
                 }
@@ -762,6 +782,7 @@ struct SceneSession3D::Data {
         if (state.script)
             for (const auto& source : state.script->script_dependencies())
                 watch(state, source);
+        state.stamped.clear();
     }
 
     // Live batches contribute only their own bindings. Existing stamps stay
@@ -1117,8 +1138,22 @@ ScenePreparing3D SceneSession3D::pump_prepare(f32 budget_ms) {
     if (d.editing || d.in_frame)
         return ScenePreparing3D::Loading; // (inside a callback: next time)
     BoolScope busy(d.editing);
+    const auto start = std::chrono::steady_clock::now();
     if (!d.preparing->models.pump(budget_ms))
         return ScenePreparing3D::Loading;
+    auto& p = *d.preparing;
+    if (!p.sources) {
+        std::set<std::filesystem::path> files;
+        for (const auto& model : p.models.models())
+            files.insert(model->source_files.begin(), model->source_files.end());
+        p.sources.emplace(files.begin(), files.end());
+    }
+    while (p.noted < p.sources->size()) {
+        const auto& file = (*p.sources)[p.noted++];
+        p.candidate->stamped.emplace(file, stamp(file));
+        if (std::chrono::duration<f32, std::milli>(std::chrono::steady_clock::now() - start).count() >= budget_ms)
+            return ScenePreparing3D::Loading;
+    }
     // All there, or failed: a model that did fails the scene below, as it does in prepare. (The models are held until
     // the scene has them.)
     const auto preparing = std::move(d.preparing);
