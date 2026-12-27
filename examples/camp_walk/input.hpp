@@ -17,7 +17,7 @@ struct PlayerCommand {
 static_assert(std::is_trivially_copyable_v<PlayerCommand>);
 struct Commands {
     PlayerCommand player;
-    bool restart = false, refresh = false, edit = false, quit = false;
+    bool restart = false, refresh = false, edit = false, graphics = false, quit = false;
 };
 inline InputMap input_map() {
     InputMap map;
@@ -34,6 +34,7 @@ inline InputMap input_map() {
     map.bind("camp.restart", Key::R);
     map.bind("camp.refresh", Key::F5);
     map.bind("camp.edit", Key::F6);
+    map.bind("camp.graphics", Key::F7);
     map.bind("camp.quit", Key::Escape);
     return map;
 }
@@ -51,6 +52,7 @@ inline void collect_actions(InputActionContext& actions) {
     actions.add("camp.restart", "Restart");
     actions.add("camp.refresh", "Refresh content");
     actions.add("camp.edit", "Configure camp");
+    actions.add("camp.graphics", "Cycle graphics preset");
     actions.add("camp.quit", "Quit");
 }
 inline Vec2f unit_move(Vec2f value) {
@@ -109,6 +111,7 @@ public:
         result.restart = input.pressed("camp.restart") || edge(settings.restart);
         result.refresh = input.pressed("camp.refresh");
         result.edit = input.pressed("camp.edit");
+        result.graphics = input.pressed("camp.graphics");
         result.quit = input.pressed("camp.quit");
         return result;
     }

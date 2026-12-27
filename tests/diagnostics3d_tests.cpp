@@ -2,11 +2,78 @@
 
 #include <cassert>
 #include <iostream>
+#include <kin/ecs/scene3d.hpp>
 #include <kin/render3d/debug_diagnostics3d.hpp>
+#include <kin/render3d/graphics3d.hpp>
 #include <map>
+
+namespace {
+void graphics_presets() {
+    using namespace kin;
+    using Preset = GraphicsPreset3D;
+    for (auto preset : {Preset::Auto, Preset::Low, Preset::Medium, Preset::High})
+        assert(parse_graphics_preset3d(graphics_preset_name3d(preset)) == preset);
+    assert(!parse_graphics_preset3d("ultra") && !parse_graphics_preset3d(""));
+
+    RendererCapabilities3D can;
+    can.max_samples = 8;
+    can.max_samples_hdr = 2;
+    can.max_anisotropy = 16;
+    can.ambient_occlusion = can.contact_shadows = can.global_illumination = true;
+    SceneEnvironment3D authored;
+    authored.view.pick = true;
+    authored.view.exposure = 1.5f;
+    authored.view.bloom = .5f;
+    authored.lights.shadow_resolution = 4096;
+    authored.ambient_occlusion.enabled = authored.contact_shadows.enabled = authored.global_illumination.enabled = true;
+    auto scene = authored;
+    const auto normal = apply_graphics_preset3d(Preset::Auto, can, scene);
+    assert(normal.selected == Preset::Medium && scene.view.samples == 2 && scene.anisotropy == 4);
+    assert(scene.ambient_occlusion.half_resolution && !scene.contact_shadows.enabled &&
+           scene.global_illumination.enabled);
+    assert(scene.lights.shadow_resolution == 1024 && scene.lights.local_shadow_resolution == 512);
+
+    can.software = true;
+    scene = authored;
+    const auto low = apply_graphics_preset3d(Preset::Auto, can, scene);
+    assert(low.selected == Preset::Low && low.samples == 1 && low.anisotropy == 1);
+    assert(!scene.ambient_occlusion.enabled && !scene.contact_shadows.enabled && !scene.global_illumination.enabled);
+    assert(low.reductions.count == 3 && scene.lights.shadow_resolution == 512);
+    assert(scene.view.pick && scene.view.bloom == .5f && scene.view.exposure == 1.5f);
+
+    scene = authored;
+    const auto high = apply_graphics_preset3d(Preset::High, can, scene);
+    assert(high.selected == Preset::High && high.target_samples == 4 && high.samples == 2); // bloom uses HDR
+    assert(scene.anisotropy == 8 && scene.lights.shadow_resolution == 2048);
+    assert(scene.contact_shadows.enabled && !scene.ambient_occlusion.half_resolution && high.reductions.count == 0);
+
+    can = {};
+    can.max_samples = 4;
+    scene = authored;
+    assert(apply_graphics_preset3d(Preset::Auto, can, scene).selected == Preset::Low);
+    scene = authored;
+    scene.taa.enabled = true;
+    scene.view.render_scale = .75f;
+    scene.view.temporal_history_scale = 2;
+    const auto limited = apply_graphics_preset3d(Preset::High, can, scene);
+    assert(limited.samples == 1 && limited.anisotropy == 1 && limited.reductions.count == 5);
+    assert(!scene.taa.enabled && scene.view.render_scale == 1 && scene.view.temporal_history_scale == 1);
+
+    Scene3D native;
+    ViewOptions3D view;
+    native.lights.shadow_resolution = 256;
+    assert(apply_graphics_preset3d(Preset::High, can, native, view).samples == 4);
+    assert(native.lights.shadow_resolution == 256 && !native.ambient_occlusion.enabled);
+    can.temporal_aa = can.temporal_upscaling = native.taa.enabled = true;
+    view.render_scale = .75f;
+    apply_graphics_preset3d(Preset::High, can, native, view);
+    assert(view.samples == 1 && view.render_scale == .75f && native.taa.enabled);
+}
+} // namespace
 
 int main() {
     using namespace kin;
+    graphics_presets();
     RenderDebugStats3D stats;
     stats.cpu_ms = 1.25;
     stats.draws = 7;

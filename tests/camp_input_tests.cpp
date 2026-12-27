@@ -16,7 +16,9 @@ void mapping() {
     InputMap rebound=input_map();rebound.unbind("camp.interact");rebound.bind("camp.interact",Key::Q);
     input.set_map(rebound);input.set_key_pressed(Key::Q);assert(mapper.sample(input,{},dt).player.interact);
     InputActionContext hints;collect_actions(hints);const auto actions=hints.resolve(rebound);
-    assert(actions.size()==14);for(const auto& action:actions)assert(!action.bindings.empty());
+    assert(actions.size()==15);for(const auto& action:actions)assert(!action.bindings.empty());
+    input.set_key_pressed(Key::F7);assert(mapper.sample(input,{},dt).graphics);
+    input.advance_step_edges();assert(!mapper.sample(input,{},dt).graphics);
     Input mouse;mouse.set_map(input_map());mouse.set_mouse_motion({10,-5});
     assert(mapper.sample(mouse,{},dt).player.look.x==0);
     mouse.set_mouse_held(MouseButton::Right,true);command=mapper.sample(mouse,{},dt).player;

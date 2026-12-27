@@ -9,6 +9,8 @@ releases may change APIs.
 
 ### Added
 
+- [3D graphics presets](rendering_3d.md#player-graphics-presets) adapt sampling and effects to
+  device capabilities. Camp Walk adds **F7**, `--graphics` and a graphics snapshot in the log and run report.
 - [Desktop package verification](shipping.md#verifying-a-package) gives each native Linux and Windows
   game a `<game>_verify` target with Python 3. It checks the exported content and shader requirements,
   then runs the game from a read-only installation. Asset reports also follow 3D scene dependencies.

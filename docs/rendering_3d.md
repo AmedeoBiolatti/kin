@@ -120,6 +120,46 @@ single-sample unjittered views; see the [experiment's setup, coverage and diagno
 Scenes with linked portals use raster shadow maps to light both sides of each opening.
 Normal builds retain the shadow-map interfaces below.
 
+## Player graphics presets
+
+Games can opt into `kin/render3d/graphics3d.hpp` before creating a view. Existing
+scenes keep their settings unless the game calls `apply_graphics_preset3d`.
+
+```cpp
+kin::Scene3D scene;
+kin::ViewOptions3D options;
+options.hdr = true;
+const auto selection = kin::apply_graphics_preset3d(
+    kin::GraphicsPreset3D::Auto, renderer.capabilities(), scene, options);
+auto view = renderer.create_view({1280, 720}, options);
+```
+
+Auto selects Low for software rendering or a device with neither multisampling
+for this view nor anisotropic filtering. Other hardware starts on Medium.
+This uses reported support without benchmarking the device. Players can choose
+any tier explicitly. The renderer still enforces the device limits.
+
+| Preset | MSAA target | Anisotropy target | Sun / default local shadow map caps | Authored effects |
+| --- | ---: | ---: | ---: | --- |
+| Low | 1 | 1 | 512 / 256 | Disable ambient occlusion, contact shadows and global illumination |
+| Medium | 2 | 4 | 1024 / 512 | Use half-resolution ambient occlusion and disable contact shadows |
+| High | 4 | 8 | 2048 / 1024 | Keep supported effects |
+
+Bloom and HDR use the HDR sample limit. Temporal AA uses one sample.
+When temporal upscaling cannot run, shading and history return to output
+resolution. Presets leave picking, exposure and the output size to the game.
+They never enable an effect the scene left off.
+
+For authored levels, pass the active `SceneEnvironment3D` in place of
+`scene, options` during session initialization. When switching, start from
+the original quality settings so Low cannot permanently disable an effect.
+[Camp Walk](../examples/camp_walk/graphics.hpp) keeps those settings in the
+level's world and applies live changes through `SceneSession3D::reconfigure`.
+Save the requested preset with `graphics_preset_name3d` and restore it with
+`parse_graphics_preset3d` so Auto can adapt to a different device.
+See [player diagnostics](shipping.md#when-it-goes-wrong-on-a-players-machine)
+for how to check the result after drawing.
+
 ## Automatic rendering paths
 
 Renderer implementation A/B environment variables have been retired. The supported optimizations are automatic;
@@ -6039,6 +6079,7 @@ the synchronous edit work runs only when one of these field-edit paths is reques
 `camp_walk`: **F6** applies typed size/material/particle configuration while movement,
 animation and collisions continue. The headless demo performs these changes and reports
 immediate collision replacement and preservation of living particles.
+**F7** cycles the [graphics presets](#player-graphics-presets) without restarting the level.
 
 ### Authored material overrides and variants
 
