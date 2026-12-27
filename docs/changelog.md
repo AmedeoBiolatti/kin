@@ -91,6 +91,8 @@ releases may change APIs.
 
 ### Changed
 
+- Content files outside a pack are read whole and not a byte at a time: the Bistro's models and textures load in 2.6 s
+  and not 3.9.
 - 3D games start sooner with a cold driver cache (a player's first start). The renderer's compute pipelines are made on
   four threads at once on desktop Vulkan, and global illumination's only with the first scene that has it, or by
   `Renderer3D::warm_up`.

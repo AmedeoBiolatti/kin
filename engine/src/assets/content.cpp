@@ -161,11 +161,17 @@ std::optional<std::string> read_disk_file(const std::filesystem::path& path) {
         return std::nullopt;
     }
     std::string bytes;
-    const std::uintmax_t size = std::filesystem::file_size(path, error);
-    if (!error) {
-        bytes.reserve(static_cast<std::size_t>(size));
+    if (const std::uintmax_t size = std::filesystem::file_size(path, error); !error) {
+        bytes.resize_and_overwrite(static_cast<std::size_t>(size), [&](char* to, std::size_t room) {
+            file.read(to, static_cast<std::streamsize>(room));
+            return static_cast<std::size_t>(file.gcount());
+        });
     }
-    bytes.assign(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+    // What the file has past the size it said (it grew, or its size is not known).
+    for (std::array<char, 4096> more; file;) {
+        file.read(more.data(), static_cast<std::streamsize>(more.size()));
+        bytes.append(more.data(), static_cast<std::size_t>(file.gcount()));
+    }
     if (file.bad()) {
         return std::nullopt;
     }
