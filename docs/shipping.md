@@ -43,6 +43,7 @@ kin_game(my_game TITLE "My Game")   # content/ beside this CMakeLists.txt
 | `VERIFY_USER_DATA` | off | Exercise the game's save and settings check |
 | `REQUIRED_SHADER_GROUPS <group>...` | none | Fail verification if the linked renderer lacks a listed group |
 | `VERIFY_STRICT` | off | Fail verification on warnings too |
+| `QUALITY <suite.json>` | none | Run [visual comparisons and performance budgets](game_quality.md) after the smoke test |
 
 In the game, `find_content_root` finds the content and gives the folder to read
 it from:

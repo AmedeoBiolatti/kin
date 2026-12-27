@@ -560,6 +560,7 @@ struct SceneAppSession::Impl {
     // Updates the scenes ran (SceneContext::step): frames held by a paused inspector are not counted.
     u64 updates_run = 0;
     detail::EvalTelemetry eval_telemetry;
+    std::vector<i32> capture_frames;
     i64 eval_frame = 0;
     std::chrono::steady_clock::time_point eval_previous{};
     bool log_frame_stats = false;
@@ -908,6 +909,21 @@ struct SceneAppSession::Impl {
 #endif
     }
 
+    void select_captures(std::string_view frames) {
+        for (;;) {
+            const auto comma = frames.find(',');
+            i32 frame;
+            if (!parse_i32(frames.substr(0, comma), frame) || frame < 1 || frame > window.max_frames ||
+                (!capture_frames.empty() && frame <= capture_frames.back()))
+                throw std::invalid_argument("KIN_EVAL_CAPTURE_FRAMES needs increasing frame numbers within the run");
+            capture_frames.push_back(frame);
+            if (comma == std::string_view::npos)
+                break;
+            frames.remove_prefix(comma + 1);
+        }
+        std::reverse(capture_frames.begin(), capture_frames.end());
+    }
+
     void initialize() {
         window = config.window;
         if (config.headless.max_fps) {
@@ -924,6 +940,11 @@ struct SceneAppSession::Impl {
             window.max_frames = config.headless.frames > 0
                                     ? config.headless.frames
                                     : ((config.headless.profile_render || config.headless.profile) ? 600 : 1);
+            if (const char* frames = std::getenv("KIN_EVAL_CAPTURE_FRAMES"); frames && *frames) {
+                if (eval_telemetry)
+                    throw std::invalid_argument("Run evaluation captures separately from timing measurements");
+                select_captures(frames);
+            }
         }
         if (config.headless.inspect) {
 #if KIN_ENABLE_SCENE_SERVER
@@ -1341,6 +1362,11 @@ struct SceneAppSession::Impl {
                     const auto present_start = std::chrono::steady_clock::now();
                     ctx.renderer.present();
                     present_ms = ms_since(present_start);
+                    if (!capture_frames.empty() && frames_run == capture_frames.back()) {
+                        if (!ctx.renderer.save_png("frame-" + std::to_string(frames_run) + ".png"))
+                            throw std::runtime_error("Could not save evaluation frame");
+                        capture_frames.pop_back();
+                    }
                     debug_overlay.record("present", present_ms);
                     record_profile("present", "runtime", present_start);
                     const RendererBackendStats present_stats = ctx.renderer.backend_stats();

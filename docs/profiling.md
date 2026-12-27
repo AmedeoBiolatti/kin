@@ -281,6 +281,10 @@ by Git.
 
 ## Measuring a package without compiled profiling
 
+For repeatable limits on startup, frame percentiles, CPU and GPU resource memory
+and package size, use [game quality suites](game_quality.md). They collect
+per-frame evaluation telemetry in a separate process from screenshot capture.
+
 `--headless --render --frames=N` renders a fixed number of frames without
 requiring profile capture or image codecs. The dummy video driver works for
 software exports; GPU exports need a real driver even with a hidden window.

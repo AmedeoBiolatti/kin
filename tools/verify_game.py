@@ -90,7 +90,8 @@ def run_player(root, temp, identity, content, args, report):
     work.mkdir()
     log_file = work / "player.log"
     env = dict(os.environ)
-    for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SDL_DYNAMIC_API", "KIN_CONTENT", "SDL_RENDER_DRIVER"):
+    for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SDL_DYNAMIC_API", "KIN_CONTENT", "SDL_RENDER_DRIVER",
+                "KIN_EVAL_FRAME_LOG", "KIN_EVAL_CAPTURE_FRAMES"):
         env.pop(key, None)
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
         (temp / key).mkdir()
@@ -171,6 +172,9 @@ def run_player(root, temp, identity, content, args, report):
             launch("--check-user-data")
             result["user_data"] = True
         report["run"] = result
+        if args.quality:
+            from game_quality import run_suite
+            run_suite(binary, env, identity, args, report)
     finally:
         readonly(root, False, binary.name)
 
@@ -190,16 +194,25 @@ def main():
     parser.add_argument("--capture", action="store_true")
     parser.add_argument("--user-data", action="store_true", help="Run the game's --check-user-data twice")
     parser.add_argument("--vulkan-validation", action="store_true", help="Require a clean Vulkan validation run")
+    parser.add_argument("--quality", type=Path, help="Trusted kin.game-quality/1 suite to run after the smoke test")
+    parser.add_argument("--quality-out", type=Path, help="Parent for a fresh run directory")
+    parser.add_argument("--record", action="store_true", help="Capture candidates only, never approve or verify them")
+    parser.add_argument("--hardware", help="Controlled runner identifier for budget comparisons")
+    parser.add_argument("--baseline", type=Path, help="Previously passed verification report from the same runner")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     args.gpu = args.gpu or args.vulkan_validation
-    if not args.run and (args.gpu or args.capture or args.user_data):
+    if not args.quality and (args.quality_out or args.record or args.hardware or args.baseline):
+        parser.error("Quality options require --quality")
+    if args.baseline and (args.record or not args.hardware):
+        parser.error("Baseline comparison requires --hardware and cannot use --record")
+    if not args.run and (args.gpu or args.capture or args.user_data or args.quality):
         parser.error("Runtime checks require --run EXECUTABLE")
     archive = args.archive
     stem = archive.name[:-7] if archive.name.endswith(".tar.gz") else archive.stem
     sidecars = [archive.with_name(f"{stem}.{kind}.json") for kind in ("release", "size", "components", "assets", "cook")]
-    output = args.output or archive.with_name(stem + ".verify.json")
-    if any(path and output.resolve() == path.resolve() for path in [archive, args.manifest, *sidecars]):
+    output = args.output or archive.with_name(stem + (".record.json" if args.record else ".verify.json"))
+    if any(path and output.resolve() == path.resolve() for path in [archive, args.manifest, args.quality, args.baseline, *sidecars]):
         parser.error("The output must be separate from the archive and its metadata")
     report = dict(schema="kin.game-verification/1", strict=args.strict, sidecars=[], diagnostics=[], run=None)
     try:
@@ -217,7 +230,7 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, EOFError, RuntimeError, subprocess.SubprocessError,
             tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         report["diagnostics"].append(dict(severity="error", code="verification", path=archive.name, message=str(error)))
-    report["status"] = "failed" if failed(report) else "passed"
+    report["status"] = "failed" if failed(report) else ("recorded" if args.record else "passed")
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for item in report["diagnostics"]:

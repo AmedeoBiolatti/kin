@@ -79,6 +79,7 @@ endfunction()
 #       [VERIFY_GPU]           # require SDL_GPU for the packaged smoke run
 #       [VERIFY_USER_DATA]     # run the game's --check-user-data twice
 #       [VERIFY_STRICT]        # fail on verification warnings
+#       [QUALITY <suite.json>] # run game-level image and performance checks during verification
 #       [REQUIRED_SHADER_GROUPS <group> ...]  # include requirements from game code
 #       [NO_CONTENT])          # the game has no content folder
 #
@@ -320,7 +321,7 @@ endfunction()
 
 function(kin_game target)
     cmake_parse_arguments(ARG "NO_CONTENT;BAKED_LIGHTING;VERIFY_GPU;VERIFY_USER_DATA;VERIFY_STRICT"
-        "CONTENT;NAME;TITLE;VERSION;ICON;MANIFEST;INFO;STEAM_APP_ID;STEAM_REDIST;IMPORTS"
+        "CONTENT;NAME;TITLE;VERSION;ICON;MANIFEST;INFO;STEAM_APP_ID;STEAM_REDIST;IMPORTS;QUALITY"
         "FILES;RUNTIME_TARGETS;PACK_EXCLUDE;COMPRESS_TEXTURES;REQUIRED_SHADER_GROUPS" ${ARGN})
     if(ARG_UNPARSED_ARGUMENTS)
         message(WARNING "kin_game(${target}): arguments it does not know, ignored: ${ARG_UNPARSED_ARGUMENTS}")
@@ -549,6 +550,10 @@ function(kin_game target)
                 endif()
                 if(ARG_VERIFY_STRICT)
                     list(APPEND verify_args --strict)
+                endif()
+                if(ARG_QUALITY)
+                    get_filename_component(quality_suite "${ARG_QUALITY}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+                    list(APPEND verify_args --quality "${quality_suite}")
                 endif()
                 if(KIN_ENABLE_IMAGE_IO)
                     list(APPEND verify_args --capture)

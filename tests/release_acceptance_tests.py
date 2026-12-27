@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -17,6 +18,8 @@ sys.path.insert(0,str(ROOT/'tools'))
 from accept_desktop_release import extract, abi, readonly, snapshot
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
+import game_quality
+from package_checks import sha
 
 
 class GameVerificationTests(unittest.TestCase):
@@ -93,6 +96,87 @@ class GameVerificationTests(unittest.TestCase):
                 packed.addfile(item)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 extract(archive, self.root / "out")
+
+
+class QualityTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def case(self, **settings):
+        case = dict(name="intro", scene="Title", frames=4, capture_frames=[1, 2])
+        return next(game_quality.cases({"schema": "kin.game-quality/1", "cases": [{**case, **settings}]}))
+
+    def test_validation(self):
+        for invalid in [dict(name="../shot"), dict(capture_frames=[1, 1]), dict(capture_frames=[0]),
+                        dict(capture_frames=[5]), dict(args=["--frames=3"]), dict(budgets={"ram": 4}),
+                        dict(capture_frames=[1], max_temporal_error_levels=1), dict(warmup_frames=4)]:
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, game_quality.common.EvalError)):
+                self.case(**invalid)
+
+    def test_timing_windows_and_missing_data(self):
+        case = self.case(warmup_frames=1, budgets={"frame_p99_ms": 8, "gpu_resources_mb": 10},
+                         windows=[dict(name="reload", first=1, last=1, every=2, max_ms=12)])
+        rows = [dict(schema="kin.eval-frame/1", view="main", frame=i, cpu={"work_ms": ms},
+                     memory={"peak_rss_bytes": 4 * 1048576}) for i, ms in enumerate([20, 2, 7, 4])]
+        path = self.root / "frames.jsonl"
+        game_quality.common.write_rows(path, rows)
+        values = game_quality.measure(path, case)
+        self.assertEqual(values["ram_mb"], 4)
+        self.assertEqual(values["frame_p99_ms"], 7)
+        self.assertEqual(values["window.reload.max_ms"], 20)
+        failures = []
+        previous = {"frame_p99_ms": {"median": 4}, "window.reload.max_ms": {"median": 20}}
+        game_quality.check_budgets(case, [values], previous, 5, failures)
+        self.assertEqual(len(failures), 3)  # Relative timing, missing GPU counter and absolute reload limit.
+        rows[1]["frame"] = 2
+        game_quality.common.write_rows(path, rows)
+        with self.assertRaises(ValueError):
+            game_quality.measure(path, case)
+
+    def test_baseline_requires_matching_hardware(self):
+        args = SimpleNamespace(quality=self.root / "suite.json", quality_out=self.root, hardware="machine-b",
+                               record=False, baseline=self.root / "previous.json")
+        args.quality.write_text(json.dumps({"schema": "kin.game-quality/1", "cases": [
+            {"name": "intro", "scene": "Title", "frames": 2, "budgets": {"frame_p95_ms": 10}}]}))
+        def report():
+            return dict(schema="kin.game-verification/1", status="passed", package_sha256="hash",
+                        run={"backend": "software"}, diagnostics=[])
+        params = (self.root / "game", {}, {"target": "game"}, args)
+        prior = report()
+        with patch("game_quality.play", return_value=None), patch("game_quality.measure", return_value={"frame_p95_ms": 4}):
+            args.archive = args.quality
+            args.baseline = None
+            game_quality.run_suite(*params, prior)
+        args.baseline = self.root / "previous.json"
+        args.baseline.write_text(json.dumps(prior))
+        args.hardware = "machine-a"
+        with self.assertRaisesRegex(ValueError, "hardware"):
+            game_quality.run_suite(*params, report())
+
+    def test_spatial_and_temporal_differences(self):
+        try:
+            from PIL import Image
+            import numpy
+        except ImportError:
+            self.skipTest("Optional visual scoring dependencies unavailable")
+        approved = self.root / "approved"
+        approved.mkdir()
+        case = self.case(max_temporal_error_levels=0)
+        for name in ["frame-1.png", "frame-2.png"]:
+            Image.new("RGB", (16, 16), "white").save(approved / name)
+            shutil.copyfile(approved / name, self.root / name)
+        failures = []
+        game_quality.compare_frames(case, self.root, approved, failures)
+        self.assertFalse(failures)
+        before = sha(approved / "frame-2.png")
+        Image.new("RGB", (16, 16), "black").save(self.root / "frame-2.png")
+        result = game_quality.compare_frames(case, self.root, approved, failures)
+        self.assertEqual(len(failures), 2)
+        self.assertEqual(result["per_frame"][1]["changed_pixels"], 256)
+        self.assertTrue((self.root / "diff-2.png").exists())
+        self.assertEqual(sha(approved / "frame-2.png"), before)
 
 
 class ReleaseAcceptanceTests(unittest.TestCase):
