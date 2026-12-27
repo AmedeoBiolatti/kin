@@ -57,7 +57,7 @@ void GpuRenderer3D::choose_temporal(FrameCtx& ctx) {
     const TemporalAA3D& taa_settings = ctx.taa_settings;
     ctx.taa = taa_settings.enabled;
     ctx.temporal = ctx.taa && taa_settings.blend > 0.0f;
-    if (ctx.taa && !_taa_available) {
+    if (ctx.taa && !_capabilities.temporal_aa) {
         warn_once(_taa_warned, "3D: temporal anti-aliasing asked for, but this device cannot do it: off");
         ctx.taa = ctx.temporal = false;
     }

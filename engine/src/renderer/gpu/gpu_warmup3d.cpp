@@ -36,9 +36,10 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const Vec3f area_size = area.size();
     const bool shadows = sun_shines && lights.sun_shadow_strength > 0.0f && area_size.x > 0 && area_size.y >= 0 &&
                          area_size.z > 0 && length_squared(lights.sun.direction) > 0;
+    const bool request_contact = scene.contact_shadows.enabled && sun_shines && lights.sun_shadow_strength > 0.0f;
+    ensure_effect_pipelines(*view, scene, request_contact);
     const bool ao = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
-    const bool contact = scene.contact_shadows.enabled && sun_shines && lights.sun_shadow_strength > 0.0f &&
-                         _capabilities.contact_shadows;
+    const bool contact = request_contact && _capabilities.contact_shadows;
     const bool occlusion = scene.lod.enabled && scene.debug.gpu_culling && scene.lod.occlusion.enabled &&
                            _occlusion_available && _gpu_clusters;
     const std::array<const Scene3D*, 2> scenes{&scene, scene.overlay_if_any()};
@@ -56,7 +57,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     }
     bool taa =
         (scene.taa.enabled || (_capabilities.motion_blur && blur_without_taa(scene, view->_options.render_scale))) &&
-        _taa_available;
+        _capabilities.temporal_aa;
     // Depth of field without temporal anti-aliasing reads the pre-pass's depth (in an HDR view).
     const bool dof_prepass = !taa && scene.camera_effects.depth_of_field.enabled && _capabilities.depth_of_field &&
                              view->_hdr && _prepass_available && scene.camera.projection == Projection3D::Perspective;
@@ -83,7 +84,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                             _lights_available && scene.camera.projection == Projection3D::Perspective;
     const bool sss =
         _capabilities.subsurface && (taa || view->_hdr) && _ao_depth_format == _depth_format &&
-        std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); });
+        std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); }) &&
+        ensure_subsurface_pipeline();
     const bool needs_prepass = view->_post.filter || ao || contact || scene.lod.occlusion.enabled || soft ||
                                gi_wanted || fog_sun_wanted || fog_volume_wanted || ssr_wanted || sss || decals ||
                                cloud_shadow;

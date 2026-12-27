@@ -197,13 +197,14 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
         return;
     }
 
-    choose_temporal(ctx);
     // A sun with no colour lights nothing and casts nothing: no shadow map, no contact shadows.
     ctx.sun_shines = sun_drawn && scene.lights.sun.color.r + scene.lights.sun.color.g + scene.lights.sun.color.b > 0.0f;
     // Contact shadows are the sun's shadow: they fade with sun_shadow_strength (in the shader, through the lights
     // variant), and at 0 there is nothing to march for.
-    ctx.ao_wanted = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
     const bool contact = scene.contact_shadows.enabled && ctx.sun_shines && scene.lights.sun_shadow_strength > 0.0f;
+    ensure_effect_pipelines(*view, scene, contact);
+    choose_temporal(ctx);
+    ctx.ao_wanted = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
     ctx.contact_wanted = contact && _capabilities.contact_shadows;
     if (scene.ambient_occlusion.enabled && !ctx.ao_wanted)
         warn_once(_ao_warned, "3D: ambient occlusion asked for, but this device cannot do it: off");
@@ -288,7 +289,7 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
         ctx.sss_profiles = found->profiles;
         ctx.sss_profile_count = found->count;
     }
-    ctx.sss_wanted = ctx.sss_profile_count > 0;
+    ctx.sss_wanted = ctx.sss_profile_count > 0 && ensure_subsurface_pipeline();
     stats.subsurface_profiles = ctx.sss_profile_count;
     const bool needs_prepass = view->_post.filter || ctx.ao_wanted || ctx.contact_wanted ||
                                scene.lod.occlusion.enabled || ctx.soft_particles || gi_wanted || ctx.fog_sun_wanted ||

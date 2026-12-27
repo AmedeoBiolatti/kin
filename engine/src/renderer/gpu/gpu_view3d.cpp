@@ -206,7 +206,7 @@ std::shared_ptr<IViewBackend3D> GpuRenderer3D::create_view(Vec2i size, const Vie
     if (!std::isfinite(options.render_scale) || options.render_scale < .5f || options.render_scale > 1.f ||
         !std::isfinite(options.temporal_history_scale) || options.temporal_history_scale < 1.f ||
         options.temporal_history_scale > 2.f || (options.temporal_history_scale > 1.f && options.render_scale == 1.f) ||
-        (options.render_scale < 1.f && !_capabilities.temporal_upscaling))
+        (options.render_scale < 1.f && !ensure_upscaling_pipelines()))
         return {};
     auto view = std::make_shared<GpuView3D>();
     view->_output_size = size;

@@ -62,6 +62,8 @@ int fail_shader = 0;
 #ifdef KIN_EXPERIMENTAL_3D
 const unsigned char* rejected_compute = nullptr;
 std::atomic<int> rejections{};
+std::vector<const unsigned char*> optional_shaders;
+std::atomic<int> optional_attempts{};
 #endif
 }
 extern "C" {
@@ -93,6 +95,8 @@ SDL_GPUComputePipeline* SDLCALL __real_SDL_CreateGPUComputePipeline(SDL_GPUDevic
                                                                   const SDL_GPUComputePipelineCreateInfo*);
 SDL_GPUComputePipeline* SDLCALL __wrap_SDL_CreateGPUComputePipeline(SDL_GPUDevice* device,
                                                                   const SDL_GPUComputePipelineCreateInfo* info) {
+    if (std::find(optional_shaders.begin(), optional_shaders.end(), info->code) != optional_shaders.end())
+        ++optional_attempts;
     if (rejected_compute && info->code == rejected_compute) {
         ++rejections;
         SDL_SetError("simulated compute pipeline failure");
@@ -156,15 +160,47 @@ std::unique_ptr<kin::Renderer2D> try_create_gpu_renderer(kin::Window& window, st
 #ifdef KIN_TEST_GPU_FAILURES
 #ifdef KIN_EXPERIMENTAL_3D
 void test_independent_effects(kin::Window& window) {
+    // Count driver calls, including those from worker threads, independently of the renderer's stats.
+    for (auto file : kin::gpu::embedded_gpu_shader_files()) {
+        if (!file.ends_with(".comp.spv"))
+            continue;
+        for (auto prefix : {"ao_", "gtao", "contact", "cloud", "taa", "motion_blur", "dof_", "glow_",
+                            "exposure_", "subsurface", "particle_"}) {
+            if (file.starts_with(prefix))
+                optional_shaders.push_back(kin::gpu::embedded_gpu_shader(file).data());
+        }
+    }
     kin::RendererCapabilities3D baseline{};
     for (std::string_view reject : {"", "contact.comp.spv", "gtao.comp.spv", "taa.comp.spv"}) {
         std::string reason;
         auto renderer = try_create_gpu_renderer(window, reason);
         assert(renderer);
-        rejections = 0;
+        rejections = optional_attempts = 0;
         rejected_compute = reject.empty() ? nullptr : kin::gpu::embedded_gpu_shader(reject).data();
         kin::Renderer3D three{*renderer};
         assert(three.available());
+        auto view = three.create_view({64, 64}, {.samples = 1}).value_or({});
+        auto cube = three.create_mesh(kin::meshes::box({1, 1, 1})).value_or({});
+        kin::Scene3D scene;
+        scene.camera = kin::Camera3D::look_at({2, 2, 4}, {0, 0, 0});
+        scene.lights.sun = {.direction = {1, 1, 1}, .color = {1, 1, 1}};
+        assert(scene.draw(cube, kin::Mat4f{}, {}));
+        const auto draw = [&] {
+            renderer->clear();
+            assert(three.render(view, scene).ok() && three.stats().draws == 1);
+            renderer->present();
+        };
+        assert(three.warm_up(view, scene).ok());
+        draw();
+        assert(optional_attempts == 0);
+
+        scene.ambient_occlusion.enabled = scene.contact_shadows.enabled = scene.taa.enabled = true;
+        const auto supported = three.capabilities();
+        if (reject == "taa.comp.spv")
+            draw(); // direct first use also remembers a failure
+        else
+            assert(three.warm_up(view, scene).ok());
+        const int attempts = optional_attempts.load();
         const auto caps = three.capabilities();
         if (reject.empty())
             baseline = caps;
@@ -179,21 +215,18 @@ void test_independent_effects(kin::Window& window) {
             assert(caps.temporal_upscaling == baseline.temporal_upscaling);
             assert(caps.motion_blur == baseline.motion_blur);
         }
-        auto view = three.create_view({64, 64}, {.samples = 1}).value_or({});
-        auto cube = three.create_mesh(kin::meshes::box({1, 1, 1})).value_or({});
-        kin::Scene3D scene;
-        scene.camera = kin::Camera3D::look_at({2, 2, 4}, {0, 0, 0});
-        scene.lights.sun = {.direction = {1, 1, 1}, .color = {1, 1, 1}};
-        scene.ambient_occlusion.enabled = scene.contact_shadows.enabled = true;
-        assert(scene.draw(cube, kin::Mat4f{}, {}));
-        renderer->clear();
-        assert(three.render(view, scene).ok() && three.stats().draws == 1);
-        renderer->present();
+        draw();
+        assert(optional_attempts == attempts);
         assert((three.debug_stats().ao_dispatches > 0) == ao);
         assert((three.debug_stats().contact_dispatches > 0) == contact);
-        assert(reject.empty() || (rejected_compute && rejections > 0));
+        assert((three.debug_stats().taa_dispatches > 0) == caps.temporal_aa);
+        if ((reject == "contact.comp.spv" && supported.contact_shadows) ||
+            (reject == "gtao.comp.spv" && supported.ambient_occlusion) ||
+            (reject == "taa.comp.spv" && supported.temporal_aa))
+            assert(rejected_compute && rejections == 1);
         rejected_compute = nullptr;
     }
+    optional_shaders.clear();
 }
 #endif
 

@@ -323,9 +323,8 @@ void GpuRenderer3D::compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D&
         if (horizons(_gtao_chain_pipeline, view._ao_chain)) {
             ++stats.ao_dispatches;
             stats.ao_chain_built = 1;
-            // The blurs (this one's, the contact shadows', the merged) read the chain's first level instead of the
-            // depth.
-            _chain_ready = _ao_blur_chain_pipeline && _ao_blur_both_chain_pipeline && _contact_blur_chain_pipeline;
+            // The AO blur can read the chain even when contact shadows aren't in use.
+            _chain_ready = _ao_blur_chain_pipeline != nullptr;
             if (_chain_ready) {
                 depth.texture = view._ao_chain.handle();
             }
@@ -1536,6 +1535,7 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
                           !merge);
     }
     if (want_contact) {
+        _chain_ready = _chain_ready && _contact_blur_chain_pipeline && _ao_blur_both_chain_pipeline;
         const PassMarker contact_marker{commands, _gpu_markers, "kin3d.contact_shadows"};
         compute_contact_shadows(commands, *view, scene.camera, ctx.main_projection, contact, lights.sun.direction,
                                 stats, !merge);

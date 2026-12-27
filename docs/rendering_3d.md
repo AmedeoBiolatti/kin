@@ -4939,13 +4939,24 @@ feature toggled at least every 119 renders never lets go, so toggling does not t
 hold now (1280 x 720, everything on: Sponza 45.7 MiB, the kiln with occlusion culling 93.2 MiB; nothing when off) and `debug_stats().targets_released`
 the groups given back this render. Nothing else is released (the shadow map, MSAA and HDR targets stay).
 
-**Warm-up.** Pipelines are made on first use, which is tens of milliseconds a pipeline on a driver with a cold shader cache (turning on temporal
-anti-aliasing for the first time took 390 ms, ambient occlusion 40 ms; a warm cache, 3 to 6 ms and 1.4 ms). Global illumination's compute pipelines
-are the slowest, seconds with a cold cache, so they too are made with the first scene that has it, or by `warm_up`, which a scene session's loading calls. `r3d.warm_up(view, scene)` makes, without
+**Warm-up.** Native rendering creates the compute pipelines for ambient occlusion,
+contact shadows, temporal AA, motion blur, depth of field, glow, auto exposure,
+subsurface scattering and clouds when a scene requests them. Call
+`r3d.warm_up(view, scene)` with those features enabled during loading to prepare
+them ahead of time. An upscaled view prepares upscaling during creation, and
+`create_gpu_particles` prepares GPU particle simulation and sorting.
+Pipelines are shared across views on the same renderer. Capabilities initially
+reflect device support. If the driver rejects a required pipeline on first use,
+the affected capability becomes false and stays off for that renderer.
+
+In earlier measurements, enabling temporal AA took 390 ms with a cold driver cache
+and 3 to 6 ms with a warm cache. Ambient occlusion took 40 ms and 1.4 ms respectively.
+Global illumination can take seconds with a cold cache. Its pipelines are also
+created on demand. A scene session calls `warm_up` during loading. It makes, without
 drawing, the pipelines the scene's draws and its settings (shadow maps and cascades, ambient occlusion, contact shadows, temporal anti-aliasing,
 occlusion culling, custom shaders, the overlay, picking) would make on the first render, and the targets of those features for the view, so
 that the first frame with a feature is a steady one (`stats().pipelines_made` is 0 for it). Call it behind a loading screen with a scene that has
-the features on, or when a game turns one on. Nothing is warmed at start-up by itself. It does not make cluster cut buffers or occlusion culling's
+the features on, or when a game turns one on. Warm-up does not make cluster cut buffers or occlusion culling's
 history: the first frame with levels or clusters on still takes about 2 ms, and with occlusion culling about 6 ms, for those buffers.
 Sponza Walk warms everything up once when it starts and again when a switch that needs it is turned.
 
