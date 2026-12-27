@@ -1,6 +1,7 @@
 #include <kin/platform/window.hpp>
 #include <kin/runtime/scene_app.hpp>
 #include "eval_telemetry.hpp"
+#include "audit_trace.hpp"
 #ifdef KIN_EXPERIMENTAL_3D
 #include <kin/render3d/renderer3d.hpp>
 #endif
@@ -529,6 +530,7 @@ struct SceneAppSession::Impl {
     bool probe_requested = false;
 #ifdef KIN_ENABLE_RENDER_PROBE
     std::optional<RenderProbe> probe;
+    std::unique_ptr<audit::Trace> assessment;
     std::vector<u8> probe_pixels;
     DrawTrace draw_trace;
     struct ActiveTraceReset {
@@ -924,6 +926,38 @@ struct SceneAppSession::Impl {
         std::reverse(capture_frames.begin(), capture_frames.end());
     }
 
+#ifdef KIN_ENABLE_RENDER_PROBE
+    void audit_input(FrameContext& ctx) {
+        auto& trace = *assessment;
+        // One tap every other frame, starting after the first layout.
+        const auto step = std::size_t(trace.frame / 2);
+        const bool down = trace.frame % 2 == 0;
+        const auto& route = trace.input;
+        if (route == "controller") {
+            constexpr GamepadButton buttons[] = {GamepadButton::Start, GamepadButton::DPadDown, GamepadButton::DPadRight,
+                                                 GamepadButton::DPadUp, GamepadButton::DPadLeft, GamepadButton::B};
+            GamepadState pad{.connected = true};
+            if (down && step <= std::size(buttons))
+                pad.set_button(buttons[step - 1], true);
+            ctx.input.set_player_gamepad(0, pad);
+            ctx.input.set_gamepad(pad);
+        } else if (route == "scroll") {
+            const auto size = ctx.renderer.output_size();
+            ctx.input.set_mouse_pos({f32(size.x) * .5f, f32(size.y) * .5f});
+            ctx.input.set_mouse_wheel_y(down ? (trace.frame <= trace.frames / 2 ? -2.f : 2.f) : 0.f);
+        } else if (step > 0) {
+            Key key = Key::Tab;
+            if (route == "dialog")
+                key = step == 1 ? Key::Enter : step == 3 ? Key::Escape : Key::Tab;
+            if (down)
+                ctx.input.set_key_pressed(key);
+            else
+                ctx.input.set_key_released(key);
+        }
+        trace.emit("input", [&](JsonWriter& j) { j.field("route", route); });
+    }
+#endif
+
     void initialize() {
         window = config.window;
         if (config.headless.max_fps) {
@@ -986,6 +1020,16 @@ struct SceneAppSession::Impl {
         // Records who draws what, so probe events can name their culprits.
 
         if (probe_requested) {
+            if (const char* checks = std::getenv("KIN_AUDIT_TRACE"); checks && *checks && config.headless.enabled) {
+                assessment = std::make_unique<audit::Trace>(checks, config.headless.frames);
+                if (const char* size = std::getenv("KIN_AUDIT_SIZE")) {
+                    std::string_view dimensions{size};
+                    const auto split = dimensions.find('x');
+                    if (split == dimensions.npos || !parse_i32(dimensions.substr(0, split), window.width) ||
+                        !parse_i32(dimensions.substr(split + 1), window.height) || window.width < 1 || window.height < 1)
+                        throw std::invalid_argument("invalid audit size");
+                }
+            }
             RenderProbeConfig probe_config;
             if (config.headless.probe_tile_size > 0) {
                 probe_config.tile_size = config.headless.probe_tile_size;
@@ -1243,6 +1287,17 @@ struct SceneAppSession::Impl {
                 }
                 prepare_frame(ctx);
                 ++frames_run;
+#ifdef KIN_ENABLE_RENDER_PROBE
+                if (assessment) {
+                    assessment->frame = frames_run;
+                    assessment->views = 0;
+                    const auto size = ctx.window.size();
+                    assessment->width = size.x;
+                    assessment->height = size.y;
+                    if (!assessment->input.empty())
+                        audit_input(ctx);
+                }
+#endif
 #if KIN_ENABLE_RUNTIME_PROFILING
                 if (profile_enabled) {
                     profile_session.set_frame(frames_run);
@@ -1348,7 +1403,28 @@ struct SceneAppSession::Impl {
 #ifdef KIN_ENABLE_RENDER_PROBE
                     // The scene alone: before the debug overlay, which is not the game's.
                     if (probe) {
-                        const Vec2i output = ctx.renderer.output_size();
+                        const Vec2i output = ctx.window.size();
+                        if (assessment) {
+                            assessment->emit("frame", [&](JsonWriter& json) {
+                                json.field("width", output.x).field("height", output.y);
+                                if (assessment->simulation && scenes.top()) {
+                                    json.field("scene", scenes.top()->name()).key("state").begin_object();
+                                    scenes.top()->write_report(json);
+                                    json.end_object();
+                                }
+                            });
+                            if (assessment->render) {
+                                for (const DrawRecord& draw : draw_trace.draws()) {
+                                    if (!draw.source)
+                                        continue;
+                                    const auto source = draw_trace.source_info(draw.source);
+                                    assessment->emit("draw", [&](JsonWriter& json) {
+                                        json.field("source", draw.source).field("name", source.name);
+                                        audit::rect(json, "rect", draw.bounds);
+                                    });
+                                }
+                            }
+                        }
                         const Vec2f a = ctx.renderer.window_to_logical({0.0f, 0.0f});
                         const Vec2f b =
                             ctx.renderer.window_to_logical({static_cast<f32>(output.x), static_cast<f32>(output.y)});

@@ -445,7 +445,7 @@ void test_scene_app_probe() {
         scenes.push(std::make_unique<BoxScene>(false));
         std::ostringstream probe;
         const int code = kin::run_scene_app({
-            .window = {.title = "probe-steady", .width = 64, .height = 64},
+            .window = {.title = "probe-steady", .width = 64, .height = 80, .logical_width = 64, .logical_height = 64},
             .headless = {.enabled = true, .frames = 20},
             .probe_output = &probe,
         }, scenes);
@@ -453,6 +453,7 @@ void test_scene_app_probe() {
         const std::string text = probe.str();
         assert(text.find("\"schema\": \"kin.render_probe/1\"") != std::string::npos);
         assert(text.find("\"frames\": 20") != std::string::npos);
+        assert(text.find("\"height\": 64") != std::string::npos);
         assert(text.find("\"events\": 0") != std::string::npos);
     }
     {

@@ -14,6 +14,7 @@ from automation.kintest import runner
 from eval.kineval.report import paired_change
 from package_checks import renderer_event, sha
 from report_game_assets import fields
+import game_audit
 
 BUDGETS = ("startup_ms", "frame_p95_ms", "frame_p99_ms", "frame_max_ms", "ram_mb",
            "gpu_resources_mb", "package_mb", "ram_growth_mb", "gpu_growth_mb", "hitches",
@@ -37,7 +38,7 @@ def cases(config):
     for case in config["cases"]:
         fields(case, ("name", "scene", "camera", "args", "seed", "frames", "capture_frames", "warmup_frames",
                       "repeats", "timeout_seconds", "budgets", "windows", "fps", "cache", "hitch_ms",
-                      "expect", "steps", *VISUAL), "quality case")
+                      "expect", "steps", "audit", *VISUAL), "quality case")
         name = common.identifier(case["name"])
         if name.casefold() in seen:
             raise ValueError(f"Duplicate case {name}")
@@ -48,7 +49,7 @@ def cases(config):
             common.identifier(case["camera"])
         args = case.get("args", [])
         reserved = {"--headless", "--frames", "--render", "--report", "--seed", "--screenshot", "--camera",
-                    "--profile", "--log", "--server", "--inspect"}
+                    "--profile", "--log", "--server", "--inspect", "--probe-render", "--probe-fail"}
         if not isinstance(args, list) or any(not isinstance(a, str) or a.split("=")[0] in reserved for a in args):
             raise ValueError(f"{name} needs a list of game-specific arguments")
         frames = common.number(case["frames"], "frames", 1, 2**31 - 1, integer=True)
@@ -83,15 +84,16 @@ def cases(config):
         steps = case.get("steps", [])
         if "steps" in case:
             runner.check_scenario(dict(schema="kin.scenario/1", name=name, steps=steps))
-        if not captures and (not (budgets or expect or steps) or any(key in case for key in VISUAL)):
-            raise ValueError(f"{name} needs captures, performance budgets or gameplay checks")
+        audit = game_audit.validate(case["audit"], frames, args) if "audit" in case else None
+        if not captures and (not (budgets or expect or steps or audit) or any(key in case for key in VISUAL)):
+            raise ValueError(f"{name} needs captures, performance budgets, gameplay checks or an audit")
         if "max_temporal_error_levels" in case and len(captures) < 2:
             raise ValueError(f"{name} needs multiple captures for temporal comparison")
         yield dict(name=name, scene=case["scene"], camera=case.get("camera"), args=args, windows=windows,
                    expect=expect, steps=steps, cache=cache, hitch_ms=common.number(case.get("hitch_ms", 50), "hitch_ms", 0),
                    fps=common.number(case.get("fps", 60), "fps", .001),
                    seed=common.number(case.get("seed", 7), "seed", 0, 2**64 - 1, integer=True),
-                   frames=frames, capture_frames=captures, budgets=budgets,
+                   frames=frames, capture_frames=captures, budgets=budgets, audit=audit,
                    warmup=common.number(case.get("warmup_frames", 0), "warmup_frames", 0, frames - 1, integer=True),
                    repeats=common.number(case.get("repeats", 1), "repeats", 1, 100, integer=True),
                    timeout=common.number(case.get("timeout_seconds", 300), "timeout_seconds", 1),
@@ -175,10 +177,10 @@ def compare_frames(case, folder, approved, failures):
     return score
 
 
-def check_report(run, conditions):
-    if run.get("ui_overflow"):
+def check_report(run, conditions, auditing=False):
+    if not auditing and run.get("ui_overflow"):
         raise ValueError(f"UI overflow: {run['ui_overflow'][0]}")
-    if run.get("localization", {}).get("missing_text"):
+    if not auditing and run.get("localization", {}).get("missing_text"):
         raise ValueError("Missing localization keys in gameplay")
     for condition in conditions:
         path = condition.get("path", "")
@@ -212,6 +214,9 @@ def play(binary, env, work, case, capture):
         flags.append("--camera=" + case["camera"])
     extra = ({"KIN_EVAL_CAPTURE_FRAMES": ",".join(map(str, case["capture_frames"]))} if capture
              else {"KIN_EVAL_FRAME_LOG": "frames.jsonl"})
+    if "audit_env" in case:
+        flags.append("--probe-render=probe.json")
+        extra.update(case["audit_env"])
     outcome = dict(schema="kin.game-session/1", case=case["name"], package_sha256=case["package_sha256"],
                    suite_sha256=case["suite_sha256"], exit_code=None)
     try:
@@ -251,7 +256,7 @@ def play(binary, env, work, case, capture):
     if case.get("require_physical") and (not device or
             run["scenes"][-1]["state"].get("graphics", {}).get("software") is not False):
         raise common.Unsupported("A confirmed physical GPU is required")
-    check_report(run, case["expect"])
+    check_report(run, case["expect"], "audit_env" in case)
     return device
 
 
@@ -406,7 +411,9 @@ def run_suite(binary, env, identity, args, report, opponent=None):
                 if case["steps"] and not args.record:
                     drive(binary, env, folder, case)
                     item["gameplay"] = "passed"
-                if case["expect"] and not (case["budgets"] or case["capture_frames"] or args.record):
+                if case["audit"] and not args.record:
+                    game_audit.run(binary, env, folder, case, item, play)
+                if case["expect"] and not (case["budgets"] or case["capture_frames"] or case["audit"] or args.record):
                     play(binary, env, folder / "check", case, False)
                 if case["budgets"] and not args.record:
                     benchmark((binary, env, args.archive), opponent, case, folder, item, previous, threshold)
@@ -432,6 +439,8 @@ def run_suite(binary, env, identity, args, report, opponent=None):
             except (OSError, common.EvalError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as error:
                 item["status"] = "failed"
                 failures.append(str(error))
+            if failures and item.get("status", "passed") == "passed":
+                item["status"] = "regressed"
             item.setdefault("status", "recorded" if args.record else "passed")
             for message in failures:
                 report["diagnostics"].append(dict(severity="error", code="quality", path=name, message=message))

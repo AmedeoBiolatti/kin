@@ -4,10 +4,12 @@
 #include <kin/platform/app.hpp>
 
 #include <kin/anim/value.hpp>
+#include <kin/core/utf8.hpp>
 #include <kin/platform/log.hpp>
 #include <kin/renderer/post_blur.hpp>
 
 #include "mirror_internal.hpp"
+#include "layout_audit.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -368,6 +370,13 @@ void Context::begin(Input& input, Renderer2D& renderer) {
 }
 
 void Context::begin(Input& input, Renderer2D& renderer, f32 dt) {
+#ifdef KIN_ENABLE_RENDER_PROBE
+    if (auto* trace = audit::active; trace && trace->ui) {
+        trace->ui_flags[this] = unsigned(_debug.detect_overflow) | (unsigned(_debug.detect_draw_overflow) << 1) |
+                                (unsigned(_debug.detect_invariants) << 2) | (unsigned(_debug.detect_contrast) << 3);
+        _debug.detect_overflow = _debug.detect_draw_overflow = _debug.detect_invariants = _debug.detect_contrast = true;
+    }
+#endif
     _input = &input;
     _renderer = &renderer;
     _dt = dt;
@@ -553,6 +562,45 @@ void Context::end() {
         }
     }
     _popup_last_bounds = _popup_frame_bounds;
+#ifdef KIN_ENABLE_RENDER_PROBE
+    if (auto* trace = audit::active; trace && trace->ui && _renderer) {
+        const auto context = trace->id(this);
+        const auto flags = trace->ui_flags[this];
+        _debug.detect_overflow = flags & 1;
+        _debug.detect_draw_overflow = flags & 2;
+        _debug.detect_invariants = flags & 4;
+        _debug.detect_contrast = flags & 8;
+        const auto origin = _renderer->logical_to_window({0, 0});
+        const auto start = _renderer->window_to_logical(origin);
+        const auto end = _renderer->window_to_logical({f32(trace->width) - origin.x, f32(trace->height) - origin.y});
+        trace->emit("ui", [&](JsonWriter& j) {
+            j.field("context", context).field("trap", _focus_trap.value);
+            audit::rect(j, "viewport", Rectf{start.x, start.y, end.x - start.x, end.y - start.y});
+            j.key("tab").begin_array();
+            for (const auto& entry : _focus_order)
+                j.value(entry.id.value);
+            j.end_array();
+        });
+        for (const auto& e : _elements) {
+            trace->emit("control", [&](JsonWriter& j) {
+                j.field("context", context).field("id", e.id.value).field("parent", e.parent.value)
+                    .field("key", e.key).field("role", e.role).field("focusable", e.focusable)
+                    .field("focused", e.focused).field("enabled", e.enabled).field("blocked", e.blocked)
+                    .field("visible", e.visible);
+                audit::rect(j, "rect", e.bounds);
+            });
+        }
+        for (const auto& d : _diagnostics) {
+            trace->emit("diagnostic", [&](JsonWriter& j) {
+                constexpr const char* names[] = {"text_overflow", "draw_overflow", "unbalanced_stack",
+                                                 "duplicate_id", "invalid_rect", "low_contrast"};
+                j.field("context", context).field("code", names[static_cast<unsigned>(d.kind)])
+                    .field("widget", d.widget).field("detail", d.detail);
+                audit::rect(j, "rect", d.bounds);
+            });
+        }
+    }
+#endif
     _popup_stack.clear();
     _modal_stack.clear();
     _input = nullptr;
@@ -655,6 +703,17 @@ Interaction Context::region(Id id, Rectf bounds, i32 z, MouseButton button) {
         !_modal_blocking || contains(!_modal_stack.empty() ? _modal_stack.back() : _modal_bounds, screen_pointer());
 
     z += _region_z_base;
+#ifdef KIN_ENABLE_RENDER_PROBE
+    if (auto* trace = audit::active; trace && trace->ui && id) {
+        trace->emit("hit", [&](JsonWriter& j) {
+            j.field("context", trace->id(this)).field("id", id.value).field("z", z);
+            const auto placed = to_screen(bounds);
+            audit::rect(j, "rect", placed);
+            if (!_clip_stack.empty())
+                audit::rect(j, "clip", _clip_stack.back());
+        });
+    }
+#endif
     const Vec2f p = pointer();
     // Not where the clips it draws under hide it (a field scrolled out of its panel).
     if (pointer_allowed && contains(bounds, p) &&
@@ -2298,8 +2357,10 @@ void Context::text(std::string_view value, Vec2f pos, const TextStyle& style) {
                 emit_diagnostic(DiagnosticKind::LowContrast, widget,
                                 std::string{"contrast "} + buf + ":1 < " +
                                     (threshold > 4.0f ? "4.5" : "3.0") + " text" + rgb_str(style.color) +
-                                    " on" + rgb_str(_surface_fill_under) + " \"" + std::string{value.substr(0, 24)} + "\"",
+                                    " on" + rgb_str(_surface_fill_under) + " \"" +
+                                    std::string{value.substr(0, utf8_floor(value, 24))} + "\"",
                                 _debug.log_contrast);
+                _diagnostics.back().bounds = to_screen({pos.x, pos.y, size.x, size.y});
             }
         }
     }
@@ -2576,6 +2637,16 @@ void Context::end_layout() {
         }
     }
 
+#ifdef KIN_ENABLE_RENDER_PROBE
+    if (auto* trace = audit::active; trace && trace->ui) {
+        for (std::size_t i = 0; i < _nodes.size(); ++i) {
+            const auto& n = _nodes[i];
+            const auto clip = clip_of.empty() ? -1 : clip_of[i];
+            trace_layout_node(trace->id(this), i32(i), n, _node_owner[i].value,
+                              clip < 0 ? n.solved : rect_intersect(n.solved, visible[static_cast<std::size_t>(clip)]));
+        }
+    }
+#endif
     // The clips open on the renderer, outermost first; moving to another clip pops
     // back to the clip both share and pushes down to it.
     std::vector<i32> open_clips;

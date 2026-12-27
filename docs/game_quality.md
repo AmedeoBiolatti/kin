@@ -81,6 +81,151 @@ and longer performance cases to avoid replaying a long benchmark for screenshots
 A case's `budgets` overrides individual suite limits. The default is one run
 with a 300-second timeout, no warmup and seed 7.
 
+## Find defects without approved images
+
+Use an instrumented QA package with `KIN_ENABLE_RENDER_PROBE=ON` and
+`KIN_ENABLE_IMAGE_IO=ON`. The development presets supply these. Keep the
+probe disabled in player builds. The audit runs in separate processes with
+fresh user directories, so a scripted menu action cannot change the settings
+for a later measurement. Audit cases can share a suite with image comparisons
+and budgets. Recording references skips audits.
+
+```sh
+python3 tools/verify_game.py out/build/dev-3d/packages/signal_siege-*.tar.gz \
+  --run signal_siege --quality examples/signal_siege/audit.json --quality-out out/runs/hud
+python3 tools/verify_game.py out/build/dev-3d/packages/camp_walk-*.tar.gz \
+  --run camp_walk --gpu --quality examples/camp_walk/audit.json --quality-out out/runs/camp
+```
+
+Start with a short case in a scene that is already deterministic. For example,
+this case checks two display sizes while traversing the visible controls.
+
+```json
+{
+  "schema": "kin.game-quality/1",
+  "cases": [{
+    "name": "options", "scene": "Settings", "frames": 24, "seed": 7,
+    "audit": {
+      "checks": ["ui", "render"],
+      "resolutions": [[800, 600], [1280, 720]],
+      "inputs": ["idle", "tab"],
+      "fail_on": "error",
+      "suppress": [{
+        "code": "ui.child_overflow", "target": "sale-badge",
+        "reason": "The badge intentionally hangs over the card edge."
+      }]
+    }
+  }]
+}
+```
+
+Pick only the relevant checks. An absent UI2 trace, missing 3D view, invalid
+signal or unconfirmed matrix setting fails the case. Each axis is optional.
+All combinations run, up to 64 per case.
+
+| Axis | Values and game support |
+|---|---|
+| `resolutions` | Window sizes in points. The report uses captured pixel dimensions for overlays. |
+| `locales` | Locale tags or `pseudo` for `en-XA`. The game must use Kin localization. |
+| `ui_scales` | 0.5 to 4. Handle `--ui-scale N` and report `ui_scale` in the active scene. |
+| `graphics` | `low`, `medium`, `high`, `auto`. Handle `--graphics=NAME` and report `graphics.requested`. |
+| `cameras` | `stationary`, `slow_pan` (5°), `orbit` (45° around a point five units ahead), `approach` or `retreat` (one unit). These override the initial SceneSession3D camera after composition. |
+| `inputs` | `idle`, `tab` (6+ frames), `controller` (12+, Start, D-pad and Back via B), `dialog` (6+, Enter, Tab and Escape), `scroll` (4+, wheel at window center). |
+
+Use only trusted test scenes with safe actions. Input routes send fixed events
+every other frame after the first layout. A game can ignore them. Use `expect`
+to confirm the intended resulting state or `steps` for a separate, authored
+gameplay traversal. See [Signal Siege](../examples/signal_siege/controller.json).
+
+### Reading a finding
+
+Open `index.html` and expand a finding. A red rectangle marks the affected
+area and green shows the comparison bounds when available. Follow the link
+to inspect the full frame. Each variant keeps `findings.json`, `audit.jsonl`,
+`probe.json`, logs and captures. The trace can contain UI text, scene
+state and mesh positions. Keep it with internal QA artifacts.
+
+- `ui` compares solved child bounds with the parent's padded content box,
+  allowing one pixel of rounding and overflow along an enabled scroll axis.
+  Floating panels are checked against the viewport. Anchored overlays are
+  exempt. Ordinary siblings on the same layer are checked for overlap.
+  UI2 diagnostics cover text and paint overflow, invalid rectangles, duplicate
+  IDs, unbalanced stacks and estimated contrast. When Pillow and the frame
+  are available, low contrast warnings also require a luminance ratio below
+  4.5 in the captured text rectangle, ignoring the brightest and darkest 2%
+  of samples. This is a screening heuristic for flat backgrounds. Focus and hit checks need
+  semantic controls and interaction regions. They flag missing traversal
+  targets, stuck focus, hidden or covered controls and mismatched hit areas.
+  Custom drawing without layout metadata only has pixel and draw evidence.
+- `render` uses the [render probe](testing.md#render-probe) for spikes,
+  flicker and likely drawing sources. It also checks for overlapping sources
+  that switch order and switch back. Pillow and NumPy enable extra luminance,
+  shimmer and fading trail checks on the final four frames. Use longer cases
+  to give the probe time to learn normal motion.
+- `scene` checks renderer fallbacks, material ranges, exposure jumps, empty
+  views, camera jitter, one-frame disappearances, alternating near clipping,
+  transparent ordering, shadow counts and LOD changes. Geometry checks sample
+  the first submission of each view. They test opaque rigid triangles for
+  positive-area overlap on nearly coincident planes (0.0001 world units).
+  Mesh overlap alone is an observation. When the probe finds flicker, a
+  second run samples the center of the strongest region in the first view.
+  Alternating nonzero pick IDs at similar depths raise a depth conflict
+  warning. Assign stable IDs and use a stationary camera for attribution.
+  Multiple inset views, animated meshes, intentional fades and cached shadows
+  can make these observations ambiguous.
+- Structured asset, content, audio and render warnings and errors appear with
+  their log messages. The frame number is zero for log-only evidence.
+
+The verifier groups repeated findings by code and target within a variant,
+keeps the most severe and highest-scoring example, and replays up to 16
+leading findings for missing captures. A replay can differ if the game is
+nondeterministic. Each trace is limited to 64 MiB. Geometry export stops at
+24,000 triangles, instance tracing at 2,048 copies per view, and geometry
+analysis at 48,000 transformed triangles or 150,000 pairs. Sibling and draw
+order checks consider up to 256 siblings per layer and 128 named draws per
+frame respectively. Review coverage notes before accepting a clean result.
+
+The default `fail_on` blocks `error` findings such as child overflow and
+failed simulation constraints. `warning` also blocks likely defects.
+`observation` includes lower-confidence patterns. Suppressions match one
+exact code and target, require a reason and leave the evidence visible.
+Blocking findings fail verification and prevent a passed release receipt.
+
+### Simulation signals
+
+Report game-specific values from `Scene::write_report`. With `simulation`
+enabled, each path reads a JSON pointer relative to the active scene's
+state on every rendered frame. The optional boolean `when` resets history
+whenever it is false. Use short runs with a known timestep. Choose thresholds
+in the game's units. [Camp Walk](../examples/camp_walk/audit.json) checks
+attachments, movement, animation events and physics queries.
+
+```json
+{
+  "checks": ["simulation"],
+  "signals": [
+    {"name": "penetration", "path": "/max_penetration", "rule": "max", "limit": 0.02},
+    {"name": "tunnel", "path": "/missed_sweep", "rule": "forbidden"},
+    {"name": "foot_slide", "path": "/foot_world", "when": "/planted", "rule": "delta", "limit": 0.03},
+    {"name": "attached", "path": "/prop_attached", "rule": "required"},
+    {"name": "camera_clip", "path": "/camera_clearance", "rule": "min", "limit": 0.01},
+    {"name": "camera_jitter", "path": "/eye", "rule": "jitter", "limit": 0.02, "severity": "warning"},
+    {"name": "stuck", "path": "/position", "when": "/walking", "rule": "stalled", "limit": 0.1, "window": 30},
+    {"name": "audio_peak", "path": "/peak_amplitude", "rule": "max", "limit": 1},
+    {"name": "sound_burst", "path": "/sounds_played", "rule": "delta", "limit": 8},
+    {"name": "entities", "path": "/entity_count", "rule": "growth", "window": 240, "limit": 0}
+  ]
+}
+```
+
+`min` and `max` bound scalar values. `required` and `forbidden` check booleans.
+`delta` bounds the distance between successive scalars or vectors. `jitter`
+detects a jump followed by a return within 10% of the limit. `stalled`
+flags a path that stays within the limit of its starting point over `window`
+frame intervals. `growth` bounds the net increase across that window. Match
+the window to a repeated reload cycle to compare equivalent points. A
+signal without an active measurement window appears in the coverage notes.
+
 ## Approve references deliberately
 
 For the first run, package the game and use the CLI. Replace the archive path

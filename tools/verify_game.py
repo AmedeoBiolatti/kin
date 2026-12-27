@@ -120,7 +120,8 @@ def run_player(root, temp, identity, content, args, report):
     log_file = work / "player.log"
     env = dict(os.environ)
     for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SDL_DYNAMIC_API", "KIN_CONTENT", "SDL_RENDER_DRIVER",
-                "KIN_EVAL_FRAME_LOG", "KIN_EVAL_CAPTURE_FRAMES", "KIN_EVAL_PIPELINE_FILE"):
+                "KIN_EVAL_FRAME_LOG", "KIN_EVAL_CAPTURE_FRAMES", "KIN_EVAL_PIPELINE_FILE",
+                "KIN_AUDIT_TRACE", "KIN_AUDIT_CAMERA", "KIN_AUDIT_SIZE", "KIN_AUDIT_PIXEL", "KIN_AUDIT_INPUT"):
         env.pop(key, None)
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
         (temp / key).mkdir()

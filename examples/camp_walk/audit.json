@@ -1,0 +1,17 @@
+{
+  "schema": "kin.game-quality/1",
+  "cases": [{
+    "name": "surfaces", "scene": "Camp walk", "camera": "overview", "frames": 16,
+    "audit": {
+      "checks": ["render", "scene", "simulation"],
+      "graphics": ["low"],
+      "cameras": ["stationary", "slow_pan", "orbit", "approach", "retreat"],
+      "signals": [
+        {"name": "attachment", "path": "/lantern_attached", "rule": "required"},
+        {"name": "dropped_events", "path": "/animation_events_dropped", "rule": "max", "limit": 0},
+        {"name": "physics.query_overflow", "path": "/query_overflows", "rule": "max", "limit": 0},
+        {"name": "player.step", "path": "/player_x", "rule": "delta", "limit": 1}
+      ]
+    }
+  }]
+}

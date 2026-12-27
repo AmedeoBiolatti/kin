@@ -371,6 +371,10 @@ the state hashing on its own, for tests that compare states directly.
 
 ## Render probe
 
+For automated checks on packaged games, see [game audits](game_quality.md#find-defects-without-approved-images).
+They combine probe events with UI layout, camera paths, scene submissions and
+per-frame gameplay measurements in a single offline report.
+
 `--probe-render` checks a run's rendering for animation and rendering faults
 without any game-specific setup or reference images. It renders every headless
 frame, reads it back, and compares it with the two frames before it, tile by tile

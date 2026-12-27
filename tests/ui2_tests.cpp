@@ -1337,10 +1337,18 @@ void test_ui2_contrast_check() {
     {
         auto scope = ui.draw_scope("Probe", {0, 0, 100, 40});
         ui.fill_rect({0, 0, 100, 40}, Color::rgba(120, 120, 120, 255));
-        ui.text("Faint", {4, 4}, ui2::TextStyle{.scale = 1.0f, .color = Color::rgba(150, 150, 150, 255)});
+        // A two-byte character straddles the diagnostic preview's byte limit.
+        ui.text("12345678901234567890123\xc5\xa1", {4, 4},
+                ui2::TextStyle{.scale = 1.0f, .color = Color::rgba(150, 150, 150, 255)});
     }
     ui.end();
     assert(count_low_contrast() >= 1);
+    for (const auto& diagnostic : ui.diagnostics()) {
+        if (diagnostic.kind == ui2::Context::DiagnosticKind::LowContrast) {
+            assert(diagnostic.detail.find("\xc5\"") == std::string::npos);
+            assert(diagnostic.bounds.w > 0 && diagnostic.bounds.h > 0);
+        }
+    }
 }
 
 void test_ui2_pixel_causation() {

@@ -1,0 +1,14 @@
+{
+  "schema": "kin.game-quality/1",
+  "cases": [{
+    "name": "hud", "scene": "Signal Siege", "frames": 14, "args": ["--mute", "--benchmark"],
+    "audit": {
+      "checks": ["ui", "render", "simulation"],
+      "resolutions": [[800, 600], [1280, 800]],
+      "ui_scales": [1, 1.25],
+      "locales": ["fr", "pseudo"],
+      "inputs": ["controller"],
+      "signals": [{"name": "audio.burst", "path": "/sounds", "rule": "delta", "limit": 16}]
+    }
+  }]
+}

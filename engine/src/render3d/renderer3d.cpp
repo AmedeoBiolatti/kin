@@ -1,3 +1,4 @@
+#include "audit3d.hpp"
 #include "explain3d.hpp"
 #include "mesh_build3d.hpp"
 
@@ -138,6 +139,10 @@ Mesh3D Renderer3D::upload_mesh(const MeshData3D& data, const MeshData3D& buffers
         fail3d(_errors, "Renderer3D::create_mesh", "device refused mesh buffers");
         return {};
     }
+#ifdef KIN_ENABLE_RENDER_PROBE
+    if (audit::active && audit::active->scene && !data.skinned())
+        audit::mesh(*audit::active, backend.get(), data);
+#endif
     std::shared_ptr<const std::vector<MeshLevelInfo3D>> levels;
     if (chain) {
         auto info = std::make_shared<std::vector<MeshLevelInfo3D>>();
@@ -283,6 +288,13 @@ View3D Renderer3D::create_view_operation(Vec2i size, const ViewOptions3D& option
         return {};
     }
     if (_backend) {
+#ifdef KIN_ENABLE_RENDER_PROBE
+        if (audit::active && !audit::active->pixel.empty() && !options.pick) {
+            auto replay = options;
+            replay.pick = true;
+            return create_view_operation(size, replay);
+        }
+#endif
         View3D result{_backend->create_view(size, options)};
         if (!result)
             fail3d(_errors, "Renderer3D::create_view", "device refused view targets");
@@ -735,6 +747,11 @@ bool Renderer3D::render_operation(View3D& view, const Scene3D& scene, const View
                : _backend ? "device refused scene rendering"
                           : "3D is not available");
     }
+#ifdef KIN_ENABLE_RENDER_PROBE
+    if (auto* trace = audit::active; drawn && _backend && trace && trace->scene) {
+        audit::view(*trace, view, scene, _stats, _notes, *this, *_backend);
+    }
+#endif
     return drawn;
 }
 

@@ -19,6 +19,9 @@ from accept_desktop_release import extract, abi, control_flow_guard, private_pat
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
 import game_quality
+import game_audit
+import audit_ui
+import audit_scene
 import game_references
 import game_report
 import game_feedback
@@ -277,6 +280,210 @@ class QualityTests(unittest.TestCase):
                         dict(capture_frames=[1], max_temporal_error_levels=1), dict(warmup_frames=4)]:
             with self.subTest(invalid=invalid), self.assertRaises((ValueError, game_quality.common.EvalError)):
                 self.case(**invalid)
+
+    def test_audit_matrix_and_policy(self):
+        spec = dict(checks=["ui", "render"], resolutions=[[800, 600], [1280, 720]], locales=["fr", "pseudo"],
+                    inputs=["scroll"], suppress=[dict(code="ui.child_overflow", target="badge", reason="Intentional")])
+        case = self.case(capture_frames=[], audit=spec)
+        variations = list(game_audit.variants(case["audit"]))
+        self.assertEqual(len(variations), 4)
+        self.assertIn("--pseudo-locale", variations[1][0])
+        self.assertEqual(variations[0][1]["KIN_AUDIT_INPUT"], "scroll")
+        for invalid in [dict(checks=[]), dict(checks=["simulation"]), dict(inputs=["controller"]),
+                        dict(cameras=["orbit"]), dict(suppress=[dict(code="x", target="x", reason="  ")]),
+                        dict(locales=[str(i) for i in range(33)]), dict(fail_on="none"), dict(resolutions=[[1, 0]])]:
+            with self.subTest(invalid=invalid), self.assertRaises((ValueError, game_quality.common.EvalError)):
+                self.case(audit={**spec, **invalid})
+        findings = game_audit.Findings(spec)
+        findings.emit("ui.child_overflow", "badge", 1, "overlap", severity="error")
+        findings.emit("ui.child_overflow", "panel", 2, "large", score=12, severity="error")
+        findings.emit("ui.child_overflow", "panel", 3, "small", score=2, severity="error")
+        findings.emit("render.flicker", "floor", 3, "suspicious")
+        fail, warn, ignored = findings.sorted()
+        self.assertEqual((fail["blocking"], fail["frame"], fail["hits"]), (True, 2, 2))
+        self.assertFalse(warn["blocking"])
+        self.assertEqual(ignored["suppressed"], "Intentional")
+        self.assertFalse(ignored["blocking"])
+
+    def test_child_overflow_respects_padding_scroll_axes_and_overlays(self):
+        root = dict(kind="layout", index=0, frame=1, parent=-1, rect=[0, 0, 100, 100], context=1,
+                    padding=[10, 10, 10, 10], owner=0, layer=0, scroll_x=False, scroll_y=True,
+                    overlay=False, floating=False)
+        child = dict(root, index=1, parent=0, rect=[10, 10, 80, 130], visible=[10, 10, 80, 80])
+        findings = game_audit.Findings({})
+        audit_ui.analyze([root, child, dict(child, index=2, rect=[0, 0, 100, 100], overlay=True)],
+                         findings.emit, [100, 100])
+        self.assertEqual(findings.sorted(), [])
+        audit_ui.analyze([root, dict(child, rect=[10, 10, 90, 130])], findings.emit, [100, 100])
+        problem, = findings.sorted()
+        self.assertEqual((problem["code"], problem["score"], problem["parent"]), ("ui.child_overflow", 10,
+                                                                                   [10, 10, 80, 80]))
+        self.assertTrue(problem["blocking"])
+        audit_ui.analyze([dict(root, scroll_y=False), child, dict(child, index=2, owner=7)], findings.emit, [100, 100])
+        self.assertIn("ui.clipped", {r["code"] for r in findings.sorted()})
+        self.assertIn("ui.sibling_overlap", {r["code"] for r in findings.sorted()})
+
+    def test_hidden_and_unreachable_controls(self):
+        meta = dict(kind="ui", tab=[1, 2], viewport=[0, 0, 100, 100], trap=0)
+        button = dict(kind="control", id=1, parent=0, key="play", role="button", focusable=True, focused=False,
+                      enabled=True, blocked=False, visible=True, rect=[10, 10, 20, 20])
+        hit = dict(kind="hit", id=1, rect=button["rect"], z=0)
+        findings = game_audit.Findings({})
+        for i in range(1, 7):
+            rows = [meta, button, hit, dict(button, id=2, key="modal", blocked=True)]
+            audit_ui.analyze([dict(r, frame=i, context=1) for r in rows], findings.emit, [100, 100])
+        self.assertFalse(findings.items)
+        rows = [dict(meta, tab=[2]), button, dict(hit, clip=[10, 10, 3, 10]), dict(button, id=2, key="modal"),
+                dict(hit, id=2, z=2), dict(button, id=3, key="exit", visible=False, focused=True)]
+        audit_ui.analyze([dict(r, frame=1, context=1) for r in rows], findings.emit, [100, 100])
+        self.assertEqual({r["code"] for r in findings.sorted()},
+                         {"ui.unreachable", "ui.hit_mismatch", "ui.covered", "ui.hidden_control"})
+
+    def test_coplanar_area_excludes_shared_edges_and_distinct_depths(self):
+        a = [(0, 0, 0), (1, 0, 0), (0, 1, 0)]
+        b = [(1, 1, 0), (1, 0, 0), (0, 1, 0)]
+        self.assertFalse(audit_scene.overlap(a, b, 2))
+        self.assertTrue(audit_scene.overlap(a, list(reversed(a)), 2))
+        m = [int(i % 5 == 0) for i in range(16)]
+        copy = dict(mesh=1, frame=1, matrix=m, opaque=True, rect=[0, 0, 20, 20])
+        findings = game_audit.Findings({})
+        moved = m.copy()
+        moved[14] = .01
+        audit_scene.geometry([("floor", copy), ("step", dict(copy, matrix=moved)), ("glass", dict(copy, opaque=False))],
+                             {1: [a, b]}, findings.emit, set())
+        self.assertFalse(findings.items)
+        audit_scene.geometry([("floor", copy), ("tile", copy)], {1: [a, b]}, findings.emit, set())
+        self.assertEqual([r["code"] for r in findings.sorted()], ["scene.coplanar"])
+
+    def test_temporal_order_and_depth_evidence(self):
+        findings = game_audit.Findings(dict(fail_on="warning"))
+        rect = [1, 1, 10, 10]
+        rows = []
+        for i, ids in enumerate([(7, 8), (8, 7), (7, 8)], 1):
+            for key in ids:
+                rows.append(dict(frame=i, kind="draw", name="layer", rect=rect, source=key))
+        audit_scene.analyze(rows, dict(width=30, height=30, events=[]), findings.emit, set(), ["render"])
+        self.assertEqual(findings.sorted()[0]["code"], "render.draw_order")
+        self.assertTrue(findings.sorted()[0]["blocking"])
+        picks = [dict(kind="pick", frame=i, available=True, id=k, depth=4) for i, k in enumerate([7, 8, 7], 1)]
+        audit_scene.picks([picks[0], dict(picks[1], depth=6), picks[2]], rect, findings.emit, set())
+        self.assertEqual(len(findings.items), 1)
+        audit_scene.picks(picks, rect, findings.emit, set())
+        self.assertIn(("scene.depth_conflict", "7 + 8"), findings.items)
+
+    def test_scene_instability_and_asset_diagnostics(self):
+        rows = [dict(kind="view", frame=i, view=1, width=160, height=90, triangles=50, instances=1, near=.1,
+                     eye=[0, 0, 1], exposure=1, shadows=1, lod=[1, 0], fallbacks=[]) for i in range(1, 4)]
+        probe = dict(width=160, height=90, events=[])
+        found = game_audit.Findings({})
+        audit_scene.analyze(rows, probe, found.emit, set(), ["scene"])
+        self.assertFalse(found.items)
+        rows[1].update(eye=[0, 1, 1], exposure=4, shadows=0, lod=[0, 1], fallbacks=["material: unavailable"])
+        audit_scene.analyze(rows, probe, found.emit, set(), ["scene"])
+        self.assertEqual({r["code"] for r in found.sorted()}, {"scene.fallback", "scene.exposure", "scene.camera_jitter",
+                                                              "scene.lod_oscillation", "scene.shadow_instability"})
+        with self.assertRaises(ValueError):
+            audit_scene.analyze([], probe, found.emit, set(), ["scene"])
+        entry = dict(schema="kin.log/1", level="ERROR", category="audio", message="audio clip load failed",
+                     fields=dict(path="footstep.ogg"))
+        (self.root / "player.log").write_text(json.dumps(entry))
+        game_audit.runtime_diagnostics(self.root, found.emit)
+        self.assertTrue(found.items["runtime.audio", "footstep.ogg"]["blocking"])
+
+    def test_contrast_uses_pixels_under_the_label(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow unavailable")
+        image = Image.new("RGB", (50, 20), "#101820")
+        image.paste("#eeeeee", (5, 5, 15, 15))
+        image.paste("#182028", (30, 5, 40, 15))
+        image.save(self.root / "hud.png")
+        found = game_audit.Findings({})
+        for x in (0, 25):
+            found.emit("ui.low_contrast", str(x), 1, "Estimated low contrast", rect=[x, 0, 20, 20])
+        for row in found.items.values():
+            row["image"] = "hud.png"
+        audit_ui.check_contrast(self.root, found.items, set())
+        self.assertEqual([r["target"] for r in found.sorted()], ["25"])
+
+    def test_temporal_image_patterns(self):
+        try:
+            import numpy as np
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Image scoring dependencies unavailable")
+        for values, expected in [([50, 50, 50, 50], []), ([20, 120, 20, 120], ["render.shimmer"]),
+                                 ([10, 110, 150, 164], ["render.trail"]), ([0, 0, 0, 0], ["render.clipped_range"])]:
+            for frame, value in enumerate(values, 1):
+                Image.fromarray(np.full((32, 32), value, dtype=np.uint8)).save(self.root / f"frame-{frame}.png")
+            found = game_audit.Findings({})
+            audit_scene.temporal(self.root, 4, found.emit, set())
+            self.assertEqual([r["code"] for r in found.sorted()], expected)
+
+    def test_audit_replays_peak_and_blocks_the_suite(self):
+        profiles = []
+
+        def play(binary, env, work, case, capture):
+            self.assertTrue(capture)
+            profiles.append(env["HOME"])
+            work.mkdir()
+            frames = [dict(kind="frame", frame=i, width=64, height=64, state=dict(errors=int(i == 2)))
+                      for i in range(1, 5)]
+            game_quality.common.write_rows(work / "audit.jsonl", frames)
+            game_quality.common.write_json(work / "probe.json", dict(schema="kin.render_probe/1", frames=4,
+                                                                       width=64, height=64, events=[]))
+            game_quality.common.write_json(work / "run.json", dict(scenes=[dict(state={})]))
+            for i in case["capture_frames"]:
+                (work / f"frame-{i}.png").write_bytes(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" + (64).to_bytes(4, "big")*2)
+
+        case = dict(name="intro", scene="Title", frames=4, audit=dict(checks=["simulation"],
+                    signals=[dict(name="errors", path="/errors", rule="max", limit=0)]))
+        suite = self.root / "suite.json"
+        game_quality.common.write_json(suite, dict(schema="kin.game-quality/1", cases=[case]))
+        args = SimpleNamespace(quality=suite, record=False, hardware=None, quality_out=self.root, baseline=None)
+        report = dict(run=dict(backend="software"), diagnostics=[])
+        with patch("game_quality.play", side_effect=play):
+            game_quality.run_suite(None, {}, dict(target="test"), args, report)
+        self.assertEqual(report["quality"]["status"], "regressed")
+        self.assertEqual(report["diagnostics"][0]["severity"], "error")
+        finding, = report["quality"]["cases"]["intro"]["audit"][0]["findings"]
+        self.assertEqual(finding["image"], "audit-1/replay/frame-2.png")
+        self.assertEqual(len(set(profiles)), 2)
+
+    def test_signal_motion_contact_and_lifecycle(self):
+        rules = [dict(name="foot_slide", path="/foot", when="/planted", rule="delta", limit=.1),
+                 dict(name="jitter", path="/camera", rule="jitter", limit=.1),
+                 dict(name="stuck", path="/path", rule="stalled", limit=.1, window=2),
+                 dict(name="leak", path="/entities", rule="growth", limit=1, window=2),
+                 dict(name="attached", path="/attached", rule="required"),
+                 dict(name="clipping", path="/audio", rule="max", limit=1)]
+        spec = self.case(audit=dict(checks=["simulation"], signals=rules))["audit"]
+        rows = [dict(frame=i, state=dict(foot=[i, 0], planted=i > 1, camera=i % 2, path=0, entities=i,
+                                         attached=i < 3, audio=i/2)) for i in range(1, 4)]
+        findings = game_audit.Findings({})
+        game_audit.signals(rows, spec, findings.emit, set())
+        self.assertEqual({r["code"] for r in findings.sorted()}, {"simulation." + s["name"] for s in rules})
+        self.assertEqual(findings.items["simulation.foot_slide", "/foot"]["hits"], 1)
+        for i, row in enumerate(rows):
+            row["state"].update(foot=[0, 0], camera=i, path=i, entities=3, attached=True, audio=.8)
+        clean = game_audit.Findings({})
+        game_audit.signals(rows, spec, clean.emit, set())
+        self.assertFalse(clean.items)
+        del rows[-1]["state"]["audio"]
+        with self.assertRaises(ValueError):
+            game_audit.signals(rows, spec, clean.emit, set())
+
+    def test_audit_html_escapes_text_and_uses_worst_frame(self):
+        findings = game_audit.Findings({})
+        findings.emit("ui.child_overflow", "<Play>", 3, "<escaped>", rect=[10, 10, 20, 20], parent=[5, 5, 20, 20])
+        result = dict(directory="audit-1", seed=7, variant={}, limits=[], size=[100, 100],
+                      findings=[dict(findings.sorted()[0], image="audit-1/replay/frame-3.png")])
+        page = game_report.audit_page("menu", result)
+        self.assertNotIn("<escaped>", page)
+        self.assertIn("&lt;Play&gt;", page)
+        self.assertEqual(page.count("<rect "), 2)
+        self.assertIn("menu/audit-1/replay/frame-3.png", page)
 
     def test_timing_windows_and_missing_data(self):
         case = self.case(warmup_frames=1, budgets={"frame_p99_ms": 8, "gpu_resources_mb": 10},

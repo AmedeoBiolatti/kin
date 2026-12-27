@@ -1,4 +1,5 @@
 #include "../assets/source_stamp.hpp"
+#include "../runtime/audit_trace.hpp"
 #include "../scripting/lua_scene3d.hpp"
 #include "scene_identity3d.hpp"
 
@@ -414,6 +415,9 @@ size_t text_bytes(const ComponentFieldValue& value) {
 struct SceneSession3D::Data {
     struct EditTransaction;
     struct State {
+#ifdef KIN_ENABLE_RENDER_PROBE
+        std::optional<Camera3D> audit_camera;
+#endif
         struct Spawned {
             ScenePrefab3D handle;
             std::vector<EcsEntityHandle> members;
@@ -952,6 +956,25 @@ struct SceneSession3D::Data {
             auto context = state.context();
             options.compose(context, state.scene);
         }
+#ifdef KIN_ENABLE_RENDER_PROBE
+        if (auto* audit = audit::active; audit && !audit->camera.empty() && audit->frame > 0) {
+            auto& camera = state.scene.camera;
+            if (!state.audit_camera)
+                state.audit_camera = camera;
+            camera = *state.audit_camera;
+            const f32 t = f32(audit->frame - 1) / f32(std::max(1, audit->frames - 1));
+            if (audit->camera == "orbit") {
+                const auto pivot = camera.position + camera.forward() * 5.0f;
+                camera.rotation = Quatf::axis_angle({0, 1, 0}, 45.0f * t) * camera.rotation;
+                camera.position = pivot - camera.forward() * 5.0f;
+            } else if (audit->camera == "slow_pan") {
+                camera.rotation = Quatf::axis_angle({0, 1, 0}, 5.0f * t) * camera.rotation;
+            } else if (audit->camera == "approach" || audit->camera == "retreat") {
+                camera.position = camera.position + camera.forward() * ((audit->camera == "approach" ? 1.f : -1.f) * t);
+            }
+            audit->emit("camera_path", [&](JsonWriter& j) { j.field("path", audit->camera); });
+        }
+#endif
         if (renderer.available() && (state.terrains || state.world.raw().count<TerrainRenderer3D>() > 0)) {
             if (!state.terrains)
                 state.terrains = std::make_unique<Terrains3D>(renderer, assets.root(), options.terrain_surface);
