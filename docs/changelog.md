@@ -95,6 +95,9 @@ releases may change APIs.
 
 ### Changed
 
+- Shipping builds name no folder of the machine that built them: source files are `./src/main.cpp` or `kin/engine/...` in
+  asserts and log lines, and on Windows the program names its debug file without a path. Windows shipping builds have
+  Control Flow Guard. `tools/accept_desktop_release.py` checks both in the player's ZIP.
 - Content files outside a pack are read whole and not a byte at a time: the Bistro's models and textures load in 2.6 s
   and not 3.9.
 - 3D games start sooner with a cold driver cache (a player's first start). The renderer's compute pipelines are made on
