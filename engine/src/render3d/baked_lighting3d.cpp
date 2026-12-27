@@ -12,6 +12,7 @@
 #include <kin/core/json.hpp>
 #include <kin/core/json_value.hpp>
 #include <kin/core/rng.hpp>
+#include <kin/platform/log.hpp>
 #include <kin/render3d/baked_lighting3d.hpp>
 #include <limits>
 #include <sstream>
@@ -1420,12 +1421,31 @@ Status3D save_baked_lighting(const BakedLightingData3D& baked, const std::filesy
             return fail("cannot write " + (folder / "probes.bin").string());
         }
     }
+    if (baked.layouts.empty()) {
+        std::filesystem::remove(folder / "layouts.bin", error); // (a bake's before)
+    } else if (!write(folder / "layouts.bin", write_lightmap_layouts(baked.layouts))) {
+        return fail("cannot write " + (folder / "layouts.bin").string());
+    }
     w.end_object();
     json << '\n';
     if (!write(folder / "lighting.json", json.str())) {
         return fail("cannot write " + (folder / "lighting.json").string());
     }
     return status3d(true);
+}
+
+std::shared_ptr<const LightmapLayouts3D> load_lightmap_layouts(const std::filesystem::path& folder) {
+    const std::filesystem::path file = folder / "layouts.bin";
+    if (!content_file_exists(file)) {
+        return nullptr;
+    }
+    const std::optional<std::string> bytes = read_content_file(file);
+    auto layouts = bytes ? read_lightmap_layouts(*bytes) : nullptr;
+    if (!layouts) {
+        KIN_LOG_WARN_F("render", "3D: a bake's lightmap layouts cannot be read: its meshes are laid out again",
+                       (LogFields{{.name = "file", .value = file.string()}}));
+    }
+    return layouts;
 }
 
 Result3D<BakedLightingData3D> load_baked_lighting(const std::filesystem::path& folder, const BakeFileReader3D& read) {

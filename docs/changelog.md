@@ -9,6 +9,9 @@ releases may change APIs.
 
 ### Added
 
+- A scene's baked lighting keeps the lightmap UVs laid out for its models (`layouts.bin`), and the game uses them instead
+  of laying them out at every start: it loads sooner, and the lightmaps fall where they were baked on every machine. A
+  model changed since the bake is named in the log. **Bake a scene once more to add them**; older bakes load as before.
 - [Compressed textures in packs](shipping.md#compressed-textures): `kin_game(... COMPRESS_TEXTURES "*_normal.png=normal")`
   (`kin_pack create ... --texture`) holds a game's images as BC7 or BC5, a quarter of the graphics memory and nothing to
   decode, under their own names. An image that would show the difference is kept as it is. `load_texture_image` and

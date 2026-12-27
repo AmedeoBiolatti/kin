@@ -130,87 +130,50 @@ Mesh3D Renderer3D::create_mesh_operation(const MeshData3D& data, const MeshOptio
     return upload_validated_mesh(data, requested);
 }
 
-namespace {
-
-// Lightmap UVs laid out for a mesh, in the bake cache: its vertices (split at the charts' seams), triangles and UVs.
-constexpr u32 lightmap_uv_version = 1;
-
-u64 lightmap_uv_key(const MeshData3D& mesh, u32 resolution) {
-    BakeKey key{"lightmap-uv3d", lightmap_uv_version};
-    key.bytes(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D));
-    key.bytes(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
-    key.value(resolution);
-    return key.hash();
-}
-
-std::vector<u8> save_lightmap_uv(const MeshData3D& mesh) {
-    const u64 counts[2] = {mesh.vertices.size(), mesh.indices.size()};
-    std::vector<u8> out;
-    const auto put = [&](const void* data, std::size_t size) {
-        const auto* p = static_cast<const u8*>(data);
-        out.insert(out.end(), p, p + size);
-    };
-    put(counts, sizeof(counts));
-    put(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D));
-    put(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
-    put(mesh.lightmap_uv.data(), mesh.lightmap_uv.size() * sizeof(Vec2f));
-    return out;
-}
-
-bool restore_lightmap_uv(std::span<const u8> bytes, MeshData3D& mesh) {
-    u64 counts[2];
-    if (bytes.size() < sizeof(counts))
-        return false;
-    std::memcpy(counts, bytes.data(), sizeof(counts));
-    const u64 room = bytes.size() - sizeof(counts);
-    constexpr u64 each = sizeof(MeshVertex3D) + sizeof(Vec2f);
-    if (counts[0] > room / each || counts[1] > room / sizeof(u32) ||
-        counts[0] * each + counts[1] * sizeof(u32) != room || counts[1] != mesh.triangle_count() * 3)
-        return false;
-    MeshData3D out;
-    out.vertices.resize(counts[0]);
-    out.indices.resize(counts[1]);
-    out.lightmap_uv.resize(counts[0]);
-    const u8* p = bytes.data() + sizeof(counts);
-    const auto take = [&](void* to, std::size_t size) {
-        std::memcpy(to, p, size);
-        p += size;
-    };
-    take(out.vertices.data(), out.vertices.size() * sizeof(MeshVertex3D));
-    take(out.indices.data(), out.indices.size() * sizeof(u32));
-    take(out.lightmap_uv.data(), out.lightmap_uv.size() * sizeof(Vec2f));
-    if (!out.validate())
-        return false;
-    mesh = std::move(out);
-    return true;
-}
-
-} // namespace
-
 Mesh3D Renderer3D::upload_validated_mesh(const MeshData3D& given, const MeshOptions3D& requested) {
     _errors.clear();
     MeshOptions3D options = requested;
     // Lightmap UVs laid out where asked for and missing (a static mesh drawn with its lightmap).
     std::optional<MeshData3D> unwrapped;
+    std::shared_ptr<const LightmapLayout3D> layout;
     if (options.lightmap_uv && !given.lightmapped() && !given.skinned() && !given.morphed()) {
+        const LightmapLayoutKey3D wanted = lightmap_layout_key(given, options.lightmap_resolution);
         unwrapped = given;
-        BakeCache* bake = _bake_cache && _bake_cache->enabled() ? _bake_cache : nullptr;
-        const u64 key = bake ? lightmap_uv_key(given, options.lightmap_resolution) : 0;
-        bool restored = false;
-        if (bake)
-            if (const std::optional<std::vector<u8>> baked = bake->read(key)) {
-                restored = restore_lightmap_uv(*baked, *unwrapped);
-                warn_refused_bake(restored);
+        // The bake's own, where it is set and has this mesh's.
+        if (_lightmap_layouts) {
+            const auto it = std::ranges::find_if(*_lightmap_layouts,
+                                                 [&](const auto& shipped) { return shipped->key.matches(wanted); });
+            if (it != _lightmap_layouts->end() && (*it)->apply(*unwrapped))
+                layout = *it;
+            else
+                ++_lightmap_layouts_missed;
+        }
+        BakeCache* bake = !layout && _bake_cache && _bake_cache->enabled() ? _bake_cache : nullptr;
+        BakeKey key{"lightmap-uv3d", 2};
+        if (bake) {
+            key.bytes(given.vertices.data(), given.vertices.size() * sizeof(MeshVertex3D));
+            key.value(wanted.triangles);
+            if (const std::optional<std::vector<u8>> baked = bake->read(key.hash())) {
+                const auto kept = read_lightmap_layouts({reinterpret_cast<const char*>(baked->data()), baked->size()});
+                if (kept && kept->size() == 1 && kept->front()->apply(*unwrapped))
+                    layout = kept->front();
+                warn_refused_bake(layout != nullptr);
             }
-        Status3D laid = status3d(true);
-        if (!restored)
-            laid = generate_lightmap_uv(*unwrapped, {.resolution = options.lightmap_resolution});
-        if (!restored && laid && bake)
-            bake->write(key, save_lightmap_uv(*unwrapped));
-        if (!laid) {
-            KIN_LOG_WARN_F("render", "3D: lightmap UVs not made",
-                           (LogFields{{.name = "reason", .value = laid.diagnostics.front()}}));
-            unwrapped.reset();
+        }
+        if (!layout) {
+            auto laid = lay_out_lightmap_uv(given, {.resolution = options.lightmap_resolution});
+            if (laid && laid->apply(*unwrapped)) {
+                layout = std::make_shared<const LightmapLayout3D>(std::move(*laid));
+                if (bake) {
+                    const std::string bytes = write_lightmap_layouts({layout});
+                    bake->write(key.hash(), {reinterpret_cast<const u8*>(bytes.data()), bytes.size()});
+                }
+            } else {
+                KIN_LOG_WARN_F(
+                    "render", "3D: lightmap UVs not made",
+                    (LogFields{{.name = "reason", .value = laid.diagnostics.empty() ? "" : laid.diagnostics.front()}}));
+                unwrapped.reset();
+            }
         }
     }
     const MeshData3D& data = unwrapped ? *unwrapped : given;
@@ -324,6 +287,7 @@ Mesh3D Renderer3D::upload_validated_mesh(const MeshData3D& given, const MeshOpti
         fail3d(_errors, "Renderer3D::create_mesh", "device refused mesh buffers");
         return {};
     }
+    backend->lightmap_layout = std::move(layout);
     std::shared_ptr<const std::vector<MeshLevelInfo3D>> levels;
     if (chain.count() > 1) {
         auto info = std::make_shared<std::vector<MeshLevelInfo3D>>();

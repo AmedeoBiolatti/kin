@@ -10,8 +10,11 @@
 #include <kin/core/jobs.hpp>
 #include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/mesh_lod3d.hpp>
+#include <memory>
 #include <random>
 #include <stop_token>
+#include <string>
+#include <string_view>
 #include <vector>
 
 using namespace kin;
@@ -235,6 +238,80 @@ void lightmap_uvs_from_xatlas() {
     MeshData3D joined = quad(1.0f);
     joined.append(quad(1.0f), Mat4f::translation({2.0f, 0.0f, 0.0f}));
     CHECK(!joined.lightmapped() && joined.validate().ok());
+}
+
+// A layout kept and put on the mesh again gives what laying it out gave, on the same model read a digit apart too; one
+// for another mesh is not taken.
+void lightmap_layouts_kept() {
+    const MeshData3D plain = meshes::sphere(1.0f, 24, 12);
+    MeshData3D laid = plain;
+    CHECK(generate_lightmap_uv(laid, {.resolution = 128}).ok());
+    const auto made = lay_out_lightmap_uv(plain, {.resolution = 128});
+    CHECK(bool(made));
+    const auto same = [&](const MeshData3D& mesh) {
+        if (mesh.vertices.size() != laid.vertices.size() || mesh.indices != laid.indices ||
+            mesh.lightmap_uv.size() != laid.lightmap_uv.size())
+            return false;
+        for (std::size_t i = 0; i < mesh.lightmap_uv.size(); ++i)
+            if (mesh.lightmap_uv[i].x != laid.lightmap_uv[i].x || mesh.lightmap_uv[i].y != laid.lightmap_uv[i].y ||
+                length(mesh.vertices[i].position - laid.vertices[i].position) > 1e-5f)
+                return false;
+        return true;
+    };
+    // Through a file's bytes.
+    auto small = std::make_shared<LightmapLayout3D>();
+    {
+        const MeshData3D other = cube(1.0f);
+        auto of_cube = lay_out_lightmap_uv(MeshData3D{other.vertices, other.indices}, {.resolution = 128});
+        CHECK(bool(of_cube));
+        *small = std::move(*of_cube);
+    }
+    const LightmapLayouts3D both{small, std::make_shared<const LightmapLayout3D>(*made)};
+    const std::string bytes = write_lightmap_layouts(both);
+    const auto read = read_lightmap_layouts(bytes);
+    CHECK(read && read->size() == 2);
+    for (const std::size_t cut : {std::size_t{0}, std::size_t{3}, std::size_t{7}, bytes.size() / 2, bytes.size() - 1})
+        CHECK(!read_lightmap_layouts(std::string_view{bytes}.substr(0, cut)));
+    CHECK(!read_lightmap_layouts(bytes + "x"));
+    const LightmapLayout3D& kept = *(*read)[1];
+
+    MeshData3D again = plain;
+    CHECK(kept.key.matches(lightmap_layout_key(again, 128)) && kept.apply(again) && same(again));
+    // As another compiler might read it: each position a last digit off.
+    MeshData3D near_same = plain;
+    std::minstd_rand random{3};
+    for (MeshVertex3D& v : near_same.vertices)
+        v.position.x = std::nextafter(v.position.x, random() % 2 ? 9.0f : -9.0f);
+    CHECK(kept.key.matches(lightmap_layout_key(near_same, 128)) && kept.apply(near_same) && same(near_same));
+    // Another resolution, another size, a vertex moved, other triangles: not its.
+    CHECK(!kept.key.matches(lightmap_layout_key(plain, 256)));
+    MeshData3D edited = plain;
+    for (MeshVertex3D& v : edited.vertices)
+        v.position = v.position * 1.01f;
+    CHECK(!kept.key.matches(lightmap_layout_key(edited, 128)));
+    edited = plain;
+    edited.vertices[40].position.y += 0.2f;
+    CHECK(!kept.key.matches(lightmap_layout_key(edited, 128)));
+    edited = plain;
+    std::swap(edited.indices[0], edited.indices[1]);
+    std::swap(edited.indices[1], edited.indices[2]);
+    CHECK(!kept.key.matches(lightmap_layout_key(edited, 128)) && !kept.apply(edited) && !edited.lightmapped());
+    MeshData3D box = cube(1.0f);
+    CHECK(!kept.apply(box));
+
+    // Beside the lightmaps, and gone with a bake that has none.
+    const std::filesystem::path folder = std::filesystem::temp_directory_path() / "kin_lightmap_layouts_test";
+    std::filesystem::remove_all(folder);
+    BakedLightingData3D baked;
+    baked.pages.push_back({{8, 8}, std::vector<f32>(192, 0.5f)});
+    baked.placements.push_back({0, {1, 1, 0, 0}});
+    baked.layouts = both;
+    CHECK(save_baked_lighting(baked, folder).ok());
+    const auto loaded = load_lightmap_layouts(folder);
+    CHECK(loaded && loaded->size() == 2 && (*loaded)[1]->uv.size() == made->uv.size());
+    baked.layouts.clear();
+    CHECK(save_baked_lighting(baked, folder).ok() && !load_lightmap_layouts(folder));
+    std::filesystem::remove_all(folder);
 }
 
 // Levels of detail of a mesh with lightmap UVs: simpler levels, every one indexing the mesh's own vertices (which
@@ -667,6 +744,7 @@ void files_round_trip() {
 int main() {
     bvh_matches_brute_force();
     lightmap_uvs_from_xatlas();
+    lightmap_layouts_kept();
     lightmapped_levels_of_detail();
     open_plane_sees_the_sky();
     baked_point_light_matches_the_shader();

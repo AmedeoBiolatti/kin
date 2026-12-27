@@ -179,9 +179,14 @@ struct MeshMorphs3D {
 };
 
 // The backend's copy of a mesh (Renderer3D::create_mesh).
+struct LightmapLayout3D; // render3d/baked_lighting3d.hpp
+using LightmapLayouts3D = std::vector<std::shared_ptr<const LightmapLayout3D>>;
+
 class IMeshBackend3D {
 public:
     virtual ~IMeshBackend3D() = default;
+    // The lightmap UVs laid out for it (MeshOptions3D::lightmap_uv), which a bake keeps; null for its own, or none.
+    std::shared_ptr<const LightmapLayout3D> lightmap_layout;
 };
 
 // A mesh on the GPU, made from MeshData3D; cheap to copy (copies share it).

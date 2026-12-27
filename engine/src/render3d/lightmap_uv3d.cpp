@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
+#include <kin/assets/bake_cache.hpp>
 #include <kin/render3d/baked_lighting3d.hpp>
 #include <memory>
 #include <xatlas.h>
@@ -52,7 +54,17 @@ bool lightmap_uv_overlaps(const MeshData3D& mesh) {
 }
 
 Status3D generate_lightmap_uv(MeshData3D& mesh, const LightmapUvOptions3D& options) {
-    const auto fail = [](std::string why) { return status3d(false, {"generate_lightmap_uv: " + std::move(why)}); };
+    const Result3D<LightmapLayout3D> layout = lay_out_lightmap_uv(mesh, options);
+    if (!layout) {
+        return status3d(false, layout.diagnostics);
+    }
+    return layout->apply(mesh) ? status3d(true) : status3d(false, {"generate_lightmap_uv: xatlas's mesh is not valid"});
+}
+
+Result3D<LightmapLayout3D> lay_out_lightmap_uv(const MeshData3D& mesh, const LightmapUvOptions3D& options) {
+    const auto fail = [](std::string why) {
+        return Result3D<LightmapLayout3D>{std::nullopt, {"generate_lightmap_uv: " + std::move(why)}};
+    };
     if (Status3D valid = mesh.validate(); !valid) {
         return fail(valid.diagnostics.front());
     }
@@ -106,17 +118,163 @@ Status3D generate_lightmap_uv(MeshData3D& mesh, const LightmapUvOptions3D& optio
         return fail("xatlas changed the number of triangles");
     }
     const f32 side = static_cast<f32>(std::max(atlas->width, atlas->height));
-    std::vector<MeshVertex3D> vertices(out.vertexCount);
-    std::vector<Vec2f> uvs(out.vertexCount);
+    LightmapLayout3D layout{lightmap_layout_key(mesh, options.resolution), {}, {}, {}};
+    layout.source.resize(out.vertexCount);
+    layout.uv.resize(out.vertexCount);
     for (u32 i = 0; i < out.vertexCount; ++i) {
         const xatlas::Vertex& v = out.vertexArray[i];
-        vertices[i] = mesh.vertices[v.xref];
-        uvs[i] = {std::clamp(v.uv[0] / side, 0.0f, 1.0f), std::clamp(v.uv[1] / side, 0.0f, 1.0f)};
+        layout.source[i] = v.xref;
+        layout.uv[i] = {std::clamp(v.uv[0] / side, 0.0f, 1.0f), std::clamp(v.uv[1] / side, 0.0f, 1.0f)};
     }
-    mesh.vertices = std::move(vertices);
-    mesh.indices.assign(out.indexArray, out.indexArray + out.indexCount);
-    mesh.lightmap_uv = std::move(uvs);
-    return status3d(true);
+    layout.indices.assign(out.indexArray, out.indexArray + out.indexCount);
+    return result3d(std::move(layout));
+}
+
+LightmapLayoutKey3D lightmap_layout_key(const MeshData3D& mesh, u32 resolution) {
+    BakeKey triangles{"lightmap-layout3d", 1};
+    triangles.value(static_cast<u64>(mesh.vertices.size()));
+    triangles.bytes(mesh.indices.data(), mesh.indices.size() * sizeof(u32));
+    triangles.value(resolution);
+    LightmapLayoutKey3D key{triangles.hash(), {}};
+    if (mesh.vertices.empty()) {
+        return key;
+    }
+    Vec3f lo = mesh.vertices[0].position, hi = lo;
+    f64 middle[3]{}, weight = 0.0, area = 0.0;
+    for (std::size_t i = 0; i < mesh.vertices.size(); ++i) {
+        const Vec3f p = mesh.vertices[i].position;
+        lo = {std::min(lo.x, p.x), std::min(lo.y, p.y), std::min(lo.z, p.z)};
+        hi = {std::max(hi.x, p.x), std::max(hi.y, p.y), std::max(hi.z, p.z)};
+        const f64 w = 1.0 + static_cast<f64>(i % 7); // the same points in another order are another mesh
+        middle[0] += w * static_cast<f64>(p.x);
+        middle[1] += w * static_cast<f64>(p.y);
+        middle[2] += w * static_cast<f64>(p.z);
+        weight += w;
+    }
+    for (std::size_t t = 0; t < mesh.triangle_count(); ++t) {
+        const auto at = [&](std::size_t k) {
+            return mesh.vertices[mesh.indices.empty() ? 3 * t + k : mesh.indices[3 * t + k]].position;
+        };
+        area += 0.5 * static_cast<f64>(length(cross(at(1) - at(0), at(2) - at(0))));
+    }
+    key.shape = {lo.x,
+                 lo.y,
+                 lo.z,
+                 hi.x,
+                 hi.y,
+                 hi.z,
+                 static_cast<f32>(std::sqrt(area)),
+                 static_cast<f32>(middle[0] / weight),
+                 static_cast<f32>(middle[1] / weight),
+                 static_cast<f32>(middle[2] / weight)};
+    return key;
+}
+
+bool LightmapLayoutKey3D::matches(const LightmapLayoutKey3D& other) const {
+    if (triangles != other.triangles) {
+        return false;
+    }
+    // A ten-thousandth of its size: far more than rounding, far less than an edit.
+    const f32 size = std::max({shape[3] - shape[0], shape[4] - shape[1], shape[5] - shape[2], 1e-6f});
+    for (std::size_t i = 0; i < shape.size(); ++i) {
+        if (!(std::fabs(shape[i] - other.shape[i]) <= size * 1e-4f)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LightmapLayout3D::apply(MeshData3D& mesh) const {
+    if (source.empty() || uv.size() != source.size() || indices.size() != mesh.triangle_count() * 3 || mesh.skinned() ||
+        mesh.morphed()) {
+        return false;
+    }
+    MeshData3D out;
+    out.vertices.reserve(source.size());
+    for (const u32 from : source) {
+        if (from >= mesh.vertices.size()) {
+            return false;
+        }
+        out.vertices.push_back(mesh.vertices[from]);
+    }
+    // (Every corner still the vertex it was: a layout for other triangles would show another mesh.)
+    for (std::size_t i = 0; i < indices.size(); ++i) {
+        if (indices[i] >= source.size() ||
+            source[indices[i]] != (mesh.indices.empty() ? static_cast<u32>(i) : mesh.indices[i])) {
+            return false;
+        }
+    }
+    out.indices = indices;
+    out.lightmap_uv = uv;
+    if (!out.validate()) {
+        return false;
+    }
+    mesh.vertices = std::move(out.vertices);
+    mesh.indices = std::move(out.indices);
+    mesh.lightmap_uv = std::move(out.lightmap_uv);
+    return true;
+}
+
+namespace {
+constexpr std::string_view layouts_magic = "KLL1";
+}
+
+std::string write_lightmap_layouts(const LightmapLayouts3D& layouts) {
+    std::string out{layouts_magic};
+    const auto put = [&](const void* data, std::size_t size) { out.append(static_cast<const char*>(data), size); };
+    const u32 count = static_cast<u32>(layouts.size());
+    put(&count, sizeof(count));
+    for (const std::shared_ptr<const LightmapLayout3D>& layout : layouts) {
+        const u32 sizes[2]{static_cast<u32>(layout->source.size()), static_cast<u32>(layout->indices.size())};
+        put(&layout->key.triangles, sizeof(layout->key.triangles));
+        put(layout->key.shape.data(), sizeof(layout->key.shape));
+        put(sizes, sizeof(sizes));
+        put(layout->source.data(), layout->source.size() * sizeof(u32));
+        put(layout->uv.data(), layout->uv.size() * sizeof(Vec2f));
+        put(layout->indices.data(), layout->indices.size() * sizeof(u32));
+    }
+    return out;
+}
+
+std::shared_ptr<const LightmapLayouts3D> read_lightmap_layouts(std::string_view bytes) {
+    if (!bytes.starts_with(layouts_magic)) {
+        return nullptr;
+    }
+    bytes.remove_prefix(layouts_magic.size());
+    const auto take = [&](void* to, std::size_t size) {
+        if (size > bytes.size()) {
+            return false;
+        }
+        if (size > 0) {
+            std::memcpy(to, bytes.data(), size);
+        }
+        bytes.remove_prefix(size);
+        return true;
+    };
+    u32 count = 0;
+    if (!take(&count, sizeof(count))) {
+        return nullptr;
+    }
+    auto out = std::make_shared<LightmapLayouts3D>();
+    for (u32 i = 0; i < count; ++i) {
+        auto layout = std::make_shared<LightmapLayout3D>();
+        u32 sizes[2]{};
+        if (!take(&layout->key.triangles, sizeof(layout->key.triangles)) ||
+            !take(layout->key.shape.data(), sizeof(layout->key.shape)) || !take(sizes, sizeof(sizes)) ||
+            sizes[0] > bytes.size() / (sizeof(u32) + sizeof(Vec2f)) || sizes[1] > bytes.size() / sizeof(u32)) {
+            return nullptr;
+        }
+        layout->source.resize(sizes[0]);
+        layout->uv.resize(sizes[0]);
+        layout->indices.resize(sizes[1]);
+        if (!take(layout->source.data(), sizes[0] * sizeof(u32)) ||
+            !take(layout->uv.data(), sizes[0] * sizeof(Vec2f)) ||
+            !take(layout->indices.data(), sizes[1] * sizeof(u32))) {
+            return nullptr;
+        }
+        out->push_back(std::move(layout));
+    }
+    return bytes.empty() ? out : nullptr;
 }
 
 } // namespace kin

@@ -3,6 +3,9 @@
 #include <cmath>
 #include <kin/ecs/physics3d.hpp>
 #include <kin/ecs/scene3d.hpp>
+#include <kin/platform/log.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
+#include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/color_grading.hpp>
 
 namespace kin {
@@ -405,7 +408,14 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
             detail.levels = std::clamp(active->lod_levels, 1u, max_mesh_levels);
             detail.clusters = active->lod_clusters || active->lod.occlusion.enabled;
         }
+        // The lightmap UVs its lighting was baked with, for the models that have none of their own.
+        if (active && !active->baked_lighting.empty() && world.raw().count<StaticLighting3D>() > 0)
+            assets.renderer().set_lightmap_layouts(load_lightmap_layouts(assets.root() / active->baked_lighting));
     }
+    struct LayoutsSet {
+        Renderer3D& renderer;
+        ~LayoutsSet() { renderer.set_lightmap_layouts(nullptr); }
+    } layouts_set{assets.renderer()};
     const auto bind = [&]<typename Renderer>(bool skinned) {
         std::vector<EcsEntity> entities;
         if (selected.empty())
@@ -425,8 +435,14 @@ static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, As
             MeshOptions3D options = skinned ? MeshOptions3D{} : detail;
             if (const auto* baked = entity.get<StaticLighting3D>(); !skinned && baked && baked->lightmapped)
                 options.lightmap_uv = true;
+            const u64 missed = assets.renderer().lightmap_layouts_missed();
             auto model = assets.load_model(path, options).value_or({}).shared();
             error = diagnostics3d_text(assets.diagnostics());
+            if (assets.renderer().lightmap_layouts_missed() != missed)
+                KIN_LOG_WARN_F("render",
+                               "3D: a model is not the one the scene's lighting was baked with (changed since, or "
+                               "added): its lightmap may be in the wrong places: bake it again",
+                               (LogFields{{.name = "model", .value = path}}));
             if (model) {
                 const bool has_skin = std::any_of(model->parts.begin(), model->parts.end(), [](const auto& part) {
                     return part.skin >= 0 || part.mesh.skinned();

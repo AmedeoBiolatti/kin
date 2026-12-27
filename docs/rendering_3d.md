@@ -1698,8 +1698,14 @@ alternative to global illumination where it costs too much, and static light of 
   not lightmaps. Custom shaders read it when made to (`KIN_BAKED_LIGHT`, see Custom shaders);
   unlit materials do not. Ambient occlusion still applies on top. Not on WebGL2 yet.
 - **Files:** `save_baked_lighting(data, folder)` writes `lighting.json` (the placements, the probe grid), a Radiance
-  picture a page (`lightmap_<n>.hdr`) and `probes.bin`; `load_baked_lighting(folder)` reads them through the content
-  folder or pack.
+  picture a page (`lightmap_<n>.hdr`), `probes.bin` and `layouts.bin`; `load_baked_lighting(folder)` reads them through
+  the content folder or pack.
+- **Layouts:** `layouts.bin` holds the lightmap UVs laid out for the models that had none (`BakedLightingData3D::layouts`).
+  A scene that names the bake makes those models with them, so nothing is laid out on the player's machine and the
+  lightmaps fall where they were baked. A layout is found by its model's triangles, exactly, and its shape, within a
+  ten-thousandth of its size (another compiler's kin may read a last digit otherwise). A model that has none there
+  (changed since the bake, or added) is laid out as it loads, and the log names it: bake again. A bake without the file,
+  made before kin kept them, loads as it did; baking once more adds it.
 
 ```cpp
 #include <kin/render3d/baked_lighting3d.hpp>
