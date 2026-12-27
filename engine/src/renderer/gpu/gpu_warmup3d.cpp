@@ -65,7 +65,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                                     !scene.gpu_particle_draws().empty() || scene.weather.active());
     // (Off where nothing would read it: render_scene's.)
     const bool gi_wanted = scene.global_illumination.enabled && scene.global_illumination.probes.enabled &&
-                           _gi_available && !gi_unread(scene);
+                           !gi_unread(scene) && ensure_gi_pipelines();
     const bool decals = !scene.decals().empty() && _capabilities.decals && _ao_available;
     const bool cloud_shadow = _cloud_shadow_pipeline && _clouds_trace_pipeline &&
                               clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows && _ao_available;

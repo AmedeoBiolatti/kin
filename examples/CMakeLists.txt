@@ -135,5 +135,5 @@ if(BUILD_TESTING)
     set_tests_properties(signal-siege-pack-create PROPERTIES FIXTURES_SETUP signal_siege_pack)
     set_tests_properties(signal-siege-pack-verify signal-siege-from-pack PROPERTIES FIXTURES_REQUIRED signal_siege_pack)
     set_tests_properties(signal-siege-from-pack PROPERTIES
-        PASS_REGULAR_EXPRESSION "\"status\": \"ok\".*\"locale\": \"fr\"")
+        PASS_REGULAR_EXPRESSION "\"locale\": \"fr\".*\"status\": \"ok\"") # (the status is written last)
 endif()

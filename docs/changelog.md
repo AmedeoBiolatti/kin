@@ -84,6 +84,9 @@ releases may change APIs.
 
 ### Changed
 
+- 3D games start sooner with a cold driver cache (a player's first start). The renderer's compute pipelines are made on
+  four threads at once on desktop Vulkan, and global illumination's only with the first scene that has it, or by
+  `Renderer3D::warm_up`.
 - [Frame rate](platform.md#frame-rate): shipping builds wait for the display unless the game sets
   `WindowedAppConfig::vsync` (they drew as many frames as the GPU could make). `Renderer2D::set_vsync` changes it while
   the game runs, and `vsync()` says what the display gave. A minimized or covered window draws at most 20 frames a second

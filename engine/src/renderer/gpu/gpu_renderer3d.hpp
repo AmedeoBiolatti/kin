@@ -1262,12 +1262,16 @@ private:
     // A capture can borrow another view's lighting instead of rebuilding its GI scene and probes.
     void record_gi_scene(FrameCtx& ctx);
     void record_gi_probes(FrameCtx& ctx);
-    // G5, global illumination (gpu_gi3d.cpp). make_gi: the GI scene's pipelines, with the renderer (where the device
-    // cannot, absent and RendererCapabilities3D::global_illumination false). gi_scene: the view's GI scene for `scene`,
-    // built (compute passes into `commands`) when it has none or what it is made of changed; true when the view has one
-    // for this render. draw_gi_view: RenderDebugOptions3D::gi_view over the main pass (`pass`: its colour `format`,
-    // `samples`, its velocity target's format or INVALID), traced with `view_projection` (the one the pass draws with).
+    // G5, global illumination (gpu_gi3d.cpp). make_gi: whether the device can (else
+    // RendererCapabilities3D::global_illumination is false) and what costs little, with the renderer.
+    // ensure_gi_pipelines: its compute pipelines, with the first scene that has it: a driver without them in its
+    // cache takes seconds, which a game without global illumination should not wait for. False: not available.
+    // gi_scene: the view's GI scene for `scene`, built (compute passes into `commands`) when it has none or what it
+    // is made of changed; true when the view has one for this render. draw_gi_view: RenderDebugOptions3D::gi_view
+    // over the main pass (`pass`: its colour `format`, `samples`, its velocity target's format or INVALID), traced
+    // with `view_projection` (the one the pass draws with).
     void make_gi();
+    bool ensure_gi_pipelines();
     void release_gi_pipelines();
     bool gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, const Scene3D& scene, RenderDebugStats3D& stats);
     // G5b: the lit scene and the probes' update, after gi_scene (compute passes into `commands`): the sky the probes'

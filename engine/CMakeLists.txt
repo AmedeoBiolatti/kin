@@ -541,6 +541,7 @@ if(KIN_EXPERIMENTAL_3D)
         src/renderer/gpu/gpu_atmosphere3d.cpp
         src/renderer/gpu/gpu_temporal3d.cpp
         src/renderer/gpu/gpu_particle_draw3d.cpp
+        src/renderer/gpu/gpu_compute3d.cpp
         src/renderer/gpu/gpu_setup3d.cpp
         src/renderer/gpu/gpu_pipelines3d.cpp
         src/renderer/gpu/gpu_warmup3d.cpp

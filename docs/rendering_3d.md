@@ -4934,7 +4934,8 @@ hold now (1280 x 720, everything on: Sponza 45.7 MiB, the kiln with occlusion cu
 the groups given back this render. Nothing else is released (the shadow map, MSAA and HDR targets stay).
 
 **Warm-up.** Pipelines are made on first use, which is tens of milliseconds a pipeline on a driver with a cold shader cache (turning on temporal
-anti-aliasing for the first time took 390 ms, ambient occlusion 40 ms; a warm cache, 3 to 6 ms and 1.4 ms). `r3d.warm_up(view, scene)` makes, without
+anti-aliasing for the first time took 390 ms, ambient occlusion 40 ms; a warm cache, 3 to 6 ms and 1.4 ms). Global illumination's compute pipelines
+are the slowest, seconds with a cold cache, so they too are made with the first scene that has it, or by `warm_up`, which a scene session's loading calls. `r3d.warm_up(view, scene)` makes, without
 drawing, the pipelines the scene's draws and its settings (shadow maps and cascades, ambient occlusion, contact shadows, temporal anti-aliasing,
 occlusion culling, custom shaders, the overlay, picking) would make on the first render, and the targets of those features for the view, so
 that the first frame with a feature is a steady one (`stats().pipelines_made` is 0 for it). Call it behind a loading screen with a scene that has
