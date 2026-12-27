@@ -335,6 +335,18 @@ Use `Renderer3D::capabilities()` to check availability on the target device.
 Use `-DKIN_GPU_3D_SHADER_GROUPS=all` for the full rendering test suite and
 samples that exercise all effects.
 
+New native 3D shipping builds default to `KIN_COMPRESS_3D_SHADERS=ON`.
+With Python 3 on the build host, Kin packs each selected shader separately
+using Python's standard library. The engine restores its original SPIR-V on
+first use and keeps the bytes in memory for later pipeline variants. Checking
+which shaders are available does not unpack them. Games need no Python runtime.
+
+Set `-DKIN_COMPRESS_3D_SHADERS=OFF` to keep the shader bytes directly in
+the executable and avoid the first-use work and heap storage. This is the
+development default and the fallback if Python is unavailable. The setting
+also works with `KIN_SPIRV_DIR`. The standalone `kin::renderer2d` target
+always uses the ordinary 2D shader table.
+
 ### Game shaders
 
 Compile and embed a game's own shaders with the same CMake helpers.

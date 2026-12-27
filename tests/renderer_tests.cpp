@@ -49,9 +49,12 @@
 #include <utility>
 #include <vector>
 
+#if KIN_HAS_GPU_RENDERER
+#include "embedded_gpu_shader.hpp"
+#endif
+
 #ifdef KIN_TEST_GPU_FAILURES
 #ifdef KIN_EXPERIMENTAL_3D
-#include "embedded_gpu_shader.hpp"
 #include <kin/render3d/renderer3d.hpp>
 #include <atomic>
 #endif
@@ -2992,8 +2995,21 @@ void test_gpu_shader_geometry() {
     }
 }
 
+#if KIN_HAS_GPU_RENDERER
 // Shader layouts read from SPIR-V: the test shaders' and the engine's.
 void test_shader_reflection() {
+    // The engine keeps shader spans for later pipeline variants. Check both
+    // local and precompiled input. A reduced build can leave stale files on disk.
+    const auto files = kin::gpu::embedded_gpu_shader_files();
+    assert(std::ranges::is_sorted(files));
+    assert(kin::gpu::embedded_gpu_shader("absent.spv").empty());
+    for (const auto name : files) {
+        const auto original = read_spirv(std::filesystem::path{KIN_GPU_SHADER_DIR_FOR_TESTS} / name);
+        const auto bytes = kin::gpu::embedded_gpu_shader(name);
+        assert(!bytes.empty() && std::ranges::equal(bytes, original));
+        assert(reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(kin::u32) == 0);
+        assert(kin::gpu::embedded_gpu_shader(name).data() == bytes.data());
+    }
     const std::filesystem::path tests{KIN_TEST_SHADER_DIR};
     if (!std::filesystem::exists(tests / "four_sources.frag.spv")) {
         return; // glslc not found: nothing compiled to read
@@ -3016,12 +3032,8 @@ void test_shader_reflection() {
     const kin::ShaderParamInfo* u = formats.find("u");
     assert(u && u->offset == 0 && u->size == 128);
     assert(reflect(tests / "custom_vertex.frag.spv").samplers == 1);
-    // Every engine shader reads.
-    for (const auto& entry : std::filesystem::directory_iterator{KIN_GPU_SHADER_DIR_FOR_TESTS}) {
-        if (entry.path().extension() == ".spv") {
-            reflect(entry.path());
-        }
-    }
+    for (const auto name : files)
+        reflect(std::filesystem::path{KIN_GPU_SHADER_DIR_FOR_TESTS} / name);
     // Not SPIR-V: refused, with a reason.
     const std::array<kin::u8, 8> junk{1, 2, 3, 4, 5, 6, 7, 8};
     std::string error;
@@ -3038,6 +3050,7 @@ void test_shader_reflection() {
     assert(!params.set("nope", 1.0f));
     assert(!params.set("u", std::vector<float>(33, 0.0f))); // past the member
 }
+#endif
 
 // Max and Min blending: a fill and a texture over a cleared target. Returns
 // the pixels at (8, 8) (the fill) and (24, 8) (the texture) for each mode.

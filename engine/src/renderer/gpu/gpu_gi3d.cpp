@@ -732,7 +732,8 @@ void GpuRenderer3D::make_gi() {
         const std::array<u8, 64> zeros{};
         _area_dummy = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
-        if (embedded_gpu_shader("gi_clear.comp.spv").empty())
+        const auto shaders = embedded_gpu_shader_files();
+        if (!std::ranges::binary_search(shaders, "gi_clear.comp.spv"))
             return;
         const SDL_GPUTextureUsageFlags usage =
             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
@@ -752,7 +753,7 @@ void GpuRenderer3D::make_gi() {
             }
         }
         for (const ComputeShader& shader : gi_compute) {
-            if (embedded_gpu_shader(shader.file).empty()) {
+            if (!std::ranges::binary_search(shaders, shader.file)) {
                 throw std::runtime_error("shader not built: " + std::string{shader.file});
             }
         }

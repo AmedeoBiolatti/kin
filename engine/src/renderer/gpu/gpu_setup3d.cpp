@@ -425,7 +425,7 @@ bool GpuRenderer3D::ensure_subsurface_pipeline() {
 
 void GpuRenderer3D::ensure_cloud_pipelines() {
     _tried_clouds = true;
-    if (embedded_gpu_shader("clouds_trace.comp.spv").empty())
+    if (!std::ranges::binary_search(embedded_gpu_shader_files(), "clouds_trace.comp.spv"))
         return;
     GpuDevice& device = *_device;
     auto* handle = device.handle();
@@ -576,7 +576,9 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     : _owner(&owner), _device(&device), _post(owner, device, _fullscreen_shader, _capabilities) {
     // Use the actual embedded inventory for both local and offline SPIR-V.
     // Omitted groups are normal, and should not produce driver failures or warnings.
-    const auto built = [](const char* name) { return !embedded_gpu_shader(name).empty(); };
+    const auto built = [](std::string_view name) {
+        return std::ranges::binary_search(embedded_gpu_shader_files(), name);
+    };
     const bool lighting = built("mesh_light.frag.spv");
     _capabilities.shared_preparation = true;
     for (std::size_t i = 0; i < _srgb_to_linear.size(); ++i) {
