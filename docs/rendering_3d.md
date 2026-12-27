@@ -14,25 +14,31 @@ SDL_Renderer (and in headless runs without `KIN_RENDER_BACKEND=gpu`) meshes
 come back empty and a view shows only its background, so a game still runs
 and its state can still be tested.
 
-Native builds include all shader groups by default. To omit unused SPIR-V
-from the build and executable, see [Selecting native 3D shaders](shipping.md#selecting-native-3d-shaders).
+## Choosing a native rendering path
 
-For native ECS rendering, link `kin::engine` and include `<kin/ecs/scene3d.hpp>`.
-Use `WorldRenderState3D` to propagate transforms and collect draws into a
-`Scene3D`. Setting native components directly in C++ needs no registry calls.
-For scene files, inspection or field edits, call `register_render3d_components(world)`
-for the full set or [register individual groups](#selective-3d-registration).
-This works with
-`KIN_ENABLE_SCENE3D_RUNTIME=OFF`, `KIN_ENABLE_PHYSICS3D=OFF` and
-`KIN_ENABLE_SCRIPTING=OFF`. Register physics components separately when using Jolt.
-The same build supports `SceneFrame3D` and additive loading with
-`SceneAssetRuntime::instantiate3d`. Leave `physics_assets` empty without Jolt.
-For a world of rigid models, you can [omit animation](#frames-without-animation)
-from the executable.
+Link `kin::engine` for 3D. A separate 2D executable in the same build can link
+[`kin::renderer2d`](rendering.md#standalone-native-rendering) to omit 3D entirely.
 
-For a game, use `SceneSession3D` to own the world, scene lifecycle, frame stages and view. The
-[camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components, physics and error reporting;
-`examples/camp_walk` and `examples/projectile_range` are the starting points.
+| What the application owns | Start with | What Kin adds |
+|---|---|---|
+| Draw list and frame loop | `Scene3D::draw` and `Renderer3D::render` | A view to composite. [Plain mesh uploads](#meshes) can omit asset loading and mesh builders. |
+| ECS world and simulation | `WorldRenderState3D` | Transform propagation and draw collection. [Rigid worlds can omit animation](#frames-without-animation). |
+| ECS world, with Kin running frame stages | `SceneFrame3D` | Step and collect, with optional physics and audio adapters. |
+| Scene selection and game loop | [`SceneSession3D`](#owning-a-3d-scene-session) | World, lifecycle, frame stages, view and [background preparation](#loading-a-scene-in-the-background). Requires the scripted scene runtime. |
+
+The first three paths work with `KIN_ENABLE_SCENE3D_RUNTIME=OFF`,
+`KIN_ENABLE_PHYSICS3D=OFF` and `KIN_ENABLE_SCRIPTING=OFF`. Shader selection is
+independent. Native builds default to all groups. See [selecting native 3D shaders](shipping.md#selecting-native-3d-shaders)
+for a smaller build.
+
+For ECS rendering include `<kin/ecs/scene3d.hpp>`. Setting components directly
+in C++ needs no registry calls. For scene files, inspection or field edits,
+call `register_render3d_components(world)` or [register individual groups](#selective-3d-registration).
+Register physics components separately when using Jolt. For additive loading
+with `SceneAssetRuntime::instantiate3d`, leave `physics_assets` empty without Jolt.
+
+The [camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components,
+physics and error reporting. See `examples/camp_walk` and `examples/projectile_range`.
 For Lua gameplay, use the [3D Lua workflow](#lua-gameplay-in-a-3d-scene) and `examples/lua_range`.
 
 ```cpp
@@ -53,8 +59,6 @@ if (session.render())
     renderer2d.draw_texture(session.view()->texture(), {0, 0, 960, 540});
 ```
 
-`SceneFrame3D` integrates the same stages with a game-owned ECS world. The direct `Scene3D::draw` and
-`Renderer3D::render` APIs support embedded views, renderer tools and the benchmark examples below.
 To keep the stock pipeline and supply your own bloom or depth-aware HDR filter, see
 [customizing a stock view](render_graph.md#customizing-a-stock-view).
 `Renderer3D::render_geometry` also records standalone opaque/cutout depth and world normals for custom pipelines;
@@ -135,6 +139,12 @@ and indices, three a triangle, counter-clockwise seen from the front.
 `validate()` says whether it can be drawn; `append(other, transform)` builds
 a shape from shapes. `Renderer3D::create_mesh` keeps it on the GPU as a
 `kin::Mesh3D` (cheap to copy). Meshes may outlive the renderer.
+
+Use `create_mesh(data)` to upload the mesh as supplied. The static linker can
+then omit the mesh builders. Use `create_mesh(data, options)` to request levels
+of detail, clusters or lightmap UVs. Even an empty second argument selects the
+builder path. Model import and [background loading](#loading-in-the-background)
+use the same builders.
 
 Small static meshes share bounded vertex/index buffer pages. The renderer binds a page at zero and selects each mesh with
 indexed-draw offsets, including its LOD ranges; consecutive meshes on the same pages avoid redundant buffer bindings in the
@@ -1664,9 +1674,9 @@ alternative to global illumination where it costs too much, and static light of 
   UVs, so a bake read back from the GPU agrees with what is drawn). A mesh with lightmap UVs can have levels of detail
   (the simplifier minds its lightmap UVs' seams as it does its UVs'; every level indexes the mesh's own vertices, so it
   reads the same lightmap) but not clusters (asked for, it gets four levels instead, with a warning in the log).
-  With `KIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF`, authored UVs and previously cached layouts still work.
+  With `KIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF`, authored UVs, shipped layouts and cached layouts still work.
   `generate_lightmap_uv` returns a failed status and leaves the mesh unchanged. If automatic generation was
-  requested and there is no cached layout, the renderer logs a warning and uploads the mesh without lightmap UVs.
+  requested and no layout matches, the renderer logs a warning and uploads the mesh without lightmap UVs.
 - **Probes:** a grid over the lightmapped copies (or `probe_area`), every `probe_spacing` units, each the light
   arriving from all round as linear spherical harmonics (`a + b.n` facing `n`, in the ambient light's units), Baked
   lights' direct light included, and how far its rays went each of six ways (+x, -x, +y, -y, +z, -z: the mean and mean
@@ -1722,9 +1732,9 @@ alternative to global illumination where it costs too much, and static light of 
 - **Layouts:** `layouts.bin` holds the lightmap UVs laid out for the models that had none (`BakedLightingData3D::layouts`).
   A scene that names the bake makes those models with them, so nothing is laid out on the player's machine and the
   lightmaps fall where they were baked. A layout is found by its model's triangles, exactly, and its shape, within a
-  ten-thousandth of its size (another compiler's kin may read a last digit otherwise). A model that has none there
-  (changed since the bake, or added) is laid out as it loads, and the log names it: bake again. A bake without the file,
-  made before kin kept them, loads as it did; baking once more adds it.
+  ten-thousandth of its size (another compiler's kin may read a last digit otherwise). If a model changes or is
+  added, Kin logs the missing layout and generates one when generation is enabled. Rebuild the bake to include it.
+  Rebuilding also adds the file to older bakes.
 
 ```cpp
 #include <kin/render3d/baked_lighting3d.hpp>

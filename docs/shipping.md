@@ -349,16 +349,17 @@ a static executable unless another feature uses them. To supply custom shaders
 without runtime compilation, pass precompiled SPIR-V to `create_material_shader`
 or `create_surface_shader`.
 
-For procedural meshes, use `Renderer3D::create_mesh(data)` to upload the
-vertices and indices as supplied. Static builds can then omit the LOD and
-cluster builders, their bake-cache support and lightmap UV generation.
-Passing a second argument, even `{}`, links the mesh builders because
-`MeshOptions3D` selects them at runtime. Model import also uses this path.
-The renderer still optimizes shadow indices and can select clusters at draw time.
+For procedural meshes, [`Renderer3D::create_mesh(data)`](rendering_3d.md#meshes)
+can omit the mesh builders and their bake-cache support. The renderer still
+optimizes shadow indices and can select clusters at draw time.
 
-For games that ship meshes with lightmap UVs or use no lightmaps, set
-`-DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF` to skip fetching, building and linking
-xatlas. This CPU option defaults to `ON` independently of shader selection.
+Set `-DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF` to skip fetching, building and
+linking xatlas when meshes already have lightmap UVs, the bake includes
+`layouts.bin` or the game uses no lightmaps. Scene loading and background
+preparation still apply saved layouts.
+If a model changes and its saved layout no longer fits, rebuild the bake
+before shipping. With generation off, Kin cannot generate a replacement at
+runtime. This CPU option defaults to `ON` independently of shader selection.
 For example, to keep baked lighting with pregenerated UVs and omit dynamic GI,
 
 ```sh

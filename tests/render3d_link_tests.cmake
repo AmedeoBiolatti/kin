@@ -21,7 +21,8 @@ if(NOT CLIENT STREQUAL "material_inputs")
 endif()
 if(NOT CLIENT STREQUAL "geometry")
     # Geometry explicitly builds levels and clusters. Plain uploads and runtime cuts need neither builder.
-    list(APPEND unused "kin::build_mesh_levels(" "kin::build_mesh_clusters(" "kin::generate_lightmap_uv("
+    list(APPEND unused "kin::build_mesh3d(" "kin::build_mesh_levels(" "kin::build_mesh_clusters("
+        "kin::generate_lightmap_uv(" "kin::lay_out_lightmap_uv("
         "kin::mesh_clusters_bake_key(" "kin::mesh_levels_bake_key("
         meshopt_buildMeshlets meshopt_partitionClusters meshopt_generateVertexRemap)
     if(NOT "gi" IN_LIST GROUPS)
