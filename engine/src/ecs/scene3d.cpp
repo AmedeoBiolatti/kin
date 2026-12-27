@@ -1,53 +1,15 @@
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <kin/ecs/scene3d.hpp>
 
 namespace kin {
-
-void register_scene3d_settings(EcsWorld& world);
-void register_particle3d_components(EcsWorld& world);
-void register_surface_details3d_components(EcsWorld& world);
 
 void register_render3d_components(EcsWorld& world) {
     register_scene3d_settings(world);
     register_particle3d_components(world);
     register_surface_details3d_components(world);
+    register_model3d_components(world);
     auto& registry = world.components();
-    if (!registry.find("Transform3D"))
-        registry.native<Transform3D>("Transform3D")
-            .field("position", &Transform3D::position)
-            .units("m")
-            .description("Where it is, from its parent (or the world).")
-            .field("rotation", &Transform3D::rotation)
-            .description("How it is turned from its parent: a quaternion (x, y, z, w).")
-            .field("scale", &Transform3D::scale)
-            .description("Its size on each of its axes; 1 is as made.");
-    if (!registry.find("ModelRenderer3D"))
-        registry.native<ModelRenderer3D>("ModelRenderer3D")
-            .field("asset", &ModelRenderer3D::asset)
-            .asset_type("Model")
-            .description("The model drawn: a .glb or .gltf without a skin (one with a skin is SkinnedMeshRenderer's).")
-            .field("tint", &ModelRenderer3D::tint)
-            .description("Multiplies its materials' colours.")
-            .field("visible", &ModelRenderer3D::visible)
-            .field("id", &ModelRenderer3D::id)
-            .description("What picking answers for it; 0: the entity's own.");
-    if (!registry.find("StaticLighting3D"))
-        registry.native<StaticLighting3D>("StaticLighting3D")
-            .field("lightmapped", &StaticLighting3D::lightmapped)
-            .description("Baked with a lightmap (its meshes need lightmap UVs); else lit by the bake's probes.")
-            .field("texel_scale", &StaticLighting3D::texel_scale)
-            .description("Times the bake's lightmap texels a unit, for this entity.")
-            .field("lightmap", &StaticLighting3D::lightmap)
-            .description("Written by the bake: its first part's lightmap placement plus one; 0: none.");
-    if (!registry.find("ModelMaterials3D"))
-        registry.native<ModelMaterials3D>("ModelMaterials3D")
-            .field("asset", &ModelMaterials3D::asset)
-            .asset_type("Materials3D")
-            .description("A .kinmaterials file: changes to its model's materials.")
-            .field("variant", &ModelMaterials3D::variant)
-            .description("Which of the file's variants; empty: its base.");
     if (!registry.find("SkinnedMeshRenderer"))
         registry.native<SkinnedMeshRenderer3D>("SkinnedMeshRenderer")
             .field("asset", &SkinnedMeshRenderer3D::asset)
@@ -215,77 +177,7 @@ void register_render3d_components(EcsWorld& world) {
             .field("asset", &AnimatorAsset3D::asset)
             .asset_type("Animator3D")
             .description("A kin.animator3d/1 file (.kinanimator): its states, blends, layers and IK.");
-    const auto light_fields = [&]<class T>(const char* name) {
-        if (registry.find(name))
-            return;
-        auto b = registry.native<T>(name);
-        b.template property<Vec3f>(
-             "color", [](const T& v) { return Vec3f{v.color.r, v.color.g, v.color.b}; },
-             [](T& v, const Vec3f& c) {
-                 if (c.x < 0 || c.y < 0 || c.z < 0)
-                     return false;
-                 v.color = {c.x, c.y, c.z};
-                 return true;
-             })
-            .description("Linear; above 1 is brighter.")
-            .field("radius", &T::radius)
-            .units("m")
-            .description("How far it reaches: nothing is lit beyond.")
-            .field("size", &T::size)
-            .units("m")
-            .description("The light's own size: a larger one has softer shadows.")
-            .field("enabled", &T::enabled);
-        b.template property<bool>(
-            "shadow_enabled", [](const T& v) { return v.shadow_enabled; },
-            [](T& v, const bool& value) {
-                v.shadow_enabled = value;
-                return true;
-            });
-        b.template property<u32>(
-            "shadow_resolution", [](const T& v) { return v.shadow_resolution; },
-            [](T& v, const u32& value) {
-                if (value && (value < 64 || value > 8192))
-                    return false;
-                v.shadow_resolution = value;
-                return true;
-            });
-        const auto scalar = [&](const char* field, f32 T::*member, bool positive = false) {
-            b.template property<f32>(
-                field, [member](const T& v) { return v.*member; },
-                [member, positive](T& v, const f32& value) {
-                    if (!std::isfinite(value) || value < 0 || (positive && value == 0))
-                        return false;
-                    v.*member = value;
-                    return true;
-                });
-        };
-        scalar("shadow_bias", &T::shadow_bias);
-        scalar("shadow_normal_offset", &T::shadow_normal_offset);
-        scalar("shadow_near_plane", &T::shadow_near_plane, true);
-        scalar("shadow_distance", &T::shadow_distance);
-        scalar("shadow_softness", &T::shadow_softness);
-        scalar("volumetric", &T::volumetric);
-        b.template property<std::string>(
-             "bake", [](const T& v) { return std::string(light_bake_name(v.bake)); },
-             [](T& v, const std::string& name) {
-                 const auto mode = light_bake_from_name(name);
-                 if (mode)
-                     v.bake = *mode;
-                 return mode.has_value();
-             })
-            .description("Its part in baked lighting: \"realtime\" (drawn, not baked), \"mixed\" (drawn, its bounce "
-                         "baked) or \"baked\" (all baked; not drawn where the scene has its bake).");
-        if constexpr (std::is_same_v<T, SpotLight3D>) {
-            b.field("inner_angle", &T::inner_angle)
-                .units("degrees")
-                .description("Inside it, full light; it fades out to the outer angle.")
-                .field("outer_angle", &T::outer_angle)
-                .units("degrees")
-                .description("Beyond it, no light.");
-        }
-    };
-    light_fields.template operator()<PointLight3D>("PointLight3D");
-    light_fields.template operator()<SpotLight3D>("SpotLight3D");
+    register_light3d_components(world);
 }
 
 } // namespace kin

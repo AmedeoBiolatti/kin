@@ -108,6 +108,8 @@ void test_native_ecs_rendering() {
     kin::EcsWorld world;
     register_render3d_components(world);
     assert(world.components().find("ModelRenderer3D"));
+    assert(world.components().find("PointLight3D") && world.components().find("SpotLight3D"));
+    assert(world.components().find("Animator3D") && world.components().find("ParticleEmitter3D"));
     assert(!world.components().find("RigidBody3D"));
     world.raw().entity().set(Transform3D{.position = {2, 0, 0}}).set(MeshRenderer3D{.mesh = test_mesh(), .id = 42});
     WorldRenderState3D rendering{world};

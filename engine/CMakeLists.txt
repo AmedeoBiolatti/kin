@@ -650,7 +650,8 @@ if(KIN_EXPERIMENTAL_3D)
     # Native ECS draws, component registration and asset resolution can each be linked separately.
     target_sources(kin_engine PRIVATE
         src/ecs/render3d.cpp src/ecs/joint_attachment3d.cpp src/ecs/scene3d_settings.cpp src/ecs/particles3d_validation.cpp
-        src/ecs/scene3d.cpp src/ecs/scene3d_settings_registry.cpp src/ecs/particles3d_components.cpp src/ecs/surface_details3d.cpp
+        src/ecs/scene3d.cpp src/ecs/scene3d_models.cpp src/ecs/scene3d_lights.cpp
+        src/ecs/scene3d_settings_registry.cpp src/ecs/particles3d_components.cpp src/ecs/surface_details3d.cpp
         src/ecs/scene3d_assets.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d_asset.cpp
         src/scene/scene_entity3d.cpp src/scene/joint_attachment3d.cpp
         src/scene/scene_frame3d.cpp src/scene/scene_loader3d.cpp)

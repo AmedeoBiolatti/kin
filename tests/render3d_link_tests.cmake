@@ -19,7 +19,9 @@ endif()
 if(CLIENT STREQUAL "geometry")
     list(APPEND unused ecs_init "kin::Model3D::part_transform(")
 elseif(CLIENT STREQUAL "tracking")
-    list(APPEND unused "kin::register_scene3d_settings(" "kin::register_particle3d_components(")
+    list(APPEND unused "kin::register_render3d_components(" "kin::register_light3d_components("
+        "kin::register_scene3d_settings(" "kin::register_particle3d_components("
+        "kin::register_surface_details3d_components(")
 endif()
 foreach(symbol IN LISTS unused)
     string(FIND "${symbols}" " ${symbol}" found)

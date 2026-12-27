@@ -1,6 +1,7 @@
 #include <cassert>
 #include <iostream>
 #include <kin/ecs/render3d.hpp>
+#include <kin/ecs/scene3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
 using namespace kin;
 
@@ -131,6 +132,9 @@ int main() {
     assert(scene.draws()[0].batch.instances()[0].transform.m[13] == 2);
     old.clear();
     // Static imported-style model parts share the incremental path and preserve part transforms.
+    register_model3d_components(world);
+    assert(world.components().find("ModelRenderer3D") && !world.components().find("Animator3D"));
+    assert(!world.components().find("PointLight3D") && !world.components().find("SceneEnvironment3D"));
     auto model = std::make_shared<Model3D>();
     model->parts.push_back({.mesh = mesh, .transform = Mat4f::translation({1, 0, 0})});
     model->parts.push_back({.mesh = mesh, .transform = Mat4f::translation({0, 2, 0})});
@@ -139,7 +143,7 @@ int main() {
     state.propagate_transforms();
     state.collect(scene);
     state.reset_work_stats();
-    prop.set(Transform3D{.position = {0, 5, 0}});
+    assert(world.components().patch_field(kin::EcsEntity{prop}, "Transform3D", "position", Vec3f{0, 5, 0}));
     state.propagate_transforms();
     scene.clear();
     state.collect(scene);

@@ -127,6 +127,14 @@ Status3D resolve_materials3d_assets(EcsWorld& world, Assets3D& assets, std::span
 void register_render3d_components(EcsWorld& world);
 void register_physics3d_components(EcsWorld& world);
 
+// For scenes that need only some components, call the groups below. Each is
+// included in register_render3d_components and can also be called before it.
+void register_model3d_components(EcsWorld& world); // Transform3D, ModelRenderer3D, StaticLighting3D, ModelMaterials3D
+void register_light3d_components(EcsWorld& world); // PointLight3D and SpotLight3D
+void register_scene3d_settings(EcsWorld& world);   // SceneCamera3D, SceneEnvironment3D, TimeOfDay3D
+void register_particle3d_components(EcsWorld& world);
+void register_surface_details3d_components(EcsWorld& world); // MorphWeights3D and DecalRenderer3D
+
 // Authored capacity budgets, including disabled emitters. Validation does no
 // I/O/allocation of particles. Call after edits and before simulation/collection.
 // This bounds configured capacity, not textures or custom C++ particle draws.

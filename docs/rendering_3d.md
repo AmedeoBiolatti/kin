@@ -18,8 +18,11 @@ Native builds include all shader groups by default. To omit unused SPIR-V
 from the build and executable, see [Selecting native 3D shaders](shipping.md#selecting-native-3d-shaders).
 
 For native ECS rendering, link `kin::engine` and include `<kin/ecs/scene3d.hpp>`.
-Call `register_render3d_components(world)`, then use `WorldRenderState3D` to
-propagate transforms and collect draws into a `Scene3D`. This works with
+Use `WorldRenderState3D` to propagate transforms and collect draws into a
+`Scene3D`. Setting native components directly in C++ needs no registry calls.
+For scene files, inspection or field edits, call `register_render3d_components(world)`
+for the full set or [register individual groups](#selective-3d-registration).
+This works with
 `KIN_ENABLE_SCENE3D_RUNTIME=OFF`, `KIN_ENABLE_PHYSICS3D=OFF` and
 `KIN_ENABLE_SCRIPTING=OFF`. Register physics components separately when using Jolt.
 The same build supports `SceneFrame3D` and additive loading with
@@ -3488,6 +3491,30 @@ see [linked instance saves](ecs_prefabs.md#saving-linked-instances). Explicit un
 is available for unsupported edits. Composed references and structural overrides now
 support child/component additions/removals, renames and internal reparenting; see
 [prefab composition](ecs_prefabs.md#composition).
+
+#### Selective 3D registration
+
+A native host that edits static props and local lights can register just those
+fields before parsing a scene or applying edits.
+
+```cpp
+kin::register_model3d_components(world);
+kin::register_light3d_components(world);
+```
+
+| Call | Components registered |
+| --- | --- |
+| `register_model3d_components` | Transform3D, ModelRenderer3D, StaticLighting3D, ModelMaterials3D |
+| `register_light3d_components` | PointLight3D, SpotLight3D |
+| `register_scene3d_settings` | SceneCamera3D, SceneEnvironment3D, TimeOfDay3D |
+| `register_particle3d_components` | ParticleEmitter3D |
+| `register_surface_details3d_components` | DecalRenderer3D, MorphWeights3D |
+
+Include the model group for authored transforms. Use the full registration
+call for skinned meshes, animators, mirrors, portals, terrain or reflection
+probes. Calling it after individual groups adds the missing components.
+The static linker can omit unused groups as long as the executable never
+calls full registration, directly or through the built-in editor setup.
 
 ### Authored camera and environment settings
 
