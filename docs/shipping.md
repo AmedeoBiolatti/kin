@@ -255,7 +255,7 @@ new build folder):
 | GPU shaders (`KIN_REQUIRE_GPU_SHADERS`) | Optional | Required: glslc or `KIN_SPIRV_DIR` |
 | Windows | Console app, shared runtime | Windowed app, static runtime |
 | Linux | | libstdc++ and libgcc linked in |
-| Source files' names in the program (`__FILE__`: asserts, log lines) | As the compiler was given them, often with the build machine's folders | `./src/main.cpp`, `kin/engine/...`, `deps/...`; debug information, packaged apart, keeps the folders |
+| Source files' names in the program (`__FILE__`: asserts, log lines) | As the compiler was given them, often with the build machine's folders | `./src/main.cpp`, `kin/engine/...`, `deps/...`. Debug information, packaged apart, keeps the folders on Linux; a Windows PDB has the short names, so give the debugger the source folder |
 | Control Flow Guard (Windows) | Off | On, in the game and in what it is built with from source |
 | Runtime GLSL compiles (`shader_compiler.hpp`) | With the glslc found at build time, or `KIN_GLSLC` | Only with `KIN_GLSLC` |
 | A windowed game that stops on an error or cannot start | Logged | Logged, and told to the player in a message box |

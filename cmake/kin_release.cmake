@@ -10,7 +10,9 @@ endif()
 # MSVC debug information for packaged symbols. /Zi writes every compile to a
 # shared PDB, which ccache cannot cache and parallel compiles under Ninja contend
 # for; /Z7 keeps it in the object files and the link writes the one PDB that ships.
-if(CMAKE_C_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER)
+# A shipping build needs /Z7 too: /pathmap below also renames the PDB an object
+# points to, and the linker leaves out the debug information it cannot find.
+if(KIN_SHIPPING OR CMAKE_C_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER)
     set(KIN_MSVC_DEBUG_INFORMATION /Z7 CACHE INTERNAL "MSVC debug information format")
 else()
     set(KIN_MSVC_DEBUG_INFORMATION /Zi CACHE INTERNAL "MSVC debug information format")
@@ -29,8 +31,8 @@ else()
     set(KIN_LTO_FAT_OBJECTS OFF CACHE INTERNAL "Objects keep their normal code beside the LTO form")
 endif()
 
-# "folder=name" for the folders of this machine that a program's sources come from, the inner ones last: with several
-# that match, compilers take the last given.
+# "folder=name" for the folders of this machine that a program's sources come from, the inner ones last: of several that
+# match, GCC and Clang take the last given (and MSVC the first).
 function(_kin_release_source_names out)
     get_filename_component(kin "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
     set(names "${kin}=kin" "${CMAKE_SOURCE_DIR}=." "${CMAKE_BINARY_DIR}=build")
@@ -50,7 +52,8 @@ function(_kin_release_source_names out)
 endfunction()
 
 # What a program for players has besides (KIN_SHIPPING): no folder of the machine that built it, and on Windows
-# Control Flow Guard. Debug information keeps the folders: it is packaged apart, for the developer.
+# Control Flow Guard. GCC's and Clang's debug information keeps the folders: it is packaged apart, for the developer.
+# MSVC has one option for both, so its PDB has the short names.
 function(_kin_apply_shipping_policy target)
     _kin_release_source_names(names)
     foreach(entry IN LISTS names)
@@ -59,6 +62,7 @@ function(_kin_apply_shipping_policy target)
     endforeach()
     if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         set(maps)
+        list(REVERSE names)
         foreach(entry IN LISTS names)
             string(REGEX MATCH "^(.*)=([^=]*)$" matched "${entry}")
             file(TO_NATIVE_PATH "${CMAKE_MATCH_1}" folder)
