@@ -3,6 +3,7 @@
 // the probes (G5b); the debug view and the read-back.
 #include "embedded_gpu_shader.hpp"
 #include "gpu_area_lights3d.hpp"
+#include "gpu_compute3d.hpp"
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
 #include "gpu_lighting3d.hpp"
@@ -241,31 +242,49 @@ u32 gi_lanes(f32 edge) {
     return edge <= 1.0f ? 0u : edge <= 3.0f ? 2u : edge <= 24.0f ? 4u : 6u; // (not finite: 6)
 }
 
-SDL_GPUComputePipeline* make_gi_compute(SDL_GPUDevice* device, std::string_view file, u32 samplers,
-                                        u32 readonly_buffers, u32 readwrite_textures, u32 readwrite_buffers,
-                                        u32 threads_x = gi_threads, u32 threads_y = 1, u32 without = 0) {
-    const std::span<const unsigned char> code = embedded_gpu_shader(file);
-    if (code.empty()) {
-        return nullptr;
-    }
-    std::vector<u8> edited; // without some of its features (gpu_shader_features.hpp)
-    if (without)
-        edited = shader_without(code, without);
-    SDL_GPUComputePipelineCreateInfo info{};
-    info.code = without ? edited.data() : code.data();
-    info.code_size = code.size();
-    info.entrypoint = "main";
-    info.format = SDL_GPU_SHADERFORMAT_SPIRV;
-    info.num_samplers = samplers;
-    info.num_readonly_storage_buffers = readonly_buffers;
-    info.num_readwrite_storage_textures = readwrite_textures;
-    info.num_readwrite_storage_buffers = readwrite_buffers;
-    info.num_uniform_buffers = 1;
-    info.threadcount_x = threads_x;
-    info.threadcount_y = threads_y;
-    info.threadcount_z = 1;
-    return SDL_CreateGPUComputePipeline(device, &info);
-}
+// The slowest first (ComputeBatch).
+constexpr ComputeShader gi_compute[] = {
+    {.file = "gi_light.comp.spv",
+     .spec = {.samplers = 9, .readonly_buffers = 8, .readwrite_textures = 3, .threads_x = gi_threads, .threads_y = 1}},
+    {.file = "gi_area.comp.spv", .spec = {.samplers = 3, .readonly_buffers = 6}},
+    {.file = "gi_voxelize.comp.spv",
+     .spec = {.samplers = 2,
+              .readonly_buffers = 6,
+              .readwrite_buffers = 2,
+              .readwrite_textures = 0,
+              .threads_x = gi_threads,
+              .threads_y = 1}},
+    {.file = "gi_resolve.comp.spv", .spec = {.samplers = 8, .readwrite_textures = 3}},
+    {.file = "gi_resolve.comp.spv",
+     .spec = {.samplers = 8, .readwrite_textures = 3},
+     .without = ShaderGiHistories | ShaderGiGroups},
+    {.file = "gi_surface.comp.spv", .spec = {.samplers = 8, .readwrite_textures = 3}},
+    {.file = "gi_probe_trace.comp.spv",
+     .spec = {.samplers = 9,
+              .readonly_buffers = 3,
+              .readwrite_buffers = 1,
+              .readwrite_textures = 0,
+              .threads_x = gi_threads,
+              .threads_y = 1}},
+    {.file = "gi_probe_update.comp.spv",
+     .spec = {.readonly_buffers = 2, .readwrite_textures = 3, .threads_x = 16, .threads_y = 16}},
+    {.file = "gi_probe_update.comp.spv",
+     .spec = {.readonly_buffers = 2, .readwrite_textures = 3, .threads_x = 16, .threads_y = 16},
+     .without = ShaderGiHistories | ShaderGiChanges},
+    {.file = "gi_voxelize_attributes.comp.spv",
+     .spec = {.samplers = 2, .readonly_buffers = 8, .readwrite_textures = 4, .threads_x = gi_threads, .threads_y = 1}},
+    {.file = "gi_clear.comp.spv",
+     .spec = {.readonly_buffers = 1,
+              .readwrite_buffers = 2,
+              .readwrite_textures = 4,
+              .threads_x = gi_threads,
+              .threads_y = 1}},
+    {.file = "gi_flood.comp.spv",
+     .spec = {.samplers = 1, .readonly_buffers = 1, .readwrite_buffers = 1, .threads_x = gi_threads, .threads_y = 1}},
+    {.file = "gi_probe_place.comp.spv",
+     .spec = {.samplers = 2, .readonly_buffers = 1, .readwrite_textures = 3, .threads_x = gi_threads, .threads_y = 1}},
+    {.file = "gi_area_fill.comp.spv", .spec = {.samplers = 7, .readwrite_buffers = 2}},
+};
 
 // The most a transform's 3 x 3 part grows an area: the product of its two largest singular values (the square roots of
 // the two largest eigenvalues of M^T M, a symmetric 3 x 3 matrix's, found in closed form).
@@ -726,12 +745,9 @@ void GpuRenderer3D::make_gi() {
                 throw std::runtime_error("no 3D storage texture of a format the probes need");
             }
         }
-        for (const char* file : {"gi_clear.comp.spv", "gi_voxelize.comp.spv", "gi_voxelize_attributes.comp.spv",
-                                 "gi_flood.comp.spv", "gi_light.comp.spv", "gi_probe_place.comp.spv",
-                                 "gi_probe_trace.comp.spv", "gi_probe_update.comp.spv", "gi_resolve.comp.spv",
-                                 "gi_surface.comp.spv", "gi_area.comp.spv", "gi_area_fill.comp.spv"}) {
-            if (embedded_gpu_shader(file).empty()) {
-                throw std::runtime_error(std::string{"shader not built: "} + file);
+        for (const ComputeShader& shader : gi_compute) {
+            if (embedded_gpu_shader(shader.file).empty()) {
+                throw std::runtime_error("shader not built: " + std::string{shader.file});
             }
         }
         _gi_view_shader = GpuShader::from_embedded(*_device, SDL_GPU_SHADERSTAGE_FRAGMENT, "gi_view.frag.spv",
@@ -776,23 +792,22 @@ bool GpuRenderer3D::ensure_gi_pipelines() {
     }
     SDL_GPUDevice* handle = _device->handle();
     try {
-        _gi_clear = make_gi_compute(handle, "gi_clear.comp.spv", 0, 1, 4, 2);
-        _gi_voxelize = make_gi_compute(handle, "gi_voxelize.comp.spv", 2, 6, 0, 2);
-        _gi_attributes = make_gi_compute(handle, "gi_voxelize_attributes.comp.spv", 2, 8, 4, 0);
-        _gi_flood = make_gi_compute(handle, "gi_flood.comp.spv", 1, 1, 1, 1);
-        _gi_light = make_gi_compute(handle, "gi_light.comp.spv", 9, 8, 3, 0);
-        _gi_place = make_gi_compute(handle, "gi_probe_place.comp.spv", 2, 1, 3, 0);
-        _gi_trace = make_gi_compute(handle, "gi_probe_trace.comp.spv", 9, 3, 0, 1);
-        _gi_update = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16);
-        _gi_resolve = make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8);
+        ComputeBatch compute{handle, gi_compute};
+        _gi_clear = compute.take("gi_clear.comp.spv");
+        _gi_voxelize = compute.take("gi_voxelize.comp.spv");
+        _gi_attributes = compute.take("gi_voxelize_attributes.comp.spv");
+        _gi_flood = compute.take("gi_flood.comp.spv");
+        _gi_light = compute.take("gi_light.comp.spv");
+        _gi_place = compute.take("gi_probe_place.comp.spv");
+        _gi_trace = compute.take("gi_probe_trace.comp.spv");
+        _gi_update = compute.take("gi_probe_update.comp.spv");
+        _gi_resolve = compute.take("gi_resolve.comp.spv");
         // (Most frames': what the whole ones could do besides costs them time even where it is not asked for.)
-        _gi_update_plain = make_gi_compute(handle, "gi_probe_update.comp.spv", 0, 2, 3, 0, 16, 16,
-                                           ShaderGiHistories | ShaderGiChanges);
-        _gi_resolve_plain =
-            make_gi_compute(handle, "gi_resolve.comp.spv", 8, 0, 3, 0, 8, 8, ShaderGiHistories | ShaderGiGroups);
-        _gi_surface = make_gi_compute(handle, "gi_surface.comp.spv", 8, 0, 3, 0, 8, 8);
-        _gi_area = make_gi_compute(handle, "gi_area.comp.spv", 3, 6, 1, 0, 8, 8);
-        _gi_area_fill = make_gi_compute(handle, "gi_area_fill.comp.spv", 7, 0, 1, 2, 8, 8);
+        _gi_update_plain = compute.take("gi_probe_update.comp.spv", ShaderGiHistories | ShaderGiChanges);
+        _gi_resolve_plain = compute.take("gi_resolve.comp.spv", ShaderGiHistories | ShaderGiGroups);
+        _gi_surface = compute.take("gi_surface.comp.spv");
+        _gi_area = compute.take("gi_area.comp.spv");
+        _gi_area_fill = compute.take("gi_area_fill.comp.spv");
         if (!_gi_clear || !_gi_voxelize || !_gi_attributes || !_gi_flood || !_gi_light || !_gi_place || !_gi_trace ||
             !_gi_update || !_gi_resolve || !_gi_surface || !_gi_area || !_gi_area_fill) {
             throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
@@ -3166,8 +3181,12 @@ void GpuRenderer3D::select_ray_gi(GpuView3D& view, const Scene3D& scene, RenderD
             const bool counted = scene.debug.native_gi_query_counts;
             const bool adaptive = settings.native_adaptive_updates;
             if (adaptive && !_gi_update_adaptive) {
-                _gi_update_adaptive =
-                    make_gi_compute(_device->handle(), "gi_probe_update_adaptive.comp.spv", 0, 1, 3, 1, 16, 16);
+                _gi_update_adaptive = make_compute(_device->handle(), {.file = "gi_probe_update_adaptive.comp.spv",
+                                                                       .spec = {.readonly_buffers = 1,
+                                                                                .readwrite_buffers = 1,
+                                                                                .readwrite_textures = 3,
+                                                                                .threads_x = 16,
+                                                                                .threads_y = 16}});
                 if (!_gi_update_adaptive)
                     throw std::runtime_error("native adaptive probe update pipeline unavailable");
             }
