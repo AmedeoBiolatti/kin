@@ -124,7 +124,7 @@ function(kin_compile_glsl out_var)
     set(${out_var} "${outputs}" PARENT_SCOPE)
 endfunction()
 
-# The variants (SurfaceVariant3D) and their defines, as surface_variant_defines (render3d/environment.cpp) gives them.
+# The variants (SurfaceVariant3D) and their defines, as surface_variant_defines (render3d/shader_compile3d.cpp) gives them.
 # Cached (internal) so that games adding kin as a subproject see them when they call kin_compile_surface_shader.
 set(_KIN_SURFACE_VARIANTS plain fog lights lights_fog velocity velocity_fog velocity_lights velocity_lights_fog
     material material_fog material_lights material_lights_fog CACHE INTERNAL "")

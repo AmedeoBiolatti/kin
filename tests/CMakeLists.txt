@@ -708,7 +708,7 @@ endif()
 # These existing executables exercise mesh drawing, native frames and registered ECS components
 # without loading authored assets. Check what the static linker actually kept.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
-    foreach(client draw_commands geometry tracking cpu)
+    foreach(client draw_commands material_inputs geometry tracking cpu)
         if(TARGET kin_render3d_${client}_tests)
             string(REPLACE "_" "-" client_name "${client}")
             add_test(NAME kin-render3d-${client_name}-link

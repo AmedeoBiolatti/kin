@@ -339,6 +339,12 @@ Without `gi`, the native renderer reports `global_illumination` as unavailable
 and renders scenes that request it with their other lighting. With `gi`, the
 renderer uploads the area-light lookup tables when it first draws exact emitters.
 
+Live reflection probes use the `lighting` group. Calling `create_reflection_capture`
+and `capture_reflection` leaves HDR file handling and material compilation out of
+a static executable unless another feature uses them. To supply custom shaders
+without runtime compilation, pass precompiled SPIR-V to `create_material_shader`
+or `create_surface_shader`.
+
 For procedural meshes, use `Renderer3D::create_mesh(data)` to upload the
 vertices and indices as supplied. Static builds can then omit the LOD and
 cluster builders, their bake-cache support and lightmap UV generation.

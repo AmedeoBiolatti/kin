@@ -7,12 +7,17 @@ if(NOT symbols)
 endif()
 
 set(unused cgltf_parse "kin::Assets3D::load_" "kin::ClipLibrary3D::load("
-    "kin::resolve_particles3d_assets("
+    "kin::resolve_particles3d_assets(" "kin::compile_material_graph3d(" "kin::compile_glsl("
+    "kin::Renderer3D::compile_surface_shader(" "kin::Renderer3D::compile_material_shader("
+    kin_hdr_load "kin::encode_hdr3d" "kin::Renderer3D::read_mesh("
     IMG_Load_IO IMG_SavePNG "kin::decode_image(" "kin::decode_ktx2(" "kin::decode_dds("
     "kin::Path::flatten(" "kin::tessellate_fill(")
+# The draw commands test captures live probes. The material inputs test uploads precompiled SPIR-V.
 if(NOT CLIENT STREQUAL "draw_commands")
-    # The draw commands test uses reflection capture, which shares environment.cpp with material compilation.
-    list(APPEND unused "kin::compile_material_graph3d(")
+    list(APPEND unused "kin::Renderer3D::capture_reflection(")
+endif()
+if(NOT CLIENT STREQUAL "material_inputs")
+    list(APPEND unused "kin::Renderer3D::create_material_shader(")
 endif()
 if(NOT CLIENT STREQUAL "geometry")
     # Geometry explicitly builds levels and clusters. Plain uploads and runtime cuts need neither builder.
@@ -30,7 +35,7 @@ endif()
 if(NOT "gi" IN_LIST GROUPS)
     list(APPEND unused "kin::gpu::GpuRenderer3D::gi_scene(" "kin::gpu::area_light_ltc" "kin::gpu::build_area_light_mesh(")
 endif()
-if(CLIENT STREQUAL "geometry" OR CLIENT STREQUAL "draw_commands")
+if(CLIENT STREQUAL "geometry" OR CLIENT STREQUAL "draw_commands" OR CLIENT STREQUAL "material_inputs")
     list(APPEND unused ecs_init "kin::Model3D::part_transform(")
 elseif(CLIENT STREQUAL "cpu")
     # This client animates a model directly, without running the property player.

@@ -597,7 +597,10 @@ if(KIN_EXPERIMENTAL_3D)
         src/render3d/renderer3d.cpp src/render3d/mesh_build3d.cpp src/render3d/mesh_cluster_cut3d.cpp
         src/render3d/scene3d.cpp src/render3d/shadow_cascades.cpp src/render3d/local_lights.cpp
         src/render3d/taa.cpp src/render3d/explain3d.cpp src/render3d/sky3d.cpp src/render3d/clouds3d.cpp src/render3d/particles3d.cpp
-        src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp src/render3d/hdr_decode.c
+        # Live captures and precompiled shaders can link without HDR file I/O or runtime compilation.
+        src/render3d/environment_runtime3d.cpp src/render3d/environment.cpp src/render3d/hdr_decode.c
+        src/render3d/material_shader3d.cpp src/render3d/shader_compile3d.cpp
+        src/render3d/readback3d.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp
         src/render3d/baked_lighting3d.cpp src/render3d/light_bake_mode3d.cpp
         src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
     set(_kin_renderer3d_sources
