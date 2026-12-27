@@ -38,6 +38,11 @@ kin_game(my_game TITLE "My Game")   # content/ beside this CMakeLists.txt
 | `COMPRESS_TEXTURES <pattern>=<use>...` | none | Images its pack holds compressed for the GPU ([Compressed textures](#compressed-textures)) |
 | `INFO <file>` | none | A game info file (`project.kin`): `TITLE`, `VERSION` and `ICON` default to its `title`, `version` and `icon` |
 | `NO_CONTENT` | | The game has no content folder |
+| `MANIFEST <file>` | none | Declare [asset roots and dependencies](#asset-manifests-and-cooking) |
+| `VERIFY_GPU` | off | Require SDL_GPU during [package verification](#verifying-a-package) |
+| `VERIFY_USER_DATA` | off | Exercise the game's save and settings check |
+| `REQUIRED_SHADER_GROUPS <group>...` | none | Fail verification if the linked renderer lacks a listed group |
+| `VERIFY_STRICT` | off | Fail verification on warnings too |
 
 In the game, `find_content_root` finds the content and gives the folder to read
 it from:
@@ -235,6 +240,63 @@ build-ship --component my_game --prefix <dir>` installs the executable, content
 and licenses without archiving them; the exporter adds identity and checksum
 reports. With `KIN_PACK_CONTENT=OFF` the content ships as a loose
 `<name>/` folder instead of a pack.
+
+## Verifying a package
+
+When CMake finds Python 3 on a native Linux or Windows build, each `kin_game`
+has a `<game>_verify` target. It builds the package and tests the resulting
+archive. The player needs no Python installation. For example, with the
+shipping presets configured, run either command.
+
+```sh
+cmake --build --preset ship --target signal_siege_verify
+cmake --build --preset ship-3d --target camp_walk_verify
+```
+
+The verifier extracts the archive into a fresh path with spaces. It checks the
+file inventory and SHA-256 hashes, release identity, executable, core license
+notices and any adjacent release, size, component, asset and cooking reports.
+It checks the contents of the actual pack or loose folder. A missing reference
+fails the check and identifies the referring file and field where known.
+
+The target then runs the game from an unrelated directory with a temporary
+user profile and a read-only installation. Games must honor Kin's
+`run_scene_app` flags for headless rendering, frame count, seed and JSON report.
+Verification requires ten frames, a successful shutdown and an unchanged
+installation. With image I/O it also captures a PNG and records its hash.
+The default uses SDL software rendering. A 3D game needs `VERIFY_GPU` and a
+working display and GPU driver. A software Vulkan device under Xvfb works too.
+
+```cmake
+kin_game(my_game TITLE "My Game" VERIFY_GPU VERIFY_STRICT
+    REQUIRED_SHADER_GROUPS core particles)
+```
+
+Declare groups that code needs even when there are no scenes to inspect.
+Missing declared groups always fail. Features inferred from packaged scenes
+and materials can be optional, so omitted groups warn by default.
+`VERIFY_STRICT` also fails on warnings such as missing localization keys,
+reported stale lighting, or a test account that bypasses read-only permissions.
+Use `VERIFY_USER_DATA` only when the game implements `--check-user-data`,
+writes into Kin's user data folder and exits with an error on a failed round
+trip. The verifier calls it twice with the same profile. Signal Siege shows
+how to implement this check.
+
+The adjacent `<package>.verify.json` contains the archive hash, diagnostics,
+shader groups, asset counts and run result. Repackaging clears the old result.
+To inspect an existing archive without launching it, use the first command
+below. The second runs a **trusted** Linux game under Vulkan validation and
+requires the Khronos layer to load without validation errors.
+
+```sh
+python3 tools/verify_game.py build-ship-3d/packages/camp_walk-*.tar.gz --strict
+python3 tools/verify_game.py build-ship-3d/packages/camp_walk-*.tar.gz --run camp_walk --vulkan-validation --capture --strict
+```
+
+For direct checks, pass `--manifest <file>` to include the game's declarations
+and repeat `--require-group <name>` for each requirement. Static checks leave
+`run` null. A successful launch covers the startup path on that host. Keep
+gameplay, visual comparisons, OS baselines and hardware tests in the release suite.
 
 ## What a shipping build changes
 
@@ -516,6 +578,15 @@ Pass `MANIFEST <file>` to `kin_game` to audit explicit roots, dynamic content
 groups and discovered dependencies. `<game>_asset_report` reports reachable,
 candidate and uncertain files; it never removes files. The same report verifies
 the installed content, including bytes extracted from its `.kinpak`.
+
+With `"discover_dependencies": true` in the manifest, the asset report follows
+scene and prefab references, including overrides, material variants and texture
+parameters, external glTF and GLB files, animator assets, collider meshes and
+baked lighting pages and probes. Package verification always scans recognized
+formats, even without a manifest. It also checks referenced material SPIR-V
+and cooked graph headers. A cooked graph can ship without its source.
+Custom fields, scripts and paths built in code still need explicit declarations.
+Incomplete declarations keep uncertain files and do not fail verification.
 
 `KIN_ENABLE_ASSET_COOKING=ON` requires an explicit manifest. It minifies known
 Kin JSON formats without changing tokens, recompresses PNGs only when smaller,

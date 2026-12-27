@@ -367,6 +367,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
     get_target_property(_package_name kin_desktop_package_fixture KIN_PACKAGE_NAME)
     add_test(NAME kin-desktop-package
         COMMAND "${CMAKE_COMMAND}"
+            "-DPYTHON=${Python3_EXECUTABLE}"
             "-DPACKAGE_SCRIPT=${_package_script}"
             "-DPACKAGE_NAME=${_package_name}"
             "-DBUILD_DIR=${CMAKE_BINARY_DIR}"

@@ -5,14 +5,18 @@ file(SHA256 "${BUILD_EXECUTABLE}" original_digest)
 execute_process(COMMAND "${CMAKE_COMMAND}" -P "${PACKAGE_SCRIPT}" COMMAND_ERROR_IS_FATAL ANY)
 set(stage "${BUILD_DIR}/packages/${PACKAGE_NAME}")
 file(WRITE "${stage}/stale-from-previous-export.txt" "must not ship")
+file(WRITE "${stage}.verify.json" "stale result")
 if(DEBUG_SYMBOLS)
     file(WRITE "${stage}-symbols/stale-from-previous-export.txt" "must not archive")
 endif()
 execute_process(COMMAND "${CMAKE_COMMAND}" -P "${PACKAGE_SCRIPT}" COMMAND_ERROR_IS_FATAL ANY)
-if(EXISTS "${stage}/stale-from-previous-export.txt" OR
+if(EXISTS "${stage}.verify.json" OR EXISTS "${stage}/stale-from-previous-export.txt" OR
     EXISTS "${stage}-symbols/stale-from-previous-export.txt")
     message(FATAL_ERROR "Package kept a stale file")
 endif()
+execute_process(COMMAND "${PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/../tools/verify_game.py" "${stage}.zip"
+    --strict --manifest "${CMAKE_CURRENT_LIST_DIR}/fixtures/desktop_package/assets.manifest.json"
+    COMMAND_ERROR_IS_FATAL ANY)
 file(SHA256 "${BUILD_EXECUTABLE}" after_digest)
 if(NOT original_digest STREQUAL after_digest)
     message(FATAL_ERROR "Packaging changed the build executable")

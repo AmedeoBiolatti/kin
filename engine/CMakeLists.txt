@@ -841,6 +841,11 @@ if(KIN_HAS_GPU_RENDERER)
     endif()
     list(LENGTH KIN_GPU_SHADER_SOURCES _kin_gpu_wanted)
     list(LENGTH _kin_gpu_spv _kin_gpu_built)
+    # Propagate only the shaders supplied by the linked renderer to the game.
+    if(KIN_EXPERIMENTAL_3D AND _kin_gpu_built EQUAL _kin_gpu_wanted)
+        set_property(TARGET kin_engine PROPERTY INTERFACE_KIN_EMBEDDED_3D_GROUPS "${KIN_GPU_3D_SELECTED_GROUPS}")
+        set_property(TARGET kin_engine APPEND PROPERTY COMPATIBLE_INTERFACE_STRING KIN_EMBEDDED_3D_GROUPS)
+    endif()
     if(NOT _kin_gpu_built EQUAL _kin_gpu_wanted)
         if(KIN_REQUIRE_GPU_SHADERS)
             message(FATAL_ERROR "The GPU backend has ${_kin_gpu_built} of its ${_kin_gpu_wanted} shaders: install "

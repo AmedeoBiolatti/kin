@@ -28,7 +28,7 @@ foreach(example signal_siege run_observatory)
 endforeach()
 # Signal Siege's content (its language files) is read from content/ while it
 # is made, reloading as it changes, and ships as signal_siege.kinpak.
-kin_game(signal_siege TITLE "Signal Siege" MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/signal_siege/assets.manifest.json")
+kin_game(signal_siege TITLE "Signal Siege" MANIFEST "${CMAKE_CURRENT_SOURCE_DIR}/signal_siege/assets.manifest.json" VERIFY_USER_DATA)
 kin_game(run_observatory TITLE "Run Observatory" NO_CONTENT)
 
 # Signal Breach: Signal Siege first person, on the experimental 3D renderer
@@ -44,27 +44,27 @@ if(KIN_EXPERIMENTAL_3D)
     kin_enable_release_optimizations(kin_breach)
     add_executable(signal_breach signal_breach/main.cpp)
     target_link_libraries(signal_breach PRIVATE kin_breach)
-    kin_game(signal_breach TITLE "Signal Breach" CONTENT "${CMAKE_CURRENT_SOURCE_DIR}/content")
+    kin_game(signal_breach TITLE "Signal Breach" CONTENT "${CMAKE_CURRENT_SOURCE_DIR}/content" VERIFY_GPU)
 
     # Sponza Walk: a viewer for the 3D renderer, every feature switchable from
     # a panel. Sponza is fetched into a cache (tools/reference/fetch.py), not
     # kept here, so it has no content of its own.
     add_executable(sponza_walk sponza_walk/main.cpp)
     target_link_libraries(sponza_walk PRIVATE kin_example_workloads)
-    kin_game(sponza_walk TITLE "Sponza Walk" NO_CONTENT)
+    kin_game(sponza_walk TITLE "Sponza Walk" NO_CONTENT VERIFY_GPU)
 
     # The 3D starting points: camp_walk, projectile_range and lua_range share one set of CC0 content (camp scenes,
     # Kenney's survival kit and survivor), which the engine's 3D tests also read.
     set(_camp_content "${CMAKE_CURRENT_SOURCE_DIR}/camp_walk/content")
     add_executable(camp_walk camp_walk/main.cpp)
     target_link_libraries(camp_walk PRIVATE kin::engine)
-    kin_game(camp_walk TITLE "Camp walk" CONTENT "${_camp_content}")
+    kin_game(camp_walk TITLE "Camp walk" CONTENT "${_camp_content}" VERIFY_GPU)
     add_executable(projectile_range projectile_range/main.cpp)
     target_link_libraries(projectile_range PRIVATE kin::engine)
-    kin_game(projectile_range TITLE "Projectile range" CONTENT "${_camp_content}")
+    kin_game(projectile_range TITLE "Projectile range" CONTENT "${_camp_content}" VERIFY_GPU)
     add_executable(lua_range lua_range/main.cpp)
     target_link_libraries(lua_range PRIVATE kin::engine)
-    kin_game(lua_range TITLE "Lua range" CONTENT "${_camp_content}")
+    kin_game(lua_range TITLE "Lua range" CONTENT "${_camp_content}" VERIFY_GPU)
     if(BUILD_TESTING)
         add_test(NAME lua-range-smoke COMMAND lua_range --headless --frames=240 --seed=7 --mute)
     endif()

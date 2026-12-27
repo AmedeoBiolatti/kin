@@ -535,6 +535,9 @@ jobs:
             ./camp_walk-*/camp_walk --game-info > info.json
             grep -q "Camp walk" info.json'
 
+      - name: Verify the shipped 3D assets and shaders
+        run: python3 tools/verify_game.py build-ship-3d/packages/camp_walk-*.tar.gz --strict --require-group core --output "$RUNNER_TEMP/camp.verify.json"
+
       - name: Run the package on the GPU, under validation
         env:
           SDL_VIDEO_DRIVER: x11
@@ -703,8 +706,8 @@ jobs:
           $glslc = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/glslc.exe').Replace('\', '/')
           cmake -S games/starter -B build-starter -G Ninja -DCMAKE_BUILD_TYPE=Release "-DKIN_DIR=$env:GITHUB_WORKSPACE" -DKIN_SHIPPING=ON -DKIN_EXPERIMENTAL_3D=ON "-DKIN_GLSLC=$glslc"
 
-      - name: Package
-        run: cmake --build build-starter --target starter_package --parallel 4
+      - name: Package and verify the starter
+        run: cmake --build build-starter --target starter_verify --parallel 4
 
       - name: Only the game's own tests
         shell: bash

@@ -9,6 +9,9 @@ releases may change APIs.
 
 ### Added
 
+- [Desktop package verification](shipping.md#verifying-a-package) gives each native Linux and Windows
+  game a `<game>_verify` target with Python 3. It checks the exported content and shader requirements,
+  then runs the game from a read-only installation. Asset reports also follow 3D scene dependencies.
 - [Native rendering paths](rendering_3d.md#choosing-a-native-rendering-path) now include a standalone
   `kin::renderer2d` target. Native 3D applications can use the ECS frame driver and additive scene loader
   without Lua or Jolt. Plain mesh uploads can leave the asset loaders and mesh builders out of the executable.
