@@ -7,7 +7,9 @@ if(NOT symbols)
 endif()
 
 set(unused cgltf_parse "kin::Assets3D::load_" "kin::ClipLibrary3D::load("
-    "kin::resolve_particles3d_assets(" "kin::compile_material_graph3d(")
+    "kin::resolve_particles3d_assets(" "kin::compile_material_graph3d("
+    IMG_Load_IO IMG_SavePNG "kin::decode_image(" "kin::decode_ktx2(" "kin::decode_dds("
+    "kin::Path::flatten(" "kin::tessellate_fill(")
 if(NOT GENERATE_UV)
     list(APPEND unused "xatlas::")
 endif()

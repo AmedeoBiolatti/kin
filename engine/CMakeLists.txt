@@ -94,9 +94,18 @@ endif()
 # Only the backend, its factory and the embedded shader lookup depend on the
 # 3D backend layout or on which shader inventory the archive provides.
 set(_kin_renderer2d_sources src/renderer/renderer2d.cpp)
+# The factory and the drawing API share one object. Keep individual methods
+# discardable for clients that enable dead stripping on their final link.
+if(NOT KIN_ENABLE_SIZE_OPTIMIZATIONS)
+    set_property(SOURCE src/renderer/renderer2d.cpp APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<AND:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
+        "$<$<AND:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
+endif()
 set(_kin_renderer2d_common
+    src/assets/compressed_image.cpp
     src/assets/image.cpp
     src/assets/texture_file.cpp
+    src/assets/texture_image.cpp
     src/platform/app.cpp
     src/platform/input.cpp
     src/platform/gamepad.cpp

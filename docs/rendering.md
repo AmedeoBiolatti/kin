@@ -18,6 +18,13 @@ per executable. Both native targets reuse the compiled platform and rendering
 code. Each builds its own backend, factory and shader lookup. The experimental
 Vulkan bridge uses a different device layout and builds separate objects.
 
+Both native targets can upload in-memory textures and save screenshots without
+linking SDL_image into the executable. Screenshots use SDL's PNG writer and
+still require `KIN_ENABLE_IMAGE_IO`. For KTX2 or DDS data alone, use
+`decode_compressed_image` and `create_texture_compressed`. The general
+`decode_texture_image` and `load_texture_image` functions also bring in the
+ordinary image decoders when enabled.
+
 ## Normal-mapped sprites
 
 Normal-mapped sprites are lit per pixel ("forward" lighting): Lambert diffuse,

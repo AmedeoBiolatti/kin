@@ -870,6 +870,13 @@ void test_sdl_render_targets_and_gradients() {
         assert(pixels[center + 1] == 100);
         assert(pixels[center + 2] == 50);
         assert(pixels[center + 3] == 255);
+#if KIN_ENABLE_IMAGE_IO
+        const auto path = std::filesystem::temp_directory_path() / "kin_sdl_rt_save_test.png";
+        assert(renderer.save_png(path.string()));
+        const kin::Image shot = kin::load_image(path);
+        std::filesystem::remove(path);
+        assert(shot.size == size && shot.rgba == pixels);
+#endif
     }
 
     // Horizontal gradient: left edge ≈ start (red), right edge ≈ end (blue).
