@@ -24,6 +24,11 @@ void kin_import_free(void* pixels) {
     stbi_image_free(pixels);
 }
 
+/* Embedded GPU shaders inflate into an exactly sized scratch buffer. */
+int kin_inflate_shader(unsigned char* output, int capacity, const unsigned char* input, int length) {
+    return stbi_zlib_decode_buffer((char*)output, capacity, (const char*)input, length);
+}
+
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_STATIC
 #define STBI_WRITE_NO_STDIO

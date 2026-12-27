@@ -535,6 +535,9 @@ jobs:
             ./camp_walk-*/camp_walk --game-info > info.json
             grep -q "Camp walk" info.json'
 
+      - name: Verify the shipped 3D assets and shaders
+        run: python3 tools/verify_game.py build-ship-3d/packages/camp_walk-*.tar.gz --strict --require-group core --output "$RUNNER_TEMP/camp.verify.json"
+
       - name: Run the package on the GPU, under validation
         env:
           SDL_VIDEO_DRIVER: x11
@@ -703,8 +706,8 @@ jobs:
           $glslc = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/glslc.exe').Replace('\', '/')
           cmake -S games/starter -B build-starter -G Ninja -DCMAKE_BUILD_TYPE=Release "-DKIN_DIR=$env:GITHUB_WORKSPACE" -DKIN_SHIPPING=ON -DKIN_EXPERIMENTAL_3D=ON "-DKIN_GLSLC=$glslc"
 
-      - name: Package
-        run: cmake --build build-starter --target starter_package --parallel 4
+      - name: Package and verify the starter
+        run: cmake --build build-starter --target starter_verify --parallel 4
 
       - name: Only the game's own tests
         shell: bash
@@ -865,6 +868,17 @@ jobs:
         if: matrix.build_type == 'Debug'
         run: xvfb-run -a -s "-screen 0 1280x800x24" build/bin/kin_render3d_tests test_gpu_rope_tube
 
+      # Reuse the Release build after all full-renderer checks. The core client
+      # must still draw meshes and consume saved layouts without xatlas.
+      - name: Check reduced native 3D rendering and linked dependencies
+        if: matrix.graphs
+        run: |
+          cmake -S . -B build -DKIN_GPU_3D_SHADER_GROUPS=core -DKIN_COMPRESS_3D_SHADERS=ON -DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF
+          cmake --build build --parallel 4 --target kin_renderer_tests kin_render3d_draw_commands_tests kin_render3d_geometry_tests kin_render3d_baked_lighting_tests
+          xvfb-run -a -s "-screen 0 1280x800x24" ctest --test-dir build --output-on-failure --no-tests=error \
+            -R '^kin-(renderer|render3d-(draw-commands-link|geometry-link|baked-lighting))$' --output-junit "$PWD/build/ctest-core.xml"
+          xvfb-run -a -s "-screen 0 1280x800x24" build/bin/kin_render3d_geometry_tests --geometry-only
+
       - name: Upload GPU test evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -872,6 +886,7 @@ jobs:
           name: ${{ matrix.artifact }}
           path: |
             build/ctest.xml
+            build/ctest-core.xml
             build/Testing/Temporary/LastTest.log
             out/rendering-*/
           if-no-files-found: warn

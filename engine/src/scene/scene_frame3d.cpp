@@ -1,8 +1,4 @@
 #include <cmath>
-#include <kin/audio/audio.hpp>
-#include <kin/ecs/animator.hpp>
-#include <kin/ecs/audio.hpp>
-#include <kin/ecs/physics3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
 #include <stdexcept>
@@ -10,14 +6,21 @@
 
 namespace kin {
 
+#if !KIN_ENABLE_PHYSICS3D
+SceneFrameOptions3D::Bodies::Bodies(WorldPhysicsState3D* state) : _state(state) {}
+#endif
+#if !KIN_ENABLE_AUDIO
+SceneFrameOptions3D::Audio::Audio(AudioEngine* engine) : _engine(engine) {}
+#endif
+
 SceneFrame3D::SceneFrame3D(EcsWorld& world, WorldRenderState3D& rendering, SceneFrameOptions3D options)
     : _world(world), _rendering(rendering), _options(std::move(options)) {
     if (bool(_options.audio) != bool(_options.audio_catalog))
         throw std::invalid_argument("scene frame audio requires both an engine and a catalog");
-#if !KIN_ENABLE_AUDIO
-    if (_options.audio)
+    if (_options.audio && !_options.audio._update)
         throw std::invalid_argument("scene frame audio requires KIN_ENABLE_AUDIO");
-#endif
+    if (_options.bodies && !_options.bodies._step)
+        throw std::invalid_argument("scene frame bodies require KIN_ENABLE_PHYSICS3D");
     if (_options.bodies && _options.physics_step)
         throw std::invalid_argument("scene frame requires one physics step owner");
 }
@@ -53,7 +56,7 @@ bool SceneFrame3D::after_phase_operation(SystemPhase phase, f32 dt) {
             if (_options.physics_step)
                 _options.physics_step(dt);
             else if (_options.bodies)
-                _options.bodies->step(dt);
+                _options.bodies._step(*_options.bodies, dt);
             _rendering.propagate_transforms();
             break;
         case SystemPhase::Animation:
@@ -61,7 +64,8 @@ bool SceneFrame3D::after_phase_operation(SystemPhase phase, f32 dt) {
                 return false;
             // Animators' tracks first (resolve_animators3d bound them): they place entities the models' clips are
             // then played on.
-            update_animators(_world, dt, true);
+            if (_options.animate_properties)
+                _options.animate_properties(_world, dt, true);
             _rendering.animate(dt);
             _rendering.advance_time_of_day(dt);
             _rendering.advance_weather(dt);
@@ -69,13 +73,8 @@ bool SceneFrame3D::after_phase_operation(SystemPhase phase, f32 dt) {
             _rendering.simulate_particles(dt);
             break;
         case SystemPhase::Audio:
-#if KIN_ENABLE_AUDIO
-            if (_options.audio) {
-                update_audio_listeners(_world, *_options.audio);
-                update_audio_emitters(_world, *_options.audio, *_options.audio_catalog);
-                consume_audio_one_shots(_world, *_options.audio, *_options.audio_catalog);
-            }
-#endif
+            if (_options.audio)
+                _options.audio._update(_world, *_options.audio, *_options.audio_catalog);
             break;
         case SystemPhase::Editor:
             if (!validate())
@@ -179,16 +178,8 @@ bool SceneFrame3D::collect_operation(Scene3D& scene, ViewOptions3D* view, f32 al
         WorldRenderState3D::Presentation3D presentation;
         WorldRenderState3D::PosePresentation3D poses;
         WorldRenderState3D::IKPresentation3D ik;
-        if (_options.bodies && alpha < 1) {
-            _options.bodies->prepare_presentation(alpha);
-            presentation = [&](flecs::entity e) { return _options.bodies->presentation_transform(e); };
-            poses = [&](flecs::entity e) { return _options.bodies->presentation_pose(e); };
-        }
-        if (_options.bodies) {
-            if (alpha == 1)
-                _options.bodies->prepare_hand_presentation(alpha);
-            ik = [&](const IKConstraint3D& k) { return _options.bodies->presentation_ik_target(k); };
-        }
+        if (_options.bodies)
+            _options.bodies._present(*_options.bodies, alpha, presentation, poses, ik);
         _errors = apply_scene3d_settings(_world, scene, view, {}, presentation).diagnostics;
         if (!_errors.empty())
             return false;
@@ -200,7 +191,7 @@ bool SceneFrame3D::collect_operation(Scene3D& scene, ViewOptions3D* view, f32 al
             _rendering.apply_morphs(*_options.renderer);
         _rendering.collect(scene, presentation, poses, ik, alpha);
         if (_options.bodies && _options.renderer && _options.renderer->available())
-            _options.bodies->collect_ropes(*_options.renderer, scene, alpha);
+            _options.bodies._ropes(*_options.bodies, *_options.renderer, scene, alpha);
         _errors = scene.diagnostics();
         if (_errors.empty())
             if (const auto* overlay = scene.overlay_if_any())

@@ -35,7 +35,8 @@ file(MAKE_DIRECTORY "${output}")
 file(LOCK "${output}/${KIN_PACKAGE_NAME}.lock" GUARD PROCESS TIMEOUT 60)
 # Only this target/configuration's generated staging directory is replaced.
 file(REMOVE_RECURSE "${stage}")
-file(REMOVE "${archive}" "${stage}.size.json" "${stage}-symbols.zip" "${stage}.assets.json" "${stage}.cook.json" "${stage}.components.json" "${stage}.release.json")
+file(REMOVE "${archive}" "${stage}.size.json" "${stage}-symbols.zip" "${stage}.assets.json" "${stage}.cook.json" "${stage}.components.json"
+    "${stage}.release.json" "${stage}.verify.json")
 if(NOT KIN_PACKAGE_DEBUG_SYMBOLS)
     file(REMOVE_RECURSE "${stage}-symbols")
 endif()

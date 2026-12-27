@@ -9,16 +9,50 @@ class AudioEngine;
 class AudioCatalog;
 class Renderer3D;
 class WorldPhysicsState3D;
+void update_animators(EcsWorld& world, f32 dt, bool announce);
 
 struct SceneFrameOptions3D {
+    // Bind the optional adapters at the call site. An empty option has no
+    // reference to the physics or audio implementation, even in a full build.
+    class Bodies {
+    public:
+        Bodies(std::nullptr_t = nullptr) {}
+        Bodies(WorldPhysicsState3D* state);
+        operator WorldPhysicsState3D*() const { return _state; }
+        WorldPhysicsState3D* operator->() const { return _state; }
+
+    private:
+        friend class SceneFrame3D;
+        WorldPhysicsState3D* _state = nullptr;
+        void (*_step)(WorldPhysicsState3D&, f32) = nullptr;
+        void (*_present)(WorldPhysicsState3D&, f32, WorldRenderState3D::Presentation3D&,
+                         WorldRenderState3D::PosePresentation3D&, WorldRenderState3D::IKPresentation3D&) = nullptr;
+        void (*_ropes)(WorldPhysicsState3D&, Renderer3D&, Scene3D&, f32) = nullptr;
+    };
+
+    class Audio {
+    public:
+        Audio(std::nullptr_t = nullptr) {}
+        Audio(AudioEngine* engine);
+        operator AudioEngine*() const { return _engine; }
+        AudioEngine* operator->() const { return _engine; }
+
+    private:
+        friend class SceneFrame3D;
+        AudioEngine* _engine = nullptr;
+        void (*_update)(EcsWorld&, AudioEngine&, const AudioCatalog&) = nullptr;
+    };
+
     ParticleLimits3D particles;
-    WorldPhysicsState3D* bodies = nullptr;
+    Bodies bodies;
     Renderer3D* renderer = nullptr; // optional; meshes ropes and applies MorphWeights3D during collection
-    AudioEngine* audio = nullptr;
+    Audio audio;
     const AudioCatalog* audio_catalog = nullptr;
     // For an existing native simulation (e.g. Summit), instead of bodies->step;
     // specifying both is rejected so physics cannot accidentally advance twice.
     std::function<void(f32)> physics_step;
+    // Run .kinanim field tracks before model clips. Set to nullptr to omit their player at link time.
+    void (*animate_properties)(EcsWorld&, f32, bool announce) = update_animators;
 };
 
 // Non-owning frame driver. The world, render state and option pointers outlive

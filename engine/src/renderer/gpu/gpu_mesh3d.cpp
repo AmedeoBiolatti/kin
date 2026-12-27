@@ -319,6 +319,8 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
         const SDL_GPUBufferUsageFlags gi_read =
             _capabilities.global_illumination ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ : 0;
         // (A mesh with morph targets blended on the GPU: its vertices written by compute too.)
+        if (source.morphed())
+            ensure_morph_pipeline();
         const SDL_GPUBufferUsageFlags blended =
             source.morphed() && _morph_pipeline
                 ? SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ

@@ -36,11 +36,11 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const Vec3f area_size = area.size();
     const bool shadows = sun_shines && lights.sun_shadow_strength > 0.0f && area_size.x > 0 && area_size.y >= 0 &&
                          area_size.z > 0 && length_squared(lights.sun.direction) > 0;
-    const bool ao = scene.ambient_occlusion.enabled && _ao_available;
-    const bool contact =
-        scene.contact_shadows.enabled && sun_shines && lights.sun_shadow_strength > 0.0f && _ao_available;
-    const bool occlusion = scene.lod.enabled && scene.debug.gpu_culling && scene.lod.occlusion.enabled &&
-                           _occlusion_available && _gpu_clusters;
+    const bool request_contact = scene.contact_shadows.enabled && sun_shines && lights.sun_shadow_strength > 0.0f;
+    ensure_effect_pipelines(*view, scene, request_contact);
+    const bool ao = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
+    const bool contact = request_contact && _capabilities.contact_shadows;
+    bool clustered = false;
     const std::array<const Scene3D*, 2> scenes{&scene, scene.overlay_if_any()};
     const auto custom_of = [](const Material3D& m) {
         return dynamic_cast<const GpuMaterialShader3D*>(m.shader.backend().get());
@@ -52,38 +52,52 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         }
         for (const Scene3D::Draw& draw : s->draws()) {
             custom_shader = custom_shader || custom_of(draw.material);
+            if (!clustered && s->lod.enabled && scene.debug.gpu_culling && _gpu_clusters &&
+                (draw.material.blend == Blend3D::Opaque || draw.material.blend == Blend3D::Mask)) {
+                const auto* mesh = dynamic_cast<const GpuMesh3D*>(draw.mesh.backend().get());
+                clustered = mesh && mesh->clusters;
+            }
         }
     }
+    if (clustered)
+        ensure_cluster_pipelines(scene.lod.occlusion.enabled);
+    const bool occlusion = clustered && scene.lod.occlusion.enabled && _occlusion_available;
     bool taa =
         (scene.taa.enabled || (_capabilities.motion_blur && blur_without_taa(scene, view->_options.render_scale))) &&
-        _taa_available;
+        _capabilities.temporal_aa;
     // Depth of field without temporal anti-aliasing reads the pre-pass's depth (in an HDR view).
     const bool dof_prepass = !taa && scene.camera_effects.depth_of_field.enabled && _capabilities.depth_of_field &&
-                             view->_hdr && _ao_available && scene.camera.projection == Projection3D::Perspective;
-    const bool soft = _soft_particles_available && _ao_available && scene_has_soft_particles(scene);
+                             view->_hdr && _prepass_available && scene.camera.projection == Projection3D::Perspective;
+    const bool soft = _soft_particles_available && _prepass_available && scene_has_soft_particles(scene);
     const bool particles = _particles_available && (!scene.particle_draws().empty() ||
                                                     !scene.gpu_particle_draws().empty() || scene.weather.active());
     // (Off where nothing would read it: render_scene's.)
     const bool gi_wanted = scene.global_illumination.enabled && scene.global_illumination.probes.enabled &&
                            !gi_unread(scene) && ensure_gi_pipelines();
-    const bool decals = !scene.decals().empty() && _capabilities.decals && _ao_available;
+    const bool decals = !scene.decals().empty() && _capabilities.decals && _prepass_available;
     const bool cloud_shadow = _cloud_shadow_pipeline && _clouds_trace_pipeline &&
-                              clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows && _ao_available;
+                              clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows && _prepass_available;
     const bool morphs = std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) {
         const auto* mesh = dynamic_cast<const GpuMesh3D*>(d.mesh.backend().get());
         return mesh && mesh->dynamic; // (its velocity is the pre-pass's, once it has moved)
     });
     const GpuBakedLighting3D* baked = baked_lighting(scene);
+    if (baked && baked->probe_depth > 0 && scene.baked_probes_per_copy > 0.0f)
+        ensure_probe_copy_pipeline();
+    if (scene.lights.sky_lights_scene && scene.sky.mode == SkyMode3D::Procedural && _sky_env_shader)
+        ensure_environment_filter();
     const bool float_picture = taa || view->_hdr;
+    ensure_fog_and_reflections(scene, float_picture);
     const bool fog_sun_wanted = float_picture && _fog_sun_pipeline && scene.fog.enabled && scene.fog.sun_shadows &&
                                 scene.fog.sun_scatter > 0.0f && scene.camera.projection == Projection3D::Perspective;
     const bool fog_volume_wanted =
         float_picture && _fog_volume_pipeline && fog_volume_possible(scene.fog, scene.camera);
-    const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _ao_available && _lights_available &&
-                            scene.camera.projection == Projection3D::Perspective;
+    const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _prepass_available &&
+                            _lights_available && scene.camera.projection == Projection3D::Perspective;
     const bool sss =
         _capabilities.subsurface && (taa || view->_hdr) && _ao_depth_format == _depth_format &&
-        std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); });
+        std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); }) &&
+        ensure_subsurface_pipeline();
     const bool needs_prepass = view->_post.filter || ao || contact || scene.lod.occlusion.enabled || soft ||
                                gi_wanted || fog_sun_wanted || fog_volume_wanted || ssr_wanted || sss || decals ||
                                cloud_shadow;
@@ -243,6 +257,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         for (const bool cull : {true, false})
             velocity_pipeline(_ao_depth_format, cull, false, false);
     }
+#ifndef KIN_OMIT_GPU_PARTICLES
     // Particles and weather: the blend modes and soft variants the scene's batches use.
     if (_particles_available) {
         const auto warm = [&](const ParticleLook3D& look, bool gpu = false) {
@@ -288,6 +303,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             }
         }
     }
+#endif
     SDL_GPUShader* guide = nullptr;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     if (taa && ssr_wanted && scene.ssr.native_ray_query && scene.ssr.native_glossy &&
@@ -401,7 +417,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                              Unlit::Off, true);
                 if (guide && !index)
                     velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, false, nullptr, false, true, guide);
-                if (index == 0 && _ao_available && !taa && (needs_prepass || dof_prepass))
+                if (index == 0 && _prepass_available && !taa && (needs_prepass || dof_prepass))
                     pipeline(ao_normal_format, 1, !m.double_sided, Pass::Prepass, cutout, nullptr, false, false, false,
                              false, Unlit::Off, true);
             }
@@ -423,7 +439,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             if (index == 0 && view->_pick && (opaque || m.blend == Blend3D::Alpha)) {
                 pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, draw.skinned);
             }
-            if (draw.skinned && opaque && !custom && (needs_prepass || dof_prepass || taa) && _ao_available) {
+            if (draw.skinned && opaque && !custom && (needs_prepass || dof_prepass || taa) && _prepass_available) {
                 // The pre-pass's skinned variants: with the velocity when temporal anti-aliasing has a pre-pass, plain
                 // else.
                 if (taa) {

@@ -1911,6 +1911,8 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
         match_copies(ctx, jobs, any_skinned);
     }
     if (any_clusters) {
+        if (_gpu_clusters && ctx.scene.debug.gpu_culling)
+            ensure_cluster_pipelines(!ctx.geometry_only && !ctx.surface_only && ctx.scene.lod.occlusion.enabled);
         ctx.gpu_clusters = _gpu_clusters && ctx.scene.debug.gpu_culling;
         ctx.occlusion = !ctx.geometry_only && !ctx.surface_only && ctx.gpu_clusters &&
                         ctx.scene.lod.occlusion.enabled && _occlusion_available;
@@ -2005,8 +2007,8 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
     // grid's three), their spheres for probe_copies_pass.
     _probe_jobs.clear();
     _probe_copies_streamed = false;
-    ctx.probe_copies =
-        ctx.baked && ctx.baked->probe_depth > 0 && _probe_copy_pipeline && ctx.scene.baked_probes_per_copy > 0.0f;
+    ctx.probe_copies = ctx.baked && ctx.baked->probe_depth > 0 && ctx.scene.baked_probes_per_copy > 0.0f &&
+                       ensure_probe_copy_pipeline();
     if (ctx.probe_copies) {
         const Vec3f size = ctx.baked->probe_area.size();
         const Vec3f count{f32(ctx.baked->probes.width()), f32(ctx.baked->probes.height()), f32(ctx.baked->probe_depth)};

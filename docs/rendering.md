@@ -1,5 +1,30 @@
 # Rendering And Sprites
 
+## Standalone native rendering
+
+For a native application that owns its frame loop and uses `App`, `Window`
+and `Renderer2D`, link the standalone renderer.
+
+```cmake
+target_link_libraries(my_app PRIVATE kin::renderer2d)
+```
+
+It uses the configured native backends and image support. It links the 2D
+shaders only, even when another executable in the same build uses 3D.
+You can add standalone components such as `kin::audio` or `kin::physics`.
+Sprite catalogues work with textures you supply. Use `kin::engine` for loading
+through the asset manager, the ECS, UI, 3D or WebGL2. Select one renderer library
+per executable. Both native targets reuse the compiled platform and rendering
+code. Each builds its own backend, factory and shader lookup. The experimental
+Vulkan bridge uses a different device layout and builds separate objects.
+
+Both native targets can upload in-memory textures and save screenshots without
+linking SDL_image into the executable. Screenshots use SDL's PNG writer and
+still require `KIN_ENABLE_IMAGE_IO`. For KTX2 or DDS data alone, use
+`decode_compressed_image` and `create_texture_compressed`. The general
+`decode_texture_image` and `load_texture_image` functions also bring in the
+ordinary image decoders when enabled.
+
 ## Normal-mapped sprites
 
 Normal-mapped sprites are lit per pixel ("forward" lighting): Lambert diffuse,

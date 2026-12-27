@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <kin/ecs/scene3d.hpp>
 #include <kin/render3d/mesh_clusters3d.hpp>
 #include <kin/render3d/particles3d.hpp>
 #include <kin/render3d/scene3d.hpp>
@@ -101,6 +102,30 @@ struct Lcg {
 Mesh3D test_mesh() {
     struct Fake final : IMeshBackend3D {};
     return Mesh3D{std::make_shared<Fake>(), 24, 36, {{-0.5f, -1.0f, -0.25f}, {0.5f, 1.0f, 0.25f}}};
+}
+
+// A state over a plain flecs world (no EcsWorld: no scene entities to resolve) animates too.
+void raw_world() {
+    flecs::world world;
+    WorldRenderState3D state{world};
+    world.entity().set(Transform3D{}).set(Animator3D{});
+    state.animate(0.1f);
+}
+
+void test_native_ecs_rendering() {
+    kin::EcsWorld world;
+    register_render3d_components(world);
+    assert(world.components().find("ModelRenderer3D"));
+    assert(world.components().find("PointLight3D") && world.components().find("SpotLight3D"));
+    assert(world.components().find("Animator3D") && world.components().find("ParticleEmitter3D"));
+    assert(!world.components().find("RigidBody3D"));
+    world.raw().entity().set(Transform3D{.position = {2, 0, 0}}).set(MeshRenderer3D{.mesh = test_mesh(), .id = 42});
+    WorldRenderState3D rendering{world};
+    Scene3D scene;
+    rendering.propagate_transforms();
+    rendering.collect(scene);
+    assert(scene.draws().size() == 1 && scene.instances().size() == 1);
+    assert(scene.instances()[0].id == 42 && scene.instances()[0].transform.m[12] == 2);
 }
 
 // The depth of field's blur radius (kin::depth_of_field_radius) for a 50 mm lens on a full-frame sensor at f/2,
@@ -931,6 +956,8 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_frame_plans();
+    raw_world();
+    test_native_ecs_rendering();
     test_draw_again_lightmap();
     test_unbounded_skin_pose();
     test_dof_radius();

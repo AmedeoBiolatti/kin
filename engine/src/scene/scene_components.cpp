@@ -6,7 +6,7 @@
 #include <kin/ecs/skeleton2d.hpp>
 #include <kin/ecs/time.hpp>
 #include <kin/pathfinding/navigation2d.hpp>
-#if defined(KIN_EXPERIMENTAL_3D) && KIN_ENABLE_PHYSICS3D
+#ifdef KIN_EXPERIMENTAL_3D
 #include <kin/ecs/scene3d.hpp>
 #endif
 
@@ -16,9 +16,11 @@ void register_builtin_editor_components(EcsWorld& world) {
     register_navigation2d_components(world);
     register_skeleton2d_components(world);
     register_normal_sprite2d_components(world);
-#if defined(KIN_EXPERIMENTAL_3D) && KIN_ENABLE_PHYSICS3D
+#ifdef KIN_EXPERIMENTAL_3D
     register_render3d_components(world);
+#if KIN_ENABLE_PHYSICS3D
     register_physics3d_components(world);
+#endif
 #endif
     scene_detail::register_scene_render_components(world);
 #if KIN_ENABLE_PHYSICS

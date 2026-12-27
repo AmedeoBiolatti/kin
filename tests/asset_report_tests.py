@@ -3,6 +3,7 @@
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -154,6 +155,94 @@ class DependencyTrackingTests(unittest.TestCase):
 
     def report(self):
         return analyze(self.assets, self.manifest)
+
+    def test_prefab_overrides_material_variants_and_missing_case(self):
+        hero = self.assets / "prefabs/hero.kinprefab"
+        hero.write_text(json.dumps({"schema": "kin.prefab/1", "prefabs": [{
+            "asset": "prefabs/effect.kinprefab", "overrides": {"spark": {
+                "ModelMaterials3D": {"asset": "spark.kinmaterials"},
+                "ParticleEmitter3D": {"texture": "spark.png"}}}}]}))
+        (self.assets / "prefabs/effect.kinprefab").write_text(json.dumps({
+            "schema": "kin.prefab/1", "entities": [{"id": "spark", "components": {
+                "DecalRenderer3D": {"enabled": False, "texture": "spark.png"}}}]}))
+        (self.assets / "spark.png").write_bytes(b"texture")
+        (self.assets / "spark.kinmaterials").write_text(json.dumps({
+            "schema": "kin.materials3d/1", "variants": {"blue": {"parts": [
+                {"material": {"normal": {"asset": "Normal.png"}, "params": {"glow": "spark.png"}}}]}}}))
+        (self.assets / "normal.png").write_bytes(b"normal")
+        audit = analyze(self.assets, self.manifest, packaged=True, shader_groups=["core"])
+        self.assertFalse(audit["valid"])
+        missing = next(d for d in audit["diagnostics"] if d["code"] == "missing-file")
+        self.assertEqual(missing["path"], "Normal.png")
+        for value in ("normal.png", "spark.kinmaterials", "/variants/blue/parts/0/material/normal/asset"):
+            self.assertIn(value, missing["message"])
+        warnings = [d for d in audit["diagnostics"] if d["code"] == "missing-shader-group"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("particles", warnings[0]["message"])
+        self.assertIn("/overrides/spark", warnings[0]["message"])
+        self.assertEqual(next(f for f in audit["files"] if f["path"] == "spark.png")["root_chain"],
+                         ["scenes/main.kinscene", "prefabs/hero.kinprefab", "spark.png"])
+
+    def test_glb_and_gltf_external_uris_are_model_relative(self):
+        model = self.assets / "scenes/model.glb"
+        chunk = json.dumps({"images": [{"uri": "../textures/wood%20grain.png"}, {"bufferView": 0}],
+                            "buffers": [{"uri": "data:application/octet-stream;base64,AAAA"}]}).encode()
+        chunk += b" " * (-len(chunk) % 4)
+        model.write_bytes(struct.pack("<4sIII4s", b"glTF", 2, 20 + len(chunk), len(chunk), b"JSON") + chunk)
+        report = self.report()
+        self.assertEqual([edge["target"] for edge in report["dependency_edges"] if edge["source"] == "scenes/model.glb"],
+                         ["textures/wood grain.png"])
+        self.assertFalse(report["valid"])
+        (self.assets / "textures/wood grain.png").write_bytes(b"wood")
+        self.assertTrue(self.report()["valid"])
+        model.with_suffix(".gltf").write_text(json.dumps({"buffers": [{"uri": "%2e%2e/../escape.bin"}]}))
+        self.assertTrue(any(d["code"] == "dependency-discovery" and d["path"] == "scenes/model.gltf"
+                            for d in self.report()["diagnostics"]))
+
+    def test_baked_pages_clips_and_compound_colliders(self):
+        (self.assets / "prefabs/hero.kinprefab").write_text(json.dumps({"entities": [{"components": {
+            "SceneEnvironment3D": {"baked_lighting": "bake", "ao_enabled": True},
+            "AnimatorAsset3D": {"asset": "hero.kinanimator"}, "Collider3D": {"asset": "hero.kincollider"}}}]}))
+        (self.assets / "bake").mkdir()
+        (self.assets / "bake/lighting.json").write_text(json.dumps({
+            "version": 1, "pages": [{"file": "page.bin"}], "probes": {"file": "probes.bin"}}))
+        (self.assets / "hero.kinanimator").write_text(json.dumps({
+            "schema": "kin.animator3d/1", "machine": {"asset": "hero.machine", "name": "ground"},
+            "clips": [{"asset": "run.anim"}]}))
+        (self.assets / "hero.kincollider").write_text(json.dumps({
+            "schema": "kin.collider3d/1", "shape": {"children": [{"mesh": "body.mesh"}]}}))
+        audit = analyze(self.assets, self.manifest, packaged=True, shader_groups=["core", "ao", "baked"])
+        self.assertEqual({d["path"] for d in audit["diagnostics"] if d["code"] == "missing-file"},
+                         {"bake/page.bin", "bake/probes.bin", "hero.machine", "run.anim", "body.mesh"})
+        self.assertFalse(any(d["code"] == "missing-shader-group" for d in audit["diagnostics"]))
+        self.assertFalse(audit["pruning_applied"])
+
+    def test_cooked_material_graph_may_ship_without_source(self):
+        (self.assets / "surface.kinmaterials").write_text(json.dumps({
+            "schema": "kin.materials3d/1", "material": {"graph": "paint.kingraph"}}))
+        graph = self.assets / "paint.kingraph"
+        graph.write_bytes(b"source")
+        self.assertTrue(self.report()["valid"])
+        audit = analyze(self.assets, None, packaged=True)
+        self.assertTrue(any(d["path"] == "paint.kingraph.spv" for d in audit["diagnostics"]))
+        graph.unlink()
+        (self.assets / "paint.kingraph.spv").write_bytes(b"bad")
+        self.assertFalse(analyze(self.assets, None, packaged=True)["valid"])
+        (self.assets / "paint.kingraph.spv").write_bytes(b"KINGRAPH" + struct.pack("<II", 1, 0))
+        self.assertTrue(analyze(self.assets, None, packaged=True)["valid"])
+
+    def test_shader_header_and_unrelated_json(self):
+        (self.assets / "lighting.json").write_bytes(b"game-specific format")
+        (self.assets / "test.kinmaterials").write_text(json.dumps({
+            "schema": "kin.materials3d/1", "material": {"shader": "metal.spv", "subsurface": 0.4}}))
+        shader = self.assets / "metal.spv"
+        shader.write_bytes(b"bad")
+        audit = analyze(self.assets, None, packaged=True)
+        self.assertTrue(any("SPIR-V" in d["message"] for d in audit["diagnostics"]))
+        shader.write_bytes(struct.pack("<5I", 0x07230203, 0x10000, 0, 1, 0))
+        audit = analyze(self.assets, None, packaged=True, shader_groups=["core"])
+        self.assertTrue(audit["valid"])
+        self.assertTrue(any("post" in d["message"] for d in audit["diagnostics"]))
 
     def test_native_skeleton_atlas_dependency(self):
         (self.assets / "hero.kinskel").write_text(json.dumps({"schema":"kin.skeleton2d/1", "texture_asset":"textures/hero.png"}))

@@ -76,6 +76,10 @@ endfunction()
 #                              # (docs/shipping.md, Packs)
 #       [BAKED_LIGHTING]       # its material graphs cooked to read baked lighting too
 #                              # (docs/rendering_3d.md, Baked lighting)
+#       [VERIFY_GPU]           # require SDL_GPU for the packaged smoke run
+#       [VERIFY_USER_DATA]     # run the game's --check-user-data twice
+#       [VERIFY_STRICT]        # fail on verification warnings
+#       [REQUIRED_SHADER_GROUPS <group> ...]  # include requirements from game code
 #       [NO_CONTENT])          # the game has no content folder
 #
 # On the target it sets KIN_GAME_TITLE, KIN_GAME_VERSION, KIN_GAME_ICON (the
@@ -88,6 +92,7 @@ endfunction()
 #                      (with KIN_PACK_CONTENT; built with the game in shipping builds)
 #   <target>_package   packages/<name>-<version>-<platform>.zip (.tar.gz on Linux):
 #                      the executable, its content, and the license texts it must carry
+#   <target>_verify    inspect the package and run the installed game (native desktop with Python 3)
 #   <target>_graphs    the content's material graphs (*.kingraph) cooked beside them
 #                      (kin_cook_material_graphs), which the game and its pack wait for:
 #                      one target for each content folder, named for the first game
@@ -314,8 +319,9 @@ function(_kin_game_install_loose target name content)
 endfunction()
 
 function(kin_game target)
-    cmake_parse_arguments(ARG "NO_CONTENT;BAKED_LIGHTING" "CONTENT;NAME;TITLE;VERSION;ICON;MANIFEST;INFO;STEAM_APP_ID;STEAM_REDIST;IMPORTS"
-        "FILES;RUNTIME_TARGETS;PACK_EXCLUDE;COMPRESS_TEXTURES" ${ARGN})
+    cmake_parse_arguments(ARG "NO_CONTENT;BAKED_LIGHTING;VERIFY_GPU;VERIFY_USER_DATA;VERIFY_STRICT"
+        "CONTENT;NAME;TITLE;VERSION;ICON;MANIFEST;INFO;STEAM_APP_ID;STEAM_REDIST;IMPORTS"
+        "FILES;RUNTIME_TARGETS;PACK_EXCLUDE;COMPRESS_TEXTURES;REQUIRED_SHADER_GROUPS" ${ARGN})
     if(ARG_UNPARSED_ARGUMENTS)
         message(WARNING "kin_game(${target}): arguments it does not know, ignored: ${ARG_UNPARSED_ARGUMENTS}")
     endif()
@@ -525,6 +531,39 @@ function(kin_game target)
     kin_package_game(${target} VERSION "${ARG_VERSION}" RUNTIME_TARGETS ${ARG_RUNTIME_TARGETS})
     if(TARGET ${target}_package)
         add_dependencies(${target}_package ${package_depends})
+        if(NOT CMAKE_CROSSCOMPILING)
+            # Verification is opt-in. Building and packaging still work without Python.
+            find_package(Python3 QUIET COMPONENTS Interpreter)
+            if(Python3_Interpreter_FOUND)
+                get_target_property(archive ${target} KIN_PACKAGE_ARCHIVE)
+                set(verify_args)
+                if(ARG_MANIFEST)
+                    get_target_property(manifest_path ${target} KIN_GAME_ASSET_MANIFEST)
+                    list(APPEND verify_args --manifest "${manifest_path}")
+                endif()
+                if(ARG_VERIFY_GPU)
+                    list(APPEND verify_args --gpu)
+                endif()
+                if(ARG_VERIFY_USER_DATA)
+                    list(APPEND verify_args --user-data)
+                endif()
+                if(ARG_VERIFY_STRICT)
+                    list(APPEND verify_args --strict)
+                endif()
+                if(KIN_ENABLE_IMAGE_IO)
+                    list(APPEND verify_args --capture)
+                endif()
+                foreach(group IN LISTS ARG_REQUIRED_SHADER_GROUPS)
+                    list(APPEND verify_args --require-group "${group}")
+                endforeach()
+                add_custom_target(${target}_verify
+                    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../tools/verify_game.py"
+                        "${archive}" --run "$<TARGET_FILE_NAME:${target}>" ${verify_args}
+                    COMMENT "Verifying the packaged ${target} after relocation"
+                    VERBATIM USES_TERMINAL)
+                add_dependencies(${target}_verify ${target}_package)
+            endif()
+        endif()
     endif()
 endfunction()
 

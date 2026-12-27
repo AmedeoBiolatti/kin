@@ -124,7 +124,7 @@ function(kin_compile_glsl out_var)
     set(${out_var} "${outputs}" PARENT_SCOPE)
 endfunction()
 
-# The variants (SurfaceVariant3D) and their defines, as surface_variant_defines (render3d/environment.cpp) gives them.
+# The variants (SurfaceVariant3D) and their defines, as surface_variant_defines (render3d/shader_compile3d.cpp) gives them.
 # Cached (internal) so that games adding kin as a subproject see them when they call kin_compile_surface_shader.
 set(_KIN_SURFACE_VARIANTS plain fog lights lights_fog velocity velocity_fog velocity_lights velocity_lights_fog
     material material_fog material_lights material_lights_fog CACHE INTERNAL "")
@@ -341,7 +341,7 @@ function(kin_cook_material_graphs out_var)
 endfunction()
 
 function(kin_embed_files target)
-    cmake_parse_arguments(ARG "" "NAME;NAMESPACE" "FILES" ${ARGN})
+    cmake_parse_arguments(ARG "COMPRESS_SHADERS" "NAME;NAMESPACE" "FILES" ${ARGN})
     set(generator "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/kin_embed_generate.cmake")
     if(NOT ARG_NAME)
         message(FATAL_ERROR "kin_embed_files: NAME is required")
@@ -372,11 +372,18 @@ ${close_ns}")
     set(list_file "${dir}/${ARG_NAME}.files")
     string(JOIN "\n" files_text ${ARG_FILES})
     file(CONFIGURE OUTPUT "${list_file}" CONTENT "${files_text}\n" @ONLY)
+    set(packer)
+    set(pack_args)
+    if(ARG_COMPRESS_SHADERS AND ARG_FILES)
+        set(packer "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/kin_pack_shaders.py")
+        set(pack_args "-DPACKER=${packer}" "-DPYTHON=${Python3_EXECUTABLE}")
+    endif()
     add_custom_command(
         OUTPUT "${source}"
         COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${source}" "-DHEADER=${ARG_NAME}.hpp" "-DNAME=${ARG_NAME}"
-                "-DNAMESPACE=${ARG_NAMESPACE}" "-DFILES_LIST=${list_file}" -P "${generator}"
-        DEPENDS ${ARG_FILES} "${generator}" "${list_file}"
+                "-DNAMESPACE=${ARG_NAMESPACE}" "-DFILES_LIST=${list_file}"
+                ${pack_args} -P "${generator}"
+        DEPENDS ${ARG_FILES} "${generator}" "${list_file}" ${packer}
         COMMENT "Embedding ${ARG_NAME} in ${target}"
         VERBATIM)
     target_sources(${target} PRIVATE "${source}")

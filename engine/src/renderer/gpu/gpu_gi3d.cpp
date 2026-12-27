@@ -5,6 +5,7 @@
 #include "gpu_area_lights3d.hpp"
 #include "gpu_compute3d.hpp"
 #include "gpu_device.hpp"
+#include "gpu_frame3d.hpp"
 #include "gpu_geometry_batch.hpp"
 #include "gpu_lighting3d.hpp"
 #include "gpu_portal_rays3d.hpp"
@@ -716,18 +717,35 @@ bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const 
     return found;
 }
 
+void GpuRenderer3D::record_gi_scene(FrameCtx& ctx) {
+    // (A capture borrowing a view's GI builds none of its own: that view's probes light it.)
+    ctx.gi = !_gi_borrowed && gi_scene(ctx.commands, *ctx.view, ctx.scene, ctx.stats);
+}
+
+void GpuRenderer3D::record_gi_probes(FrameCtx& ctx) {
+    if (_gi_borrowed) {
+        ctx.gi_lit = _lights_available && _gi_borrowed->_gi.lit && _gi_borrowed->_gi.irradiance;
+        ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
+    } else if (ctx.gi) {
+        const Mat4f to_environment =
+            Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -ctx.scene.lights.environment_rotation);
+        ctx.gi_lit =
+            _lights_available &&
+            gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment, ctx.stats, ctx.portal_sun,
+                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+                      ,
+                      ctx.gpu_timestamps
+#endif
+            );
+        ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
+    }
+}
+
 void GpuRenderer3D::make_gi() {
     SDL_GPUDevice* handle = _device->handle();
-    // Bound where there are no probes (the light variants read three 3D textures whether or not): a probe asleep,
-    // giving nothing (never read then).
     try {
-        _gi_none =
-            _device->create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, SDL_GPU_TEXTUREUSAGE_SAMPLER);
-        const std::array<u8, 8> none{};
-        _device->update_texture(_gi_none.handle(), 0, 0, 1, 1, none.data(), 8, true);
-    } catch (const std::exception&) {
-    }
-    try {
+        const auto shaders = embedded_gpu_shader_files();
         const SDL_GPUTextureUsageFlags usage =
             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
         for (const SDL_GPUTextureFormat format :
@@ -746,7 +764,7 @@ void GpuRenderer3D::make_gi() {
             }
         }
         for (const ComputeShader& shader : gi_compute) {
-            if (embedded_gpu_shader(shader.file).empty()) {
+            if (!std::ranges::binary_search(shaders, shader.file)) {
                 throw std::runtime_error("shader not built: " + std::string{shader.file});
             }
         }
@@ -769,11 +787,6 @@ void GpuRenderer3D::make_gi() {
         const std::array<u8, 64> zeros{};
         _gi_empty = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, zeros.data(), zeros.size()));
-        _area_ltc = std::make_shared<GpuBuffer>(
-            _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
-                                   area_light_ltc, sizeof(f32) * area_light_ltc_floats));
-        _area_dummy = std::make_shared<GpuBuffer>(
-            _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
         _area_cache_none = _device->create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
                                                   SDL_GPU_TEXTUREUSAGE_SAMPLER |
                                                       SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);
@@ -2807,6 +2820,11 @@ bool GpuRenderer3D::gi_area(SDL_GPUCommandBuffer* commands, GpuView3D& view, con
     const u32 share_across = ((hw + 1) / 2 + 7) / 8,
               share_tiles = share_across * (((quarter ? (hh + 1) / 2 : hh) + 7) / 8);
     try {
+        // Only the specular pass for exact emitters reads the LTC tables.
+        if (!_area_ltc)
+            _area_ltc = std::make_shared<GpuBuffer>(_device->create_buffer(
+                SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, area_light_ltc,
+                sizeof(f32) * area_light_ltc_floats));
         const SDL_GPUTextureUsageFlags usage =
             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
         for (GpuTexture* t : {&g.area, &g.area_before}) {

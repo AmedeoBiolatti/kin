@@ -1259,6 +1259,21 @@ private:
     bool ssr_trace(FrameCtx& ctx);
     bool trace_screen_reflections(FrameCtx& ctx);
     void ssr_pyramid(FrameCtx& ctx, bool reflection);
+    // Optional pipelines are shared by all views, including those prepared by warm_up.
+    void ensure_effect_pipelines(const GpuView3D&, const Scene3D&, bool contact);
+    void ensure_cluster_pipelines(bool occlusion);
+    void ensure_fog_and_reflections(const Scene3D&, bool float_picture);
+    void ensure_morph_pipeline();
+    bool ensure_environment_filter();
+    bool ensure_panorama_pipeline();
+    bool ensure_probe_copy_pipeline();
+    void ensure_camera_pipelines(const GpuView3D&, const Scene3D&);
+    void ensure_temporal_pipeline();
+    bool ensure_upscaling_pipelines();
+    bool ensure_subsurface_pipeline();
+    void ensure_cloud_pipelines();
+    bool ensure_particle_pipelines();
+
     // A capture can borrow another view's lighting instead of rebuilding its GI scene and probes.
     void record_gi_scene(FrameCtx& ctx);
     void record_gi_probes(FrameCtx& ctx);
@@ -1721,9 +1736,6 @@ private:
     std::vector<u32> _taa_prev_joint;    // match_copies' answer a copy (flat, as _taa_prev)
     std::vector<u32> _taa_past;          // and the copy's place in last frame's record (~0: none)
     std::vector<u32> _skin_prev_ordered; // render()'s scratch: the same in the instances' order
-    // Temporal anti-aliasing needs the pre-pass and four-float colour targets,
-    // and a float storage texture; else it is off (said once, when asked for).
-    bool _taa_available = false;
     // The main pass's one-sample depth (_taa_depth) can be sampled: kept for the resolve, which takes the velocity of
     // the nearest surface at an edge (the overlay's in front, as its slice of the depth range puts it).
     bool _taa_depth_sampled = false;
@@ -1808,7 +1820,11 @@ private:
     sky_model::AmbientLight3D _cloud_ambient;                  // the sky's light from above and below
     bool _clouds_warned = false;
 
-    bool _ao_available = false;
+    bool _prepass_available = false;
+    bool _tried_upsample = false, _tried_ao_chain = false, _tried_joint_blur = false, _tried_joint_chain = false;
+    bool _tried_clouds = false;
+    bool _tried_fog_sun = false, _tried_fog_volume = false, _tried_ssr = false;
+    bool _tried_morph = false, _tried_probe_copy = false, _tried_filter = false, _tried_panorama = false;
     bool _ao_warned = false;
     bool _contact_warned = false;
     SDL_GPUComputePipeline* _contact_blur_pipeline = nullptr;       // R8 contact blur (AO holds two channels)

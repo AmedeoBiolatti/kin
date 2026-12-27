@@ -367,6 +367,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
     get_target_property(_package_name kin_desktop_package_fixture KIN_PACKAGE_NAME)
     add_test(NAME kin-desktop-package
         COMMAND "${CMAKE_COMMAND}"
+            "-DPYTHON=${Python3_EXECUTABLE}"
             "-DPACKAGE_SCRIPT=${_package_script}"
             "-DPACKAGE_NAME=${_package_name}"
             "-DBUILD_DIR=${CMAKE_BINARY_DIR}"
@@ -388,10 +389,19 @@ if(TARGET kin_texture_encode AND KIN_ENABLE_IMAGE_IO)
     add_dependencies(kin_texture_encode_tests kin_pack)
 endif()
 kin_add_test(kin_renderer_tests kin-renderer SOURCES renderer_tests.cpp)
+# The engine's compiled shaders, beside kin_engine (not CMAKE_BINARY_DIR: kin may be built inside another project).
+get_target_property(_kin_engine_binary_dir kin_engine BINARY_DIR)
+if(KIN_HAS_GPU_RENDERER)
+    add_dependencies(kin_renderer_tests kin_gpu_shader_data)
+    target_include_directories(kin_renderer_tests PRIVATE "${_kin_engine_binary_dir}/kin_embed/kin_gpu_shader_data")
+endif()
 if(KIN_HAS_GPU_RENDERER AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_definitions(kin_renderer_tests PRIVATE KIN_TEST_GPU_FAILURES)
     target_link_options(kin_renderer_tests PRIVATE "-Wl,--wrap=SDL_SubmitGPUCommandBuffer"
         "-Wl,--wrap=SDL_CancelGPUCommandBuffer" "-Wl,--wrap=SDL_CreateGPUShader")
+    if(KIN_EXPERIMENTAL_3D)
+        target_link_options(kin_renderer_tests PRIVATE "-Wl,--wrap=SDL_CreateGPUComputePipeline")
+    endif()
 endif()
 if(KIN_HAS_COMPACT_RENDERER)
     kin_add_test(kin_compact_renderer_tests kin-compact-renderer SOURCES compact_renderer_tests.cpp)
@@ -400,8 +410,6 @@ endif()
 # engine) they are not compiled and the tests that need them skip.
 set(_kin_test_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 target_compile_definitions(kin_renderer_tests PRIVATE KIN_TEST_SHADER_DIR="${_kin_test_shader_dir}")
-# The engine's compiled shaders, beside kin_engine (not CMAKE_BINARY_DIR: kin may be built inside another project).
-get_target_property(_kin_engine_binary_dir kin_engine BINARY_DIR)
 target_compile_definitions(kin_renderer_tests PRIVATE
     KIN_GPU_SHADER_DIR_FOR_TESTS="${_kin_engine_binary_dir}/shaders")
 if(KIN_GLSLC AND KIN_HAS_GPU_RENDERER)
@@ -438,6 +446,12 @@ if(KIN_HAS_GPU_RENDERER)
     kin_add_test(kin_gpu_memory_tests kin-gpu-memory SOURCES gpu_memory_tests.cpp)
     set_tests_properties(kin-gpu-memory PROPERTIES SKIP_RETURN_CODE 77)
 endif()
+if(KIN_EXPERIMENTAL_3D)
+    kin_add_test(kin_scene_frame3d_tests kin-scene-frame3d SOURCES scene_frame3d_tests.cpp
+        DEFINITIONS KIN_TEST_MODELS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/models")
+    kin_add_test(kin_render3d_cpu_tests kin-render3d-cpu SOURCES render3d_cpu_tests.cpp)
+    kin_add_test(kin_render3d_tracking_tests kin-render3d-tracking SOURCES render3d_tracking_tests.cpp)
+endif()
 if(KIN_EXPERIMENTAL_3D AND KIN_ENABLE_SCENE3D_RUNTIME)
     kin_add_test(kin_model_profile3d_tests kin-model-profile3d SOURCES model_profile3d_tests.cpp
         DEFINITIONS KIN_TEST_MODELS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/models")
@@ -449,11 +463,7 @@ if(KIN_EXPERIMENTAL_3D AND KIN_ENABLE_SCENE3D_RUNTIME)
     set_tests_properties(kin-script-scene3d-gpu PROPERTIES SKIP_RETURN_CODE 77)
     kin_add_test(kin_errors3d_tests kin-errors3d SOURCES errors3d_tests.cpp
         DEFINITIONS KIN_TEST_MODELS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/models")
-    kin_add_test(kin_scene_frame3d_tests kin-scene-frame3d SOURCES scene_frame3d_tests.cpp
-        DEFINITIONS KIN_TEST_MODELS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/models")
     kin_add_test(kin_diagnostics3d_tests kin-diagnostics3d SOURCES diagnostics3d_tests.cpp)
-    kin_add_test(kin_render3d_cpu_tests kin-render3d-cpu SOURCES render3d_cpu_tests.cpp)
-    kin_add_test(kin_render3d_tracking_tests kin-render3d-tracking SOURCES render3d_tracking_tests.cpp)
     kin_add_test(kin_interaction3d_tests kin-interaction3d SOURCES interaction3d_tests.cpp
         LIBRARIES kin::core_allocation_instrumentation)
     set_tests_properties(kin-interaction3d PROPERTIES SKIP_RETURN_CODE 77)
@@ -590,6 +600,7 @@ if(KIN_EXPERIMENTAL_3D AND KIN_ENABLE_SCENE3D_RUNTIME)
     endforeach()
 endif()
 if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
+    get_target_property(_kin_test_groups kin_engine KIN_GPU_3D_GROUPS)
     kin_add_test(kin_render3d_gi_tests kin-render3d-gi-resolve SOURCES render3d_gi_tests.cpp)
     kin_compile_glsl(_gi_test_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/gi_tests/shaders"
         SOURCES "${PROJECT_SOURCE_DIR}/engine/shaders/gi_resolve.comp.glsl"
@@ -612,7 +623,7 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     set_tests_properties(kin-render3d-gi-surface-reconstruction PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME kin-render3d-gi-surface-history COMMAND kin_render3d_gi_tests surface-history)
     set_tests_properties(kin-render3d-gi-surface-history PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if("gi" IN_LIST _kin_test_groups AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(kin_render3d_gi_tests PRIVATE KIN_TEST_GI_HISTORY_WRAP)
         foreach(_gi_call CreateGPUComputePipeline BeginGPUComputePass BindGPUComputePipeline
                          PushGPUComputeUniformData EndGPUComputePass BeginGPURenderPass)
@@ -633,10 +644,13 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
                  SOURCES render3d_reflection_probe_tests.cpp)
     set_tests_properties(kin-render3d-reflection-probes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     # Area lights' hierarchy and emitters (GlobalIllumination3D::area_lights), on the CPU.
-    kin_add_test(kin_render3d_area_lights_tests kin-render3d-area-lights SOURCES render3d_area_lights_tests.cpp)
-    target_include_directories(kin_render3d_area_lights_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu)
+    if("gi" IN_LIST _kin_test_groups)
+        kin_add_test(kin_render3d_area_lights_tests kin-render3d-area-lights SOURCES render3d_area_lights_tests.cpp)
+        target_include_directories(kin_render3d_area_lights_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu)
+    endif()
     # Baked lighting's baker, lightmap UVs, probes and files (kin/render3d/baked_lighting3d.hpp), on the CPU.
-    kin_add_test(kin_render3d_baked_lighting_tests kin-render3d-baked-lighting SOURCES render3d_baked_lighting_tests.cpp)
+    kin_add_test(kin_render3d_baked_lighting_tests kin-render3d-baked-lighting SOURCES render3d_baked_lighting_tests.cpp
+        DEFINITIONS KIN_TEST_LIGHTMAP_UV_GENERATION=$<BOOL:${KIN_ENABLE_LIGHTMAP_UV_GENERATION}>)
     target_include_directories(kin_render3d_baked_lighting_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/render3d)
     kin_add_test(kin_render3d_baked_lighting_gpu_tests kin-render3d-baked-lighting-gpu
                  SOURCES render3d_baked_lighting_gpu_tests.cpp)
@@ -692,8 +706,21 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
         DEFINITIONS KIN_TEST_MODELS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/models")
     set_tests_properties(kin-render3d-fidelity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 endif()
+# These existing executables exercise mesh drawing, native frames and registered ECS components
+# without loading authored assets. Check what the static linker actually kept.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
+    foreach(client draw_commands material_inputs geometry tracking cpu)
+        if(TARGET kin_render3d_${client}_tests)
+            string(REPLACE "_" "-" client_name "${client}")
+            add_test(NAME kin-render3d-${client_name}-link
+                COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DCLIENT=${client}"
+                    "-DEXE=$<TARGET_FILE:kin_render3d_${client}_tests>"
+                    "-DGROUPS=${_kin_test_groups}" "-DGENERATE_UV=${KIN_ENABLE_LIGHTMAP_UV_GENERATION}"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/render3d_link_tests.cmake")
+        endif()
+    endforeach()
+endif()
 if(KIN_EXPERIMENTAL_3D AND NOT KIN_ENABLE_SCENE3D_RUNTIME)
-    kin_add_test(kin_render3d_cpu_tests kin-render3d-cpu SOURCES render3d_cpu_tests.cpp)
     kin_add_test(kin_mesh_cluster_tests kin-mesh-clusters SOURCES mesh_cluster_tests.cpp)
     if(KIN_ENABLE_PHYSICS3D)
         kin_add_test(kin_skeleton_tests kin-skeleton SOURCES skeleton_tests.cpp)
@@ -821,7 +848,11 @@ kin_add_component_test(SCRIPTING kin_scripting_tests kin-scripting
 
 
 add_executable(kin_renderer_startup renderer_startup.cpp)
-target_link_libraries(kin_renderer_startup PRIVATE kin::engine)
+if(TARGET kin_renderer2d)
+    target_link_libraries(kin_renderer_startup PRIVATE kin::renderer2d)
+else()
+    target_link_libraries(kin_renderer_startup PRIVATE kin::engine)
+endif()
 add_test(NAME kin-renderer-policy
     COMMAND "${CMAKE_COMMAND}" "-DEXECUTABLE=$<TARGET_FILE:kin_renderer_startup>"
         "-DRENDERER=${KIN_RENDERER}" -P "${CMAKE_CURRENT_SOURCE_DIR}/renderer_policy_tests.cmake")

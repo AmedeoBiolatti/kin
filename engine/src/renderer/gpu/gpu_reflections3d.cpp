@@ -209,7 +209,7 @@ std::shared_ptr<IBakedLightingBackend3D> GpuRenderer3D::create_baked_lighting(co
 
 std::shared_ptr<IEnvironmentBackend3D> GpuRenderer3D::create_environment(Vec2i size, std::span<const f32> rgb) {
     constexpr SDL_GPUTextureFormat format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
-    if (!_filter_pipeline || !_environment_sampler) {
+    if (!ensure_environment_filter()) {
         return {};
     }
     try {
@@ -306,7 +306,7 @@ GpuTexture reflection_texture(GpuDevice& device, u32 w, u32 h, u32 layers, u32 l
 } // namespace
 
 std::shared_ptr<IReflectionCaptureBackend3D> GpuRenderer3D::create_reflection_capture(u32 side) {
-    if (!_panorama_pipeline || !_filter_pipeline || !_environment_sampler || !_lights_available)
+    if (!ensure_panorama_pipeline())
         return {};
     try {
         auto capture = std::make_shared<GpuReflectionCapture3D>();
@@ -1318,7 +1318,7 @@ bool GpuRenderer3D::read_reflection_capture(IReflectionCaptureBackend3D& base, s
 
 std::shared_ptr<IReflectionCaptureBackend3D> GpuRenderer3D::create_reflection_capture_from(Vec2i size,
                                                                                            std::span<const f32> rgb) {
-    if (!_panorama_pipeline || !_filter_pipeline || !_environment_sampler || !_lights_available)
+    if (!ensure_panorama_pipeline())
         return {};
     try {
         const u32 w = static_cast<u32>(size.x), h = static_cast<u32>(size.y);

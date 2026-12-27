@@ -188,6 +188,8 @@ function(kin_package_game target)
         string(APPEND content_settings "set(KIN_PACKAGE_PACK_TOOL [==[$<TARGET_FILE:kin_pack>]==])\n")
     elseif(content_directory)
         string(APPEND content_settings "set(KIN_PACKAGE_CONTENT_DIRECTORY [==[${content_directory}]==])\n")
+    elseif(assets AND NOT content_component)
+        string(APPEND content_settings "set(KIN_PACKAGE_CONTENT_DIRECTORY [==[assets/${asset_name}]==])\n")
     endif()
     set(asset_settings "${content_settings}set(KIN_PACKAGE_COMPONENT_MANIFEST [==[${component_manifest}]==])\n")
     get_target_property(asset_manifest ${target} KIN_GAME_ASSET_MANIFEST)
@@ -282,6 +284,7 @@ ${symbol_settings}
 set(KIN_PACKAGE_ARCHIVE_EXTENSION [==[${archive_extension}]==])
 set(KIN_PACKAGE_STATIC_RUNTIME ${KIN_SHIPPING})
 set(KIN_PACKAGE_EXPERIMENTAL_3D $<BOOL:${KIN_EXPERIMENTAL_3D}>)
+set(KIN_PACKAGE_SHADER_GROUPS [==[$<TARGET_PROPERTY:${target},KIN_EMBEDDED_3D_GROUPS>]==])
 set(KIN_PACKAGE_VERSION [==[${PACKAGE_VERSION}]==])
 set(KIN_PACKAGE_RELEASE_CONTRACT ${KIN_RELEASE_CONTRACT})
 set(KIN_PACKAGE_CONTRACT_FILE [==[${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../release/desktop-v1.json]==])
@@ -313,5 +316,6 @@ include([==[${CMAKE_CURRENT_FUNCTION_LIST_DIR}/package_game.cmake]==])
         VERBATIM USES_TERMINAL)
     set_target_properties(${target} PROPERTIES
         KIN_PACKAGE_SCRIPT "${package_script}"
+        KIN_PACKAGE_ARCHIVE "${CMAKE_BINARY_DIR}/packages/${package_name}.${archive_extension}"
         KIN_PACKAGE_NAME "${package_name}")
 endfunction()

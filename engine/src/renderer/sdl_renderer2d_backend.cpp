@@ -5,9 +5,7 @@
 
 #include <kin/platform/log.hpp>
 
-#if KIN_ENABLE_IMAGE_IO
-#include <SDL3_image/SDL_image.h>
-#endif
+#include <SDL3/SDL_surface.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -417,7 +415,7 @@ bool SdlRenderer2DBackend::save_png(const char* path) {
     if (!surface) {
         return false;
     }
-    const bool ok = IMG_SavePNG(surface, path);
+    const bool ok = SDL_SavePNG(surface, path);
     SDL_DestroySurface(surface);
     return ok;
 #else

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
+import hashlib
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,6 +17,82 @@ sys.path.insert(0,str(ROOT/'tools'))
 from accept_desktop_release import extract, abi, control_flow_guard, private_paths, readonly, snapshot
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
+
+
+class GameVerificationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.archive = self.root / "game.zip"
+        self.files = {
+            "release.json": json.dumps({"schema": "kin.release/1", "target": "game", "executable": "game",
+                                        "content_directory": "assets", "gpu_3d_shader_groups": ["core"]}).encode(),
+            "licenses/kin/LICENSE": b"Kin", "licenses/SDL.txt": b"SDL", "licenses/third_party_notices.md": b"notices",
+            "game": b"not executable", "assets/title.kinscene": b'{"entities":[]}'}
+
+    def package(self, **overrides):
+        checksums = "".join(f"{hashlib.sha256(data).hexdigest()}  {path}\n" for path, data in self.files.items())
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            for path, data in {**self.files, **overrides, "SHA256SUMS": checksums}.items():
+                archive.writestr("game/" + path, data)
+
+    def verify(self, *args, passed=False):
+        command = [sys.executable, str(ROOT / "tools/verify_game.py"), str(self.archive), *args]
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(result.returncode, 0 if passed else 1, result.stdout + result.stderr)
+        report = json.loads((self.root / "game.verify.json").read_bytes())
+        self.assertEqual(report["status"], "passed" if passed else "failed")
+        self.assertEqual(report["package_sha256"], hashlib.sha256(self.archive.read_bytes()).hexdigest())
+        self.assertIsNone(report["run"])
+        return report["diagnostics"]
+
+    def test_static_verification_and_bound_sidecars(self):
+        self.package()
+        self.assertEqual(self.verify("--strict", "--require-group", "core", passed=True), [])
+        (self.root / "game.size.json").write_text('{"package_sha256":"stale"}')
+        self.assertIn("game.size.json", self.verify()[0]["message"])
+
+    def test_bad_archive_replaces_previous_success(self):
+        self.package()
+        self.verify(passed=True)
+        self.archive.write_bytes(b"truncated")
+        self.assertEqual(self.verify()[0]["code"], "verification")
+
+    def test_required_and_inferred_groups(self):
+        self.files["assets/title.kinscene"] = b'{"entities":[{"components":{"ParticleEmitter3D":{}}}]}'
+        self.package()
+        self.assertEqual(self.verify(passed=True)[0]["code"], "missing-shader-group")
+        self.assertEqual(self.verify("--strict")[0]["code"], "missing-shader-group")
+        self.assertEqual(self.verify("--require-group", "lighting")[0]["code"], "required-shader-group")
+
+    def test_unavailable_assets_fail_before_launch(self):
+        self.files["assets/title.kinscene"] = b'{"entities":[{"components":{"Mirror3D":{"normal":"water.png"}}}]}'
+        self.package()
+        error = self.verify("--run", "game")[0]
+        self.assertEqual((error["code"], error["path"]), ("missing-file", "water.png"))
+        self.assertIn("title.kinscene", error["message"])
+
+    def test_inventory_executable_and_licenses(self):
+        self.package(game=b"changed")
+        self.assertIn("checksums", self.verify()[0]["message"])
+        self.package()
+        self.assertIn("executable", self.verify("--run", "another")[0]["message"])
+        del self.files["licenses/SDL.txt"]
+        self.package()
+        self.assertIn("SDL.txt", self.verify()[0]["message"])
+
+    def test_tar_links_and_parent_paths_rejected(self):
+        for kind, name in [(tarfile.SYMTYPE, "game/link"), (tarfile.LNKTYPE, "game/hardlink"),
+                           (tarfile.REGTYPE, "game/../outside")]:
+            archive = self.root / "bad.tar.gz"
+            with tarfile.open(archive, "w:gz") as packed:
+                item = tarfile.TarInfo(name)
+                item.type = kind
+                item.linkname = "../outside"
+                packed.addfile(item)
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                extract(archive, self.root / "out")
 
 
 class ReleaseAcceptanceTests(unittest.TestCase):

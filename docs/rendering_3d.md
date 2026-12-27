@@ -14,9 +14,31 @@ SDL_Renderer (and in headless runs without `KIN_RENDER_BACKEND=gpu`) meshes
 come back empty and a view shows only its background, so a game still runs
 and its state can still be tested.
 
-For a game, use `SceneSession3D` to own the world, scene lifecycle, frame stages and view. The
-[camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components, physics and error reporting;
-`examples/camp_walk` and `examples/projectile_range` are the starting points.
+## Choosing a native rendering path
+
+Link `kin::engine` for 3D. A separate 2D executable in the same build can link
+[`kin::renderer2d`](rendering.md#standalone-native-rendering) to omit 3D entirely.
+
+| What the application owns | Start with | What Kin adds |
+|---|---|---|
+| Draw list and frame loop | `Scene3D::draw` and `Renderer3D::render` | A view to composite. [Plain mesh uploads](#meshes) can omit asset loading and mesh builders. |
+| ECS world and simulation | `WorldRenderState3D` | Transform propagation and draw collection. [Rigid worlds can omit animation](#frames-without-animation). |
+| ECS world, with Kin running frame stages | `SceneFrame3D` | Step and collect, with optional physics and audio adapters. |
+| Scene selection and game loop | [`SceneSession3D`](#owning-a-3d-scene-session) | World, lifecycle, frame stages, view and [background preparation](#loading-a-scene-in-the-background). Requires the scripted scene runtime. |
+
+The first three paths work with `KIN_ENABLE_SCENE3D_RUNTIME=OFF`,
+`KIN_ENABLE_PHYSICS3D=OFF` and `KIN_ENABLE_SCRIPTING=OFF`. Shader selection is
+independent. Native builds default to all groups. See [selecting native 3D shaders](shipping.md#selecting-native-3d-shaders)
+for a smaller build.
+
+For ECS rendering include `<kin/ecs/scene3d.hpp>`. Setting components directly
+in C++ needs no registry calls. For scene files, inspection or field edits,
+call `register_render3d_components(world)` or [register individual groups](#selective-3d-registration).
+Register physics components separately when using Jolt. For additive loading
+with `SceneAssetRuntime::instantiate3d`, leave `physics_assets` empty without Jolt.
+
+The [camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components,
+physics and error reporting. See `examples/camp_walk` and `examples/projectile_range`.
 For Lua gameplay, use the [3D Lua workflow](#lua-gameplay-in-a-3d-scene) and `examples/lua_range`.
 
 ```cpp
@@ -37,8 +59,6 @@ if (session.render())
     renderer2d.draw_texture(session.view()->texture(), {0, 0, 960, 540});
 ```
 
-`SceneFrame3D` integrates the same stages with a game-owned ECS world. The direct `Scene3D::draw` and
-`Renderer3D::render` APIs support embedded views, renderer tools and the benchmark examples below.
 To keep the stock pipeline and supply your own bloom or depth-aware HDR filter, see
 [customizing a stock view](render_graph.md#customizing-a-stock-view).
 `Renderer3D::render_geometry` also records standalone opaque/cutout depth and world normals for custom pipelines;
@@ -100,6 +120,46 @@ single-sample unjittered views; see the [experiment's setup, coverage and diagno
 Scenes with linked portals use raster shadow maps to light both sides of each opening.
 Normal builds retain the shadow-map interfaces below.
 
+## Player graphics presets
+
+Games can opt into `kin/render3d/graphics3d.hpp` before creating a view. Existing
+scenes keep their settings unless the game calls `apply_graphics_preset3d`.
+
+```cpp
+kin::Scene3D scene;
+kin::ViewOptions3D options;
+options.hdr = true;
+const auto selection = kin::apply_graphics_preset3d(
+    kin::GraphicsPreset3D::Auto, renderer.capabilities(), scene, options);
+auto view = renderer.create_view({1280, 720}, options);
+```
+
+Auto selects Low for software rendering or a device with neither multisampling
+for this view nor anisotropic filtering. Other hardware starts on Medium.
+This uses reported support without benchmarking the device. Players can choose
+any tier explicitly. The renderer still enforces the device limits.
+
+| Preset | MSAA target | Anisotropy target | Sun / default local shadow map caps | Authored effects |
+| --- | ---: | ---: | ---: | --- |
+| Low | 1 | 1 | 512 / 256 | Disable ambient occlusion, contact shadows and global illumination |
+| Medium | 2 | 4 | 1024 / 512 | Use half-resolution ambient occlusion and disable contact shadows |
+| High | 4 | 8 | 2048 / 1024 | Keep supported effects |
+
+Bloom and HDR use the HDR sample limit. Temporal AA uses one sample.
+When temporal upscaling cannot run, shading and history return to output
+resolution. Presets leave picking, exposure and the output size to the game.
+They never enable an effect the scene left off.
+
+For authored levels, pass the active `SceneEnvironment3D` in place of
+`scene, options` during session initialization. When switching, start from
+the original quality settings so Low cannot permanently disable an effect.
+[Camp Walk](../examples/camp_walk/graphics.hpp) keeps those settings in the
+level's world and applies live changes through `SceneSession3D::reconfigure`.
+Save the requested preset with `graphics_preset_name3d` and restore it with
+`parse_graphics_preset3d` so Auto can adapt to a different device.
+See [player diagnostics](shipping.md#when-it-goes-wrong-on-a-players-machine)
+for how to check the result after drawing.
+
 ## Automatic rendering paths
 
 Renderer implementation A/B environment variables have been retired. The supported optimizations are automatic;
@@ -119,6 +179,12 @@ and indices, three a triangle, counter-clockwise seen from the front.
 `validate()` says whether it can be drawn; `append(other, transform)` builds
 a shape from shapes. `Renderer3D::create_mesh` keeps it on the GPU as a
 `kin::Mesh3D` (cheap to copy). Meshes may outlive the renderer.
+
+Use `create_mesh(data)` to upload the mesh as supplied. The static linker can
+then omit the mesh builders. Use `create_mesh(data, options)` to request levels
+of detail, clusters or lightmap UVs. Even an empty second argument selects the
+builder path. Model import and [background loading](#loading-in-the-background)
+use the same builders.
 
 Small static meshes share bounded vertex/index buffer pages. The renderer binds a page at zero and selects each mesh with
 indexed-draw offsets, including its LOD ranges; consecutive meshes on the same pages avoid redundant buffer bindings in the
@@ -1648,6 +1714,9 @@ alternative to global illumination where it costs too much, and static light of 
   UVs, so a bake read back from the GPU agrees with what is drawn). A mesh with lightmap UVs can have levels of detail
   (the simplifier minds its lightmap UVs' seams as it does its UVs'; every level indexes the mesh's own vertices, so it
   reads the same lightmap) but not clusters (asked for, it gets four levels instead, with a warning in the log).
+  With `KIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF`, authored UVs, shipped layouts and cached layouts still work.
+  `generate_lightmap_uv` returns a failed status and leaves the mesh unchanged. If automatic generation was
+  requested and no layout matches, the renderer logs a warning and uploads the mesh without lightmap UVs.
 - **Probes:** a grid over the lightmapped copies (or `probe_area`), every `probe_spacing` units, each the light
   arriving from all round as linear spherical harmonics (`a + b.n` facing `n`, in the ambient light's units), Baked
   lights' direct light included, and how far its rays went each of six ways (+x, -x, +y, -y, +z, -z: the mean and mean
@@ -1703,9 +1772,9 @@ alternative to global illumination where it costs too much, and static light of 
 - **Layouts:** `layouts.bin` holds the lightmap UVs laid out for the models that had none (`BakedLightingData3D::layouts`).
   A scene that names the bake makes those models with them, so nothing is laid out on the player's machine and the
   lightmaps fall where they were baked. A layout is found by its model's triangles, exactly, and its shape, within a
-  ten-thousandth of its size (another compiler's kin may read a last digit otherwise). A model that has none there
-  (changed since the bake, or added) is laid out as it loads, and the log names it: bake again. A bake without the file,
-  made before kin kept them, loads as it did; baking once more adds it.
+  ten-thousandth of its size (another compiler's kin may read a last digit otherwise). If a model changes or is
+  added, Kin logs the missing layout and generates one when generation is enabled. Rebuild the bake to include it.
+  Rebuilding also adds the file to older bakes.
 
 ```cpp
 #include <kin/render3d/baked_lighting3d.hpp>
@@ -3395,6 +3464,31 @@ one). `apply_root_motion` moves the entity's `Transform3D` by the base layer's r
 through the shared scene/prefab registry below. `AnimatorAsset3D` adds authored
 state machines, blend spaces, layers, fades and IK descriptions.
 
+### Frames without animation
+
+The default constructors support animated models and property tracks. A native
+host that only draws rigid models and meshes can omit both from its frame.
+
+```cpp
+kin::EcsWorld world;
+kin::WorldRenderState3D rendering{world, kin::WorldRenderState3D::without_animation};
+kin::SceneFrame3D frame{world, rendering, {.animate_properties = nullptr}};
+```
+
+`without_animation` skips model playback, IK, skinned draws and joint
+attachments. Calls to `animate()` and `apply_ik()` on this state do nothing.
+Rigid parts use their stored transforms. Named morph weights, transform
+propagation, lights, clocks, weather and particles still work.
+
+The frame's `animate_properties` binding is independent. Leave it at its
+default to move rigid props with `.kinanim` tracks. Setting it to `nullptr`
+skips the call to `update_animators`, including standalone `AnimationPlayer`
+updates. ECS systems and phase hooks still run.
+
+These choices apply per state and frame. The static linker can discard the
+unused code when no other caller needs it. A default render state or an
+owning `SceneSession3D` in the same executable still brings in model animation.
+
 ### Authored scenes and prefabs
 
 `kin/ecs/scene3d.hpp` extends the existing ECS registry, `.kinscene` (`kin.scene/1`),
@@ -3499,6 +3593,32 @@ see [linked instance saves](ecs_prefabs.md#saving-linked-instances). Explicit un
 is available for unsupported edits. Composed references and structural overrides now
 support child/component additions/removals, renames and internal reparenting; see
 [prefab composition](ecs_prefabs.md#composition).
+
+#### Selective 3D registration
+
+A native host that edits static props and local lights can register just those
+fields before parsing a scene or applying edits.
+
+```cpp
+kin::register_model3d_components(world);
+kin::register_light3d_components(world);
+```
+
+| Call | Components registered |
+| --- | --- |
+| `register_model3d_components` | Transform3D, ModelRenderer3D, StaticLighting3D, ModelMaterials3D |
+| `register_light3d_components` | PointLight3D, SpotLight3D |
+| `register_scene3d_settings` | SceneCamera3D, SceneEnvironment3D, TimeOfDay3D |
+| `register_particle3d_components` | ParticleEmitter3D |
+| `register_surface_details3d_components` | DecalRenderer3D, MorphWeights3D |
+
+Include the model group for authored transforms. Use the full registration
+call for skinned meshes, animators, mirrors, portals, terrain or reflection
+probes. Calling it after individual groups adds the missing components.
+Finish registration before creating render state or adding these components
+to entities. Flecs fixes their inheritance policy once they are in use.
+The static linker can omit unused groups as long as the executable never
+calls full registration, directly or through the built-in editor setup.
 
 ### Authored camera and environment settings
 
@@ -4958,13 +5078,24 @@ feature toggled at least every 119 renders never lets go, so toggling does not t
 hold now (1280 x 720, everything on: Sponza 45.7 MiB, the kiln with occlusion culling 93.2 MiB; nothing when off) and `debug_stats().targets_released`
 the groups given back this render. Nothing else is released (the shadow map, MSAA and HDR targets stay).
 
-**Warm-up.** Pipelines are made on first use, which is tens of milliseconds a pipeline on a driver with a cold shader cache (turning on temporal
-anti-aliasing for the first time took 390 ms, ambient occlusion 40 ms; a warm cache, 3 to 6 ms and 1.4 ms). Global illumination's compute pipelines
-are the slowest, seconds with a cold cache, so they too are made with the first scene that has it, or by `warm_up`, which a scene session's loading calls. `r3d.warm_up(view, scene)` makes, without
+**Warm-up.** Native renderer construction and a plain mesh draw need no compute
+pipelines. Call `r3d.warm_up(view, scene)` during loading with representative
+meshes and effects to prepare the pipelines for that scene, including cluster
+culling, fog, reflections, occlusion, temporal AA and post-processing.
+Resource creation prepares pipelines for morph targets, filtered environments,
+reflection captures, upscaled views and GPU particle simulation as needed.
+Pipelines are shared across views on the same renderer. Capabilities initially
+reflect device support. If the driver rejects a required pipeline on first use,
+the affected capability becomes false and stays off for that renderer.
+
+In earlier measurements, enabling temporal AA took 390 ms with a cold driver cache
+and 3 to 6 ms with a warm cache. Ambient occlusion took 40 ms and 1.4 ms respectively.
+Global illumination can take seconds with a cold cache. Its pipelines are also
+created on demand. A scene session calls `warm_up` during loading. It makes, without
 drawing, the pipelines the scene's draws and its settings (shadow maps and cascades, ambient occlusion, contact shadows, temporal anti-aliasing,
 occlusion culling, custom shaders, the overlay, picking) would make on the first render, and the targets of those features for the view, so
 that the first frame with a feature is a steady one (`stats().pipelines_made` is 0 for it). Call it behind a loading screen with a scene that has
-the features on, or when a game turns one on. Nothing is warmed at start-up by itself. It does not make cluster cut buffers or occlusion culling's
+the features on, or when a game turns one on. Warm-up does not make cluster cut buffers or occlusion culling's
 history: the first frame with levels or clusters on still takes about 2 ms, and with occlusion culling about 6 ms, for those buffers.
 Sponza Walk warms everything up once when it starts and again when a switch that needs it is turned.
 
@@ -5948,6 +6079,7 @@ the synchronous edit work runs only when one of these field-edit paths is reques
 `camp_walk`: **F6** applies typed size/material/particle configuration while movement,
 animation and collisions continue. The headless demo performs these changes and reports
 immediate collision replacement and preservation of living particles.
+**F7** cycles the [graphics presets](#player-graphics-presets) without restarting the level.
 
 ### Authored material overrides and variants
 
@@ -6810,6 +6942,12 @@ For a raw simulation, instead supply `physics_step = [&](float dt) {
 owns synchronization with its ECS representation. Supplying both step owners is
 rejected. A game that already steps physics can supply neither.
 
+The `bodies` and `audio` options are borrowed bindings. Assign pointers as
+before, and supply `audio_catalog` with `audio`. Omit a binding or assign
+`nullptr` to avoid linking its adapter through the frame driver, even in a
+build with both integrations enabled. When reading a binding back into a
+pointer, use its explicit pointer type in place of `auto*`.
+
 The driver runs ECS phases with native physics after Physics, animation/clocks/
 particles after Animation, optional ECS audio after Audio, and a final validation
 and transform propagation after Editor. Custom `SystemPhaseHooks::after` run
@@ -6820,8 +6958,8 @@ The owning session uses these same stages and collection code.
 
 No world, scene, view, assets or GPU resources are owned by the frame driver.
 Collection fills caller-owned scene/view options and does no view creation.
-Its optional renderer is used only for rope meshing; without one it remains a
-CPU-only path. Owner-thread calls only; borrowed objects outlive the driver.
+Its optional renderer applies mesh morphs and meshes ropes. Without one,
+collection runs on the CPU. Owner-thread calls only; borrowed objects outlive the driver.
 
 ### One scene runtime for 2D and 3D
 

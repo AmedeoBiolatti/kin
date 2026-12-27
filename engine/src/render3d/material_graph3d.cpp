@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <kin/core/json.hpp>
 #include <kin/core/json_value.hpp>
 #include <kin/render3d/material_graph3d.hpp>
@@ -1159,6 +1160,29 @@ CompiledMaterialGraph3D compile_material_graph3d(std::string_view graph) {
         out = std::move(c.out);
     });
     return out;
+}
+
+Result3D<MaterialGraphShader3D> Renderer3D::compile_material_graph(const std::filesystem::path& graph) {
+    _errors.clear();
+    const std::string label = "Renderer3D::compile_material_graph(" + graph.string() + ")";
+    std::ifstream in(graph, std::ios::binary);
+    if (!in) {
+        fail3d(_errors, label, "the graph could not be read");
+        return result3d(MaterialGraphShader3D{}, _errors);
+    }
+    MaterialGraphShader3D made;
+    made.graph =
+        compile_material_graph3d(std::string{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}});
+    if (!made.graph.ok()) {
+        for (const auto& e : made.graph.errors)
+            fail3d(_errors, label, (e.node.empty() ? std::string() : e.node + ": ") + e.message);
+        return result3d(MaterialGraphShader3D{}, _errors);
+    }
+    made.surface =
+        SurfaceShader3D{compile_surface_text_operation(made.graph.surface, label).backend(), made.graph.traits};
+    if (!made.surface)
+        return result3d(MaterialGraphShader3D{}, _errors);
+    return result3d(std::move(made), {});
 }
 
 std::array<f32, surface_param_count3d>

@@ -7,42 +7,13 @@ import os
 from pathlib import Path
 import re
 import shutil
-import stat
 import struct
 import subprocess
 import tempfile
 import zipfile
 
 from content_pack import extract_content_pack
-
-
-def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-def snapshot(root):
-    return {p.relative_to(root).as_posix():sha(p) for p in sorted(root.rglob('*')) if p.is_file()}
-
-
-def extract(archive, destination):
-    names=set()
-    with zipfile.ZipFile(archive) as zipped:
-        for item in zipped.infolist():
-            # ZipInfo normalizes backslashes on Windows and truncates NULs.
-            # Validate the original archive spelling before those transformations.
-            name=item.orig_filename
-            if name != item.filename or '\x00' in name:
-                raise ValueError('Unsafe ZIP path: '+repr(name))
-            parts=name.rstrip('/').split('/')
-            if any(p in ('','.','..') or ':' in p or '\\' in p for p in parts):
-                raise ValueError('Unsafe ZIP path: '+item.filename)
-            if stat.S_ISLNK(item.external_attr >> 16): raise ValueError('ZIP symlinks are unsupported')
-            key=item.filename.casefold()
-            if key in names: raise ValueError('Duplicate ZIP path')
-            names.add(key)
-        zipped.extractall(destination)
-    roots=list(destination.iterdir())
-    if len(roots)!=1 or not roots[0].is_dir(): raise ValueError('Expected one package root')
-    return roots[0]
+from package_checks import check_inventory, extract, readonly, readonly_enforced, sha, snapshot
 
 
 def abi(root, maximum_glibc, maximum_glibcxx, enforce=True):
@@ -87,21 +58,6 @@ def control_flow_guard(binary):
     if not flags&0x4000 or not flags&0x40: raise ValueError(f'{binary.name} has no Control Flow Guard (flags {flags:#x})')
 
 
-def readonly(root, enable):
-    if os.name=='nt':
-        user=subprocess.check_output(['whoami'],text=True).strip()
-        # A read-only grant alone cannot override the runner's writable group
-        # grants (e.g. Administrators). Deny mutation explicitly while retaining
-        # read/execute and WRITE_DAC so the owner can restore the temporary tree.
-        operation=['/deny',f'{user}:(OI)(CI)(WD,AD,WEA,WA,DE,DC)'] if enable else ['/remove:d',user]
-        subprocess.run(['icacls',str(root),*operation,'/T','/Q'],
-                       check=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
-    else:
-        for path in sorted(root.rglob('*'),reverse=True):
-            path.chmod((0o555 if path.is_dir() or path.name=='signal_siege' else 0o444) if enable else (0o755 if path.is_dir() or path.name=='signal_siege' else 0o644))
-        root.chmod(0o555 if enable else 0o755)
-
-
 def accept(package, output, backend='software', expected_revision=None, require_clean=False, require_readonly=False, video_driver=None, smoke_only=False):
     from PIL import Image
     archive=package.resolve();output=output.resolve();output.mkdir(parents=True,exist_ok=True)
@@ -136,18 +92,11 @@ def accept(package, output, backend='software', expected_revision=None, require_
     runs=[]
     with tempfile.TemporaryDirectory(prefix='kin release acceptance ') as temp:
         temp=Path(temp);root=extract(archive,temp/'installation with spaces');unrelated=temp/'unrelated working directory';unrelated.mkdir()
+        binary=root/('signal_siege.exe' if os.name=='nt' else 'signal_siege')
         try:
-            expected={}
-            for line in (root/'SHA256SUMS').read_text(encoding='utf-8').splitlines():
-                digest,relative=line.split('  ',1)
-                path=Path(relative)
-                if path.is_absolute() or '..' in path.parts or '\\' in relative or ':' in relative: raise ValueError('Unsafe checksum path')
-                if relative in expected: raise ValueError('Duplicate checksum entry')
-                expected[relative]=digest
-            before=snapshot(root)
-            if expected!={name:digest for name,digest in before.items() if name!='SHA256SUMS'}: raise ValueError('Player file inventory/checksums mismatch')
+            before=check_inventory(root)
             for entry in symbol_metadata['files']:
-                if expected.get(entry['path'])!=entry['binary_sha']:
+                if before.get(entry['path'])!=entry['binary_sha']:
                     raise ValueError('Symbol manifest binary hash mismatch')
             internal=json.loads((root/'release.json').read_text(encoding='utf-8'))
             if internal!={key:value for key,value in release.items() if key!='package_sha256'}: raise ValueError('Release identity mismatch')
@@ -162,7 +111,6 @@ def accept(package, output, backend='software', expected_revision=None, require_
                 if sha(font_root/entry['path'])!=entry['sha256']: raise ValueError('Bundled font hash mismatch')
             for entry in sidecars['cook']['files']:
                 if sha(assets/entry['path'])!=entry['sha256']: raise ValueError('Cooked asset mismatch')
-            binary=root/('signal_siege.exe' if os.name=='nt' else 'signal_siege')
             if os.name!='nt': binary.chmod(0o755)
             policy=json.loads((root/'PLATFORM.json').read_text(encoding='utf-8'))
             trusted_policy=Path(__file__).resolve().parents[1]/'release/desktop-v1.json'
@@ -192,12 +140,8 @@ def accept(package, output, backend='software', expected_revision=None, require_
             if backend=='software': environment['SDL_RENDER_DRIVER']='software'
             else: environment.pop('SDL_RENDER_DRIVER',None)
             if os.name=='nt': environment['PATH']=os.pathsep.join([str(Path(os.environ['SystemRoot'])/'System32'),os.environ['SystemRoot']])
-            readonly(root,True)
-            enforced=False
-            try:
-                probe=root/'write-permission-probe'
-                probe.write_text('test', encoding='utf-8');probe.unlink()
-            except PermissionError: enforced=True
+            readonly(root,True,binary.name)
+            enforced=readonly_enforced(root)
             if require_readonly and not enforced: raise ValueError('Read-only installation is not enforced for this user (root bypasses Unix permissions)')
             info=subprocess.run([str(binary),'--game-info'],cwd=unrelated,env=environment,
                                 capture_output=True,text=True,encoding='utf-8',check=True,timeout=30)
@@ -234,7 +178,7 @@ def accept(package, output, backend='software', expected_revision=None, require_
             if settings_data['payload']['locale']!='ja' or settings_data['game_version']!=release['version']: raise ValueError('User settings did not persist')
             if snapshot(root)!=before: raise ValueError('Game modified its installation')
         finally:
-            readonly(root,False)
+            readonly(root,False,binary.name)
     result={'schema':'kin.release-acceptance/1','package_sha256':package_sha,'release':release,'backend':backend,
             'abi':abi_result,'automated_gate_passed':not smoke_only,'smoke_only':smoke_only,'read_only_enforced':enforced,'settings_roundtrip':True,'runs':runs,
             'qualification':'Relocated package smoke test. OS baseline and real hardware qualification depend on the test host.'}
