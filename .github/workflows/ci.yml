@@ -20,6 +20,13 @@ env:
   # Tests create SDL windows; CI runners have no display or audio device.
   SDL_VIDEO_DRIVER: dummy
   SDL_AUDIO_DRIVER: dummy
+  # Executables for rendering-gpu-check.py's integration cases, also run in
+  # the Debug GPU job. Keep the test filters independent so missing builds fail.
+  RENDERING_TEST_TARGETS: >-
+    kin_gpu_memory_tests kin_vision3d kin_outline3d kin_surface3d kin_ascii3d kin_slowlight3d
+    kin_render3d_attachment_graph_tests kin_render3d_surface_stages_tests kin_render3d_postprocess_tests
+    kin_render3d_material_inputs_tests kin_render3d_local_graph_tests kin_render3d_geometry_tests
+    kin_render3d_bounds_tests kin_render3d_fidelity_tests
 
 jobs:
   select-run:
@@ -172,11 +179,14 @@ jobs:
             os: ubuntu-24.04
             cc: clang-18
             cxx: clang++-18
+            # The full PCH builds evicted most of their own objects at 400M.
+            cache_size: 1G
             options: >-
               -DKIN_EXPERIMENTAL_3D=ON -DKIN_ENABLE_PCH=ON -DKIN_ENABLE_WIDGET_PCH=ON -DKIN_ENABLE_NET=ON
               -DCMAKE_CXX_FLAGS="-Xclang -fno-pch-timestamp"
           - name: Windows MSVC
             os: windows-2022
+            cache_size: 2G
             options: -DKIN_EXPERIMENTAL_3D=ON -DKIN_ENABLE_PCH=ON -DKIN_ENABLE_WIDGET_PCH=ON -DKIN_ENABLE_NET=ON
           - name: Linux minimal shipping
             profile: config
@@ -242,6 +252,10 @@ jobs:
             os: windows-2022
             config: MinSizeRel
             preset: hex-small-compact
+            # MSVC optimizes the engine again for every executable linked with
+            # /LTCG. Keep full-suite LTO for tags and manual validation.
+            separate_lto: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref_type == 'branch') }}
+            cache_size: 800M
 
     steps:
       - uses: actions/checkout@v4
@@ -257,6 +271,7 @@ jobs:
       - uses: ./.github/actions/ccache
         with:
           key: ${{ matrix.name }}
+          max-size: ${{ matrix.cache_size }}
 
       # Puts cl on PATH. Windows builds with Ninja, as Linux does, so that ccache
       # can cache its compiles (it cannot with the Visual Studio generator).
@@ -288,13 +303,25 @@ jobs:
         run: |
           $glslc = (Join-Path $env:MSYS2_LOCATION 'ucrt64/bin/glslc.exe').Replace('\', '/')
           & $glslc --version
-          cmake ${{ matrix.preset && format('--preset {0}', matrix.preset) || '' }} -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config || 'Release' }} -DKIN_TEST_PROFILE=${{ matrix.profile || 'all' }} ${{ matrix.options }} "-DKIN_GLSLC=$glslc"
+          cmake ${{ matrix.preset && format('--preset {0}', matrix.preset) || '' }} -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.config || 'Release' }} -DKIN_TEST_PROFILE=${{ matrix.profile || 'all' }} ${{ matrix.options }} ${{ matrix.separate_lto && '-DKIN_ENABLE_LTO=OFF' || '' }} "-DKIN_GLSLC=$glslc"
 
       - name: Build
         run: cmake --build build --config ${{ matrix.config || 'Release' }} --parallel 4
 
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config || 'Release' }} --output-on-failure -j 4 --timeout 300
+
+      # Reuse the configured dependencies and leave the LTO package reports
+      # in build/ for the artifact upload. The whole config suite ran above.
+      - name: Check the compact Windows export with LTO
+        if: matrix.separate_lto
+        shell: pwsh
+        run: >-
+          cmake -S . -B build -DKIN_ENABLE_LTO=ON &&
+          cmake --build build --parallel 4 --target hex_demo kin_compact_renderer_tests kin_desktop_package_fixture &&
+          ctest --test-dir build -C MinSizeRel --output-on-failure --timeout 300 --no-tests=error
+          -R '^(hex-demo|kin-compact-renderer|kin-desktop-package|kin-release-policy)$'
+
       - name: Upload failed gameplay traces
         if: ${{ failure() && !contains(matrix.options, 'KIN_BUILD_EXAMPLES=OFF') }}
         uses: actions/upload-artifact@v4
@@ -706,9 +733,8 @@ jobs:
 
   # The SDL_GPU backend's tests skip without a GPU, so the jobs above never run
   # them. These give them Mesa's software Vulkan driver (lavapipe) and a
-  # virtual X display, and require them to run. The big kin-render3d suite
-  # (7 of the 10 minutes of tests on a runner) has a job of its own, so the
-  # others run beside it instead of before it.
+  # virtual X display, and require them to run. The three kin-render3d shards
+  # run alongside the other Release suites.
   gpu:
     needs: select-run
     if: needs.select-run.outputs.run == 'true'
@@ -736,6 +762,7 @@ jobs:
           - name: Linux GPU (lavapipe, render3d 2 of 3)
             artifact: gpu-tests-render3d-2
             cache: Linux GPU (lavapipe, render3d)
+            restore_only: true
             build_type: Release
             examples: 'OFF'
             target: kin_render3d_tests
@@ -743,6 +770,7 @@ jobs:
           - name: Linux GPU (lavapipe, render3d 3 of 3)
             artifact: gpu-tests-render3d-3
             cache: Linux GPU (lavapipe, render3d)
+            restore_only: true
             build_type: Release
             examples: 'OFF'
             target: kin_render3d_tests
@@ -751,6 +779,16 @@ jobs:
             artifact: gpu-tests-Debug
             build_type: Debug
             examples: 'OFF'
+            # In addition to RENDERING_TEST_TARGETS. kin_render3d_tests runs
+            # the rope presentation check directly after CTest.
+            target: >-
+              kin_script_scene3d_tests kin_scene_pipeline3d_tests kin_scene_frame3d_tests kin_scene_session3d_tests
+              kin_physics3d_tests kin_physics3d_ecs_tests kin_physics3d_ragdoll_tests kin_physics3d_rope_tests
+              kin_skeleton_tests kin_render3d_tests kin_render3d_api_tests kin_render3d_cpu_tests
+              kin_render3d_tracking_tests kin_render3d_gi_tests kin_render3d_direct_cache_tests
+              kin_render3d_planar_tests kin_render3d_reflection_probe_tests kin_render3d_area_lights_tests
+              kin_render3d_baked_lighting_tests kin_render3d_baked_lighting_gpu_tests
+              kin_render3d_draw_commands_tests kin_render3d_surface_details_tests
             tests: '^kin-(script-scene3d(-gpu)?|scene-pipeline3d|scene-frame3d|scene-session3d|physics3d(-ecs|-ragdoll|-rope)?|skeleton|gpu-memory|render3d-.+|(vision3d|outline3d|surface3d|ascii3d|slowlight3d)-graph)$'
             # render3d-.+ above also matches the shards of the big render3d suite,
             # which run in the Release jobs only.
@@ -772,10 +810,11 @@ jobs:
         if: matrix.examples == 'ON'
         run: python3 -m pip install -r tools/requirements-imports.txt
 
-      # The shards compile the same units, so they share one cache.
+      # The shards compile the same units. Only the first uploads a snapshot.
       - uses: ./.github/actions/ccache
         with:
           key: ${{ matrix.cache || matrix.name }}
+          save: ${{ !matrix.restore_only }}
 
       - name: Configure
         env:
@@ -787,9 +826,10 @@ jobs:
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} -DKIN_EXPERIMENTAL_3D=ON -DKIN_BUILD_EXAMPLES=${{ matrix.examples }} -DKIN_BUILD_GAMES=OFF ${{ matrix.build_type == 'Debug' && '-DCMAKE_C_FLAGS_DEBUG=-g1 -DCMAKE_CXX_FLAGS_DEBUG=-g1' || '' }}
 
       - name: Build
-        env:
-          TARGET: ${{ matrix.target }}
-        run: cmake --build build --parallel 4 ${TARGET:+--target "$TARGET"}
+        run: >-
+          cmake --build build --parallel 4
+          ${{ matrix.target && '--target' || '' }} ${{ matrix.target }}
+          ${{ matrix.build_type == 'Debug' && env.RENDERING_TEST_TARGETS || '' }}
 
       - name: Every render3d shard has a job
         if: matrix.graphs
@@ -893,7 +933,7 @@ jobs:
           -DKIN_ENABLE_AUDIO=OFF -DKIN_ENABLE_TTF=OFF
           -DKIN_BUILD_EXAMPLES=OFF -DKIN_BUILD_GAMES=OFF -DKIN_BUILD_BENCHMARKS=OFF
       - name: Build
-        run: cmake --build build --parallel 2
+        run: cmake --build build --parallel 2 --target ${{ env.RENDERING_TEST_TARGETS }}
       - name: Require the rendering integration tests
         run: xvfb-run -a -s "-screen 0 1280x800x24" python3 .github/scripts/rendering-gpu-check.py --build build --config Debug --output out/rendering-sanitizers
       - name: Upload sanitizer test evidence
