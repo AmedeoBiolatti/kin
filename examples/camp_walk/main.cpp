@@ -11,6 +11,7 @@
 #include <kin/core/json.hpp>
 #include <kin/ecs/system.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/render3d/mesh3d.hpp>
 #include <kin/runtime/run_report.hpp>
 #include <kin/runtime/scene_app.hpp>
 #include <kin/scene/scene_session3d.hpp>
@@ -26,6 +27,8 @@ class Camp final : public Scene {
     std::filesystem::path _root;
     Demo _demo;
     bool _overview;
+    bool _wet;
+    Mesh3D _puddle;
     std::optional<GraphicsPreset3D> _preset;
     SaveStore _settings{{.game_id = "camp_walk", .game_version = KIN_GAME_VERSION}};
     std::string _graphics_report, _graphics_label;
@@ -75,14 +78,20 @@ class Camp final : public Scene {
     }
 
 public:
-    Camp(std::filesystem::path root, Demo demo, bool overview, std::optional<GraphicsPreset3D> preset)
-        : _root(std::move(root)), _demo(demo), _overview(overview), _preset(preset) {}
+    Camp(std::filesystem::path root, Demo demo, bool overview, bool wet, std::optional<GraphicsPreset3D> preset)
+        : _root(std::move(root)), _demo(demo), _overview(overview), _wet(wet), _preset(preset) {}
     std::string_view name() const override { return "Camp walk"; }
     void on_enter(SceneContext& context) override {
         _renderer = context.renderer3d;
         if (!_renderer)
             throw std::runtime_error("runtime 3D renderer was not enabled");
         _assets = std::make_unique<Assets3D>(*_renderer, _root);
+        if (_wet) {
+            const auto puddle = _renderer->create_mesh(meshes::plane({5, 3}));
+            if (!puddle)
+                throw std::runtime_error("cannot create puddle mesh");
+            _puddle = *puddle;
+        }
         SceneSession3DOptions options;
         options.viewport = {960, 540};
         options.view.samples = 1;
@@ -109,6 +118,12 @@ public:
                 scene.camera = Camera3D::look_at({7, 10, 9}, {0, 0, 0}, 50);
             else
                 camp_walk::compose(context, scene);
+            if (_wet) {
+                scene.lights.shadow_area = {{-12, -1, -12}, {12, 6, 12}};
+                scene.ssr.enabled = true;
+                const Material3D water{.color = Color::rgb(66, 94, 103), .metallic = 0.6f, .roughness = 0.08f};
+                (void)scene.draw(_puddle, Mat4f::trs({0, 0.02f, 3}, {}, {1, 1, 1}), water);
+            }
         };
         _session = std::make_unique<SceneSession3D>(*_renderer, *_assets, options);
         if (auto loaded = _session->load("scenes/camp-play.kinscene"); !loaded) {
@@ -124,6 +139,7 @@ public:
         _audio.reset();
         _pads.reset();
         _session.reset();
+        _puddle = {};
         _assets.reset();
         _renderer = nullptr;
     }
@@ -313,13 +329,15 @@ public:
 int main(int argc, char** argv) {
     try {
         Demo demo = Demo::Off;
-        bool overview = false;
+        bool overview = false, wet = false;
         std::optional<kin::GraphicsPreset3D> preset;
         std::vector<char*> args{argv[0]};
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
             if (arg == "--demo" || arg == "--loop-demo")
                 demo = arg == "--demo" ? Demo::Once : Demo::Loop;
+            else if (arg == "--wet-camp")
+                wet = true;
             else if (arg.starts_with("--camera=")) {
                 if (arg != "--camera=overview" && arg != "--camera=follow")
                     throw std::invalid_argument("--camera must be overview or follow");
@@ -337,7 +355,7 @@ int main(int argc, char** argv) {
         auto headless = kin::parse_headless_options(int(args.size()), args.data());
         const auto root = kin::find_content_root(KIN_GAME_CONTENT, argc, argv);
         kin::SceneManager scenes;
-        scenes.push(std::make_unique<Camp>(root, demo, overview, preset));
+        scenes.push(std::make_unique<Camp>(root, demo, overview, wet, preset));
         return kin::run_scene_app({.window = {.title = "Camp walk",
                                               .width = 960,
                                               .height = 540,

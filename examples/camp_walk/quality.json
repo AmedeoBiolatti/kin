@@ -13,6 +13,17 @@
       "capture_frames": [4]
     },
     {
+      "name": "wet-camp",
+      "scene": "Camp walk",
+      "camera": "overview",
+      "args": ["--wet-camp", "--demo", "--graphics=high"],
+      "frames": 10,
+      "capture_frames": [9, 10],
+      "channel_tolerance": 2,
+      "max_changed_pixels": 100,
+      "max_temporal_error_levels": 0.1
+    },
+    {
       "name": "camp-restart",
       "scene": "Camp walk",
       "camera": "follow",

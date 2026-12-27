@@ -196,12 +196,16 @@ def main():
     parser.add_argument("--vulkan-validation", action="store_true", help="Require a clean Vulkan validation run")
     parser.add_argument("--quality", type=Path, help="Trusted kin.game-quality/1 suite to run after the smoke test")
     parser.add_argument("--quality-out", type=Path, help="Parent for a fresh run directory")
+    parser.add_argument("--references", type=Path, help="Reviewed game_references.py version directory")
+    parser.add_argument("--reference-sha256", help="Pin the approved.json digest")
     parser.add_argument("--record", action="store_true", help="Capture candidates only, never approve or verify them")
     parser.add_argument("--hardware", help="Controlled runner identifier for budget comparisons")
     parser.add_argument("--baseline", type=Path, help="Previously passed verification report from the same runner")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     args.gpu = args.gpu or args.vulkan_validation
+    if (args.references or args.reference_sha256) and (not args.quality or args.record):
+        parser.error("Reference options require a quality comparison")
     if not args.quality and (args.quality_out or args.record or args.hardware or args.baseline):
         parser.error("Quality options require --quality")
     if args.baseline and (args.record or not args.hardware):

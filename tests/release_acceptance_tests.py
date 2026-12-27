@@ -19,6 +19,7 @@ from accept_desktop_release import extract, abi, control_flow_guard, private_pat
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
 import game_quality
+import game_references
 from distribute_game import windows
 from game_update import apply_update, pack_delta, restore_pack
 from package_checks import sha
@@ -231,6 +232,32 @@ class QualityTests(unittest.TestCase):
         args.hardware = "machine-a"
         with self.assertRaisesRegex(ValueError, "hardware"):
             game_quality.run_suite(*params, report())
+
+    def test_versioned_approval_requires_unchanged_recording(self):
+        suite = self.root / "suite.json"
+        suite.write_text(json.dumps({"schema": "kin.game-quality/1", "cases": [
+            dict(name="intro", scene="Title", frames=1, capture_frames=[1])]}))
+        recording = self.root / "record.json"
+        source = self.root / "intro/frame-1.png"
+        source.parent.mkdir()
+        source.write_bytes(b"recorded")
+        key = dict(target="game", backend="software", suite=game_quality.common.fingerprint(json.loads(suite.read_bytes())))
+        quality = dict(**key, directory=str(self.root), recording=True,
+                       cases={"intro": {"captures": {source.name: sha(source)}}})
+        recording.write_text(json.dumps(dict(schema="kin.game-verification/1", status="recorded",
+                                              target="game", quality=quality, package_sha256="hash")))
+        root = self.root / "v1"
+        digest = game_references.approve(recording, suite, root)
+        params = (root, digest, key, [self.case(capture_frames=[1])])
+        self.assertEqual(game_references.validate(*params)["version"], "v1")
+        with self.assertRaises(ValueError):
+            game_references.approve(recording, suite, root)
+        (root / "intro/frame-1.png").write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            game_references.validate(*params)
+        source.write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            game_references.approve(recording, suite, self.root / "v2")
 
     def test_spatial_and_temporal_differences(self):
         try:

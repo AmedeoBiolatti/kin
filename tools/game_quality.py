@@ -130,6 +130,7 @@ def compare_frames(case, folder, approved, failures):
         mask = delta.max(axis=2) > case["channel_tolerance"]
         count = int(mask.sum())
         row.update(frame=frame, changed_pixels=count, reference_sha256=sha(approved / f"frame-{frame}.png"))
+        shutil.copyfile(approved / f"frame-{frame}.png", folder / f"reference-{frame}.png")
         if count:
             Image.fromarray(mask.astype(np.uint8) * 255).save(folder / f"diff-{frame}.png")
         if count > case["max_changed_pixels"] or row["ssim"] < case["min_ssim"]:
@@ -222,7 +223,11 @@ def run_suite(binary, env, identity, args, report):
                     any(previous.get(k) != v for k, v in key.items())):
                 raise ValueError("Baseline must have passed on the same hardware, platform, game, backend and suite")
             result["baseline_sha256"] = baseline["package_sha256"]
-        refs = args.quality.parent / config.get("references", "references")
+        refs = getattr(args, "references", None) or args.quality.parent / config.get("references", "references")
+        if not args.record and (getattr(args, "references", None) or getattr(args, "reference_sha256", None)
+                                or (refs / "approved.json").exists()):
+            from game_references import validate
+            result["references"] = validate(refs, args.reference_sha256, key, scenarios)
         for case in scenarios:
             name = case["name"]
             folder = output / name
