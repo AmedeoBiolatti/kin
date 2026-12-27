@@ -91,9 +91,10 @@ if(KIN_ENABLE_PCH AND KIN_ENABLE_WIDGET_PCH)
     add_library(kin_ui2_widgets OBJECT ${_kin_widget_sources})
 endif()
 
-# The native renderer can be built independently of the ECS, scene services and 3D.
-# Both archives use the same source list, with their own backend and shader table.
-set(_kin_renderer2d_sources
+# Only the backend, its factory and the embedded shader lookup depend on the
+# 3D backend layout or on which shader inventory the archive provides.
+set(_kin_renderer2d_sources src/renderer/renderer2d.cpp)
+set(_kin_renderer2d_common
     src/assets/image.cpp
     src/assets/texture_file.cpp
     src/platform/app.cpp
@@ -116,7 +117,6 @@ set(_kin_renderer2d_sources
     src/renderer/path.cpp
     src/renderer/shape.cpp
     src/renderer/svg.cpp
-    src/renderer/renderer2d.cpp
     src/renderer/renderer2d_shapes.cpp
     src/renderer/clip.cpp
     src/renderer/color.cpp
@@ -128,17 +128,20 @@ set(_kin_renderer2d_sources
     src/renderer/shader_params.cpp
 )
 if(KIN_HAS_SDL_RENDERER)
-    list(APPEND _kin_renderer2d_sources src/renderer/sdl_renderer2d_backend.cpp)
+    list(APPEND _kin_renderer2d_common src/renderer/sdl_renderer2d_backend.cpp)
 endif()
 if(KIN_ENABLE_RENDER_PROBE)
-    list(APPEND _kin_renderer2d_sources src/renderer/draw_trace.cpp)
+    list(APPEND _kin_renderer2d_common src/renderer/draw_trace.cpp)
 endif()
 if(KIN_HAS_COMPACT_RENDERER)
-    list(APPEND _kin_renderer2d_sources src/renderer/compact_renderer2d_backend.cpp
+    list(APPEND _kin_renderer2d_common src/renderer/compact_renderer2d_backend.cpp
         src/renderer/sdl_framebuffer_host.cpp)
 endif()
 if(KIN_HAS_GPU_RENDERER)
     list(APPEND _kin_renderer2d_sources
+        src/renderer/gpu/gpu_renderer2d_backend.cpp
+        src/renderer/gpu/gpu_shader.cpp)
+    list(APPEND _kin_renderer2d_common
         src/renderer/shader_compiler.cpp
         src/renderer/shader_reflect.cpp
         src/renderer/gpu/gpu_buffer.cpp
@@ -147,13 +150,21 @@ if(KIN_HAS_GPU_RENDERER)
         src/renderer/gpu/gpu_frame_timer.cpp
         src/renderer/gpu/gpu_geometry_batch.cpp
         src/renderer/gpu/gpu_pipeline_cache.cpp
-        src/renderer/gpu/gpu_renderer2d_backend.cpp
-        src/renderer/gpu/gpu_shader.cpp
         src/renderer/gpu/gpu_shader_features.cpp
         src/renderer/gpu/gpu_texture.cpp
     )
 else()
-    list(APPEND _kin_renderer2d_sources src/renderer/shader_disabled.cpp)
+    list(APPEND _kin_renderer2d_common src/renderer/shader_disabled.cpp)
+endif()
+
+if(KIN_HAS_WEBGL2_RENDERER OR KIN_EXPERIMENTAL_VULKAN_ACCESS)
+    # WebGL has one renderer. The native Vulkan bridge changes the device
+    # layout in kin_engine only, so its objects cannot be shared.
+    list(APPEND _kin_renderer2d_sources ${_kin_renderer2d_common})
+else()
+    add_library(kin_renderer2d_common OBJECT ${_kin_renderer2d_common})
+    list(APPEND _kin_renderer2d_sources $<TARGET_OBJECTS:kin_renderer2d_common>)
+    kin_precompile_target(kin_renderer2d_common)
 endif()
 
 add_library(kin_engine STATIC
@@ -304,15 +315,20 @@ target_compile_definitions(kin_engine PUBLIC ${_kin_renderer_definitions}
 if(NOT KIN_HAS_WEBGL2_RENDERER)
     add_library(kin_renderer2d STATIC EXCLUDE_FROM_ALL ${_kin_renderer2d_sources})
     add_library(kin::renderer2d ALIAS kin_renderer2d)
-    target_link_libraries(kin_renderer2d PUBLIC kin_foundation PRIVATE earcut_hpp::earcut_hpp)
-    if(KIN_ENABLE_IMAGE_IO)
-        target_link_libraries(kin_renderer2d PUBLIC SDL3_image::SDL3_image)
-    endif()
-    target_compile_definitions(kin_renderer2d PUBLIC ${_kin_renderer_definitions}
-        KIN_ENABLE_PHYSICS3D=0 KIN_ENABLE_SCENE3D_RUNTIME=0
-        "$<$<BOOL:${KIN_SHIPPING}>:KIN_SHIPPING>"
-        "$<$<OR:$<BOOL:${KIN_ENABLE_PROFILING}>,$<AND:$<CONFIG:Release>,$<BOOL:${KIN_ENABLE_RELEASE_PROFILING}>>>:KIN_ENABLE_PROFILING>")
-    kin_enable_release_optimizations(kin_renderer2d)
+    foreach(_target IN ITEMS kin_renderer2d kin_renderer2d_common)
+        if(NOT TARGET ${_target})
+            continue()
+        endif()
+        target_link_libraries(${_target} PUBLIC kin_foundation PRIVATE earcut_hpp::earcut_hpp)
+        if(KIN_ENABLE_IMAGE_IO)
+            target_link_libraries(${_target} PUBLIC SDL3_image::SDL3_image)
+        endif()
+        target_compile_definitions(${_target} PUBLIC ${_kin_renderer_definitions}
+            KIN_ENABLE_PHYSICS3D=0 KIN_ENABLE_SCENE3D_RUNTIME=0
+            "$<$<BOOL:${KIN_SHIPPING}>:KIN_SHIPPING>"
+            "$<$<OR:$<BOOL:${KIN_ENABLE_PROFILING}>,$<AND:$<CONFIG:Release>,$<BOOL:${KIN_ENABLE_RELEASE_PROFILING}>>>:KIN_ENABLE_PROFILING>")
+        kin_enable_release_optimizations(${_target})
+    endforeach()
     # Mixing the two implementations in one executable would make the backend
     # depend on archive order, particularly in a 3D build.
     foreach(_target IN ITEMS kin_engine kin_renderer2d)
@@ -467,7 +483,7 @@ endif()
 
 # These usage requirements also reach game sources and their final link.
 if(KIN_ENABLE_SIZE_OPTIMIZATIONS)
-    foreach(_target IN ITEMS kin_engine kin_renderer2d)
+    foreach(_target IN ITEMS kin_engine kin_renderer2d kin_renderer2d_common)
         if(NOT TARGET ${_target})
             continue()
         endif()
@@ -760,7 +776,10 @@ if(KIN_HAS_GPU_RENDERER)
     endif()
     if(KIN_GLSLC AND NOT KIN_SHIPPING)
         # For runtime compiles of a game's shaders (kin/renderer/shader_compiler.hpp) on this machine.
-        foreach(_target IN ITEMS kin_engine kin_renderer2d)
+        foreach(_target IN ITEMS kin_engine kin_renderer2d kin_renderer2d_common)
+            if(NOT TARGET ${_target})
+                continue()
+            endif()
             target_compile_definitions(${_target} PRIVATE KIN_GLSLC_PATH="${KIN_GLSLC}" KIN_SHADER_INCLUDE_DIR="${KIN_SHADER_INCLUDE_DIR}")
         endforeach()
     endif()

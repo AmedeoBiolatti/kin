@@ -14,7 +14,9 @@ shaders only, even when another executable in the same build uses 3D.
 You can add standalone components such as `kin::audio` or `kin::physics`.
 Sprite catalogues work with textures you supply. Use `kin::engine` for loading
 through the asset manager, the ECS, UI, 3D or WebGL2. Select one renderer library
-per executable. Building both variants compiles the shared rendering sources twice.
+per executable. Both native targets reuse the compiled platform and rendering
+code. Each builds its own backend, factory and shader lookup. The experimental
+Vulkan bridge uses a different device layout and builds separate objects.
 
 ## Normal-mapped sprites
 

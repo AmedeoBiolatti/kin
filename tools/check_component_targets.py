@@ -79,6 +79,13 @@ def audit(build, manifest_path=None):
         for item in forbidden:
             if item in commands:
                 raise ValueError(f'renderer2d: unexpected build dependency {item}')
+        if cache.get('KIN_EXPERIMENTAL_VULKAN_ACCESS') != 'ON':
+            # Compiling both clients should reuse the same platform and draw code.
+            for source in ('/engine/src/platform/app.cpp', '/engine/src/renderer/render_queue.cpp'):
+                standalone = [line for line in commands.splitlines() if source in line]
+                engine = [line for line in umbrella.splitlines() if source in line]
+                if len(standalone) != 1 or standalone != engine:
+                    raise ValueError(f'renderer2d: expected one shared compilation of {source}')
         report['renderer2d']={'standalone_link':commands.splitlines()[-1]}
     return report
 
