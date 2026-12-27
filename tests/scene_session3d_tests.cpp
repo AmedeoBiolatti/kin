@@ -2023,6 +2023,63 @@ void gpu_baked_lighting(Renderer2D& renderer) {
                               "a cut-out, cut away");
     check(solid < 20 && glass > baked - 30 && cut > baked - 12, "the bake takes glass or a cut-out as solid");
     std::cout << "baked lighting: baked from entities, drawn by the session\n";
+
+    // Another run of the game: the box's lightmap UVs are the bake's, not laid out again. The bake's are turned round
+    // here, which laying out would not give.
+    const auto shipped = load_lightmap_layouts(scratch.path / "lighting");
+    check(shipped && !shipped->empty(), "the bake kept no lightmap layouts");
+    const auto ship = [&](const std::function<void(LightmapLayout3D&)>& change) {
+        LightmapLayouts3D changed;
+        for (const auto& layout : *shipped) {
+            auto copy = std::make_shared<LightmapLayout3D>(*layout);
+            change(*copy);
+            changed.push_back(std::move(copy));
+        }
+        write(scratch.path / "lighting" / "layouts.bin", write_lightmap_layouts(changed));
+    };
+    write(scratch.path / "shipped.kinscene", R"({"schema":"kin.scene/1","entities":[
+      {"id":"camera","components":{"Transform3D":{"position":[0,0,5]},"SceneCamera3D":{"fov":50}}},
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1,"ambient":[0,0,0],"sun_color":[0,0,0],
+        "baked_lighting":"lighting"}}},
+      {"id":"box","components":{"Transform3D":{"position":[0,0,0]},"ModelRenderer3D":{"asset":"parts.glb"},
+        "StaticLighting3D":{"lightmap":1}}}]})");
+    // The first lightmap UV of the box's first part, and what the log said of the model.
+    const auto loaded = [&]() -> std::pair<Vec2f, int> {
+        const LoggerConfig before = logger_config();
+        std::vector<LogEvent> events;
+        set_logger_config({.sdl_sink = false, .memory_events = &events});
+        Assets3D fresh{r3d, scratch.path};
+        SceneSession3D run{r3d, fresh, options};
+        const bool ok = bool(run.load("shipped.kinscene")) && bool(run.render());
+        renderer.present();
+        set_logger_config(before);
+        check(ok, "the shipped scene failed");
+        const auto mesh = r3d.read_mesh(run.entity("box").get<ModelRenderer3D>()->model->parts[0].mesh);
+        check(mesh && mesh->lightmapped(), "the shipped box has no lightmap UVs");
+        const auto told = std::ranges::count_if(events, [](const LogEvent& event) {
+            return event.message.find("is not the one the scene's lighting was baked with") != std::string::npos;
+        });
+        return {mesh->lightmap_uv[0], static_cast<int>(told)};
+    };
+    const auto [baked_uv, quiet] = loaded();
+    ship([](LightmapLayout3D& layout) {
+        for (Vec2f& uv : layout.uv)
+            uv = {1.0f - uv.x, 1.0f - uv.y};
+    });
+    const auto [turned_uv, still_quiet] = loaded();
+    check(std::abs(turned_uv.x - (1.0f - baked_uv.x)) < 1e-4f && std::abs(turned_uv.y - (1.0f - baked_uv.y)) < 1e-4f,
+          "the box was laid out again and not as the bake has it");
+    // A model changed since the bake: laid out as without one, and said once with its name.
+    ship([](LightmapLayout3D& layout) { layout.key.shape[6] *= 1.1f; });
+    const auto [own_uv, told] = loaded();
+    check(std::abs(own_uv.x - baked_uv.x) < 1e-4f && std::abs(own_uv.y - baked_uv.y) < 1e-4f,
+          "the box is laid out otherwise");
+    check(quiet == 0 && still_quiet == 0 && told == 1, "a model changed since the bake was not told once");
+    // A bake from before kin kept them: as it was then, nothing said.
+    std::filesystem::remove(scratch.path / "lighting" / "layouts.bin");
+    const auto [old_uv, old_told] = loaded();
+    check(std::abs(old_uv.x - baked_uv.x) < 1e-4f && old_told == 0, "an older bake no longer loads as it did");
+    std::cout << "baked lighting: the bake's lightmap layouts used where the scene is loaded\n";
 }
 
 int main(int argc, char** argv) {

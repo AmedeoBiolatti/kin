@@ -23,10 +23,12 @@
 #include <kin/render3d/mesh3d.hpp>
 #include <kin/render3d/scene3d.hpp>
 #include <kin/renderer/color.hpp>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kin {
@@ -55,6 +57,32 @@ bool lightmap_uv_overlaps(const MeshData3D& mesh);
 // [0, 1] x [0, 1]. Vertices on a chart's seam are split (the mesh gains vertices; its triangles and their order stay,
 // and every vertex keeps its other attributes). Refused for a skinned or morphed mesh.
 Status3D generate_lightmap_uv(MeshData3D& mesh, const LightmapUvOptions3D& options = {});
+
+// Which mesh, at which resolution, a layout is for: its triangles (their vertices' numbers, exactly) and its shape (its
+// bounds, area and a weighted middle, nearly: the same model read by another compiler's kin may differ in a last
+// digit).
+struct LightmapLayoutKey3D {
+    u64 triangles = 0;
+    std::array<f32, 10> shape{};
+    bool matches(const LightmapLayoutKey3D& other) const;
+};
+LightmapLayoutKey3D lightmap_layout_key(const MeshData3D& mesh, u32 resolution);
+
+// What generate_lightmap_uv does to a mesh, kept so that it can be done again without laying it out: the lightmaps
+// baked with it fall in the same places on every machine. A scene's bake holds those of its meshes.
+struct LightmapLayout3D {
+    LightmapLayoutKey3D key;
+    std::vector<u32> source; // for each vertex, the mesh's it was split from
+    std::vector<u32> indices;
+    std::vector<Vec2f> uv;
+
+    // As generate_lightmap_uv; false, `mesh` as it was, where the layout does not fit it.
+    bool apply(MeshData3D& mesh) const;
+};
+Result3D<LightmapLayout3D> lay_out_lightmap_uv(const MeshData3D& mesh, const LightmapUvOptions3D& options = {});
+// As bytes, and back (null for anything else: another version, cut short).
+std::string write_lightmap_layouts(const LightmapLayouts3D& layouts);
+std::shared_ptr<const LightmapLayouts3D> read_lightmap_layouts(std::string_view bytes);
 
 // --- What the bake takes --------------------------------------------------------------------------------------------
 
@@ -212,6 +240,8 @@ struct BakedLightingData3D {
     // What it was made from, where the baker knew (bake_scene_lighting: the lights it took in and what stands still),
     // to tell a bake the scene has changed since; 0: not known.
     u32 made_from = 0;
+    // The lightmap UVs laid out for the meshes that had none (their placements are places in these).
+    LightmapLayouts3D layouts;
     bool empty() const { return pages.empty() && probes.empty(); }
 };
 
@@ -222,13 +252,16 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                                             const LightBakeControl3D& control = {});
 
 // Writes `baked` into `folder` (made if needed): `lighting.json` (the placements and the probe grid), a Radiance
-// picture a page (`lightmap_<n>.hdr`) and `probes.bin` (the probes' floats).
+// picture a page (`lightmap_<n>.hdr`), `probes.bin` (the probes' floats) and `layouts.bin` (its layouts, if any).
 Status3D save_baked_lighting(const BakedLightingData3D& baked, const std::filesystem::path& folder);
 // Reads what save_baked_lighting wrote, from `folder`: through `read` (a path to its bytes, or nothing: missing),
 // read_content_file by default, so a packed game reads it from its pack.
 using BakeFileReader3D = std::function<std::optional<std::string>(const std::filesystem::path&)>;
 Result3D<BakedLightingData3D> load_baked_lighting(const std::filesystem::path& folder,
                                                   const BakeFileReader3D& read = {});
+// The layouts alone, for the meshes to be made with before the bake is drawn (Renderer3D::set_lightmap_layouts); null
+// for a bake without any (one made before kin kept them).
+std::shared_ptr<const LightmapLayouts3D> load_lightmap_layouts(const std::filesystem::path& folder);
 
 // The lights of `lights` as drawn with baked lighting: Baked ones taken out (their light is in the bake), the sun's
 // and the fill's colour set to black. The renderer does this itself for a scene with Scene3D::baked_lighting.
