@@ -2,10 +2,12 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <kin/ecs/render3d.hpp>
 #include <kin/platform/app.hpp>
 #include <kin/render3d/assets3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <kin/scene/reflection_probes3d.hpp>
 #include <kin/scene/scene_loader3d.hpp>
 #include <kin/scene/scene_session3d.hpp>
 #include <limits>
@@ -122,6 +124,19 @@ void resources() {
             std::filesystem::remove_all(path, e);
         }
     } cleanup{root};
+    {
+        kin::EcsWorld probes;
+        auto entity = probes.entity("hall").set(ReflectionProbe3D{});
+        if (!renderer.available())
+            entity.set(WorldTransform3D{});
+        Scene3D scene;
+        ReflectionProbes3D baker{renderer, root};
+        assert(baker.update(probes, scene) && baker.probes() == 0);
+        const auto failed = baker.bake(probes, scene, root);
+        assert(!failed && diagnostics3d_text(failed.diagnostics).find("hall") != std::string::npos);
+        assert(entity.get<ReflectionProbe3D>()->baked.id.empty());
+        assert(!std::filesystem::exists(root / "probes/hall.hdr"));
+    }
     std::filesystem::copy_file(std::filesystem::path(KIN_TEST_MODELS) / "parts.glb", root / "parts.glb");
     Assets3D assets{renderer, root};
     ModelFile3D watcher{renderer, root / "missing.glb"};

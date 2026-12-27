@@ -57,19 +57,15 @@ bool parse_i32(std::string_view text, i32& value) {
 
 using runtime_detail::parse_u64;
 
-void write_run_report(std::ostream& out,
-                      const RunReport& report,
-                      u64 seed,
-                      i32 frames,
-                      const SceneManager& scenes,
-                      const Localization* localization) {
-    JsonWriter json(out);
+// Capture the scene while it is alive. The final status is known only after shutdown.
+struct ReportSnapshot {
+    std::ostringstream data;
+    JsonWriter json{data};
+};
+
+void snapshot_run(JsonWriter& json, u64 seed, i32 frames, const SceneManager& scenes, const Localization* localization) {
     json.begin_object();
     json.field("schema", "kin.run_report/1");
-    json.field("status", report.failed ? "failed" : "ok");
-    if (report.failed) {
-        json.field("failure_reason", report.failure_reason);
-    }
     json.field("seed", seed);
     json.field("frames", frames);
     if (localization) {
@@ -111,8 +107,6 @@ void write_run_report(std::ostream& out,
         json.end_object();
     }
     json.end_array();
-    json.end_object();
-    out << '\n';
 }
 
 void write_bindings(std::ostream& out, const std::vector<InputBinding>& bindings) {
@@ -490,6 +484,16 @@ struct SceneAppSession::Impl {
                 set_active_localization(prior);
         }
     } localization_reset;
+    struct GameIdReset {
+        std::string prior;
+        std::string installed;
+        void restore() {
+            if (!installed.empty() && user_data_game_id() == installed)
+                set_user_data_game_id(std::move(prior));
+            installed.clear();
+        }
+        ~GameIdReset() { restore(); }
+    } game_id_reset;
     // The platform's services (started here from services_config, or the game's).
     std::unique_ptr<PlatformServices> owned_services;
     std::unique_ptr<PlatformServices> catalog_wrapper; // over them, by the game's ids (gone first)
@@ -551,7 +555,7 @@ struct SceneAppSession::Impl {
     } overflow_collection;
     RngKey root_key{};
     bool want_report = false;
-    std::string report_snapshot;
+    std::optional<ReportSnapshot> report_snapshot;
     i32 frames_run = 0;
     // Updates the scenes ran (SceneContext::step): frames held by a paused inspector are not counted.
     u64 updates_run = 0;
@@ -602,10 +606,13 @@ struct SceneAppSession::Impl {
             config.game = &*game;
             // Input profiles and other per-game files go under its id.
             if (!game->id.empty()) {
+                game_id_reset.prior = user_data_game_id();
+                game_id_reset.installed = game->id;
                 set_user_data_game_id(game->id);
             }
         }
         if (const auto code = dispatch()) {
+            game_id_reset.restore();
             result = *code;
             finished = true;
             return;
@@ -1064,17 +1071,24 @@ struct SceneAppSession::Impl {
                 std::ofstream out{pipeline_file};
                 out << frame.renderer.pipeline_record();
             }
-            if (want_report) {
-                std::ostringstream report;
-                write_run_report(report, run_report, config.headless.seed, frames_run, scenes, config.localization);
-                report_snapshot = report.str();
-            }
             std::exception_ptr user_error;
+            if (want_report) {
+                try {
+                    snapshot_run(report_snapshot.emplace().json, config.headless.seed, frames_run, scenes,
+                                 config.localization);
+                } catch (...) {
+                    // A scene's write_report can throw midway through a JSON object. Still run teardown
+                    // and let finish_reports write a complete failure report after the scenes are gone.
+                    report_snapshot.reset();
+                    user_error = std::current_exception();
+                }
+            }
             try {
                 if (user_shutdown)
                     user_shutdown(frame);
             } catch (...) {
-                user_error = std::current_exception();
+                if (!user_error)
+                    user_error = std::current_exception();
             }
             user_shutdown = {};
             SceneContext shutdown_ctx{
@@ -1542,13 +1556,14 @@ struct SceneAppSession::Impl {
 #endif
 
         if (want_report) {
-            const auto emit_report = [&](std::ostream& out) {
-                if (!report_snapshot.empty()) {
-                    out << report_snapshot;
-                } else {
-                    write_run_report(out, run_report, config.headless.seed, frames_run, scenes, config.localization);
-                }
-            };
+            if (!report_snapshot)
+                snapshot_run(report_snapshot.emplace().json, config.headless.seed, frames_run, scenes, config.localization);
+            JsonWriter& json = report_snapshot->json;
+            json.field("status", run_report.failed ? "failed" : "ok");
+            if (run_report.failed)
+                json.field("failure_reason", run_report.failure_reason);
+            json.end_object();
+            const auto emit_report = [&](std::ostream& out) { out << report_snapshot->data.str() << '\n'; };
             if (config.report_output) {
                 emit_report(*config.report_output);
             } else if (config.headless.report_path == "-") {
@@ -1579,9 +1594,21 @@ struct SceneAppSession::Impl {
             return result;
         finished = true;
         result = 1; // shutdown exceptions must never leave a successful status
-        if (driver)
-            driver->finish();
+        std::exception_ptr shutdown_error;
+        try {
+            if (driver)
+                driver->finish();
+        } catch (const std::exception& error) {
+            run_report.fail(error.what());
+            shutdown_error = std::current_exception();
+        } catch (...) {
+            run_report.fail("Scene shutdown failed");
+            shutdown_error = std::current_exception();
+        }
+        game_id_reset.restore();
         result = finish_reports();
+        if (shutdown_error)
+            std::rethrow_exception(shutdown_error);
         return result;
     }
     int run() {

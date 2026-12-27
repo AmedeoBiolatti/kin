@@ -140,7 +140,20 @@ void test_cancel() {
         threw = true;
     }
     assert(threw);
+    // Drop the only handle. The worker will destroy this cancelled task and its last capture.
+    // Capture destructors may call back into the pool.
+    std::promise<void> released;
+    auto done = released.get_future();
+    {
+        auto capture = std::shared_ptr<void>(nullptr, [&](void*) {
+            (void)jobs.stats();
+            released.set_value();
+        });
+        auto discarded = jobs.run([capture] { assert(false); });
+        discarded.cancel();
+    }
     release.open();
+    assert(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     jobs.drain();
     assert(busy.get() == 1 && !then_ran);
 

@@ -135,6 +135,17 @@ releases may change APIs.
 
 ### Fixed
 
+- Cancelled jobs can release objects that call back into the job pool without deadlocking it.
+- GPU cleanup leaves submitted command buffers alone even when submission fails. A missing required mesh
+  shader now stops 3D startup with the shader error.
+- Async dependencies keep the requesting asset's locale and fallback order. Loose exports and content packs
+  now agree on files inside directories whose names match file exclusions.
+- Run reports include shutdown failures, and closing a session restores the host's game data folder.
+  Oversized log entries are replaced with a notice that fits the file limit.
+- Covered windows account for the simulation time clamp when pacing frames. Changing a blend's loop mode
+  updates its stride alignment.
+- An explicit reflection bake reports enabled probes without a current capture. Requesting ray-query
+  shadows restores a partial view to its full extent.
 - Workers can wait for a queued child job even with a single background slot. Pathfinding reports exceptions
   from cost and post-processing hooks without hanging, and direct paths respect diagonal and corner settings.
 - A save made by someone else can no longer make a game run a script of its choosing. `SceneSaves` puts back only the

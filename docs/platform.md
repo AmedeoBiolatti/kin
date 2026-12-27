@@ -128,10 +128,11 @@ report checks.
   `vsync()` says what the display gave.
 - **A cap** (`WindowedAppConfig::max_fps`, `App::set_max_fps` while it runs):
   frames are paced to it with or without vsync. None by default on a desktop.
-- **A window nobody can see** draws at most 20 frames a second
-  (`unseen_max_fps`) while it is minimized, or covered where the system says so.
-  The game goes on at its usual speed; one that should stop
-  asks `Window::minimized()`, `covered()` or `focused()`. Runs with `--frames` or
+- **A window nobody can see** defaults to a cap of 20 frames a second
+  (`unseen_max_fps`) while minimized or reported as covered. Kin raises this cap
+  if `max_steps` or `max_frame_time` requires more frequent updates to keep up.
+  An explicit `max_fps` still applies. A game that should pause can check
+  `Window::minimized()`, `covered()` or `focused()`. Runs with `--frames` or
   `--profile` are not slowed, nor are windows made hidden.
 
 ## The user's data

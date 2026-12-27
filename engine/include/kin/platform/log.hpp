@@ -56,7 +56,8 @@ struct LoggerConfig {
     std::ostream* stream = nullptr;
     std::filesystem::path file_path;
     // Where the file grows past this, it is renamed `<name>.older<extension>` (in place of the last one so named) and
-    // begun again: at most twice this is kept, with the latest lines. 0: no bound.
+    // begun again: at most twice this is kept, with the latest lines. An oversized
+    // record is replaced by a notice, or omitted if even that won't fit. 0: no bound.
     u64 max_file_bytes = 0;
     std::vector<LogEvent>* memory_events = nullptr;
 };

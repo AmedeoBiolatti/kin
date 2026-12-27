@@ -80,12 +80,12 @@ struct Renderer2D::OpenClip {
 namespace {
 std::mutex g_gpu_backend_error_mutex;
 std::string g_gpu_backend_error;
+} // namespace
 
-[[maybe_unused]] void set_gpu_backend_error(std::string error) { // (unused where SDL_GPU is not built)
+void set_gpu_backend_error(std::string error) {
     const std::lock_guard lock{g_gpu_backend_error_mutex};
     g_gpu_backend_error = std::move(error);
 }
-} // namespace
 
 std::string gpu_backend_error() {
     const std::lock_guard lock{g_gpu_backend_error_mutex};

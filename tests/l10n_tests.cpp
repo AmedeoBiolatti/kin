@@ -602,6 +602,32 @@ void test_localized_assets(const fs::path& dir) {
     l10n.set_locale("en");
     assert(server.load_state<int>("voice/intro.txt") == kin::LoadState::Failed);
 
+    // The parent falls back to fr, its child is shared, and the grandchild exists in fr-CA.
+    // Keep the requested chain even after the active localization is removed.
+    l10n.add("fr-CA", language("fr-CA", {{"k", "v"}}));
+    fs::create_directories(root / "l10n/fr-CA");
+    write(root / "l10n/fr/catalog", "catalog");
+    write(root / "shared", "shared");
+    write(root / "l10n/fr-CA/line", "Bonjour");
+    write(root / "line", "Hello");
+    l10n.set_locale("fr-CA");
+    server.register_async_loader<std::string>([](const fs::path& file, kin::LoadContext& ctx) {
+        if (file.filename() == "catalog")
+            ctx.require<std::string>("shared");
+        if (file.filename() == "shared")
+            ctx.require<std::string>("line");
+        return *kin::read_text_file(file);
+    });
+    const auto catalog = server.load_async<std::string>("catalog");
+    jobs.drain();
+    kin::set_active_localization(nullptr);
+    server.drain();
+    assert(catalog && !assets.loaded<std::string>("line"));
+    kin::set_active_localization(&l10n);
+    assert(server.ready<std::string>("catalog") && assets.loaded<std::string>("line"));
+    const auto* edges = assets.dependencies(server.key_for<std::string>("shared"));
+    assert(edges && *edges == std::vector<std::string>{server.key_for<std::string>("line")});
+
 #if KIN_ENABLE_AUDIO
     kin::AudioCatalog audio;
     audio.set_root(root);

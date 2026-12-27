@@ -1699,6 +1699,15 @@ void gpu_probes(Renderer2D& renderer) {
     check(std::filesystem::exists(scratch.path / "probes" / "room.hdr") &&
               session.entity("room").get<ReflectionProbe3D>()->baked.id == "probes/room.hdr",
           "the room's probe was not baked");
+    // A cached failure to replace a capture must not let a later bake write the old one.
+    auto& picture = session.entity("room").get_mut<ReflectionProbe3D>()->baked.id;
+    picture = "probes/missing.hdr";
+    check(!baker.update(*session.world(), *session.scene()), "a missing probe loaded");
+    const auto stale = baker.bake(*session.world(), *session.scene(), scratch.path, "retry");
+    check(!stale && diagnostics3d_text(stale.diagnostics).find("room") != std::string::npos &&
+              picture == "probes/missing.hdr" && !std::filesystem::exists(scratch.path / "retry/room.hdr"),
+          "a failed replacement baked the old capture");
+    picture = "probes/room.hdr";
     write(scratch.path / "baked.kinscene", R"({"schema":"kin.scene/1","entities":[
       {"id":"camera","components":{"Transform3D":{"position":[0,1,6]},"SceneCamera3D":{"fov":60}}},
       {"id":"environment","components":{"SceneEnvironment3D":{"samples":1}}},

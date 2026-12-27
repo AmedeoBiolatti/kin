@@ -151,6 +151,13 @@ void test_log_file_bound() {
     }
     assert(count > 10 && count < lines);
     assert(std::ranges::distance(std::filesystem::directory_iterator{dir}) == 2);
+    kin::set_logger_config({.sdl_sink = false, .file_path = dir / "log.txt", .max_file_bytes = bound});
+    KIN_LOG_WARN("platform", std::string(3 * bound, 'x'));
+    KIN_LOG_WARN("platform", "still logging");
+    kin::set_logger_config({.sdl_sink = false});
+    const std::string after = text_of(dir / "log.txt");
+    assert(after.size() <= bound && text_of(dir / "log.older.txt").size() <= bound);
+    assert(after.find("still logging") != std::string::npos);
     std::filesystem::remove_all(dir);
 }
 

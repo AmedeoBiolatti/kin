@@ -184,6 +184,13 @@ class Imports(unittest.TestCase):
         project.mkdir()
         (project / "content").mkdir()
         (project / "content/readme.txt").write_text("game content")
+        # Exclusions match files. A directory can share a name with an excluded file.
+        keep = ("characters.psd/model.glb", "debug/test.txt", "extra/level11.bak")
+        omit = ("art/hero.PSD", "art/debug", "docs/deep/notes.txt", "extra/level1.bak")
+        for path in keep + omit:
+            asset = project / "content" / path
+            asset.parent.mkdir(exist_ok=True, parents=True)
+            asset.write_text("test")
         (project / "main.cpp").write_text("int main() { return 0; }\n")
         (project / "CMakeLists.txt").write_text(f'''cmake_minimum_required(VERSION 3.22)
 project(import_check LANGUAGES CXX)
@@ -195,7 +202,7 @@ endfunction()
 function(kin_enable_release_link_optimizations target)
 endfunction()
 add_executable(check main.cpp)
-kin_game(check NAME imported IMPORTS "{manifest.as_posix()}")
+kin_game(check NAME imported IMPORTS "{manifest.as_posix()}" PACK_EXCLUDE debug "docs/*" "level?.bak")
 ''')
         build = self.root / "build"
 
@@ -207,6 +214,10 @@ kin_game(check NAME imported IMPORTS "{manifest.as_posix()}")
         run("cmake", "--build", str(build), "--config", "Release", "--target", "check_package")
         stage = next(path for path in (build / "packages").iterdir() if path.is_dir())
         self.assertEqual((stage / "imported/readme.txt").read_text(), "game content")
+        for path in keep:
+            self.assertTrue((stage / "imported" / path).is_file(), path)
+        for path in omit:
+            self.assertFalse((stage / "imported" / path).exists(), path)
         self.assertTrue((stage / "imported" / job["output"]).is_file())
         self.assertFalse((stage / "imported/.kin-import-report.json").exists())
         # An image edit rebuilds the import without a manual configure.

@@ -525,7 +525,7 @@ RendererBackendCapabilities GpuRenderer2DBackend::capabilities() const {
         .gradients = true,
         .text = false,
 #if defined(KIN_EXPERIMENTAL_3D)
-        .rendering_3d = gpu::GpuRenderer3D::supported(_device.handle()),
+        .rendering_3d = !_renderer_3d_failed && gpu::GpuRenderer3D::supported(_device.handle()),
 #else
         .rendering_3d = false,
 #endif
@@ -551,8 +551,14 @@ RendererBackendCapabilities GpuRenderer2DBackend::capabilities() const {
 
 #if defined(KIN_EXPERIMENTAL_3D)
 IRendererBackend3D* GpuRenderer2DBackend::renderer_3d() {
-    if (!_renderer_3d && gpu::GpuRenderer3D::supported(_device.handle())) {
-        _renderer_3d = std::make_unique<gpu::GpuRenderer3D>(*this, _device);
+    if (!_renderer_3d && !_renderer_3d_failed && gpu::GpuRenderer3D::supported(_device.handle())) {
+        try {
+            _renderer_3d = std::make_unique<gpu::GpuRenderer3D>(*this, _device);
+        } catch (const std::exception& e) {
+            _renderer_3d_failed = true;
+            set_gpu_backend_error(e.what());
+            KIN_LOG_ERROR_F("render", "3D renderer unavailable", (LogFields{{.name = "reason", .value = e.what()}}));
+        }
     }
     return _renderer_3d.get();
 }

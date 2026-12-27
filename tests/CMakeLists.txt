@@ -382,6 +382,11 @@ kin_add_test(kin_dmath_tests kin-dmath SOURCES dmath_tests.cpp LINK_TARGET kin_f
 kin_add_test(kin_save_tests kin-save SOURCES save_tests.cpp)
 kin_add_test(kin_texture_file_tests kin-texture-file SOURCES texture_file_tests.cpp)
 kin_add_test(kin_renderer_tests kin-renderer SOURCES renderer_tests.cpp)
+if(KIN_HAS_GPU_RENDERER AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_definitions(kin_renderer_tests PRIVATE KIN_TEST_GPU_FAILURES)
+    target_link_options(kin_renderer_tests PRIVATE "-Wl,--wrap=SDL_SubmitGPUCommandBuffer"
+        "-Wl,--wrap=SDL_CancelGPUCommandBuffer" "-Wl,--wrap=SDL_CreateGPUShader")
+endif()
 if(KIN_HAS_COMPACT_RENDERER)
     kin_add_test(kin_compact_renderer_tests kin-compact-renderer SOURCES compact_renderer_tests.cpp)
 endif()
@@ -750,6 +755,10 @@ if(KIN_BUILD_BENCHMARKS)
 endif()
 
 kin_add_test(kin_runtime_tests kin-runtime SOURCES runtime_tests.cpp)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    target_compile_definitions(kin_runtime_tests PRIVATE KIN_TEST_COVERED_WINDOW)
+    target_link_options(kin_runtime_tests PRIVATE "-Wl,--wrap=SDL_GetWindowFlags")
+endif()
 kin_add_test(kin_owned_scene_session_tests kin-owned-scene-session SOURCES owned_scene_session_tests.cpp)
 
 kin_add_component_test(RENDER_PROBE kin_render_probe_tests kin-render-probe SOURCES render_probe_tests.cpp)

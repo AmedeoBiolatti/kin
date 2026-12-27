@@ -260,6 +260,12 @@ public:
     std::vector<LocalizationIssue> validate() const;
 
 private:
+    friend class AssetServer;
+    // Async dependencies may be discovered after this localization has changed or gone away.
+    std::vector<std::string> asset_locales() const;
+    static std::string asset_path(const std::filesystem::path& root, std::string_view relative,
+                                  std::span<const std::string> locales, const Localization* cache);
+
     struct Source {
         std::string name;
         std::vector<LanguageFile> languages;

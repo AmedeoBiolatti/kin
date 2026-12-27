@@ -1550,11 +1550,13 @@ void GpuFrame::submit() {
     if (_device->_first_submit_ns == 0) {
         _device->_first_submit_ns = SDL_GetTicksNS();
     }
-    if (!SDL_SubmitGPUCommandBuffer(_command_buffer)) {
-        throw sdl_error("SDL_SubmitGPUCommandBuffer failed");
-    }
+    // SDL consumes the commands even on failure. Cleanup must never retry or cancel them.
+    const bool submitted = SDL_SubmitGPUCommandBuffer(_command_buffer);
     _submitted = true;
     _command_buffer = nullptr;
+    if (!submitted) {
+        throw sdl_error("SDL_SubmitGPUCommandBuffer failed");
+    }
 }
 
 SDL_GPUFence* GpuFrame::submit_with_fence() {

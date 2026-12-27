@@ -87,7 +87,7 @@ public:
     void require(std::string_view relative_path);
 
     // Internal: thunks that enqueue dependencies and return their cache keys.
-    std::vector<std::function<std::string(AssetServer&)>> deps;
+    std::vector<std::function<std::string(AssetServer&, std::span<const std::string>)>> deps;
 };
 
 // Bevy-style asynchronous asset server layered additively over AssetManager.
@@ -164,6 +164,12 @@ private:
 
     template<typename U>
     friend struct TypedLoadJob;
+    friend class LoadContext;
+
+    static std::vector<std::string> asset_locales();
+    std::string asset_file(std::string_view path, std::span<const std::string> locales) const;
+    template<typename T>
+    AssetHandle<T> request(std::string_view path, std::span<const std::string> locales, std::string& key);
 
     template<typename T>
     AsyncLoader<T> find_async_loader() const {
@@ -225,6 +231,7 @@ struct TypedLoadJob final : LoadJob {
     AsyncLoader<T> loader;
     std::shared_ptr<AssetStorage<T>> storage;
     LoadContext ctx;
+    std::vector<std::string> locales;
     std::optional<T> staging;
     std::optional<std::string> error;
 
@@ -244,9 +251,10 @@ struct TypedLoadJob final : LoadJob {
 template<typename U>
 void LoadContext::require(std::string_view relative_path) {
     std::string path{relative_path};
-    deps.push_back([path](AssetServer& server) -> std::string {
-        server.load_async<U>(path);
-        return server.template key_for<U>(path);
+    deps.push_back([path](AssetServer& server, std::span<const std::string> locales) {
+        std::string key;
+        server.request<U>(path, locales, key);
+        return key;
     });
 }
 
@@ -284,15 +292,23 @@ void AssetServer::commit(TypedLoadJob<T>& job) {
     }
     std::vector<std::string> edges;
     for (auto& thunk : job.ctx.deps) {
-        edges.push_back(thunk(*this));
+        edges.push_back(thunk(*this, job.locales));
     }
     _manager.set_dependencies(job.key, std::move(edges));
 }
 
 template<typename T>
 AssetHandle<T> AssetServer::load_async(std::string_view relative_path) {
-    const std::string key = _manager.cache_key<T>(relative_path);
-    std::shared_ptr<AssetStorage<T>> storage = _manager.reserve_storage<T>(relative_path);
+    std::string key;
+    return request<T>(relative_path, asset_locales(), key);
+}
+
+template<typename T>
+AssetHandle<T> AssetServer::request(std::string_view relative_path, std::span<const std::string> locales,
+                                    std::string& key) {
+    const std::string file = asset_file(relative_path, locales);
+    key = _manager.key_for_file<T>(file);
+    std::shared_ptr<AssetStorage<T>> storage = _manager.reserve_storage_key<T>(key);
     AssetHandle<T> handle{storage};
     AssetRecord& record = _assets[key];
 
@@ -318,7 +334,8 @@ AssetHandle<T> AssetServer::load_async(std::string_view relative_path) {
     job->key = key;
     job->path = std::string(relative_path);
     job->storage = storage;
-    job->resolved = _manager.resolve(relative_path);
+    job->resolved = _manager.root() / file;
+    job->locales.assign(locales.begin(), locales.end());
     job->loader = find_async_loader<T>();
     enqueue(std::move(job));
     return handle;

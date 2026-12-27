@@ -248,15 +248,15 @@ bool GpuRenderer3D::resize_view(IViewBackend3D& base, Vec2i size) {
 // write whole targets (the temporal resolve's history, the HDR output and bloom, GI's screen probes, the fog's sun
 // shafts, the occlusion pyramid, picking, the contact shadows, the overlay's velocity).
 bool GpuRenderer3D::renders_part(const IViewBackend3D& base, const Scene3D& scene, const IViewBackend3D* lit_by) const {
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    if (scene.lights.ray_query_shadow.enabled)
-        return false;
-#endif
     const auto* view = dynamic_cast<const GpuView3D*>(&base);
     return view && renders_part(*view, scene, scene.global_illumination.enabled && (!lit_by || lit_by == &base));
 }
 
 bool GpuRenderer3D::renders_part(const GpuView3D& view, const Scene3D& scene, bool gi) {
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    if (scene.lights.ray_query_shadow.enabled)
+        return false;
+#endif
     if (view._hdr || view._options.pick || view.upscaled())
         return false;
     const Scene3D* overlay = scene.overlay_if_any();

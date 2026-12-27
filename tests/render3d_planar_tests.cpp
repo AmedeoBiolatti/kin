@@ -402,6 +402,15 @@ void test_render_part(Gpu& g) {
     // A resize renders the whole again.
     assert(g.r3d.resize(g.main, {161, 120}) && g.r3d.resize(g.main, extent) && g.main.render_size() == extent);
     // What cannot render a part says so.
+#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
+    scene.lights.ray_query_shadow.enabled = true;
+    assert(!g.r3d.can_render_part(g.main, scene));
+    assert(g.main.set_render_size(part));
+    g.r.clear(colors::black);
+    assert(g.r3d.render(g.main, scene) && g.main.render_size() == extent);
+    g.r.present();
+    scene.lights.ray_query_shadow.enabled = false;
+#endif
     scene.taa.enabled = true;
     assert(!g.r3d.can_render_part(g.main, scene));
     std::cout << "planar: render part\n";

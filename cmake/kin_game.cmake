@@ -266,23 +266,48 @@ function(_kin_game_static_runtime target)
     endforeach()
 endfunction()
 
-# PACK_EXCLUDE's patterns (kin::content_pack_excludes) for install(DIRECTORY):
-# one with a '/' against the file's path under `content`, one without against
-# its name.
-function(_kin_game_loose_excludes out_var content)
-    string(REGEX REPLACE "([][.+^$(){}|\\?*])" "\\\\\\1" root "${content}")
+# As in content_pack_excludes, match regular files only. install(DIRECTORY)'s
+# exclusions also prune matching directory names, losing unrelated files below them.
+# Scan at install time so newly imported assets are included without reconfiguring.
+function(_kin_game_install_loose target name content)
     set(excludes)
     foreach(pattern IN LISTS ARGN)
+        string(REGEX REPLACE "([][.+^$(){}|\\])" "\\\\\\1" regex "${pattern}")
         if(pattern MATCHES "/")
-            string(REGEX REPLACE "([][.+^$(){}|\\])" "\\\\\\1" regex "${pattern}")
             string(REPLACE "?" "." regex "${regex}")
             string(REPLACE "*" ".*" regex "${regex}")
-            list(APPEND excludes REGEX "^${root}/${regex}$" EXCLUDE)
+            list(APPEND excludes "^${regex}$")
         else()
-            list(APPEND excludes PATTERN "${pattern}" EXCLUDE)
+            string(REPLACE "?" "[^/]" regex "${regex}")
+            string(REPLACE "*" "[^/]*" regex "${regex}")
+            list(APPEND excludes "(^|/)${regex}$")
         endif()
     endforeach()
-    set(${out_var} "${excludes}" PARENT_SCOPE)
+    string(CONFIGURE [=[
+        set(source [==[@content@]==])
+        set(excludes [==[@excludes@]==])
+        set(destination "${CMAKE_INSTALL_PREFIX}/@name@")
+        file(MAKE_DIRECTORY "$ENV{DESTDIR}${destination}")
+        file(GLOB_RECURSE files LIST_DIRECTORIES false RELATIVE "${source}" "${source}/*")
+        foreach(path IN LISTS files)
+            string(TOLOWER "${path}" lower)
+            if(path MATCHES "(^|/)[.]" OR lower MATCHES "[.](blend[0-9]*|ps[db]|xcf|kra|ase(prite)?|spp|ztl|zpr|m[ab]|max)$")
+                continue()
+            endif()
+            set(skip FALSE)
+            foreach(pattern IN LISTS excludes)
+                if(path MATCHES "${pattern}")
+                    set(skip TRUE)
+                    break()
+                endif()
+            endforeach()
+            if(NOT skip)
+                get_filename_component(folder "${path}" DIRECTORY)
+                file(INSTALL DESTINATION "${destination}/${folder}" TYPE FILE FILES "${source}/${path}")
+            endif()
+        endforeach()
+    ]=] install_content @ONLY)
+    install(CODE "${install_content}" COMPONENT ${target})
 endfunction()
 
 function(kin_game target)
@@ -481,12 +506,7 @@ function(kin_game target)
             set_target_properties(${target} PROPERTIES KIN_GAME_CONTENT_PACK "${ARG_NAME}.kinpak")
         else()
             set_target_properties(${target} PROPERTIES KIN_GAME_CONTENT_DIRECTORY "${ARG_NAME}")
-            # The files a pack leaves out (kin::content_pack_excludes), as install patterns.
-            _kin_game_loose_excludes(excludes "${content}" ${ARG_PACK_EXCLUDE})
-            install(DIRECTORY "${content}/" DESTINATION "${ARG_NAME}" COMPONENT ${target}
-                    PATTERN ".*" EXCLUDE
-                    REGEX "\\.([Bb][Ll][Ee][Nn][Dd][0-9]*|[Pp][Ss][DdBb]|[Xx][Cc][Ff]|[Kk][Rr][Aa]|[Aa][Ss][Ee]([Pp][Rr][Ii][Tt][Ee])?|[Ss][Pp][Pp]|[Zz][Tt][Ll]|[Zz][Pp][Rr]|[Mm][AaBb]|[Mm][Aa][Xx])$" EXCLUDE
-                    ${excludes})
+            _kin_game_install_loose(${target} "${ARG_NAME}" "${content}" ${ARG_PACK_EXCLUDE})
         endif()
     endif()
 

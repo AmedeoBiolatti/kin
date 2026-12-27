@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <kin/assets/asset_server.hpp>
+#include <kin/core/json.hpp>
 #include <kin/l10n/localization.hpp>
 #include <kin/runtime/scene_app.hpp>
 #include <memory>
@@ -11,6 +12,7 @@
 namespace {
 struct Counts {
     int enter = 0, exit = 0, update = 0, render = 0, destroyed = 0, shutdown = 0;
+    bool fail_report = false;
 };
 struct Resources {
     std::shared_ptr<Counts> counts = std::make_shared<Counts>();
@@ -32,6 +34,11 @@ public:
         assert(_texture);
     }
     void update(kin::SceneContext&) override { ++_counts.update; }
+    void write_report(kin::JsonWriter& json) const override {
+        json.field("updates", _counts.update);
+        if (_counts.fail_report)
+            throw std::runtime_error("expected report failure");
+    }
     void render(kin::SceneContext& ctx) override {
         ++_counts.render;
         ctx.renderer.clear();
@@ -51,7 +58,8 @@ private:
     kin::Texture _texture;
 };
 std::unique_ptr<kin::SceneAppSession> make_session(const std::shared_ptr<Resources>& resources,
-                                                   bool exit_failure = false, bool shutdown_failure = false) {
+                                                   bool exit_failure = false, bool shutdown_failure = false,
+                                                   int frames = 0) {
     // These original config/title/game variables all die before the first frame.
     std::string title = "owned scene runtime";
     kin::GameInfo game{.id = "owned-session", .title = title};
@@ -68,7 +76,7 @@ std::unique_ptr<kin::SceneAppSession> make_session(const std::shared_ptr<Resourc
                                                   if (shutdown_failure)
                                                       throw std::runtime_error("expected user shutdown failure");
                                               }},
-                               .headless = {.seed = 42},
+                               .headless = {.enabled = frames > 0, .frames = frames, .seed = 42},
                                .game = &game,
                                .report_output = &resources->report,
                                .render_headless = true,
@@ -112,9 +120,32 @@ void failure_cleanup(bool user_failure) {
         threw = true;
     }
     assert(threw && session->exit_code() == 1 && session->scenes().empty());
+    assert(resources->report.str().find("\"status\": \"failed\"") != std::string::npos);
+    assert(resources->report.str().find("\"name\": \"owned\"") != std::string::npos);
     assert(counts->exit == 1 && counts->destroyed == 1 && counts->shutdown == 1);
     session.reset();
     assert(counts->exit == 1);
+}
+void run_shutdown_failure(bool user_failure) {
+    auto resources = std::make_shared<Resources>();
+    auto session = make_session(resources, !user_failure, user_failure, 3);
+    assert(session->run() == 1);
+    const auto report = resources->report.str();
+    assert(report.find("\"status\": \"failed\"") != std::string::npos);
+    assert(report.find(user_failure ? "expected user shutdown failure" : "expected scene exit failure") != std::string::npos);
+    assert(report.find("\"name\": \"owned\"") != std::string::npos);
+    assert(report.find("\"updates\": " + std::to_string(resources->counts->update)) != std::string::npos);
+}
+void run_report_failure() {
+    auto resources = std::make_shared<Resources>();
+    resources->counts->fail_report = true;
+    auto session = make_session(resources, false, false, 3);
+    assert(session->run() == 1);
+    const auto report = resources->report.str();
+    assert(report.find("\"status\": \"failed\"") != std::string::npos);
+    assert(report.find("expected report failure") != std::string::npos);
+    assert(report.find("\"updates\"") == std::string::npos);
+    assert(resources->counts->exit == 1 && resources->counts->shutdown == 1);
 }
 void cooperative_assets() {
     kin::JobSystem jobs{{.single_threaded = true}};
@@ -131,5 +162,8 @@ int main() {
     owned_lifetime();
     failure_cleanup(false);
     failure_cleanup(true);
+    run_shutdown_failure(false);
+    run_shutdown_failure(true);
+    run_report_failure();
     cooperative_assets();
 }

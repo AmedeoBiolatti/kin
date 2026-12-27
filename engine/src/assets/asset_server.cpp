@@ -1,10 +1,23 @@
 #include <kin/assets/asset_server.hpp>
 
+#include <kin/l10n/localization.hpp>
 #include <kin/platform/log.hpp>
 
 #include <algorithm>
 
 namespace kin {
+
+std::vector<std::string> AssetServer::asset_locales() {
+    if (const Localization* active = active_localization())
+        return active->asset_locales();
+    return {};
+}
+
+std::string AssetServer::asset_file(std::string_view path, std::span<const std::string> locales) const {
+    if (locales.empty() || path.starts_with("l10n/"))
+        return std::string{path};
+    return Localization::asset_path(_manager.root(), path, locales, active_localization());
+}
 
 std::string_view load_state_name(LoadState state) {
     switch (state) {
