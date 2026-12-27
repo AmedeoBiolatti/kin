@@ -3,6 +3,7 @@
 
 #include "python_internal.hpp"
 
+#include <kin/assets/content.hpp>
 #include <kin/ecs/tween.hpp>
 #include <kin/platform/log.hpp>
 #if KIN_ENABLE_PHYSICS
@@ -16,6 +17,7 @@
 #include <cctype>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <system_error>
@@ -76,6 +78,7 @@ private:
     Host& _host;
 };
 
+// (None for a file in a pack: it never changes.)
 FileTime time_of(const std::filesystem::path& file) {
     std::error_code error;
     const auto time = std::filesystem::last_write_time(file, error);
@@ -83,12 +86,12 @@ FileTime time_of(const std::filesystem::path& file) {
 }
 
 bool read_text(const std::filesystem::path& file, std::string& text) {
-    std::ifstream stream(file, std::ios::binary);
-    if (!stream) {
+    std::optional<std::string> bytes = read_content_file(file); // the content folder's, or its pack's
+    if (!bytes) {
         return false;
     }
-    text.assign(std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>());
-    return !stream.bad();
+    text = std::move(*bytes);
+    return true;
 }
 
 // "levels.forest" for levels/forest.py; empty for a name a module cannot have.
@@ -386,7 +389,7 @@ py_GlobalRef lazy_import(const char* path) {
     if (const auto found = host->modules.find(name); found != host->modules.end() && found->second.object && !due) {
         return found->second.object;
     }
-    if (!loader || !std::filesystem::is_regular_file(host->config.content / host->config.folder / file_of_module(name))) {
+    if (!loader || !content_file_exists(host->config.content / host->config.folder / file_of_module(name))) {
         return nullptr;
     }
     loader->loaded.insert(name);
@@ -465,11 +468,9 @@ void set_up_interpreter(Host& host) {
 std::vector<std::string> folder_modules(const Host& host) {
     std::vector<std::string> names;
     const std::filesystem::path root = host.config.content / host.config.folder;
-    std::error_code error;
-    for (auto it = std::filesystem::recursive_directory_iterator(root, error);
-         !error && it != std::filesystem::recursive_directory_iterator(); it.increment(error)) {
-        if (it->is_regular_file(error) && it->path().extension() == ".py") {
-            const std::string name = module_name_of(std::filesystem::relative(it->path(), root, error));
+    for (const std::filesystem::path& file : list_content_files(root, /*recursive=*/true)) {
+        if (file.extension() == ".py") {
+            const std::string name = module_name_of(file.lexically_relative(root));
             if (!name.empty()) {
                 names.push_back(name);
             }
