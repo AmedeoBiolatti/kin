@@ -599,6 +599,7 @@ if(KIN_EXPERIMENTAL_3D AND KIN_ENABLE_SCENE3D_RUNTIME)
     endforeach()
 endif()
 if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
+    get_target_property(_kin_test_groups kin_engine KIN_GPU_3D_GROUPS)
     kin_add_test(kin_render3d_gi_tests kin-render3d-gi-resolve SOURCES render3d_gi_tests.cpp)
     kin_compile_glsl(_gi_test_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/gi_tests/shaders"
         SOURCES "${PROJECT_SOURCE_DIR}/engine/shaders/gi_resolve.comp.glsl"
@@ -621,7 +622,7 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
     set_tests_properties(kin-render3d-gi-surface-reconstruction PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     add_test(NAME kin-render3d-gi-surface-history COMMAND kin_render3d_gi_tests surface-history)
     set_tests_properties(kin-render3d-gi-surface-history PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    if("gi" IN_LIST _kin_test_groups AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_definitions(kin_render3d_gi_tests PRIVATE KIN_TEST_GI_HISTORY_WRAP)
         foreach(_gi_call CreateGPUComputePipeline BeginGPUComputePass BindGPUComputePipeline
                          PushGPUComputeUniformData EndGPUComputePass BeginGPURenderPass)
@@ -642,10 +643,13 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
                  SOURCES render3d_reflection_probe_tests.cpp)
     set_tests_properties(kin-render3d-reflection-probes PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
     # Area lights' hierarchy and emitters (GlobalIllumination3D::area_lights), on the CPU.
-    kin_add_test(kin_render3d_area_lights_tests kin-render3d-area-lights SOURCES render3d_area_lights_tests.cpp)
-    target_include_directories(kin_render3d_area_lights_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu)
+    if("gi" IN_LIST _kin_test_groups)
+        kin_add_test(kin_render3d_area_lights_tests kin-render3d-area-lights SOURCES render3d_area_lights_tests.cpp)
+        target_include_directories(kin_render3d_area_lights_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/renderer/gpu)
+    endif()
     # Baked lighting's baker, lightmap UVs, probes and files (kin/render3d/baked_lighting3d.hpp), on the CPU.
-    kin_add_test(kin_render3d_baked_lighting_tests kin-render3d-baked-lighting SOURCES render3d_baked_lighting_tests.cpp)
+    kin_add_test(kin_render3d_baked_lighting_tests kin-render3d-baked-lighting SOURCES render3d_baked_lighting_tests.cpp
+        DEFINITIONS KIN_TEST_LIGHTMAP_UV_GENERATION=$<BOOL:${KIN_ENABLE_LIGHTMAP_UV_GENERATION}>)
     target_include_directories(kin_render3d_baked_lighting_tests PRIVATE ${PROJECT_SOURCE_DIR}/engine/src/render3d)
     kin_add_test(kin_render3d_baked_lighting_gpu_tests kin-render3d-baked-lighting-gpu
                  SOURCES render3d_baked_lighting_gpu_tests.cpp)
@@ -709,6 +713,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
             add_test(NAME kin-render3d-${client}-link
                 COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DCLIENT=${client}"
                     "-DEXE=$<TARGET_FILE:kin_render3d_${client}_tests>"
+                    "-DGROUPS=${_kin_test_groups}" "-DGENERATE_UV=${KIN_ENABLE_LIGHTMAP_UV_GENERATION}"
                     -P "${CMAKE_CURRENT_SOURCE_DIR}/render3d_link_tests.cmake")
         endif()
     endforeach()

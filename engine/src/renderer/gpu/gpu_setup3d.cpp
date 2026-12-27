@@ -918,9 +918,26 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         }
     }
     _capabilities.subsurface = bool(_sss_combine_shader);
-    // Global illumination (G5): its compute, before any mesh is made (their buffers are made for it to read).
-    if (lighting)
-        make_gi();
+    // The local-light variants bind the area buffers even without GI. Native reflection
+    // queries also need a valid 3D texture when there are no probes.
+    if (lighting) {
+        try {
+            const std::array<u8, 64> zeros{};
+            _area_dummy = std::make_shared<GpuBuffer>(
+                device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
+            if (built("gi_clear.comp.spv") || built("glossy_resolve.comp.spv")) {
+                _gi_none = device.create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
+                                                SDL_GPU_TEXTUREUSAGE_SAMPLER);
+                device.update_texture(_gi_none.handle(), 0, 0, 1, 1, zeros.data(), 8, true);
+            }
+        } catch (const std::exception& e) {
+            KIN_LOG_INFO_F("render", "3D: lighting fallback resources unavailable",
+                           (LogFields{{.name = "reason", .value = e.what()}}));
+        }
+        // Decide before making meshes whether compute needs to read their buffers.
+        if (_area_dummy && _gi_none && built("gi_clear.comp.spv"))
+            make_gi();
+    }
     // Fog and the sky (P3a): the fog variants of the stock mesh shaders (one more uniform block, in the slot custom
     // parameters have elsewhere), the sky pass's shaders, the panorama pass of the sky's image-based light. Each its
     // own try: a device without them draws as before (said once when a scene asks).
@@ -1116,7 +1133,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     // They sample two more depth arrays (the dummy `_no_shadow` where there is no map), and global illumination's
     // light on the view (G5; dummies where there is none), so they need the shadow format;
     // absent, and the features off (said once, when a scene asks).
-    if (lighting && _shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID && _no_shadow) {
+    if (lighting && _area_dummy && _shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID && _no_shadow) {
         try {
             // (And the light grid's two storage buffers: its lights, its cells and their lists.)
             // (And the area lights' LTC tables and emitters, for their reflections.)

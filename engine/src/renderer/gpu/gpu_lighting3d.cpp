@@ -1697,29 +1697,4 @@ bool GpuRenderer3D::subsurface_combine(FrameCtx& ctx, SDL_GPURenderPass* pass, S
     return true;
 }
 
-void GpuRenderer3D::record_gi_scene(FrameCtx& ctx) {
-    // (A capture borrowing a view's GI builds none of its own: that view's probes light it.)
-    ctx.gi = !_gi_borrowed && gi_scene(ctx.commands, *ctx.view, ctx.scene, ctx.stats);
-}
-
-void GpuRenderer3D::record_gi_probes(FrameCtx& ctx) {
-    if (_gi_borrowed) {
-        ctx.gi_lit = _lights_available && _gi_borrowed->_gi.lit && _gi_borrowed->_gi.irradiance;
-        ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
-    } else if (ctx.gi) {
-        const Mat4f to_environment =
-            Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -ctx.scene.lights.environment_rotation);
-        ctx.gi_lit =
-            _lights_available &&
-            gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment, ctx.stats, ctx.portal_sun,
-                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-                      ,
-                      ctx.gpu_timestamps
-#endif
-            );
-        ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
-    }
-}
-
 } // namespace kin::gpu

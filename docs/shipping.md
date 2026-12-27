@@ -312,14 +312,14 @@ cmake --preset ship -DKIN_EXPERIMENTAL_3D=ON '-DKIN_GPU_3D_SHADER_GROUPS=particl
 The base set includes 2D, stock meshes, skinning, morphs, sun shadows,
 geometry and surface passes, sky, fog, environment maps, temporal AA and
 view output. The following additions control which SPIR-V files are compiled
-and embedded. The renderer's C++ code remains available in every 3D build.
+and embedded. The public C++ API stays the same for every selection.
 
 | Group | Adds |
 |---|---|
 | `batching` | Merging draws across materials. Ordinary draws still work without it. |
 | `lighting` | Local shadows, extended light grid, reflection probes and screen-space reflections |
 | `baked` | Lightmaps and baked probes. Includes `lighting`. |
-| `gi` | Dynamic global illumination. Includes `lighting`. |
+| `gi` | Dynamic global illumination, including its native implementation and area-light tables. Includes `lighting`. |
 | `particles` | Particles and weather |
 | `decals` | Decal projection |
 | `clouds` | Volumetric clouds and their shadows |
@@ -334,6 +334,19 @@ offline set. A complete offline set also works with a smaller selection.
 Use `Renderer3D::capabilities()` to check availability on the target device.
 Use `-DKIN_GPU_3D_SHADER_GROUPS=all` for the full rendering test suite and
 samples that exercise all effects.
+
+Without `gi`, the native renderer reports `global_illumination` as unavailable
+and renders scenes that request it with their other lighting. With `gi`, the
+renderer uploads the area-light lookup tables when it first draws exact emitters.
+
+For games that ship meshes with lightmap UVs or use no lightmaps, set
+`-DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF` to skip fetching, building and linking
+xatlas. This CPU option defaults to `ON` independently of shader selection.
+For example, to keep baked lighting with pregenerated UVs and omit dynamic GI,
+
+```sh
+cmake --preset ship -DKIN_EXPERIMENTAL_3D=ON -DKIN_GPU_3D_SHADER_GROUPS=baked -DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF
+```
 
 New native 3D shipping builds default to `KIN_COMPRESS_3D_SHADERS=ON`.
 With Python 3 on the build host, Kin packs each selected shader separately

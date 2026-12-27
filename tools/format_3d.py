@@ -16,6 +16,7 @@ PATTERNS = (
     "experimental/webgl2/*.*pp",
     "engine/src/renderer/gpu/gpu_*3d.hpp",
     "engine/src/renderer/gpu/gpu_*3d.cpp",
+    "engine/src/renderer/gpu/gpu_gi3d_disabled.cpp",
     "engine/src/renderer/gpu/gpu_mesh_pool.*pp",
     "engine/include/kin/scene/*3d.hpp",
     "engine/src/scene/*3d.cpp",

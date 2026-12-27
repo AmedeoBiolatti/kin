@@ -1,3 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+
 execute_process(COMMAND "${NM}" -C --defined-only "${EXE}"
     OUTPUT_VARIABLE symbols COMMAND_ERROR_IS_FATAL ANY)
 if(NOT symbols)
@@ -6,6 +8,12 @@ endif()
 
 set(unused cgltf_parse "kin::Assets3D::load_" "kin::ClipLibrary3D::load("
     "kin::resolve_particles3d_assets(" "kin::compile_material_graph3d(")
+if(NOT GENERATE_UV)
+    list(APPEND unused "xatlas::")
+endif()
+if(NOT "gi" IN_LIST GROUPS)
+    list(APPEND unused "kin::gpu::GpuRenderer3D::gi_scene(" "kin::gpu::area_light_ltc" "kin::gpu::build_area_light_mesh(")
+endif()
 if(CLIENT STREQUAL "geometry")
     list(APPEND unused ecs_init "kin::Model3D::part_transform(")
 elseif(CLIENT STREQUAL "tracking")

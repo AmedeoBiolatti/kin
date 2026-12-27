@@ -193,8 +193,10 @@ void test_independent_effects(kin::Window& window) {
             assert(!supported.ambient_occlusion);
         if (missing("contact.comp.spv"))
             assert(!supported.contact_shadows);
-        if (missing("gi_clear.comp.spv"))
+        if (missing("gi_clear.comp.spv")) {
             assert(!supported.global_illumination);
+            scene.global_illumination.enabled = true;
+        }
         if (missing("cluster_cull.comp.spv"))
             assert(!supported.gpu_driven_clusters && !supported.occlusion_culling);
         if (missing("particle.vert.spv"))
@@ -227,6 +229,12 @@ void test_independent_effects(kin::Window& window) {
         assert((three.debug_stats().ao_dispatches > 0) == ao);
         assert((three.debug_stats().contact_dispatches > 0) == contact);
         assert((three.debug_stats().taa_dispatches > 0) == caps.temporal_aa);
+        if (scene.global_illumination.enabled) {
+            assert(!three.global_illumination_lit(view) && three.debug_stats().gi_dispatches == 0);
+            kin::GiScene3D voxels;
+            const auto read = three.read_gi_scene(view, voxels);
+            assert(read.ok() && !*read);
+        }
         if ((reject == "contact.comp.spv" && supported.contact_shadows) ||
             (reject == "gtao.comp.spv" && supported.ambient_occlusion) ||
             (reject == "taa.comp.spv" && supported.temporal_aa))

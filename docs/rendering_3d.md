@@ -1659,6 +1659,9 @@ alternative to global illumination where it costs too much, and static light of 
   UVs, so a bake read back from the GPU agrees with what is drawn). A mesh with lightmap UVs can have levels of detail
   (the simplifier minds its lightmap UVs' seams as it does its UVs'; every level indexes the mesh's own vertices, so it
   reads the same lightmap) but not clusters (asked for, it gets four levels instead, with a warning in the log).
+  With `KIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF`, authored UVs and previously cached layouts still work.
+  `generate_lightmap_uv` returns a failed status and leaves the mesh unchanged. If automatic generation was
+  requested and there is no cached layout, the renderer logs a warning and uploads the mesh without lightmap UVs.
 - **Probes:** a grid over the lightmapped copies (or `probe_area`), every `probe_spacing` units, each the light
   arriving from all round as linear spherical harmonics (`a + b.n` facing `n`, in the ambient light's units), Baked
   lights' direct light included, and how far its rays went each of six ways (+x, -x, +y, -y, +z, -z: the mean and mean

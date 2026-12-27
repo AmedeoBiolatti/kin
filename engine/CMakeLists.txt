@@ -138,6 +138,7 @@ if(KIN_HAS_COMPACT_RENDERER)
         src/renderer/sdl_framebuffer_host.cpp)
 endif()
 if(KIN_HAS_GPU_RENDERER)
+    include(kin_gpu_shaders)
     list(APPEND _kin_renderer2d_sources
         src/renderer/gpu/gpu_renderer2d_backend.cpp
         src/renderer/gpu/gpu_shader.cpp)
@@ -551,24 +552,27 @@ if(KIN_EXPERIMENTAL_3D)
     set_source_files_properties(${_kin_meshopt_sources} PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>")
     set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};meshoptimizer.txt|${meshoptimizer_SOURCE_DIR}/LICENSE.md" CACHE INTERNAL "")
-    # Lightmap UVs (generate_lightmap_uv, kin/render3d/baked_lighting3d.hpp): xatlas (MIT), one source file. It has no
-    # release tags; pinned at a commit.
-    FetchContent_Declare(xatlas
-        URL https://github.com/jpcy/xatlas/archive/f700c7790aaa030e794b52ba7791a05c085faf0c.tar.gz
-        URL_HASH SHA256=57b56dbedab3bf0a487e4c0ed3cc3fe79210d4a008d59a8326af59196a3487eb
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    )
-    FetchContent_GetProperties(xatlas)
-    if(NOT xatlas_POPULATED)
-        FetchContent_Populate(xatlas)
+    if(KIN_ENABLE_LIGHTMAP_UV_GENERATION)
+        # Lightmap UVs (generate_lightmap_uv, kin/render3d/baked_lighting3d.hpp): xatlas (MIT), one source file. It has no
+        # release tags; pinned at a commit.
+        FetchContent_Declare(xatlas
+            URL https://github.com/jpcy/xatlas/archive/f700c7790aaa030e794b52ba7791a05c085faf0c.tar.gz
+            URL_HASH SHA256=57b56dbedab3bf0a487e4c0ed3cc3fe79210d4a008d59a8326af59196a3487eb
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_GetProperties(xatlas)
+        if(NOT xatlas_POPULATED)
+            FetchContent_Populate(xatlas)
+        endif()
+        target_sources(kin_engine PRIVATE "${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp")
+        set_source_files_properties("${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp" PROPERTIES COMPILE_OPTIONS
+            "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>" SKIP_PRECOMPILE_HEADERS ON
+            COMPILE_DEFINITIONS XA_MULTITHREADED=0)
+        set_source_files_properties(src/render3d/lightmap_uv3d.cpp PROPERTIES
+            COMPILE_DEFINITIONS KIN_ENABLE_LIGHTMAP_UV_GENERATION
+            INCLUDE_DIRECTORIES "${xatlas_SOURCE_DIR}/source/xatlas")
+        set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};xatlas.txt|${xatlas_SOURCE_DIR}/LICENSE" CACHE INTERNAL "")
     endif()
-    target_sources(kin_engine PRIVATE "${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp")
-    set_source_files_properties("${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp" PROPERTIES COMPILE_OPTIONS
-        "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>" SKIP_PRECOMPILE_HEADERS ON
-        COMPILE_DEFINITIONS XA_MULTITHREADED=0)
-    set_source_files_properties(src/render3d/lightmap_uv3d.cpp PROPERTIES
-        INCLUDE_DIRECTORIES "${xatlas_SOURCE_DIR}/source/xatlas")
-    set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};xatlas.txt|${xatlas_SOURCE_DIR}/LICENSE" CACHE INTERNAL "")
     target_sources(kin_engine PRIVATE src/render3d/model.cpp src/render3d/assets3d.cpp src/render3d/material_asset3d.cpp src/render3d/material_graph3d.cpp src/render3d/material_import3d.cpp src/render3d/material_import_unity3d.cpp src/render3d/material_import_unreal3d.cpp src/render3d/image_decode3d.cpp src/render3d/import_decode.c src/render3d/model_batch3d.cpp src/render3d/mesh_lod.cpp src/render3d/mesh_clusters.cpp
                                       src/render3d/skeleton.cpp src/render3d/animation3d.cpp src/render3d/ik.cpp src/render3d/feet3d.cpp
                                       src/render3d/gait3d.cpp src/render3d/retarget3d.cpp src/render3d/clip_library3d.cpp
@@ -605,9 +609,15 @@ if(KIN_EXPERIMENTAL_3D)
         src/renderer/gpu/gpu_view3d.cpp
         src/renderer/gpu/gpu_surface3d.cpp)
     if(KIN_HAS_GPU_RENDERER)
+        set_property(TARGET kin_engine PROPERTY KIN_GPU_3D_GROUPS "${KIN_GPU_3D_SELECTED_GROUPS}")
+        if("gi" IN_LIST KIN_GPU_3D_SELECTED_GROUPS)
+            target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_gi3d.cpp
+                src/renderer/gpu/gpu_area_lights3d.cpp src/renderer/gpu/gpu_area_lights_ltc.cpp)
+        else()
+            target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_gi3d_disabled.cpp)
+        endif()
         target_sources(kin_engine PRIVATE ${_kin_renderer3d_sources}
-                                          src/renderer/gpu/gpu_gi3d.cpp src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
-                                          src/renderer/gpu/gpu_area_lights3d.cpp src/renderer/gpu/gpu_area_lights_ltc.cpp
+                                          src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
                                           src/renderer/gpu/gpu_portal_sun3d.cpp
                                           src/renderer/gpu/gpu_mesh_pool.cpp)
     elseif(KIN_HAS_WEBGL2_RENDERER)
@@ -753,7 +763,6 @@ if(KIN_HAS_GPU_RENDERER)
     # the engine (kin_embed_files), so a game needs no shader files beside it.
     # Without glslc the engine still builds; the GPU backend then has no shaders and
     # kin falls back to SDL_Renderer. Shipping builds require them (KIN_REQUIRE_GPU_SHADERS).
-    include(kin_gpu_shaders)
     # The .spv files stay in the build too, for tests that read every engine shader.
     kin_compile_glsl(_kin_gpu_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders" SOURCES ${KIN_GPU_SHADER_SOURCES})
     # Isolate generation so dependency pruning retains the small data target,

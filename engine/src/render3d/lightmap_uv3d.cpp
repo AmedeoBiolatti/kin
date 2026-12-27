@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <kin/render3d/baked_lighting3d.hpp>
+#ifdef KIN_ENABLE_LIGHTMAP_UV_GENERATION
 #include <memory>
 #include <xatlas.h>
+#endif
 
 namespace kin {
 
@@ -62,6 +64,9 @@ Status3D generate_lightmap_uv(MeshData3D& mesh, const LightmapUvOptions3D& optio
     if (options.resolution < 16 || options.resolution > 8192) {
         return fail("the resolution is outside 16 to 8192");
     }
+#ifndef KIN_ENABLE_LIGHTMAP_UV_GENERATION
+    return fail("lightmap UV generation was disabled at build time (KIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF)");
+#else
     const std::unique_ptr<xatlas::Atlas, void (*)(xatlas::Atlas*)> atlas{xatlas::Create(), xatlas::Destroy};
     xatlas::MeshDecl decl;
     decl.vertexPositionData = &mesh.vertices[0].position;
@@ -117,6 +122,7 @@ Status3D generate_lightmap_uv(MeshData3D& mesh, const LightmapUvOptions3D& optio
     mesh.indices.assign(out.indexArray, out.indexArray + out.indexCount);
     mesh.lightmap_uv = std::move(uvs);
     return status3d(true);
+#endif
 }
 
 } // namespace kin

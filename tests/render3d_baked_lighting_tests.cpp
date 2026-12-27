@@ -184,6 +184,11 @@ void lightmap_uvs_from_xatlas() {
     m.lightmap_uv.clear();
     const std::size_t triangles = m.triangle_count();
     const Status3D made = generate_lightmap_uv(m, {.resolution = 64, .padding = 2});
+    if (!KIN_TEST_LIGHTMAP_UV_GENERATION) {
+        CHECK(!made.ok() && !made.diagnostics.empty());
+        CHECK(!m.lightmapped() && m.triangle_count() == triangles && m.validate().ok());
+        return;
+    }
     CHECK(made.ok());
     CHECK(m.lightmapped());
     CHECK(m.triangle_count() == triangles);
@@ -221,6 +226,14 @@ void lightmap_uvs_from_xatlas() {
         const Vec3f n = m.vertices[m.indices[3 * t]].normal;
         CHECK(m.vertices[m.indices[3 * t + 1]].normal == n && m.vertices[m.indices[3 * t + 2]].normal == n);
     }
+}
+
+void lightmap_uv_validation() {
+    MeshData3D authored = quad(1.0f);
+    CHECK(!lightmap_uv_overlaps(authored));
+    const auto indices = authored.indices;
+    authored.indices.insert(authored.indices.end(), indices.begin(), indices.end());
+    CHECK(lightmap_uv_overlaps(authored));
     // Refused for a skinned mesh; validate refuses mismatched lightmap UVs.
     MeshData3D skinned = cube(1.0f);
     skinned.skin.resize(skinned.vertices.size(), MeshSkinVertex3D{{0, 0, 0, 0}, {1, 0, 0, 0}});
@@ -241,7 +254,11 @@ void lightmap_uvs_from_xatlas() {
 // carry the lightmap UVs: no vertices of the chain's own), the UVs' charts minded.
 void lightmapped_levels_of_detail() {
     MeshData3D ball = meshes::sphere(1.0f, 48, 24);
-    CHECK(generate_lightmap_uv(ball, {.resolution = 256}).ok());
+    if (KIN_TEST_LIGHTMAP_UV_GENERATION)
+        CHECK(generate_lightmap_uv(ball, {.resolution = 256}).ok());
+    else
+        for (const auto& vertex : ball.vertices)
+            ball.lightmap_uv.push_back(vertex.uv);
     const MeshLodChain3D chain = build_mesh_levels(ball, {.levels = 4});
     CHECK(chain.count() >= 3);
     CHECK(chain.extra_vertices.empty());
@@ -667,6 +684,7 @@ void files_round_trip() {
 int main() {
     bvh_matches_brute_force();
     lightmap_uvs_from_xatlas();
+    lightmap_uv_validation();
     lightmapped_levels_of_detail();
     open_plane_sees_the_sky();
     baked_point_light_matches_the_shader();
