@@ -36,9 +36,9 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
     const Vec3f area_size = area.size();
     const bool shadows = sun_shines && lights.sun_shadow_strength > 0.0f && area_size.x > 0 && area_size.y >= 0 &&
                          area_size.z > 0 && length_squared(lights.sun.direction) > 0;
-    const bool ao = scene.ambient_occlusion.enabled && _ao_available;
-    const bool contact =
-        scene.contact_shadows.enabled && sun_shines && lights.sun_shadow_strength > 0.0f && _ao_available;
+    const bool ao = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
+    const bool contact = scene.contact_shadows.enabled && sun_shines && lights.sun_shadow_strength > 0.0f &&
+                         _capabilities.contact_shadows;
     const bool occlusion = scene.lod.enabled && scene.debug.gpu_culling && scene.lod.occlusion.enabled &&
                            _occlusion_available && _gpu_clusters;
     const std::array<const Scene3D*, 2> scenes{&scene, scene.overlay_if_any()};
@@ -59,16 +59,16 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         _taa_available;
     // Depth of field without temporal anti-aliasing reads the pre-pass's depth (in an HDR view).
     const bool dof_prepass = !taa && scene.camera_effects.depth_of_field.enabled && _capabilities.depth_of_field &&
-                             view->_hdr && _ao_available && scene.camera.projection == Projection3D::Perspective;
-    const bool soft = _soft_particles_available && _ao_available && scene_has_soft_particles(scene);
+                             view->_hdr && _prepass_available && scene.camera.projection == Projection3D::Perspective;
+    const bool soft = _soft_particles_available && _prepass_available && scene_has_soft_particles(scene);
     const bool particles = _particles_available && (!scene.particle_draws().empty() ||
                                                     !scene.gpu_particle_draws().empty() || scene.weather.active());
     // (Off where nothing would read it: render_scene's.)
     const bool gi_wanted = scene.global_illumination.enabled && scene.global_illumination.probes.enabled &&
                            !gi_unread(scene) && ensure_gi_pipelines();
-    const bool decals = !scene.decals().empty() && _capabilities.decals && _ao_available;
+    const bool decals = !scene.decals().empty() && _capabilities.decals && _prepass_available;
     const bool cloud_shadow = _cloud_shadow_pipeline && _clouds_trace_pipeline &&
-                              clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows && _ao_available;
+                              clouds_possible(scene.clouds, scene.camera) && scene.clouds.shadows && _prepass_available;
     const bool morphs = std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) {
         const auto* mesh = dynamic_cast<const GpuMesh3D*>(d.mesh.backend().get());
         return mesh && mesh->dynamic; // (its velocity is the pre-pass's, once it has moved)
@@ -79,8 +79,8 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                                 scene.fog.sun_scatter > 0.0f && scene.camera.projection == Projection3D::Perspective;
     const bool fog_volume_wanted =
         float_picture && _fog_volume_pipeline && fog_volume_possible(scene.fog, scene.camera);
-    const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _ao_available && _lights_available &&
-                            scene.camera.projection == Projection3D::Perspective;
+    const bool ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _prepass_available &&
+                            _lights_available && scene.camera.projection == Projection3D::Perspective;
     const bool sss =
         _capabilities.subsurface && (taa || view->_hdr) && _ao_depth_format == _depth_format &&
         std::ranges::any_of(scene.draws(), [](const Scene3D::Draw& d) { return subsurface_material(d.material); });
@@ -401,7 +401,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
                              Unlit::Off, true);
                 if (guide && !index)
                     velocity_pipeline(_ao_depth_format, !m.double_sided, cutout, false, nullptr, false, true, guide);
-                if (index == 0 && _ao_available && !taa && (needs_prepass || dof_prepass))
+                if (index == 0 && _prepass_available && !taa && (needs_prepass || dof_prepass))
                     pipeline(ao_normal_format, 1, !m.double_sided, Pass::Prepass, cutout, nullptr, false, false, false,
                              false, Unlit::Off, true);
             }
@@ -423,7 +423,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             if (index == 0 && view->_pick && (opaque || m.blend == Blend3D::Alpha)) {
                 pipeline(pick_format, 1, !m.double_sided, Pass::Pick, cutout, nullptr, false, draw.skinned);
             }
-            if (draw.skinned && opaque && !custom && (needs_prepass || dof_prepass || taa) && _ao_available) {
+            if (draw.skinned && opaque && !custom && (needs_prepass || dof_prepass || taa) && _prepass_available) {
                 // The pre-pass's skinned variants: with the velocity when temporal anti-aliasing has a pre-pass, plain
                 // else.
                 if (taa) {

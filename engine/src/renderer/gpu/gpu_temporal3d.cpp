@@ -75,11 +75,10 @@ void GpuRenderer3D::setup_temporal(FrameCtx& ctx, bool needs_prepass) {
     // exact. It replaces MSAA, and the sums that need the main pass's own
     // depth (the occlusion's, the contact shadows') are given the jittered
     // projection, so that they unproject what the pre-pass drew.
-    if (ctx.taa &&
-        !(ensure_taa_targets(*view, taa_settings.sharpness > 0.0f) &&
-          (needs_prepass ? ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution,
-                                             scene.ambient_occlusion.enabled, ctx.contact_wanted, /*velocity=*/true)
-                         : ensure_velocity_target(*view)))) {
+    if (ctx.taa && !(ensure_taa_targets(*view, taa_settings.sharpness > 0.0f) &&
+                     (needs_prepass ? ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ctx.ao_wanted,
+                                                        ctx.contact_wanted, /*velocity=*/true)
+                                    : ensure_velocity_target(*view)))) {
         ctx.taa = false;
     }
     if (!ctx.taa) {
@@ -89,7 +88,7 @@ void GpuRenderer3D::setup_temporal(FrameCtx& ctx, bool needs_prepass) {
     const DepthOfField3D& dof = scene.camera_effects.depth_of_field;
     ctx.dof_wanted = dof.enabled && _capabilities.depth_of_field &&
                      scene.camera.projection == Projection3D::Perspective && (ctx.taa || view->_hdr) &&
-                     (ctx.taa ? _taa_depth_sampled : _ao_available);
+                     (ctx.taa ? _taa_depth_sampled : _prepass_available);
     ctx.dof_prepass = ctx.dof_wanted && !ctx.taa;
     ctx.drawn = ctx.view_projections;
     if (ctx.taa) {

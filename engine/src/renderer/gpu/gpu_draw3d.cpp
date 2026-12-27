@@ -1124,13 +1124,7 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     // pass shades every fragment of the overdraw, the march only each pixel
     // once, and mesh.frag stays one texture read.
     const AmbientOcclusion3D& ao = scene.ambient_occlusion;
-    if (ao.enabled && !_ao_available) {
-        warn_once(_ao_warned, "3D: ambient occlusion asked for, but this device cannot do it: off");
-    }
     const bool want_contact = ctx.contact_wanted;
-    if (want_contact && !_ao_available) {
-        warn_once(_contact_warned, "3D: contact shadows asked for, but this device cannot do it: off");
-    }
     ctx.previous_storage = ctx.taa && _previous ? _previous->handle() : nullptr;
     ctx.previous_joints = ctx.taa && _previous_joints ? _previous_joints->handle() : nullptr;
     ctx.previous_joint_offsets = ctx.taa && _previous_joint_offsets ? _previous_joint_offsets->handle() : nullptr;
@@ -1138,11 +1132,12 @@ void GpuRenderer3D::prepass(FrameCtx& ctx) {
     // A successful GI update also needs a depth prepass. A failed one can still use main velocity.
     ctx.main_velocity = ctx.main_velocity && !ctx.gi_lit;
     if (!ctx.main_velocity &&
-        (view->_post.filter || ao.enabled || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit ||
+        (view->_post.filter || ctx.ao_wanted || want_contact || ctx.taa || ctx.soft_particles || ctx.gi_lit ||
          ctx.fog_sun_wanted || ctx.fog_volume_wanted || ctx.decals || ctx.ssr_wanted || ctx.dof_prepass ||
          ctx.sss_wanted || ctx.cloud_shadow_wanted || ctx.ray_shadow) &&
-        _ao_available && (view->_post.filter || storage || ctx.taa || stats.retained_instances || ctx.ray_shadow) &&
-        ensure_ao_targets(*view, ao.half_resolution, ao.enabled, want_contact, ctx.taa)) {
+        _prepass_available &&
+        (view->_post.filter || storage || ctx.taa || stats.retained_instances || ctx.ray_shadow) &&
+        ensure_ao_targets(*view, ao.half_resolution, ctx.ao_wanted, want_contact, ctx.taa)) {
         SDL_GPUColorTargetInfo target{};
         target.texture = view->_ao_normals.handle();
         target.clear_color = {0.0f, 0.0f, 0.0f, 0.0f};

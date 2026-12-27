@@ -409,25 +409,29 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         _capabilities.geometry_pass =
             SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_D32_FLOAT, SDL_GPU_TEXTURETYPE_2D,
                                          SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER);
-        if (!SDL_GPUTextureSupportsFormat(handle, ao_format, SDL_GPU_TEXTURETYPE_2D,
-                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
-            throw std::runtime_error("no RG8 storage texture for AO");
-        }
-        if (!SDL_GPUTextureSupportsFormat(handle, contact_format, SDL_GPU_TEXTURETYPE_2D,
-                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
-            throw std::runtime_error("no R8 storage texture for contact shadows");
-        }
         SDL_GPUSamplerCreateInfo point{};
         point.min_filter = point.mag_filter = SDL_GPU_FILTER_NEAREST;
         point.mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
         point.address_mode_u = point.address_mode_v = point.address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
         _point_sampler = SDL_CreateGPUSampler(handle, &point);
-        _gtao_pipeline = compute.take("gtao.comp.spv");
-        _ao_blur_pipeline = compute.take("ao_blur.comp.spv");
-        _contact_blur_pipeline = compute.take("contact_blur.comp.spv");
-        _ao_upsample_pipeline = compute.take("ao_upsample.comp.spv");
-        _ao_blur_both_pipeline = compute.take("ao_blur_both.comp.spv"); // optional: two dispatches without
-        _contact_pipeline = compute.take("contact.comp.spv");
+        if (!_point_sampler)
+            throw std::runtime_error(SDL_GetError());
+        _prepass_available = true;
+        // The two effects share depth and normals, but have distinct storage formats and pipelines.
+        constexpr auto storage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
+        if (SDL_GPUTextureSupportsFormat(handle, ao_format, SDL_GPU_TEXTURETYPE_2D, storage)) {
+            _gtao_pipeline = compute.take("gtao.comp.spv");
+            _ao_blur_pipeline = compute.take("ao_blur.comp.spv");
+            _ao_upsample_pipeline = compute.take("ao_upsample.comp.spv");
+            _capabilities.ambient_occlusion = _gtao_pipeline && _ao_blur_pipeline;
+        }
+        if (SDL_GPUTextureSupportsFormat(handle, contact_format, SDL_GPU_TEXTURETYPE_2D, storage)) {
+            _contact_pipeline = compute.take("contact.comp.spv");
+            _contact_blur_pipeline = compute.take("contact_blur.comp.spv");
+            _capabilities.contact_shadows = _contact_pipeline && _contact_blur_pipeline;
+        }
+        if (_capabilities.ambient_occlusion && _capabilities.contact_shadows)
+            _ao_blur_both_pipeline = compute.take("ao_blur_both.comp.spv");
         // The occlusion over a linear depth chain; without these (or R32F storage) the first one is used.
         if (SDL_GPUTextureSupportsFormat(handle, hiz_format, SDL_GPU_TEXTURETYPE_2D,
                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
@@ -437,10 +441,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
             _ao_blur_both_chain_pipeline = compute.take("ao_blur_both_chain.comp.spv");
             _ao_chain_pipeline = compute.take("ao_depth_chain.comp.spv");
         }
-        if (!_point_sampler || !_gtao_pipeline || !_ao_blur_pipeline || !_contact_pipeline || !_contact_blur_pipeline) {
-            throw std::runtime_error(std::string{"compute pipelines not made: "} + SDL_GetError());
-        }
-        _ao_available = true;
         // Decals read the pre-pass's depth and normals: made with it.
         try {
             _decal_vertex_shader =
@@ -457,12 +457,12 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
             KIN_LOG_INFO_F("render", "3D: decals not available", (LogFields{{.name = "reason", .value = e.what()}}));
         }
     } catch (const std::exception& e) {
-        KIN_LOG_INFO_F("render", "3D: ambient occlusion and contact shadows not available",
+        KIN_LOG_INFO_F("render", "3D: depth and normal prepass not available",
                        (LogFields{{.name = "reason", .value = e.what()}}));
     }
     // The fog's sunlight through the sun's shadows (Fog3D::sun_shadows), on what the pre-pass drew: without it, the
     // sun's in-scattering stays unshadowed.
-    if (_ao_available) {
+    if (_prepass_available) {
         try {
             _fog_sun_apply_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
                                                              "fog_sun_apply.frag.spv", /*uniform_buffers=*/1,
@@ -501,10 +501,16 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
             }
         }
     }
+    // HDR post effects can use the regular depth prepass even without a temporal resolve.
+    const bool hdr_storage =
+        SDL_GPUTextureSupportsFormat(handle, hdr_format, SDL_GPU_TEXTURETYPE_2D,
+                                     SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER) &&
+        SDL_GPUTextureSupportsFormat(handle, hdr_format, SDL_GPU_TEXTURETYPE_2D,
+                                     SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
     // Temporal anti-aliasing: the velocity pre-pass, four-float colour targets
     // to draw it into and a float storage texture for the history, over what
     // the pre-pass already needs.
-    if (_ao_available) {
+    if (_prepass_available && hdr_storage) {
         try {
             _prepass_velocity_vertex_shader =
                 GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "prepass_velocity.vert.spv",
@@ -532,13 +538,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
             _mesh_velocity_shader =
                 GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "mesh_velocity.frag.spv",
                                          /*uniform_buffers=*/2, /*samplers=*/10);
-            if (!SDL_GPUTextureSupportsFormat(handle, hdr_format, SDL_GPU_TEXTURETYPE_2D,
-                                              SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER) ||
-                !SDL_GPUTextureSupportsFormat(handle, hdr_format, SDL_GPU_TEXTURETYPE_2D,
-                                              SDL_GPU_TEXTUREUSAGE_SAMPLER |
-                                                  SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
-                throw std::runtime_error("no four-float colour target or storage texture");
-            }
             _taa_pipeline = compute.take("taa.comp.spv");
             if (!_taa_pipeline) {
                 throw std::runtime_error(std::string{"compute pipeline not made: "} + SDL_GetError());
@@ -556,7 +555,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                            (LogFields{{.name = "reason", .value = e.what()}}));
         }
     }
-    _capabilities.ambient_occlusion = _capabilities.contact_shadows = _ao_available;
     _capabilities.temporal_aa = _taa_available;
     if (_taa_available && _taa_depth_sampled &&
         SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
@@ -576,7 +574,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     _capabilities.motion_blur =
         _blur_prepare_pipeline && _blur_tiles_pipeline && _blur_neighbours_pipeline && _blur_gather_pipeline;
     // Depth of field: six compute passes over four-half targets, reading a sampled depth.
-    if (_taa_available) {
+    if (hdr_storage && _prepass_available) {
         _dof_focus_pipeline = compute.take("dof_focus.comp.spv");
         _dof_prepare_pipeline = compute.take("dof_prepare.comp.spv");
         _dof_tiles_pipeline = compute.take("dof_tiles.comp.spv");
@@ -585,7 +583,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         _dof_combine_pipeline = compute.take("dof_combine.comp.spv");
     }
     // The glow's chain and the lens' flares (Glow3D).
-    if (_taa_available) {
+    if (hdr_storage) {
         _post._glow_down_pipeline = compute.take("glow_down.comp.spv");
         _post._glow_up_pipeline = compute.take("glow_up.comp.spv");
         _post._glow_flare_pipeline = compute.take("glow_flare.comp.spv");
@@ -596,7 +594,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                          _post._glow_streak_pipeline && _post._glow_compose_pipeline;
     // Subsurface scattering: the spread in compute over four-half targets, the add-back a full-screen draw; it reads
     // the pre-pass's depth (so needs the ambient occlusion's targets).
-    if (_taa_available && _ao_available) {
+    if (hdr_storage && _prepass_available) {
         _sss_scatter_pipeline = compute.take("subsurface_scatter.comp.spv");
         try {
             _sss_combine_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
@@ -786,7 +784,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         _capabilities.gpu_driven_clusters = _gpu_clusters;
         // Occlusion culling (Lod3D::occlusion): the cut's second build, and the depth pyramid's two compute shaders
         // over R32F storage textures; it also uses the pre-pass's sampled depth and the point sampler.
-        if (_gpu_clusters && _ao_available &&
+        if (_gpu_clusters && _prepass_available &&
             SDL_GPUTextureSupportsFormat(handle, hiz_format, SDL_GPU_TEXTURETYPE_2D,
                                          SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE)) {
             _gc_cull_occ = compute.take("cluster_cull_occ.comp.spv");
@@ -1056,7 +1054,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         _post._output_shader && SDL_GPUTextureSupportsFormat(_device->handle(), hdr_format, SDL_GPU_TEXTURETYPE_2D,
                                                              SDL_GPU_TEXTUREUSAGE_SAMPLER);
     _capabilities.custom_bloom = _capabilities.bloom_pass && _capabilities.output_pass;
-    _capabilities.camera_filter = _ao_available && _capabilities.output_pass && _capabilities.bloom_pass;
+    _capabilities.camera_filter = _prepass_available && _capabilities.output_pass && _capabilities.bloom_pass;
     // ViewOptions3D::auto_exposure: the metering's two compute pipelines and the output's variants that read it.
     if (_capabilities.output_pass) {
         try {

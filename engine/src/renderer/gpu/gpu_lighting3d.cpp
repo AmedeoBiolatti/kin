@@ -1519,11 +1519,11 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
                                                ctx.temporal && !ctx.taa_reset, stats);
     // Both of them, at one size (the occlusion not at half): one blur serves both.
-    const bool merge = ao.enabled && want_contact && _ao_blur_both_pipeline &&
+    const bool merge = ctx.ao_wanted && want_contact && _ao_blur_both_pipeline &&
                        view->_ao_raw.width() == view->_contact_raw.width() &&
                        view->_ao_raw.height() == view->_contact_raw.height();
     _chain_ready = false;
-    if (ao.enabled) {
+    if (ctx.ao_wanted) {
         f32 detail_reach = ao.radius;
         if (ctx.gi_lit) {
             const auto& gi = (_gi_borrowed ? _gi_borrowed : view)->_gi;
@@ -1544,7 +1544,7 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
         const PassMarker blur_marker{commands, _gpu_markers, "kin3d.ao_contact_blur"};
         blur_screen_space_both(commands, *view, ctx.main_projection, stats, scene.debug.graph_reference);
     }
-    ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
+    ctx.occluded = ctx.ao_wanted && stats.ao_dispatches > 0;
     ctx.contacted = want_contact && stats.contact_dispatches > 0;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     if (ctx.ray_shadow) {

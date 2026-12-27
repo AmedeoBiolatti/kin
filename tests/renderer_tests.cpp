@@ -51,12 +51,18 @@
 
 #ifdef KIN_TEST_GPU_FAILURES
 #ifdef KIN_EXPERIMENTAL_3D
+#include "embedded_gpu_shader.hpp"
 #include <kin/render3d/renderer3d.hpp>
+#include <atomic>
 #endif
 namespace {
 bool fail_submission = false;
 SDL_GPUCommandBuffer* consumed = nullptr;
 int fail_shader = 0;
+#ifdef KIN_EXPERIMENTAL_3D
+const unsigned char* rejected_compute = nullptr;
+std::atomic<int> rejections{};
+#endif
 }
 extern "C" {
 bool SDLCALL __real_SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer*);
@@ -82,6 +88,19 @@ SDL_GPUShader* SDLCALL __wrap_SDL_CreateGPUShader(SDL_GPUDevice* device, const S
     }
     return __real_SDL_CreateGPUShader(device, info);
 }
+#ifdef KIN_EXPERIMENTAL_3D
+SDL_GPUComputePipeline* SDLCALL __real_SDL_CreateGPUComputePipeline(SDL_GPUDevice*,
+                                                                  const SDL_GPUComputePipelineCreateInfo*);
+SDL_GPUComputePipeline* SDLCALL __wrap_SDL_CreateGPUComputePipeline(SDL_GPUDevice* device,
+                                                                  const SDL_GPUComputePipelineCreateInfo* info) {
+    if (rejected_compute && info->code == rejected_compute) {
+        ++rejections;
+        SDL_SetError("simulated compute pipeline failure");
+        return nullptr;
+    }
+    return __real_SDL_CreateGPUComputePipeline(device, info);
+}
+#endif
 }
 #endif
 
@@ -135,6 +154,49 @@ std::unique_ptr<kin::Renderer2D> try_create_gpu_renderer(kin::Window& window, st
 }
 
 #ifdef KIN_TEST_GPU_FAILURES
+#ifdef KIN_EXPERIMENTAL_3D
+void test_independent_effects(kin::Window& window) {
+    kin::RendererCapabilities3D baseline{};
+    for (std::string_view reject : {"", "contact.comp.spv", "gtao.comp.spv", "taa.comp.spv"}) {
+        std::string reason;
+        auto renderer = try_create_gpu_renderer(window, reason);
+        assert(renderer);
+        rejections = 0;
+        rejected_compute = reject.empty() ? nullptr : kin::gpu::embedded_gpu_shader(reject).data();
+        kin::Renderer3D three{*renderer};
+        assert(three.available());
+        const auto caps = three.capabilities();
+        if (reject.empty())
+            baseline = caps;
+        const bool ao = baseline.ambient_occlusion && reject != "gtao.comp.spv";
+        const bool contact = baseline.contact_shadows && reject != "contact.comp.spv";
+        assert(caps.ambient_occlusion == ao && caps.contact_shadows == contact);
+        assert(caps.temporal_aa == (baseline.temporal_aa && reject != "taa.comp.spv"));
+        assert(caps.decals == baseline.decals && caps.geometry_pass == baseline.geometry_pass);
+        assert(caps.camera_filter == baseline.camera_filter && caps.subsurface == baseline.subsurface);
+        assert(caps.depth_of_field == baseline.depth_of_field && caps.glow == baseline.glow);
+        if (reject != "taa.comp.spv") {
+            assert(caps.temporal_upscaling == baseline.temporal_upscaling);
+            assert(caps.motion_blur == baseline.motion_blur);
+        }
+        auto view = three.create_view({64, 64}, {.samples = 1}).value_or({});
+        auto cube = three.create_mesh(kin::meshes::box({1, 1, 1})).value_or({});
+        kin::Scene3D scene;
+        scene.camera = kin::Camera3D::look_at({2, 2, 4}, {0, 0, 0});
+        scene.lights.sun = {.direction = {1, 1, 1}, .color = {1, 1, 1}};
+        scene.ambient_occlusion.enabled = scene.contact_shadows.enabled = true;
+        assert(scene.draw(cube, kin::Mat4f{}, {}));
+        renderer->clear();
+        assert(three.render(view, scene).ok() && three.stats().draws == 1);
+        renderer->present();
+        assert((three.debug_stats().ao_dispatches > 0) == ao);
+        assert((three.debug_stats().contact_dispatches > 0) == contact);
+        assert(reject.empty() || (rejected_compute && rejections > 0));
+        rejected_compute = nullptr;
+    }
+}
+#endif
+
 void test_gpu_failure_cleanup() {
     kin::App app;
     auto& window = app.create_window({.width = 32, .height = 32, .hidden = true});
@@ -170,6 +232,7 @@ void test_gpu_failure_cleanup() {
             assert(kin::gpu_backend_error().find("simulated shader failure") != std::string::npos);
         }
     }
+    test_independent_effects(window);
 #endif
 }
 #endif

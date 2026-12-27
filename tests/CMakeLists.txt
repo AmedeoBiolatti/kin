@@ -388,10 +388,17 @@ if(TARGET kin_texture_encode AND KIN_ENABLE_IMAGE_IO)
     add_dependencies(kin_texture_encode_tests kin_pack)
 endif()
 kin_add_test(kin_renderer_tests kin-renderer SOURCES renderer_tests.cpp)
+# The engine's compiled shaders, beside kin_engine (not CMAKE_BINARY_DIR: kin may be built inside another project).
+get_target_property(_kin_engine_binary_dir kin_engine BINARY_DIR)
 if(KIN_HAS_GPU_RENDERER AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     target_compile_definitions(kin_renderer_tests PRIVATE KIN_TEST_GPU_FAILURES)
     target_link_options(kin_renderer_tests PRIVATE "-Wl,--wrap=SDL_SubmitGPUCommandBuffer"
         "-Wl,--wrap=SDL_CancelGPUCommandBuffer" "-Wl,--wrap=SDL_CreateGPUShader")
+    if(KIN_EXPERIMENTAL_3D)
+        add_dependencies(kin_renderer_tests kin_gpu_shader_data)
+        target_include_directories(kin_renderer_tests PRIVATE "${_kin_engine_binary_dir}/kin_embed/kin_gpu_shader_data")
+        target_link_options(kin_renderer_tests PRIVATE "-Wl,--wrap=SDL_CreateGPUComputePipeline")
+    endif()
 endif()
 if(KIN_HAS_COMPACT_RENDERER)
     kin_add_test(kin_compact_renderer_tests kin-compact-renderer SOURCES compact_renderer_tests.cpp)
@@ -400,8 +407,6 @@ endif()
 # engine) they are not compiled and the tests that need them skip.
 set(_kin_test_shader_dir "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 target_compile_definitions(kin_renderer_tests PRIVATE KIN_TEST_SHADER_DIR="${_kin_test_shader_dir}")
-# The engine's compiled shaders, beside kin_engine (not CMAKE_BINARY_DIR: kin may be built inside another project).
-get_target_property(_kin_engine_binary_dir kin_engine BINARY_DIR)
 target_compile_definitions(kin_renderer_tests PRIVATE
     KIN_GPU_SHADER_DIR_FOR_TESTS="${_kin_engine_binary_dir}/shaders")
 if(KIN_GLSLC AND KIN_HAS_GPU_RENDERER)

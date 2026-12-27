@@ -1808,7 +1808,7 @@ private:
     sky_model::AmbientLight3D _cloud_ambient;                  // the sky's light from above and below
     bool _clouds_warned = false;
 
-    bool _ao_available = false;
+    bool _prepass_available = false;
     bool _ao_warned = false;
     bool _contact_warned = false;
     SDL_GPUComputePipeline* _contact_blur_pipeline = nullptr;       // R8 contact blur (AO holds two channels)
