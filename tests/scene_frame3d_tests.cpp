@@ -3,7 +3,9 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#if KIN_ENABLE_PHYSICS3D
 #include <kin/ecs/physics3d.hpp>
+#endif
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/runtime/scene_app.hpp>
@@ -76,6 +78,31 @@ void loader() {
     assert(!prop.alive() && existing.alive() && existing.get<Transform3D>()->position == Vec3f(4, 5, 6));
 }
 
+void custom_physics_step() {
+    kin::EcsWorld world;
+    register_render3d_components(world);
+    WorldRenderState3D rendering{world};
+    int native_steps = 0;
+    SceneFrame3D raw{world, rendering, {.physics_step = [&](f32 dt) {
+                         ++native_steps;
+                         assert(dt == 1.f / 60);
+                     }}};
+    assert(raw.step(1.f / 60) && native_steps == 1);
+    SystemPhaseHooks stop;
+    stop.after = [](SystemPhase phase, std::string& error) {
+        if (phase == SystemPhase::Physics) {
+            error = "stop before native physics";
+            return false;
+        }
+        return true;
+    };
+    assert(!raw.step(1.f / 60, stop) && native_steps == 1);
+    assert(!raw.diagnostics().empty());
+    Scene3D scene;
+    assert(raw.collect(scene));
+}
+
+#if KIN_ENABLE_PHYSICS3D
 World3DConfig small_physics() {
     return {.max_bodies = 16,
             .max_body_pairs = 64,
@@ -107,22 +134,6 @@ void external_frame() {
     assert(frame.step(1.f / 60, hooks) && boundaries == system_phase_count);
     assert(physics.body_count() == 2 && physics.contains(native));
     assert(!frame.step(std::numeric_limits<float>::quiet_NaN()));
-    int native_steps = 0;
-    SceneFrame3D raw{world, rendering, {.physics_step = [&](f32 dt) {
-                         ++native_steps;
-                         (void)physics.step(dt);
-                     }}};
-    assert(raw.step(1.f / 60) && native_steps == 1);
-    SystemPhaseHooks stop;
-    stop.after = [](SystemPhase phase, std::string& error) {
-        if (phase == SystemPhase::Physics) {
-            error = "stop before native physics";
-            return false;
-        }
-        return true;
-    };
-    assert(!raw.step(1.f / 60, stop) && native_steps == 1);
-    assert(!raw.diagnostics().empty());
     bool rejected = false;
     try {
         SceneFrame3D invalid{world, rendering, {.bodies = &bodies, .physics_step = [](f32) {}}};
@@ -147,6 +158,8 @@ void external_frame() {
     assert(scene3d_view_options({.samples = 8, .pick = true}, {.samples = 2, .pick = false}).samples == 8 &&
            !scene3d_view_options({.samples = 8, .pick = true}, {.samples = 2, .pick = false}).pick);
 }
+
+#endif
 
 // Existing scene/prefab RGB triples keep their linear/HDR meaning through
 // reflected edits and collection, including checks on malformed edits.
@@ -301,6 +314,7 @@ void runtime() {
                               .rendering_3d = enabled},
                              scenes) == 0);
         assert(state.enters == 1 && state.updates == 1 && state.exits == 1 && state.renders == 2);
+#if KIN_ENABLE_SCENE_SERVER
         RuntimeState server_state;
         server_state.enabled = enabled;
         SceneManager server_scenes;
@@ -314,6 +328,7 @@ void runtime() {
                                  .rendering_3d = enabled},
                                 server_scenes) == 0);
         assert(server_state.enters == 1 && server_state.updates == 2 && server_state.exits == 1);
+#endif
     }
 }
 void particle_presentation() {
@@ -350,7 +365,10 @@ int main() {
     temporal_identity();
     particle_presentation();
     loader();
+    custom_physics_step();
+#if KIN_ENABLE_PHYSICS3D
     external_frame();
+#endif
     light_fields();
     retained_snapshots();
     runtime();

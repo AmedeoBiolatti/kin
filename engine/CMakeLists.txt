@@ -612,10 +612,11 @@ if(KIN_EXPERIMENTAL_3D)
     target_sources(kin_engine PRIVATE
         src/ecs/render3d.cpp src/ecs/joint_attachment3d.cpp src/ecs/scene3d.cpp
         src/ecs/scene3d_settings.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d.cpp
-        src/scene/scene_entity3d.cpp src/scene/joint_attachment3d.cpp)
+        src/scene/scene_entity3d.cpp src/scene/joint_attachment3d.cpp
+        src/scene/scene_frame3d.cpp src/scene/scene_loader3d.cpp)
     if(KIN_ENABLE_PHYSICS3D)
         target_sources(kin_engine PRIVATE
-            src/scene/scene_loader3d.cpp src/scene/camera_rig3d.cpp
+            src/scene/camera_rig3d.cpp
             src/scene/interaction3d.cpp src/scene/planar_views3d.cpp
             src/scene/reflection_probes3d.cpp src/scene/terrains3d.cpp
             src/scene/baked_lighting_scene3d.cpp
@@ -634,11 +635,9 @@ if(KIN_EXPERIMENTAL_3D)
     target_include_directories(kin_engine SYSTEM PRIVATE ${_kin_engine_private_system_includes})
     target_compile_definitions(kin_engine PUBLIC KIN_EXPERIMENTAL_3D)
     if(KIN_ENABLE_SCENE3D_RUNTIME)
-        # Scene/frame orchestration sits above the engine and its adapters. The
-        # base renderer must not depend back on scripting or audio ECS archives.
+        # Only the owning session needs the Lua lifecycle.
         add_library(kin_scene3d_runtime STATIC
             src/scene/scene_session3d.cpp
-            src/scene/scene_frame3d.cpp
             src/scripting/lua_scene3d.cpp
             src/scripting/lua_scene3d_physics.cpp)
         add_library(kin::scene3d_runtime ALIAS kin_scene3d_runtime)

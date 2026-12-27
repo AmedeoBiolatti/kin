@@ -398,8 +398,9 @@ reload; [hot reload](hot_reload.md)); shipping builds turn it off.
 [`kin::renderer2d`](rendering.md#standalone-native-rendering), `kin::audio`,
 `kin::physics` or `kin::scripting`. ECS, rendering and scene adapters are
 separate targets (`kin::audio_ecs`, `kin::physics_ecs`, `kin::physics_render`,
-`kin::scripting_scenes`). The experimental 3D scene/frame orchestration is
-`kin::scene3d_runtime`, composed by the umbrella. See [audio](audio.md) and [scripting](scripting.md).
+`kin::scripting_scenes`). With experimental 3D, `kin::engine` provides the
+native frame driver and additive scene loader. `kin::scene3d_runtime` adds
+the owning scripted session. See [audio](audio.md) and [scripting](scripting.md).
 
 Release options are explicit:
 

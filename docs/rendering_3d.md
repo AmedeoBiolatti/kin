@@ -19,6 +19,8 @@ Call `register_render3d_components(world)`, then use `WorldRenderState3D` to
 propagate transforms and collect draws into a `Scene3D`. This works with
 `KIN_ENABLE_SCENE3D_RUNTIME=OFF`, `KIN_ENABLE_PHYSICS3D=OFF` and
 `KIN_ENABLE_SCRIPTING=OFF`. Register physics components separately when using Jolt.
+The same build supports `SceneFrame3D` and additive loading with
+`SceneAssetRuntime::instantiate3d`. Leave `physics_assets` empty without Jolt.
 
 For a game, use `SceneSession3D` to own the world, scene lifecycle, frame stages and view. The
 [camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components, physics and error reporting;
@@ -6776,6 +6778,12 @@ For a raw simulation, instead supply `physics_step = [&](float dt) {
 owns synchronization with its ECS representation. Supplying both step owners is
 rejected. A game that already steps physics can supply neither.
 
+The `bodies` and `audio` options are borrowed bindings. Assign pointers as
+before, and supply `audio_catalog` with `audio`. Omit a binding or assign
+`nullptr` to avoid linking its adapter through the frame driver, even in a
+build with both integrations enabled. When reading a binding back into a
+pointer, use its explicit pointer type in place of `auto*`.
+
 The driver runs ECS phases with native physics after Physics, animation/clocks/
 particles after Animation, optional ECS audio after Audio, and a final validation
 and transform propagation after Editor. Custom `SystemPhaseHooks::after` run
@@ -6786,8 +6794,8 @@ The owning session uses these same stages and collection code.
 
 No world, scene, view, assets or GPU resources are owned by the frame driver.
 Collection fills caller-owned scene/view options and does no view creation.
-Its optional renderer is used only for rope meshing; without one it remains a
-CPU-only path. Owner-thread calls only; borrowed objects outlive the driver.
+Its optional renderer applies mesh morphs and meshes ropes. Without one,
+collection runs on the CPU. Owner-thread calls only; borrowed objects outlive the driver.
 
 ### One scene runtime for 2D and 3D
 
