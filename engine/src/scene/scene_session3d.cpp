@@ -10,6 +10,7 @@
 #include <kin/ecs/audio.hpp>
 #include <kin/ecs/system.hpp>
 #include <kin/platform/log.hpp>
+#include <kin/render3d/asset_preload3d.hpp>
 #include <kin/scene/baked_lighting_scene3d.hpp>
 #include <kin/scene/reflection_probes3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
@@ -480,6 +481,19 @@ struct SceneSession3D::Data {
     SceneSession3DOptions options;
     PhysicsAssets3D collision_assets;
     std::unique_ptr<State> current, pending;
+    // begin_prepare's: the scene as far as it is made, and its models on their way.
+    struct Preparing {
+        std::unique_ptr<State> candidate;
+        AssetPreload3D models;
+        Preparing(Assets3D& assets, JobSystem& jobs) : models(assets, jobs) {}
+    };
+    std::unique_ptr<Preparing> preparing;
+    // A scene made as far as its entities: what they name (models, materials) is not loaded. Null with errors.
+    // `changed`: the files read anew since the active scene was loaded.
+    std::unique_ptr<State> make_candidate(const std::filesystem::path& path, bool refresh_all_assets,
+                                          const std::vector<std::filesystem::path>& changed);
+    // The rest: its models and materials bound, its bodies, script and view.
+    bool finish_candidate(State& candidate);
     std::vector<std::string> errors;
     u64 generation = 0, next_generation = 0;
     const u64 identity = next_session_id.fetch_add(1);
@@ -1051,67 +1065,13 @@ bool SceneSession3D::prepare_operation(const std::filesystem::path& path, bool r
     auto& d = *_data;
     d.errors.clear();
     d.pending.reset();
+    d.preparing.reset();
     d.assets.trim();
     try {
-        auto candidate = std::make_unique<Data::State>();
-        candidate->commands->world = &candidate->world;
-        candidate->commands->limit = d.options.max_pending_commands;
-        register_builtin_editor_components(candidate->world);
-        if (d.options.register_components)
-            d.options.register_components(candidate->world);
-        const auto source = (d.assets.root() / path).lexically_normal();
-        if (!candidate->asset.load(source, d.assets.root(), candidate->world.components(), d.options.limits)) {
-            append(d.errors, candidate->asset.diagnostics());
-            return false;
-        }
-        if (refresh_all_assets) {
-            d.assets.clear();
-            d.collision_assets.clear();
-        } else if (d.current) {
-            const auto changed = changed_sources();
-            for (const auto& file : changed) {
-                d.assets.invalidate(file);
-                d.collision_assets.invalidate(file);
-            }
-            // Also invalidate owning models if bounded cache metadata was evicted.
-            const auto invalidate = [&]<class T>() {
-                d.current->world.each([&](flecs::entity, const T& component) {
-                    if (!component.model || component.asset.id.empty())
-                        return;
-                    for (const auto& file : changed)
-                        if (std::ranges::find(component.model->source_files, file) !=
-                            component.model->source_files.end()) {
-                            d.assets.invalidate(component.asset.id);
-                            break;
-                        }
-                });
-            };
-            invalidate.operator()<ModelRenderer3D>();
-            invalidate.operator()<SkinnedMeshRenderer3D>();
-        }
-        candidate->rendering = std::make_unique<WorldRenderState3D>(candidate->world);
-        // This host owns script execution. The additive instantiate_scene3d
-        // helper still rejects scripts for callers without a Lua lifecycle.
-        if (!candidate->asset.instantiate(candidate->world)) {
-            append(d.errors, candidate->asset.diagnostics());
-            return false;
-        }
-        append(d.errors, resolve_render3d_assets(candidate->world, d.assets, d.options.particle_limits).diagnostics);
-        append(d.errors, resolve_animators3d(candidate->world, d.assets.root()).diagnostics);
-        if (!d.errors.empty())
-            return false;
-        if (d.options.physics) {
-            candidate->physics = std::make_unique<World3D>(*d.options.physics);
-            candidate->bodies = std::make_unique<WorldPhysicsState3D>(
-                candidate->world, *candidate->physics, WorldPhysicsState3DConfig{.debug = d.options.physics_debug});
-        }
-        candidate->commands->physics = candidate->physics.get();
-        candidate->commands->bodies = candidate->bodies.get();
-        if (d.options.initialize) {
-            auto context = candidate->context();
-            d.options.initialize(context);
-        }
-        if (!d.load_script(*candidate) || !d.bind_world(*candidate))
+        auto candidate = d.make_candidate(path, refresh_all_assets,
+                                          d.current && !refresh_all_assets ? changed_sources()
+                                                                           : std::vector<std::filesystem::path>{});
+        if (!candidate || !d.finish_candidate(*candidate))
             return false;
         d.pending = std::move(candidate);
         return true;
@@ -1119,6 +1079,130 @@ bool SceneSession3D::prepare_operation(const std::filesystem::path& path, bool r
         d.errors.push_back("scene preparation: " + std::string(error.what()));
     }
     return false;
+}
+
+Status3D SceneSession3D::begin_prepare(const std::filesystem::path& path, JobSystem& jobs) {
+    if (_data->editing || _data->in_frame) {
+        configuration_error("scene preparation cannot run inside a lifecycle/configuration/frame callback");
+        return status3d(false, _data->errors);
+    }
+    BoolScope busy(_data->editing);
+    auto& d = *_data;
+    d.errors.clear();
+    d.pending.reset();
+    d.preparing.reset();
+    d.assets.trim();
+    try {
+        auto next = std::make_unique<Data::Preparing>(d.assets, jobs);
+        next->candidate =
+            d.make_candidate(path, false, d.current ? changed_sources() : std::vector<std::filesystem::path>{});
+        if (!next->candidate)
+            return status3d(false, d.errors);
+        const SceneModels3D wanted = scene_models3d(next->candidate->world, d.assets.root());
+        next->models.set_lightmap_layouts(wanted.lightmap_layouts);
+        for (const SceneModels3D::Model& model : wanted.models)
+            next->models.add(model.path, model.options);
+        d.preparing = std::move(next);
+        return status3d(true);
+    } catch (const std::exception& error) {
+        d.errors.push_back("scene preparation: " + std::string(error.what()));
+    }
+    return status3d(false, d.errors);
+}
+
+ScenePreparing3D SceneSession3D::pump_prepare(f32 budget_ms) {
+    auto& d = *_data;
+    if (!d.preparing)
+        return d.pending ? ScenePreparing3D::Ready : ScenePreparing3D::None;
+    if (d.editing || d.in_frame)
+        return ScenePreparing3D::Loading; // (inside a callback: next time)
+    BoolScope busy(d.editing);
+    if (!d.preparing->models.pump(budget_ms))
+        return ScenePreparing3D::Loading;
+    // All there, or failed: a model that did fails the scene below, as it does in prepare. (The models are held until
+    // the scene has them.)
+    const auto preparing = std::move(d.preparing);
+    d.errors.clear();
+    try {
+        if (d.finish_candidate(*preparing->candidate)) {
+            d.pending = std::move(preparing->candidate);
+            return ScenePreparing3D::Ready;
+        }
+    } catch (const std::exception& error) {
+        d.errors.push_back("scene preparation: " + std::string(error.what()));
+    }
+    return ScenePreparing3D::Failed;
+}
+
+f32 SceneSession3D::prepare_progress() const {
+    return _data->preparing ? _data->preparing->models.progress() : _data->pending ? 1.0f : 0.0f;
+}
+
+std::unique_ptr<SceneSession3D::Data::State>
+SceneSession3D::Data::make_candidate(const std::filesystem::path& path, bool refresh_all_assets,
+                                     const std::vector<std::filesystem::path>& changed) {
+    auto& d = *this;
+    auto candidate = std::make_unique<Data::State>();
+    candidate->commands->world = &candidate->world;
+    candidate->commands->limit = d.options.max_pending_commands;
+    register_builtin_editor_components(candidate->world);
+    if (d.options.register_components)
+        d.options.register_components(candidate->world);
+    const auto source = (d.assets.root() / path).lexically_normal();
+    if (!candidate->asset.load(source, d.assets.root(), candidate->world.components(), d.options.limits)) {
+        append(d.errors, candidate->asset.diagnostics());
+        return nullptr;
+    }
+    if (refresh_all_assets) {
+        d.assets.clear();
+        d.collision_assets.clear();
+    } else if (d.current) {
+        for (const auto& file : changed) {
+            d.assets.invalidate(file);
+            d.collision_assets.invalidate(file);
+        }
+        // Also invalidate owning models if bounded cache metadata was evicted.
+        const auto invalidate = [&]<class T>() {
+            d.current->world.each([&](flecs::entity, const T& component) {
+                if (!component.model || component.asset.id.empty())
+                    return;
+                for (const auto& file : changed)
+                    if (std::ranges::find(component.model->source_files, file) != component.model->source_files.end()) {
+                        d.assets.invalidate(component.asset.id);
+                        break;
+                    }
+            });
+        };
+        invalidate.operator()<ModelRenderer3D>();
+        invalidate.operator()<SkinnedMeshRenderer3D>();
+    }
+    candidate->rendering = std::make_unique<WorldRenderState3D>(candidate->world);
+    // This host owns script execution. The additive instantiate_scene3d
+    // helper still rejects scripts for callers without a Lua lifecycle.
+    if (!candidate->asset.instantiate(candidate->world)) {
+        append(d.errors, candidate->asset.diagnostics());
+        return nullptr;
+    }
+    return candidate;
+}
+
+bool SceneSession3D::Data::finish_candidate(State& candidate) {
+    append(errors, resolve_render3d_assets(candidate.world, assets, options.particle_limits).diagnostics);
+    append(errors, resolve_animators3d(candidate.world, assets.root()).diagnostics);
+    if (!errors.empty())
+        return false;
+    if (options.physics) {
+        candidate.physics = std::make_unique<World3D>(*options.physics);
+        candidate.bodies = std::make_unique<WorldPhysicsState3D>(
+            candidate.world, *candidate.physics, WorldPhysicsState3DConfig{.debug = options.physics_debug});
+    }
+    candidate.commands->physics = candidate.physics.get();
+    candidate.commands->bodies = candidate.bodies.get();
+    if (options.initialize) {
+        auto context = candidate.context();
+        options.initialize(context);
+    }
+    return load_script(candidate) && bind_world(candidate);
 }
 
 Status3D SceneSession3D::activate() {
@@ -1215,6 +1299,7 @@ Status3D SceneSession3D::cancel() {
         return status3d(false, _data->errors);
     }
     _data->pending.reset();
+    _data->preparing.reset();
     _data->assets.trim();
     _data->collision_assets.trim();
     _data->errors.clear();
@@ -1232,6 +1317,7 @@ Status3D SceneSession3D::unload() {
         d.generation = ++d.next_generation;
     BoolScope busy(d.editing);
     d.pending.reset();
+    d.preparing.reset();
     if (d.current)
         d.exit_script(*d.current);
     d.current.reset();

@@ -2785,11 +2785,30 @@ under its usual lifetime rules. `trim()` removes expired lookup entries. `clear(
 fresh content, without invalidating existing consumers. File changes and pack remounts require this explicit invalidation.
 Invalid model loads return an empty handle and an error, and are retried on the next request.
 
-`Assets3D::Limits{.models = 128, .textures = 512}` bounds weak lookup metadata; oldest entries are forgotten when full, while
+`Assets3D::Limits{.models = 1024, .textures = 4096}` bounds weak lookup metadata; oldest entries are forgotten when full, while
 live handles remain valid. These limits do **not** cap the assets a game chooses to keep alive or total GPU memory. Zero
 disables the corresponding lookup cache. `stats()` reports entry counts, load attempts and cache hits; expired entries can
 remain in the counts until `trim()` or the next load. Loading and cache operations run on the renderer thread. Do not
-register these GPU loaders with `AssetServer` background workers; asynchronous decode/upload scheduling is separate work.
+register these GPU loaders with `AssetServer` background workers: `AssetPreload3D` loads them in the background.
+
+#### Loading in the background
+
+`AssetPreload3D` (`kin/render3d/asset_preload3d.hpp`) loads models while the game goes on. On a `JobSystem`'s threads it
+reads their files, decodes their pictures and builds their levels, clusters and lightmap UVs; each `pump(budget_ms)`, once
+a frame, sends some of it to the GPU, a texture or a mesh at a time, until the time is up.
+
+```cpp
+kin::AssetPreload3D load{assets, jobs};
+for (const auto& path : level_models) load.add(path);
+// Each frame:
+if (load.pump()) { start_level(); }          // assets.load_model(path) gives each at once
+else { draw_loading_bar(load.progress()); }
+```
+
+It holds what it has loaded, since `Assets3D` does not: keep it until the scene has its own handles. A single large
+texture or mesh is not cut, so a frame can take longer than its budget. At most 512 MB is read ahead of the uploads. A
+model that fails is in `errors()`, and `load_model` says the same of it. A whole scene loads this way with
+[`SceneSession3D::begin_prepare`](#loading-a-scene-in-the-background).
 
 For many static copies, build a complete model batch once rather than expanding its mesh parts in game code:
 
@@ -5085,6 +5104,31 @@ Parse, dependency, texture/upload, initialization, settings and body-creation fa
 discard the candidate and retain the active world's simulation state and view.
 `cancel` releases the candidate; `unload` releases both worlds. At most one candidate
 is retained. A new preparation replaces any previous candidate.
+
+#### Loading a scene in the background
+
+`prepare` and `load` stop the game until the scene is ready, seconds for a large one,
+long enough for Windows to call it not responding. `begin_prepare` does the same work
+while the active scene or a loading screen goes on:
+
+```cpp
+session.begin_prepare("levels/harbour.kinscene", jobs); // reads the scene file, starts the rest
+// Each frame, outside step() and render():
+switch (session.pump_prepare()) {            // about 4 ms of uploads, or the budget given
+case kin::ScenePreparing3D::Ready: session.activate(); break;
+case kin::ScenePreparing3D::Failed: report(kin::diagnostics3d_text(session.diagnostics())); break;
+default: draw_loading_screen(session.prepare_progress()); break;
+}
+```
+
+Its models are read and made ready on the threads of `jobs`, which must outlive it, and
+sent to the GPU a little a frame
+([`AssetPreload3D`](#loading-in-the-background)). When they are all there, one
+`pump_prepare` does the rest at once: materials, bodies, the script's `on_load`, and
+shaders. That frame is longer, so show something that stands still well. The result is
+the same scene `prepare` makes, and it fails for the same reasons, leaving the active
+one as it is. One scene is prepared at a time: another `begin_prepare`, a `prepare` or
+`load`, `cancel` and `unload` drop it.
 
 `generation()` changes on activation/unload. Entity handles and world/render/physics
 pointers from the old scene become invalid after the swap: reacquire entities with

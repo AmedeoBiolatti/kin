@@ -9,6 +9,10 @@ releases may change APIs.
 
 ### Added
 
+- 3D scenes load [in the background](rendering_3d.md#loading-a-scene-in-the-background): `SceneSession3D::begin_prepare`
+  reads and readies a scene's models on a `JobSystem`, and `pump_prepare` sends them to the GPU a few milliseconds a
+  frame, while a loading screen or the scene before goes on. `AssetPreload3D` does it for a list of models. `Assets3D`
+  remembers 1,024 models and 4,096 textures by default (128 and 512 before), enough for a large scene.
 - A scene's baked lighting keeps the lightmap UVs laid out for its models (`layouts.bin`), and the game uses them instead
   of laying them out at every start: it loads sooner, and the lightmaps fall where they were baked on every machine. A
   model changed since the bake is named in the log. **Bake a scene once more to add them**; older bakes load as before.
