@@ -299,6 +299,88 @@ and repeat `--require-group <name>` for each requirement. Static checks leave
 `run` null. A successful launch covers the startup path on that host. Keep
 gameplay, visual comparisons, OS baselines and hardware tests in the release suite.
 
+## Staging a verified game
+
+Use the archive and verification report from the same trusted build. Staging
+requires a passing runtime check, verifies the archive digest and installed
+inventory, and leaves the original files unchanged. Static checks and reference
+recordings cannot authorize staging.
+
+```sh
+python3 tools/distribute_game.py "$archive" --output out/packages \
+  --previous "$previous_archive" --steam-app-id "$app_id" --steam-depot-id "$depot_id"
+```
+
+By default the reports sit alongside the archives as `<stem>.verify.json`.
+Use `--verification` and `--previous-verification` for explicit paths. Omit
+`--previous` for a first release and both Steam flags for other stores.
+Each game, version, system and architecture gets a new directory. Existing
+releases are never overwritten. The directory includes the unchanged archive,
+verification report, unpacked `player/`, `distribution.json` and outer
+`SHA256SUMS`. Keep release manifests and their hashes in a trusted channel.
+
+### Desktop and Steam artifacts
+
+- On Linux install the contents of `player/` under `/opt/<target>` or the
+  absolute directory supplied with `--linux-prefix`. Install the generated
+  `.desktop` file in the user's or system's applications directory.
+- For Windows, staging writes an [NSIS](https://nsis.sourceforge.io/Docs/Chapter4.html)
+  script. Pass `--installer` with `makensis` on PATH to compile a per-user
+  installer with a Start menu shortcut and a version-specific uninstaller.
+  To sign and verify the installer on a Windows signing runner, add
+  `--sign-thumbprint THUMBPRINT --timestamp-url HTTPS_URL`. The certificate
+  must already be in the user's store. [SignTool](https://learn.microsoft.com/en-us/windows/win32/seccrypto/signtool)
+  signs with SHA-256 and checks the resulting signature. Use `--makensis`
+  and `--signtool` to select tools. Sign individual game binaries before
+  packaging if required. Staging preserves the verified executable bytes.
+- With both Steam IDs, `steam.vdf` maps only `player/` to one depot in
+  [SteamPipe preview mode](https://partner.steamgames.com/doc/sdk/uploading).
+  Review the mapping and test the preview with your Steamworks SDK.
+  The staging command never uploads a build or sets a live branch.
+
+### Incremental update and rollback
+
+Supplying another verified version for the same game and platform retains its
+original archive and proof in `rollback/`. Staging builds a ZIP update and
+reconstructs the new installation in a temporary directory to compare every
+file with the verified release. The update omits unchanged files, reuses
+unchanged assets inside a version-1 Kin pack and removes retired files by
+building a fresh installation. To exercise it independently, use the update
+name and digest from the trusted `distribution.json` for the new release.
+
+```sh
+python3 tools/game_update.py "$previous_archive" "$update" "$new_directory" --sha256 "$update_sha256"
+```
+
+The destination must be new. Switch to it after checking the result. To
+roll back, redeploy the retained archive. These operations cover installed
+content and binaries. Plan save compatibility separately.
+
+### Reusable distribution workflow
+
+An independent game's packaging job can upload the archive and its adjacent
+`.verify.json` as one artifact, then call
+[`game-distribution.yml`](../.github/workflows/game-distribution.yml) from the
+same workflow. Pin the workflow and tools to the reviewed Kin revision.
+
+```yaml
+jobs:
+  distribute:
+    needs: verify
+    uses: AmedeoBiolatti/kin/.github/workflows/game-distribution.yml@KIN_COMMIT
+    with:
+      kin-ref: KIN_COMMIT
+      artifact: verified-linux
+      archive: my_game-1.0.0-linux-x86_64.tar.gz
+```
+
+The optional `previous` input names an archive in the same artifact with
+its own proof. `installer: true` compiles an unsigned Windows installer.
+Supply `steam-app-id` and `steam-depot-id` together for depot preparation.
+Private repositories can pass a read-only `kin-read-token` secret.
+The [reusable workflow](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)
+uploads a distribution artifact for review. Publishing remains a separate step.
+
 ## What a shipping build changes
 
 `KIN_SHIPPING=ON`, which the `ship` preset sets, changes these defaults (in a
@@ -539,7 +621,7 @@ If a dependency moves a license file, configuring fails and names it.
 - Compressed or encrypted packs (images and sounds are already compressed; a
   pack only gathers them).
 - A pack appended to the executable, for a single-file game.
-- Installers, code signing, a Linux `.desktop` file, macOS bundles.
+- macOS bundles.
 
 ## Optional components and release optimization
 

@@ -19,6 +19,8 @@ from accept_desktop_release import extract, abi, readonly, snapshot
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
 import game_quality
+from distribute_game import windows
+from game_update import apply_update, pack_delta, restore_pack
 from package_checks import sha
 
 
@@ -96,6 +98,81 @@ class GameVerificationTests(unittest.TestCase):
                 packed.addfile(item)
             with self.subTest(name=name), self.assertRaises(ValueError):
                 extract(archive, self.root / "out")
+
+
+    def verified_player(self, version, system="Linux"):
+        self.archive = self.root / f"game-{version}.zip"
+        exe = "game.exe" if system == "Windows" else "game"
+        self.files["release.json"] = json.dumps(dict(schema="kin.release/1", target="game", executable=exe,
+            system=system, architecture="x86_64", version=version, content_directory="assets")).encode()
+        self.files[exe] = b"fixture"
+        self.package()
+        proof = dict(schema="kin.game-verification/1", status="passed", target="game", run={"frames": 10},
+                     package_sha256=sha(self.archive))
+        self.archive.with_suffix(".verify.json").write_text(json.dumps(proof))
+        return self.archive
+
+    def distribute(self, *args, passed=True):
+        run = subprocess.run([sys.executable, str(ROOT / "tools/distribute_game.py"), str(self.archive),
+                              "--output", str(self.root / "staging"), *map(str, args)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0 if passed else 1, run.stdout + run.stderr)
+        return Path(run.stdout.strip()) if passed else run.stderr
+
+    def test_release_and_rollback(self):
+        self.files["assets/retired.txt"] = b"old"
+        previous = self.verified_player("1.0")
+        del self.files["assets/retired.txt"]
+        self.files["assets/added.txt"] = b"new"
+        self.verified_player("2.0")
+        stage = self.distribute("--previous", previous, "--steam-app-id", 1100, "--steam-depot-id", 1101)
+        self.assertIn("Exec=/opt/game/game", (stage / "game.desktop").read_text())
+        self.assertIn('"Preview" "1"', (stage / "steam.vdf").read_text())
+        self.assertEqual(sha(stage / "rollback" / previous.name), sha(previous))
+        manifest = json.loads((stage / "distribution.json").read_bytes())
+        update = stage / manifest["update"]
+        with zipfile.ZipFile(update) as patch_file:
+            self.assertNotIn("update/files/game", patch_file.namelist())
+        with self.assertRaises(ValueError):
+            apply_update(self.archive, update, self.root / "wrong", manifest["update_sha256"])
+        self.assertFalse((self.root / "wrong").exists())
+        apply_update(previous, update, self.root / "restored", manifest["update_sha256"])
+        self.assertEqual(snapshot(self.root / "restored"), snapshot(stage / "player"))
+        self.assertFalse((self.root / "restored/assets/retired.txt").exists())
+        self.assertIn("already exists", self.distribute(passed=False))
+
+    def test_distribution_needs_runtime_proof(self):
+        self.verified_player("1.0")
+        receipt = self.archive.with_suffix(".verify.json")
+        data = json.loads(receipt.read_bytes())
+        for invalid in [dict(status="recorded"), dict(run=None), dict(package_sha256="wrong"), dict(status="failed")]:
+            receipt.write_text(json.dumps({**data, **invalid}))
+            self.assertIn("runtime verification", self.distribute(passed=False))
+        self.assertEqual(list((self.root / "staging").iterdir()), [])
+
+    def test_windows_installer(self):
+        self.verified_player("1.0", "Windows")
+        args = ["--installer"] if shutil.which("makensis") else []
+        folder = self.distribute(*args)
+        script = (folder / "installer.nsi").read_text(encoding="utf-8-sig")
+        self.assertIn("game.exe", script)
+        self.assertNotIn("RMDir /r", script)
+        if args:
+            self.assertEqual((folder / "game-1.0-setup.exe").read_bytes()[:2], b"MZ")
+
+    def test_signing_requires_a_successful_signature_check(self):
+        (self.root / "player").mkdir()
+        args = SimpleNamespace(installer=True, makensis="makensis", signtool="signtool",
+                               sign_thumbprint="a" * 40, timestamp_url="https://timestamp.invalid")
+        (self.root / "game-1.0-setup.exe").write_bytes(b"fixture")
+        game = dict(target="game", version="1.0", executable="game.exe")
+        def verify(command, **options):
+            if command[:2] == ["signtool", "verify"]:
+                raise subprocess.CalledProcessError(1, command)
+        with patch("distribute_game.subprocess.run", side_effect=verify) as execute:
+            with self.assertRaises(subprocess.CalledProcessError):
+                windows(self.root, game, args)
+        self.assertIn(args.sign_thumbprint, execute.call_args_list[1].args[0])
+        self.assertIn(args.timestamp_url, execute.call_args_list[1].args[0])
 
 
 class QualityTests(unittest.TestCase):
@@ -227,6 +304,21 @@ class ReleaseAcceptanceTests(unittest.TestCase):
         write('good', 0)
         with self.assertRaisesRegex(ValueError, 'checksum'):
             extract_content_pack(pack, self.root/'bad')
+
+    def test_shifted_pack_assets_reused(self):
+        import struct
+        import zlib
+        old, new = self.root / "old.kinpak", self.root / "new.kinpak"
+        for path, first in [(old, b"x"), (new, b"longer")]:
+            payload = first + b"stable" * 1000
+            index = b""
+            for name, pos, blob in [(b"a", 32, first), (b"b", 32 + len(first), payload[len(first):])]:
+                index += struct.pack("<QQII", pos, len(blob), zlib.crc32(blob), len(name)) + name
+            header = struct.pack("<8sIIQII", b"KINPAK\x1a\n", 1, 2, 32 + len(payload), len(index), zlib.crc32(index))
+            path.write_bytes(header + payload + index)
+        spans, payload = pack_delta(old, new)
+        self.assertLess(len(payload), 200)
+        self.assertEqual(restore_pack(old.read_bytes(), payload, spans), new.read_bytes())
 
     def test_abi_limits_use_numeric_versions(self):
         (self.root/'game').write_bytes(b'\x7fELF')
