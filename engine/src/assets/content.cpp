@@ -516,7 +516,7 @@ namespace {
 bool glob_matches(std::string_view pattern, std::string_view text) {
     std::size_t p = 0, t = 0, star = std::string_view::npos, resume = 0;
     while (t < text.size()) {
-        if (p < pattern.size() && (pattern[p] == '?' || pattern[p] == text[t])) {
+        if (p < pattern.size() && pattern[p] != '*' && (pattern[p] == '?' || pattern[p] == text[t])) {
             ++p;
             ++t;
         } else if (p < pattern.size() && pattern[p] == '*') {
@@ -558,9 +558,14 @@ bool content_pack_excludes(std::string_view path, std::span<const std::string> e
     if (is_editor_source_file(name)) {
         return true;
     }
-    return std::ranges::any_of(exclude, [&](const std::string& pattern) {
-        return glob_matches(pattern, pattern.find('/') != std::string::npos ? path : name);
-    });
+    return std::ranges::any_of(exclude,
+                               [&](const std::string& pattern) { return content_pattern_matches(pattern, path); });
+}
+
+bool content_pattern_matches(std::string_view pattern, std::string_view path) {
+    const std::size_t slash = path.rfind('/');
+    const bool whole = pattern.find('/') != std::string_view::npos || slash == std::string_view::npos;
+    return glob_matches(pattern, whole ? path : path.substr(slash + 1));
 }
 
 ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, const std::filesystem::path& out,
@@ -622,7 +627,12 @@ ContentPackWriteResult write_content_pack(const std::filesystem::path& dir, cons
     u64 offset = HeaderSize;
     std::string index;
     for (const Source& source : sources) {
-        const std::optional<std::string> bytes = read_disk_file(source.file);
+        std::optional<std::string> bytes = read_disk_file(source.file);
+        if (bytes && options.replace) {
+            if (std::optional<std::string> other = options.replace(source.path, *bytes)) {
+                bytes = std::move(other);
+            }
+        }
         if (!bytes) {
             result.error = "cannot read " + source.file.string();
             file.close();

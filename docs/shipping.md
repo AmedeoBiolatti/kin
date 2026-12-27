@@ -35,6 +35,7 @@ kin_game(my_game TITLE "My Game")   # content/ beside this CMakeLists.txt
 | `ICON <file.ico>` | none | The Windows executable's icon |
 | `FILES <file>...` | none | More files to ship beside the executable (a readme) |
 | `PACK_EXCLUDE <pattern>...` | none | Content files to leave out of the package, besides editor sources ([Packs](#packs)) |
+| `COMPRESS_TEXTURES <pattern>=<use>...` | none | Images its pack holds compressed for the GPU ([Compressed textures](#compressed-textures)) |
 | `INFO <file>` | none | A game info file (`project.kin`): `TITLE`, `VERSION` and `ICON` default to its `title`, `version` and `icon` |
 | `NO_CONTENT` | | The game has no content folder |
 
@@ -136,10 +137,46 @@ one. The same files stay out of a loose `<name>/` folder (`KIN_PACK_CONTENT=OFF`
 ```sh
 kin_pack create content/ my_game.kinpak   # skipped when the pack is up to date (--force)
 kin_pack create content/ my_game.kinpak --exclude "docs/*"   # more files left out
+kin_pack create content/ my_game.kinpak --texture "*_normal.png=normal"   # images compressed
 kin_pack list my_game.kinpak              # size and path of each file
 kin_pack verify my_game.kinpak            # every file against its checksum
 kin_pack extract my_game.kinpak out/      # back to a folder
 ```
+
+### Compressed textures
+
+A 4096 x 4096 PNG takes 85 MB of graphics memory with its mips, and has to be
+decoded at every start. Compressed for the GPU it takes a quarter of that, and is
+only read. `kin_game` compresses the images you name as it makes the pack:
+
+```cmake
+kin_game(my_game COMPRESS_TEXTURES
+    "ground/*=keep"             # the first pattern that names a file has it
+    "*_albedo.png=colour" "*_normal.png=normal" "*_surface.png=data")
+```
+
+| Use | For | Format |
+|---|---|---|
+| `colour` | Base colour, emission, sprites, with or without alpha | BC7, sRGB |
+| `normal` | Tangent-space normal maps whose shader makes z from x and y, as kin's do | BC5 |
+| `data` | Roughness, metalness, occlusion, masks; normal maps whose z is read | BC7 |
+| `keep` | Files a later pattern would name | As it is |
+
+- **The content stays as it is.** An image keeps its name in the pack, and kin's
+  loaders go by what a file holds: models, materials, sprites, `Assets3D` and
+  `Assets2D` need no change. Code that makes its own textures reads them with
+  `load_texture_image` and `Renderer2D::create_texture`
+  ([assets](assets.md#compressed-textures)).
+- **Compared with the original.** An image that would show the difference (under
+  35 dB) goes in as it is, and the build says so. Images that pack unrelated maps
+  in their four channels often do.
+- **Only what changed is compressed again.** The results are kept beside the pack,
+  in `<pack>.textures/`.
+- **Not for images the game reads pixels of** (`load_image`, height maps), nor for
+  a game that must run without SDL_GPU: SDL_Renderer has no such textures. Images
+  inside `.glb` files stay as they are. Packs for phones and browsers are not
+  compressed.
+- The pack grows, as a PNG is smaller than its compressed texture.
 
 Packs can also be mounted by hand, for example a mod or a DLC over the base
 content:

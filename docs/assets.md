@@ -378,7 +378,8 @@ PNG and JPEG textures are decoded to RGBA8 (4 bytes a texel) and given their
 mips on the GPU. A texture can instead come already compressed, as the GPU
 keeps it: a **KTX2** or **DDS** file of a block format, which the GPU decodes as
 it samples, in a quarter to an eighth of the memory, with the mip chain the
-tool made. Kin reads these files; it has no encoder, so they are made by a tool.
+tool made. A game's pack can compress its images itself, under their own names
+([shipping](shipping.md#compressed-textures)); or a tool makes the files.
 
 | Format | `TextureFormat` | Bytes a 4 x 4 block | For |
 | --- | --- | --- | --- |
@@ -403,9 +404,19 @@ if (image) {
 }
 ```
 
-In 3D, `Assets3D::load_texture` reads a `.ktx2` or `.dds` path this way, and a
-glTF model's image that is a KTX2 or DDS file is uploaded as it is (see
-[3D rendering](rendering_3d.md#direct-loading-and-reload)).
+`load_texture_image` reads either kind of file, going by its bytes and not its
+name, so the same code loads `rock.png` from the source folder and from a pack
+that holds it compressed:
+
+```cpp
+// On a worker (thread-safe; throws std::runtime_error when it cannot be read):
+kin::TextureImage rock = kin::load_texture_image(root / "rock.png");
+// On the render thread; false for data such as normals and roughness:
+kin::Texture texture = renderer.create_texture(rock, /*srgb=*/true);
+```
+
+`Assets3D::load_texture`, `Assets2D::texture` and a glTF model's images do the
+same (see [3D rendering](rendering_3d.md#direct-loading-and-reload)).
 
 - A KTX2 file holds one 2D texture (not an array, a cube map or a 3D texture)
   of a format above, without supercompression. Basis Universal files (ETC1S or

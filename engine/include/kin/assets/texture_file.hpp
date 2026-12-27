@@ -1,19 +1,22 @@
 #pragma once
 
+#include <kin/assets/image.hpp>
 #include <kin/core/types.hpp>
 #include <kin/renderer/texture.hpp>
 
+#include <filesystem>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace kin {
 
 // A texture as the GPU stores it: block-compressed texels with their mip chain,
 // read from a KTX2 or DDS file (decode_compressed_image) and made into a texture
-// by Renderer2D::create_texture_compressed. kin has no encoder: the files come
-// from a tool (docs/assets.md).
+// by Renderer2D::create_texture_compressed. Games hold no encoder: the files come
+// from a tool, kin_pack's (kin_game's COMPRESS_TEXTURES) or another (docs/assets.md).
 struct CompressedImage {
     // One mip level: its size in texels and its blocks, row by row from the top,
     // tightly packed (texture_level_bytes of them).
@@ -49,5 +52,22 @@ std::optional<CompressedImage> decode_ktx2(std::span<const u8> bytes, std::strin
 std::optional<CompressedImage> decode_dds(std::span<const u8> bytes, std::string* error = nullptr);
 // decode_ktx2 or decode_dds, by the file's first bytes.
 std::optional<CompressedImage> decode_compressed_image(std::span<const u8> bytes, std::string* error = nullptr);
+
+// What a texture is made of (Renderer2D::create_texture): an ordinary image's
+// pixels or a compressed file's blocks. Which is up to the file's bytes, not its
+// name, as a pack may hold "rock.png" compressed (kin_game's COMPRESS_TEXTURES).
+// Read it on a worker, and make the texture on the render thread.
+struct TextureImage {
+    Image pixels;
+    std::optional<CompressedImage> compressed;
+
+    bool valid() const { return compressed ? compressed->valid() : pixels.valid(); }
+    Vec2i size() const { return compressed ? compressed->size : pixels.size; }
+};
+
+// Throws std::runtime_error, saying why, for a file that cannot be read.
+TextureImage load_texture_image(const std::filesystem::path& path);
+// Not valid, the reason logged, for bytes that are no image; `name` is for the log.
+TextureImage decode_texture_image(std::span<const u8> bytes, std::string_view name = "image");
 
 } // namespace kin

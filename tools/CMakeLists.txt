@@ -1,7 +1,17 @@
 # kin_pack: makes, lists, checks and unpacks .kinpak content packs
 # (docs/shipping.md). kin_game's <game>_content targets run it.
+# (bc7enc: kin_pack/bc7enc/README.md)
+add_library(kin_texture_encode STATIC EXCLUDE_FROM_ALL
+    kin_pack/texture_encode.cpp kin_pack/bc7enc/bc7enc.cpp kin_pack/bc7enc/bc7decomp.cpp)
+target_include_directories(kin_texture_encode PUBLIC kin_pack)
+target_include_directories(kin_texture_encode SYSTEM PUBLIC kin_pack/bc7enc)
+target_link_libraries(kin_texture_encode PUBLIC kin::engine)
+set_source_files_properties(kin_pack/bc7enc/bc7enc.cpp kin_pack/bc7enc/bc7decomp.cpp
+    PROPERTIES COMPILE_OPTIONS "$<IF:$<CXX_COMPILER_ID:MSVC>,/w,-w>")
+kin_enable_release_optimizations(kin_texture_encode)
+
 add_executable(kin_pack kin_pack/main.cpp)
-target_link_libraries(kin_pack PRIVATE kin::engine)
+target_link_libraries(kin_pack PRIVATE kin::engine kin_texture_encode)
 target_compile_options(kin_pack PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall -Wextra -Wpedantic>
     $<$<CXX_COMPILER_ID:MSVC>:/W4>

@@ -37,6 +37,7 @@ class IRenderer2DBackend;
 class IRendererBackend3D;
 class JobSystem;
 struct CompressedImage;
+struct TextureImage;
 
 // Selects the backend included by KIN_RENDERER. `auto` tries SDL_GPU when
 // allow_gpu is true, then falls back to SDL_Renderer. KIN_RENDER_BACKEND=sdl/gpu
@@ -334,6 +335,11 @@ public:
     // SDL_Renderer backend has none; few desktop GPUs have ASTC), said once a
     // format.
     Texture create_texture_compressed(const CompressedImage& image);
+    // A texture of an image of either kind (load_texture_image): pixels as
+    // create_texture_from_rgba makes them for colour (`srgb`), else as plain
+    // RGBA8; a compressed one as its file has it (a warning when it is not what
+    // `srgb` says).
+    Texture create_texture(const TextureImage& image, bool srgb);
     // Replace part of a texture in place: the `size` texels at `at` from `pixels`,
     // tightly packed in the texture's format (texture_format_bytes each). Much cheaper
     // than making the texture again when only part of it changes. False when the
