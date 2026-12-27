@@ -25,7 +25,7 @@ PATTERNS = (
     "engine/src/ecs/render3d.cpp",
     "engine/src/ecs/scene3d*.cpp",
     "engine/src/ecs/animator3d_asset.cpp",
-    "engine/src/ecs/particles3d_asset.cpp",
+    "engine/src/ecs/particles3d_*.*pp",
     "engine/src/ecs/joint_attachment3d.cpp",
     "tests/render3d*.cpp",
     "tests/*assets3d_tests.cpp",

@@ -1,4 +1,3 @@
-#include "history3d.hpp"
 #include "model_bounds3d.hpp"
 
 #include <kin/assets/bake_cache.hpp>
@@ -1827,46 +1826,6 @@ Result3D<ModelData3D> read_model_clips(const std::filesystem::path& path) {
     return result3d(std::move(value));
 }
 
-const AnimClip3D* Model3D::find_clip(std::string_view name, u32 skeleton) const {
-    for (const AnimClip3D& clip : clips) {
-        if (clip.skeleton == skeleton && clip.name == name) {
-            return &clip;
-        }
-    }
-    return nullptr;
-}
-
-Status3D apply_clip_morphs(Renderer3D& renderer, const Model3D& model, const AnimClip3D& clip, f32 time, bool loop) {
-    if (clip.morphs.empty())
-        return {};
-    const f32 at = clip_time(clip, time, loop);
-    std::vector<f32> weights;
-    Diagnostics3D errors;
-    for (const MorphChannel3D& channel : clip.morphs) {
-        sample_morph_channel(channel, at, weights);
-        for (f32& w : weights)
-            w = std::isfinite(w) ? std::clamp(w, -1.0f, 1.0f) : 0.0f;
-        for (const u32 part : channel.parts) {
-            if (part >= model.parts.size() || model.parts[part].mesh.morph_target_count() != weights.size())
-                continue;
-            if (const Status3D status = renderer.set_morph_weights(model.parts[part].mesh, weights); !status)
-                errors.insert(errors.end(), status.diagnostics.begin(), status.diagnostics.end());
-        }
-    }
-    return status3d(errors.empty(), std::move(errors));
-}
-
-Mat4f Model3D::part_transform(std::size_t part, std::span<const Mat4f> node_matrices) const {
-    if (part >= parts.size()) {
-        return {};
-    }
-    const ModelPart3D& p = parts[part];
-    if (p.node < 0 || static_cast<std::size_t>(p.node) >= node_matrices.size()) {
-        return p.transform;
-    }
-    return node_matrices[static_cast<std::size_t>(p.node)] * p.node_offset;
-}
-
 Result3D<Model3D> Renderer3D::load_model(const std::filesystem::path& path) {
     auto value = load_model_operation(path);
     return result3d(std::move(value), _errors);
@@ -1920,40 +1879,6 @@ Model3D Renderer3D::load_model_shared(const std::filesystem::path& path, const M
         *error = why;
     }
     return model;
-}
-
-Status3D Scene3D::draw(const Model3D& model, const Mat4f& transform, Color tint, u32 id, u64 history_id) {
-    const bool accepted = draw_operation(model, transform, tint, id, history_id);
-    return status3d(accepted, _errors);
-}
-
-bool Scene3D::draw_operation(const Model3D& model, const Mat4f& transform, Color tint, u32 id, u64 history_id) {
-    if (!_errors.empty())
-        return false;
-    draw_operation(model, transform, tint, id, std::span<const Material3D>{}, history_id);
-    return _errors.empty();
-}
-Status3D Scene3D::draw(const Model3D& model, const Mat4f& transform, Color tint, u32 id,
-                       std::span<const Material3D> materials, u64 history_id) {
-    const bool accepted = draw_operation(model, transform, tint, id, materials, history_id);
-    return status3d(accepted, _errors);
-}
-
-bool Scene3D::draw_operation(const Model3D& model, const Mat4f& transform, Color tint, u32 id,
-                             std::span<const Material3D> materials, u64 history_id) {
-    if (!_errors.empty())
-        return false;
-    if (!materials.empty() && materials.size() != model.parts.size())
-        return fail_submission("material count must match model parts");
-    if (model.parts.size() > std::numeric_limits<u32>::max() ||
-        _instances.size() > std::numeric_limits<u32>::max() - model.parts.size())
-        return fail_submission("model submission exceeds the draw index range");
-    for (size_t i = 0; i < model.parts.size(); ++i) {
-        const auto& part = model.parts[i];
-        draw_operation(part.mesh, transform * part.transform, materials.empty() ? part.material : materials[i], tint,
-                       id, detail::part_history3d(history_id, i));
-    }
-    return _errors.empty();
 }
 
 ModelFile3D::ModelFile3D(Renderer3D& renderer, std::filesystem::path path, const MeshOptions3D& options)
