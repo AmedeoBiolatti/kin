@@ -63,9 +63,16 @@ bool fail_submission = false;
 SDL_GPUCommandBuffer* consumed = nullptr;
 int fail_shader = 0;
 #ifdef KIN_EXPERIMENTAL_3D
-const unsigned char* rejected_compute = nullptr;
+std::atomic<const unsigned char*> rejected_shader{};
 std::atomic<int> rejections{};
 std::atomic<int> compute_attempts{};
+
+bool reject_shader(const unsigned char* code) {
+    if (!code || code != rejected_shader.load())
+        return false;
+    ++rejections;
+    return true;
+}
 #endif
 }
 extern "C" {
@@ -86,6 +93,12 @@ bool SDLCALL __wrap_SDL_CancelGPUCommandBuffer(SDL_GPUCommandBuffer* commands) {
     return __real_SDL_CancelGPUCommandBuffer(commands);
 }
 SDL_GPUShader* SDLCALL __wrap_SDL_CreateGPUShader(SDL_GPUDevice* device, const SDL_GPUShaderCreateInfo* info) {
+#ifdef KIN_EXPERIMENTAL_3D
+    if (reject_shader(info->code)) {
+        SDL_SetError("simulated shader failure");
+        return nullptr;
+    }
+#endif
     if (fail_shader && --fail_shader == 0) {
         SDL_SetError("simulated shader failure");
         return nullptr;
@@ -98,8 +111,7 @@ SDL_GPUComputePipeline* SDLCALL __real_SDL_CreateGPUComputePipeline(SDL_GPUDevic
 SDL_GPUComputePipeline* SDLCALL __wrap_SDL_CreateGPUComputePipeline(SDL_GPUDevice* device,
                                                                   const SDL_GPUComputePipelineCreateInfo* info) {
     ++compute_attempts;
-    if (rejected_compute && info->code == rejected_compute) {
-        ++rejections;
+    if (reject_shader(info->code)) {
         SDL_SetError("simulated compute pipeline failure");
         return nullptr;
     }
@@ -163,12 +175,16 @@ std::unique_ptr<kin::Renderer2D> try_create_gpu_renderer(kin::Window& window, st
 void test_independent_effects(kin::Window& window) {
     // Count driver calls, including those from worker threads, independently of the renderer's stats.
     kin::RendererCapabilities3D baseline{};
-    for (std::string_view reject : {"", "contact.comp.spv", "gtao.comp.spv", "taa.comp.spv"}) {
+    for (std::string_view reject :
+         {"", "contact.comp.spv", "gtao.comp.spv", "taa.comp.spv", "particle_temporal.vert.spv"}) {
+        const bool reject_particle = reject == "particle_temporal.vert.spv";
+        if (reject_particle && (!baseline.particles || !baseline.temporal_aa))
+            continue;
         std::string reason;
         auto renderer = try_create_gpu_renderer(window, reason);
         assert(renderer);
         rejections = compute_attempts = 0;
-        rejected_compute = reject.empty() ? nullptr : kin::gpu::embedded_gpu_shader(reject).data();
+        rejected_shader = reject.empty() ? nullptr : kin::gpu::embedded_gpu_shader(reject).data();
         kin::Renderer3D three{*renderer};
         assert(three.available());
         auto view = three.create_view({64, 64}, {.samples = 1}).value_or({});
@@ -217,6 +233,8 @@ void test_independent_effects(kin::Window& window) {
         const bool contact = baseline.contact_shadows && reject != "contact.comp.spv";
         assert(caps.ambient_occlusion == ao && caps.contact_shadows == contact);
         assert(caps.temporal_aa == (baseline.temporal_aa && reject != "taa.comp.spv"));
+        if (reject_particle)
+            assert(!caps.particles && !caps.gpu_particles && !caps.surface_particles);
         assert(caps.decals == baseline.decals && caps.geometry_pass == baseline.geometry_pass);
         assert(caps.camera_filter == baseline.camera_filter && caps.subsurface == baseline.subsurface);
         assert(caps.depth_of_field == baseline.depth_of_field && caps.glow == baseline.glow);
@@ -237,9 +255,9 @@ void test_independent_effects(kin::Window& window) {
         }
         if ((reject == "contact.comp.spv" && supported.contact_shadows) ||
             (reject == "gtao.comp.spv" && supported.ambient_occlusion) ||
-            (reject == "taa.comp.spv" && supported.temporal_aa))
-            assert(rejected_compute && rejections == 1);
-        rejected_compute = nullptr;
+            (reject == "taa.comp.spv" && supported.temporal_aa) || reject_particle)
+            assert(rejected_shader && rejections == 1);
+        rejected_shader = nullptr;
     }
 }
 #endif

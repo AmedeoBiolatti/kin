@@ -50,6 +50,9 @@ class ShaderBuildTests(unittest.TestCase):
             self.assertTrue(two < core < full)
             self.assertNotIn("mesh.vert", two)
             self.assertIn("mesh.vert", core)
+            self.assertTrue({"taa.comp", "taau.comp", "taa_reactive.frag"} <= core)
+            self.assertFalse(any(name.startswith("particle") for name in core))
+            self.assertIn("particle_temporal.vert", inventory("particles"))
             self.assertEqual(full, inventory("all"))
             self.assertEqual(inventory(vulkan=True), {
                 path.stem for path in (ROOT / "engine/shaders").glob("*.glsl")
