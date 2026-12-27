@@ -1034,7 +1034,10 @@ struct SceneAppSession::Impl {
         // The pipelines an earlier windowed run made, made again while this one
         // loads; this run's, kept for the next.
 
-        if (window.mode != AppMode::Headless) {
+        if (window.mode == AppMode::Headless && eval_telemetry) {
+            if (const auto* path = std::getenv("KIN_EVAL_PIPELINE_FILE"); path && *path)
+                pipeline_file = path;
+        } else if (window.mode != AppMode::Headless) {
             if (config.pipeline_record_path) {
                 pipeline_file = *config.pipeline_record_path;
             } else {
@@ -1228,7 +1231,14 @@ struct SceneAppSession::Impl {
                     if (!pipeline_file.empty()) {
                         std::ifstream in{pipeline_file};
                         const std::string record{std::istreambuf_iterator<char>{in}, std::istreambuf_iterator<char>{}};
+                        const auto start = eval_telemetry ? std::chrono::steady_clock::now()
+                                                          : std::chrono::steady_clock::time_point{};
                         ctx.renderer.prewarm_pipelines(record);
+                        if (eval_telemetry && record.starts_with("kin.pipelines/1\n")) {
+                            const auto elapsed = std::chrono::steady_clock::now() - start;
+                            eval_telemetry.pipeline_prewarm_ms =
+                                std::chrono::duration<double, std::milli>(elapsed).count();
+                        }
                     }
                 }
                 prepare_frame(ctx);

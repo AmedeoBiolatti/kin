@@ -1,4 +1,5 @@
 """Deterministic game captures and independent timing passes for verify_game."""
+import json
 import math
 from pathlib import Path
 import platform
@@ -8,11 +9,13 @@ import subprocess
 import tempfile
 
 from eval.kineval import common, metrics
+from eval.kineval.report import paired_change
 from package_checks import sha
 from report_game_assets import fields
 
 BUDGETS = ("startup_ms", "frame_p95_ms", "frame_p99_ms", "frame_max_ms", "ram_mb",
-           "gpu_resources_mb", "package_mb")
+           "gpu_resources_mb", "package_mb", "ram_growth_mb", "gpu_growth_mb", "hitches",
+           "pipeline_prewarm_ms", "pipeline_creation_ms", "allocation_failures")
 VISUAL = ("channel_tolerance", "max_changed_pixels", "min_ssim", "max_temporal_error_levels")
 
 
@@ -29,7 +32,8 @@ def cases(config):
     seen = set()
     for case in config["cases"]:
         fields(case, ("name", "scene", "camera", "args", "seed", "frames", "capture_frames", "warmup_frames",
-                      "repeats", "timeout_seconds", "budgets", "windows", "fps", *VISUAL), "quality case")
+                      "repeats", "timeout_seconds", "budgets", "windows", "fps", "cache", "hitch_ms",
+                      *VISUAL), "quality case")
         name = common.identifier(case["name"])
         if name.casefold() in seen:
             raise ValueError(f"Duplicate case {name}")
@@ -49,6 +53,9 @@ def cases(config):
                 or captures != sorted(set(captures))):
             raise ValueError(f"{name} needs unique increasing capture frames within the run")
         budgets = {**defaults, **limits(case.get("budgets", {}))}
+        cache = case.get("cache", "default")
+        if cache not in ("cold", "warm", "default") or ("pipeline_prewarm_ms" in budgets and cache != "warm"):
+            raise ValueError("Use default, cold or warm cache. Pipeline prewarm requires warm cache")
         windows = {}
         if not isinstance(case.get("windows", []), list):
             raise ValueError(f"{name} needs a list of measurement windows")
@@ -67,6 +74,7 @@ def cases(config):
         if "max_temporal_error_levels" in case and len(captures) < 2:
             raise ValueError(f"{name} needs multiple captures for temporal comparison")
         yield dict(name=name, scene=case["scene"], camera=case.get("camera"), args=args, windows=windows,
+                   cache=cache, hitch_ms=common.number(case.get("hitch_ms", 50), "hitch_ms", 0),
                    fps=common.number(case.get("fps", 60), "fps", .001),
                    seed=common.number(case.get("seed", 7), "seed", 0, 2**64 - 1, integer=True),
                    frames=frames, capture_frames=captures, budgets=budgets,
@@ -101,6 +109,18 @@ def measure(path, case):
         if key in rows[-1]["memory"]:
             peak = max(common.number(r["memory"][key], key, 0) for r in rows)
             result[name] = peak / 1048576
+    result["hitches"] = sum(t > case["hitch_ms"] for t in times)
+    if "pipeline_prewarm_ms" in rows[0]:
+        result["pipeline_prewarm_ms"] = common.number(rows[0]["pipeline_prewarm_ms"], "pipeline_prewarm_ms", 0)
+    if "allocation_failures" in rows[-1]["memory"]:
+        result["allocation_failures"] = common.number(rows[-1]["memory"]["allocation_failures"], "failures", 0)
+    for metric, field in (("ram_growth_mb", "rss_bytes"), ("gpu_growth_mb", "owned_bytes")):
+        if metric == "gpu_growth_mb" and "gpu_resources_mb" not in result:
+            continue
+        if len(times) > 1 and field in rows[-1]["memory"]:
+            start = common.number(rows[case["warmup"]]["memory"][field], field, 0)
+            end = common.number(rows[-1]["memory"][field], field, 0)
+            result[metric] = max(0, end - start) / 1048576
     return result
 
 
@@ -175,7 +195,10 @@ def play(binary, env, work, case, capture):
         raise ValueError(f"Expected active scene {case['scene']}")
     if case["camera"] and run["scenes"][-1]["state"].get("camera") != case["camera"]:
         raise ValueError(f"Game did not confirm camera {case['camera']}")
-    if capture and run.get("ui_overflow"):
+    if case.get("require_physical") and (not device or
+            run["scenes"][-1]["state"].get("graphics", {}).get("software") is not False):
+        raise common.Unsupported("A confirmed physical GPU is required")
+    if run.get("ui_overflow"):
         raise ValueError(f"UI overflow: {run['ui_overflow'][0]}")
     return device
 
@@ -199,7 +222,81 @@ def check_budgets(case, measurements, previous, threshold, failures):
     return summary
 
 
-def run_suite(binary, env, identity, args, report):
+def trial(player, case, work, item):
+    binary, env, archive = player
+    if case["cache"] != "default":
+        cache = work.with_name(work.name + "-cache")
+        cache.mkdir()
+        env = dict(env, KIN_EVAL_PIPELINE_FILE=str(cache / "pipelines.txt"), XDG_CACHE_HOME=str(cache),
+                   MESA_SHADER_CACHE_DIR=str(cache), __GL_SHADER_DISK_CACHE_PATH=str(cache))
+        if case["cache"] == "warm":
+            play(binary, env, work.with_name(work.name + "-prime"), case, False)
+    if "pipeline_creation_ms" in case["budgets"]:
+        env = dict(env, KIN_LOG_LEVEL="debug")
+    device = play(binary, env, work, case, False)
+    if item.setdefault("device", device) != device:
+        raise ValueError("Renderer device changed between trials")
+    measured = measure(work / "frames.jsonl", case)
+    if "pipeline_creation_ms" in case["budgets"]:
+        with (work / "player.log").open(encoding="utf-8") as log:
+            events = (json.loads(line) for line in log)
+            times = [common.number(float(e["fields"]["ms"]), "pipeline ms", 0) for e in events
+                     if e.get("category") == "render" and e.get("message") == "pipeline created"]
+        if times:
+            measured.update(pipeline_creation_ms=sum(times), pipelines_created=len(times))
+    measured["package_mb"] = archive.stat().st_size / 1048576
+    return measured
+
+
+def comparison(reference, candidate, threshold):
+    if len(reference) != len(candidate) or len(candidate) < 3:
+        return dict(status="inconclusive", reason="Need at least three complete pairs")
+    if any(v == 0 for v in reference):
+        if all(v == 0 for v in reference + candidate):
+            return dict(status="passed", runs=len(reference), percent=0)
+        if all(v == 0 for v in reference) and all(v > 0 for v in candidate):
+            return dict(status="regressed", reason="Consistently positive against zero")
+        return dict(status="inconclusive", reason="Intermittent zero baseline")
+    delta = paired_change(dict(enumerate(reference)), dict(enumerate(candidate)))
+    low, high = delta["interval_percent"]
+    status = "regressed" if low > threshold else "passed" if high <= threshold else "inconclusive"
+    return dict(delta, status=status, threshold_percent=threshold)
+
+
+def benchmark(candidate, opponent, case, folder, item, previous, threshold):
+    failures = item["failures"]
+    name = case["name"]
+    for index in range(case["repeats"]):
+        players = [("run", candidate, item["runs"])]
+        if opponent:
+            players.append(("base", opponent, item.setdefault("baseline_runs", [])))
+            if index % 2 == 0:
+                players.reverse()
+        for label, player, rows in players:
+            rows.append(trial(player, case, folder / f"{label}-{index + 1}", item))
+    if previous is not None and previous["cases"][name].get("device") != item["device"]:
+        raise ValueError("Renderer device differs from the baseline")
+    prior = previous["cases"][name]["budgets"] if previous is not None else None
+    summary = item["budgets"] = check_budgets(case, item["runs"], prior, threshold, failures)
+    regressed = bool(failures)
+    for metric in case["budgets"]:
+        group = item.get("baseline_runs", [])
+        if metric not in summary or any(metric not in row for row in group):
+            raise common.Unsupported("Missing counter " + metric)
+        if opponent:
+            change = comparison([r[metric] for r in group], [r[metric] for r in item["runs"]], threshold)
+            summary[metric]["comparison"] = change
+            if change["status"] != "passed":
+                failures.append(f"{metric} paired comparison {change['status']}")
+                if change["status"] == "inconclusive":
+                    item["unstable"] = True
+                else:
+                    regressed = True
+    if regressed:
+        item["status"] = "regressed"
+
+
+def run_suite(binary, env, identity, args, report, opponent=None):
     try:
         config = common.read_json(args.quality)
         scenarios = list(cases(config))
@@ -215,6 +312,10 @@ def run_suite(binary, env, identity, args, report):
                    suite=common.fingerprint(config))
         result = report["quality"] = dict(**key, directory=str(output), recording=args.record, cases={})
         previous = None
+        if opponent:
+            if not any(case["budgets"] for case in scenarios):
+                raise ValueError("Paired comparisons require performance budgets")
+            result["baseline_sha256"] = sha(opponent[2])
         if args.baseline:
             baseline = common.read_json(args.baseline)
             previous = baseline.get("quality") if isinstance(baseline, dict) else None
@@ -229,6 +330,7 @@ def run_suite(binary, env, identity, args, report):
             from game_references import validate
             result["references"] = validate(refs, args.reference_sha256, key, scenarios)
         for case in scenarios:
+            case["require_physical"] = getattr(args, "require_physical_gpu", False)
             name = case["name"]
             folder = output / name
             failures = []
@@ -236,18 +338,7 @@ def run_suite(binary, env, identity, args, report):
             folder.mkdir()
             try:
                 if case["budgets"] and not args.record:
-                    for index in range(case["repeats"]):
-                        work = folder / f"run-{index + 1}"
-                        device = play(binary, env, work, case, False)
-                        if item.setdefault("device", device) != device:
-                            raise ValueError("Renderer device changed between repetitions")
-                        if previous is not None and previous["cases"][name].get("device") != device:
-                            raise ValueError("Renderer device differs from the baseline")
-                        measured = measure(work / "frames.jsonl", case)
-                        measured["package_mb"] = args.archive.stat().st_size / 1048576
-                        item["runs"].append(measured)
-                    prior = previous["cases"][name]["budgets"] if previous is not None else None
-                    item["budgets"] = check_budgets(case, item["runs"], prior, threshold, failures)
+                    benchmark((binary, env, args.archive), opponent, case, folder, item, previous, threshold)
                 if case["capture_frames"]:
                     work = folder / "capture"
                     play(binary, env, work, case, True)
@@ -261,8 +352,14 @@ def run_suite(binary, env, identity, args, report):
                         item["captures"][image] = sha(folder / image)
                     if not args.record:
                         item["score"] = compare_frames(case, folder, refs / name, failures)
-            except (OSError, common.EvalError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as error:
+            except common.Unsupported as error:
+                item["status"] = "unsupported"
                 failures.append(str(error))
+            except (OSError, common.EvalError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as error:
+                item["status"] = "failed"
+                failures.append(str(error))
+            item.setdefault("status", "inconclusive" if item.get("unstable") else "regressed" if failures
+                            else "recorded" if args.record else "passed")
             for message in failures:
                 report["diagnostics"].append(dict(severity="error", code="quality", path=name, message=message))
     except common.EvalError as error:

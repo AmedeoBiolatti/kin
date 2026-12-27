@@ -213,6 +213,32 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             game_quality.measure(path, case)
 
+    def test_paired_trials(self):
+        for values, expected in [([10, 10, 10], "passed"), ([11, 12, 12], "regressed"),
+                                 ([10, 11, 9], "inconclusive"), ([10, 10], "inconclusive")]:
+            self.assertEqual(game_quality.comparison([10] * len(values), values, 5)["status"], expected)
+        case = self.case(repeats=3, budgets={"frame_p95_ms": 20})
+        order = []
+        def trial(player, *_):
+            order.append(player)
+            return {"frame_p95_ms": 10}
+        item = dict(runs=[], failures=[])
+        with patch("game_quality.trial", side_effect=trial):
+            game_quality.benchmark("B", "A", case, self.root, item, None, 5)
+        self.assertEqual(order, list("ABBAAB"))
+        self.assertFalse(item["failures"])
+
+    def test_memory_growth_and_hitches_exclude_warmup(self):
+        case = self.case(warmup_frames=1, hitch_ms=5)
+        rows = [dict(schema="kin.eval-frame/1", view="main", frame=i, cpu={"work_ms": ms},
+                     memory={"rss_bytes": i * 1048576, "allocation_failures": 0}) for i, ms in enumerate([20, 2, 7, 4])]
+        path = self.root / "frames.jsonl"
+        game_quality.common.write_rows(path, rows)
+        result = game_quality.measure(path, case)
+        self.assertEqual(result["ram_growth_mb"], 2)
+        self.assertEqual(result["hitches"], 1)
+        self.assertNotIn("gpu_growth_mb", result)
+
     def test_baseline_requires_matching_hardware(self):
         args = SimpleNamespace(quality=self.root / "suite.json", quality_out=self.root, hardware="machine-b",
                                record=False, baseline=self.root / "previous.json")

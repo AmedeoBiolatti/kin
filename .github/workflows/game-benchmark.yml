@@ -1,0 +1,44 @@
+name: Compare trusted game packages
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Previous package filename in the runner's trusted package directory
+        type: string
+        required: true
+      candidate:
+        description: Candidate package filename in the same directory
+        type: string
+        required: true
+permissions:
+  contents: read
+concurrency: kin-physical-gpu
+jobs:
+  compare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, kin-benchmark]
+    environment: kin-benchmark
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Alternate trusted Camp Walk builds on the dedicated display
+        env:
+          BASE: ${{ inputs.baseline }}
+          TEST: ${{ inputs.candidate }}
+          HARDWARE: ${{ vars.KIN_BENCHMARK_ID }}
+        run: |
+          set -euo pipefail
+          for name in "$BASE" "$TEST"; do
+            [[ "$name" =~ ^[a-zA-Z0-9._-]+\.tar\.gz$ ]]
+          done
+          python3 tools/verify_game.py "${KIN_PACKAGES:?}/$TEST" --compare-archive "$KIN_PACKAGES/$BASE" \
+            --run camp_walk --require-physical-gpu --hardware "${HARDWARE:?}" \
+            --quality examples/camp_walk/benchmark.json --quality-out results --output results/check.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: performance
+          path: results
+          if-no-files-found: error
