@@ -708,9 +708,10 @@ endif()
 # These existing executables exercise mesh drawing, native frames and registered ECS components
 # without loading authored assets. Check what the static linker actually kept.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
-    foreach(client geometry tracking cpu)
+    foreach(client draw_commands geometry tracking cpu)
         if(TARGET kin_render3d_${client}_tests)
-            add_test(NAME kin-render3d-${client}-link
+            string(REPLACE "_" "-" client_name "${client}")
+            add_test(NAME kin-render3d-${client_name}-link
                 COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DCLIENT=${client}"
                     "-DEXE=$<TARGET_FILE:kin_render3d_${client}_tests>"
                     "-DGROUPS=${_kin_test_groups}" "-DGENERATE_UV=${KIN_ENABLE_LIGHTMAP_UV_GENERATION}"

@@ -131,6 +131,7 @@ public:
 
     // `data` kept on the GPU. Empty when 3D isn't available or the data is
     // not valid (MeshData3D::validate); the result carries the failure diagnostics.
+    // This overload uploads the mesh without linking the optional mesh builders.
     Result3D<Mesh3D> create_mesh(const MeshData3D& data);
     // The same with levels of detail (MeshOptions3D::levels): simpler versions of
     // the mesh that Scene3D::lod draws copies far from the camera with. Level 0
@@ -349,8 +350,11 @@ public:
 private:
     // Internal callers must validate every primitive before uploading any of them.
     Mesh3D upload_validated_mesh(const MeshData3D& data, const MeshOptions3D& options);
-    Mesh3D create_mesh_operation(const MeshData3D& data, const MeshOptions3D& options);
-    Mesh3D create_mesh_operation(const MeshData3D& data);
+    bool validate_mesh(const MeshData3D& data);
+    bool can_upload_mesh(const MeshData3D& data);
+    // Clusters use welded GPU buffers but keep the original mesh's bounds and counts.
+    Mesh3D upload_mesh(const MeshData3D& data, const MeshData3D& buffers, const MeshLodChain3D* chain = nullptr,
+                       std::shared_ptr<const MeshClusters3D> clusters = {});
     bool render_operation(View3D& view, const Scene3D& scene, const View3D* lit_by);
     View3D create_view_operation(Vec2i size, const ViewOptions3D& options = {});
     Model3D load_model_operation(const std::filesystem::path& path, const MeshOptions3D& options);

@@ -594,7 +594,7 @@ if(KIN_EXPERIMENTAL_3D)
         src/render3d/model_runtime3d.cpp src/render3d/model_draw3d.cpp src/render3d/model_morphs3d.cpp)
     target_sources(kin_engine PRIVATE
         src/render3d/camera3d.cpp src/render3d/frame_graph3d.cpp src/render3d/reflection_probes3d.cpp src/render3d/mesh.cpp
-        src/render3d/renderer3d.cpp
+        src/render3d/renderer3d.cpp src/render3d/mesh_build3d.cpp src/render3d/mesh_cluster_cut3d.cpp
         src/render3d/scene3d.cpp src/render3d/shadow_cascades.cpp src/render3d/local_lights.cpp
         src/render3d/taa.cpp src/render3d/explain3d.cpp src/render3d/sky3d.cpp src/render3d/clouds3d.cpp src/render3d/particles3d.cpp
         src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp src/render3d/hdr_decode.c

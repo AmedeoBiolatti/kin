@@ -7,16 +7,30 @@ if(NOT symbols)
 endif()
 
 set(unused cgltf_parse "kin::Assets3D::load_" "kin::ClipLibrary3D::load("
-    "kin::resolve_particles3d_assets(" "kin::compile_material_graph3d("
+    "kin::resolve_particles3d_assets("
     IMG_Load_IO IMG_SavePNG "kin::decode_image(" "kin::decode_ktx2(" "kin::decode_dds("
     "kin::Path::flatten(" "kin::tessellate_fill(")
-if(NOT GENERATE_UV)
+if(NOT CLIENT STREQUAL "draw_commands")
+    # The draw commands test uses reflection capture, which shares environment.cpp with material compilation.
+    list(APPEND unused "kin::compile_material_graph3d(")
+endif()
+if(NOT CLIENT STREQUAL "geometry")
+    # Geometry explicitly builds levels and clusters. Plain uploads and runtime cuts need neither builder.
+    list(APPEND unused "kin::build_mesh_levels(" "kin::build_mesh_clusters(" "kin::generate_lightmap_uv("
+        "kin::mesh_clusters_bake_key(" "kin::mesh_levels_bake_key("
+        meshopt_buildMeshlets meshopt_partitionClusters meshopt_generateVertexRemap)
+    if(NOT "gi" IN_LIST GROUPS)
+        # Area-light meshes also use the simplifier.
+        list(APPEND unused meshopt_simplify)
+    endif()
+endif()
+if(NOT GENERATE_UV OR NOT CLIENT STREQUAL "geometry")
     list(APPEND unused "xatlas::")
 endif()
 if(NOT "gi" IN_LIST GROUPS)
     list(APPEND unused "kin::gpu::GpuRenderer3D::gi_scene(" "kin::gpu::area_light_ltc" "kin::gpu::build_area_light_mesh(")
 endif()
-if(CLIENT STREQUAL "geometry")
+if(CLIENT STREQUAL "geometry" OR CLIENT STREQUAL "draw_commands")
     list(APPEND unused ecs_init "kin::Model3D::part_transform(")
 elseif(CLIENT STREQUAL "cpu")
     # This client animates a model directly, without running the property player.

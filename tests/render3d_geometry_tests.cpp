@@ -129,12 +129,20 @@ void geometry(Fixture& f) {
     assert(scene.draw_instanced(batch));
     assert(f.draw(scene) == coverage);
     assert(f.r3d.debug_stats().retained_instances == 1);
+    // Both upload paths reject bad indices before any optional processing.
+    auto invalid = quad();
+    invalid.indices[0] = static_cast<u32>(invalid.vertices.size());
+    assert(!f.r3d.create_mesh(invalid) && !f.r3d.diagnostics().empty());
+    assert(!f.r3d.create_mesh(invalid, {.clusters = true}) && !f.r3d.diagnostics().empty());
     // Whole-mesh LOD and CPU/GPU cluster cuts use the same complete finest geometry.
     const auto sphere_data = meshes::sphere(1, 32, 16);
     const auto sphere = f.r3d.create_mesh(sphere_data).value_or({});
+    assert(f.r3d.diagnostics().empty() && sphere.level_count() == 1 && sphere.cluster_count() == 0);
     const auto levels = f.r3d.create_mesh(sphere_data, {.levels = 3}).value_or({});
     const auto clusters = f.r3d.create_mesh(sphere_data, {.clusters = true}).value_or({});
     assert(sphere && levels && clusters);
+    assert(levels.level_count() > 1 && clusters.cluster_count() > 1);
+    assert(clusters.vertex_count() == sphere.vertex_count() && clusters.index_count() == sphere.index_count());
     scene.clear();
     assert(scene.draw(sphere, {}));
     const auto sphere_coverage = f.draw(scene);
