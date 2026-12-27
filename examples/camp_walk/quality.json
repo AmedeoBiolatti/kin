@@ -13,10 +13,31 @@
       "capture_frames": [4]
     },
     {
+      "name": "wet-camp",
+      "scene": "Camp walk",
+      "camera": "overview",
+      "args": ["--wet-camp", "--demo", "--graphics=high"],
+      "expect": [
+        {"path": "/scenes/0/state/graphics/inactive", "value": []},
+        {"path": "/scenes/0/state/particles_alive", "op": "gt", "value": 0}
+      ],
+      "frames": 10,
+      "capture_frames": [9, 10],
+      "channel_tolerance": 2,
+      "max_changed_pixels": 100,
+      "max_temporal_error_levels": 0.1
+    },
+    {
       "name": "camp-restart",
       "scene": "Camp walk",
       "camera": "follow",
       "args": ["--demo", "--graphics=low"],
+      "expect": [
+        {"path": "/scenes/0/state/level_resets", "value": 1},
+        {"path": "/scenes/0/state/lantern_attached", "value": true},
+        {"path": "/scenes/0/state/animation_events_dropped", "value": 0},
+        {"path": "/scenes/0/state/query_overflows", "value": 0}
+      ],
       "seed": 7,
       "frames": 30,
       "capture_frames": [26, 27, 28],

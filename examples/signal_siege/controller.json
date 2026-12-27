@@ -1,0 +1,17 @@
+{
+  "schema": "kin.game-quality/1",
+  "cases": [{
+    "name": "controller", "scene": "Signal Siege", "frames": 10, "args": ["--mute", "--benchmark"],
+    "steps": [
+      {"call": "input.pad", "params": {"button": "start"}},
+      {"wait": {"observe": "scene.current", "path": "/state/paused", "value": true, "within": 4}},
+      {"always": {"observe": "scene.current", "path": "/state/paused", "value": true, "ticks": 3}},
+      {"call": "input.pad", "params": {"button": "start"}},
+      {"wait": {"observe": "scene.current", "path": "/state/paused", "value": false, "within": 4}},
+      {"call": "input.pad", "params": {"button": "y"}},
+      {"wait": {"observe": "scene.current", "path": "/state/power_grid", "value": true, "within": 4}},
+      {"call": "input.pad", "params": {"button": "dpad_right"}},
+      {"wait": {"observe": "scene.current", "path": "/state/grid_selection", "op": "ne", "value": 1, "within": 4}}
+    ]
+  }]
+}

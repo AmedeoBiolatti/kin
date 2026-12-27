@@ -22,6 +22,14 @@ on:
         description: Compile an unsigned NSIS installer for a Windows archive
         type: boolean
         default: false
+      test-install:
+        description: Launch and uninstall on a disposable native host (Windows needs installer)
+        type: boolean
+        default: false
+      user-data:
+        description: Exercise the game's --check-user-data round trip
+        type: boolean
+        default: false
       steam-app-id:
         type: string
         default: ''
@@ -74,3 +82,34 @@ jobs:
           path: distribution.tar.gz
           if-no-files-found: error
           compression-level: 0
+
+  install:
+    if: inputs.test-install
+    needs: distribute
+    runs-on: ${{ inputs.installer && 'windows-2022' || 'ubuntu-24.04' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AmedeoBiolatti/kin
+          ref: ${{ inputs.kin-ref }}
+          token: ${{ secrets.kin-read-token || github.token }}
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}-distribution
+      - shell: bash
+        env:
+          SAVE: ${{ inputs.user-data }}
+        run: |
+          mkdir staged
+          tar -xzf distribution.tar.gz -C staged
+          args=()
+          if [[ "$SAVE" == true ]]; then args+=(--user-data); fi
+          python tools/check_game_install.py staged/* "${args[@]}" --output install.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ inputs.artifact }}-installation
+          path: install.json

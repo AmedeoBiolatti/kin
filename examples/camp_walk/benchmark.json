@@ -1,0 +1,21 @@
+{
+  "schema": "kin.game-quality/1",
+  "max_regression_percent": 5,
+  "cases": [
+    {
+      "name": "cold-entry", "scene": "Camp walk", "args": ["--graphics=high"],
+      "cache": "cold", "frames": 30, "repeats": 7,
+      "budgets": {"startup_ms": 2000, "pipeline_creation_ms": 1000, "package_mb": 64}
+    },
+    {
+      "name": "warm-reloads", "scene": "Camp walk", "args": ["--loop-demo", "--graphics=high"],
+      "cache": "warm", "frames": 2400, "warmup_frames": 60, "repeats": 7, "hitch_ms": 50,
+      "windows": [{"name": "reload", "first": 26, "last": 29, "every": 240, "max_ms": 250}],
+      "budgets": {
+        "frame_p95_ms": 16.67, "frame_p99_ms": 25, "ram_mb": 1024, "gpu_resources_mb": 512,
+        "pipeline_prewarm_ms": 200, "allocation_failures": 0, "ram_growth_mb": 32, "gpu_growth_mb": 8,
+        "hitches": 10
+      }
+    }
+  ]
+}

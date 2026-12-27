@@ -31,6 +31,17 @@ def verified(archive, receipt, temp):
     root = extract(archive, temp)
     check_inventory(root)
     release = read(root / "release.json")
+    quality = proof.get("quality", {})
+    cases = quality.get("cases", {})
+    if "quality_sha256" in release:
+        if (quality.get("suite_sha256") != release["quality_sha256"] or not cases
+                or set(cases) != set(release["quality_cases"])):
+            raise ValueError("Missing or stale required quality evidence")
+    if (quality.get("status", "passed") != "passed"
+            or any(item.get("status", "passed" if "quality_sha256" not in release else None) != "passed"
+            or item.get("failures") for item in cases.values())
+            or any(d.get("severity") == "error" for d in proof.get("diagnostics", []))):
+        raise ValueError("Unresolved verification failures or inconclusive results")
     if (release["schema"] != "kin.release/1" or release["target"] != proof["target"]
             or release["system"] not in ("Linux", "Windows")):
         raise ValueError("Invalid release identity")
@@ -39,6 +50,9 @@ def verified(archive, receipt, temp):
             raise ValueError("Invalid release " + field)
     if not (root / release["executable"]).is_file():
         raise ValueError("Missing game executable")
+    if release["system"] == "Linux" and archive.suffix == ".zip":
+        # zipfile extraction does not preserve the executable bit.
+        (root / release["executable"]).chmod(0o755)
     return root, release, receipt
 
 

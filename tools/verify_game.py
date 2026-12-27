@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check a Kin desktop archive. Only run a trusted game with explicit --run."""
 import argparse
+from copy import copy
 import json
 import os
 from pathlib import Path
@@ -14,7 +15,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 from content_pack import extract_content_pack
-from package_checks import check_inventory, extract, readonly, readonly_enforced, sha, snapshot
+from package_checks import check_inventory, extract, readonly, readonly_enforced, renderer_event, sha, snapshot
 from report_game_assets import analyze, asset_path, unique_object
 
 
@@ -84,6 +85,34 @@ def check_content(root, temp, identity, args, report):
     return content
 
 
+def compare_players(binary, env, identity, args, report, temp):
+    from game_quality import run_suite
+    if not args.compare_archive:
+        return run_suite(binary, env, identity, args, report)
+    prior = copy(args)
+    prior.archive = args.compare_archive
+    prior.manifest = None
+    old = temp / "baseline"
+    root = extract(prior.archive, old)
+    before = check_inventory(root)
+    checks = dict(diagnostics=[], strict=False)
+    game = check_release(root, before, [], prior, checks)
+    content = check_content(root, old, game, prior, checks)
+    if failed(checks) or any(game[k] != identity[k] for k in ("target", "system", "architecture")):
+        raise ValueError("Invalid comparison package or different game/platform")
+    other = env.copy()
+    other.pop("KIN_CONTENT", None)
+    if content and not game.get("static_runtime"):
+        other["KIN_CONTENT"] = str(content)
+    try:
+        readonly(root, True, game["executable"])
+        run_suite(binary, env, identity, args, report, (root / game["executable"], other, prior.archive))
+        if snapshot(root) != before:
+            raise ValueError("Baseline game modified its installation")
+    finally:
+        readonly(root, False, game["executable"])
+
+
 def run_player(root, temp, identity, content, args, report):
     binary = root / identity["executable"]
     work = temp / "unrelated working directory"
@@ -91,7 +120,7 @@ def run_player(root, temp, identity, content, args, report):
     log_file = work / "player.log"
     env = dict(os.environ)
     for key in ("LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "SDL_DYNAMIC_API", "KIN_CONTENT", "SDL_RENDER_DRIVER",
-                "KIN_EVAL_FRAME_LOG", "KIN_EVAL_CAPTURE_FRAMES"):
+                "KIN_EVAL_FRAME_LOG", "KIN_EVAL_CAPTURE_FRAMES", "KIN_EVAL_PIPELINE_FILE"):
         env.pop(key, None)
     for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
         (temp / key).mkdir()
@@ -138,7 +167,7 @@ def run_player(root, temp, identity, content, args, report):
                 or run.get("frames") != 10 or run.get("seed") != 7):
             raise ValueError("Player did not complete the requested ten frames with seed 7")
         backend = "SDL_GPU" if args.gpu else "software"
-        if f"renderer created backend={backend}" not in log:
+        if not any(f"renderer created backend={backend}" in renderer_event(line) for line in log.splitlines()):
             raise ValueError(f"The game did not use the requested renderer ({backend})")
         missing = run.get("localization", {}).get("missing_text", [])
         if missing:
@@ -163,7 +192,7 @@ def run_player(root, temp, identity, content, args, report):
                     or not all(struct.unpack(">II", header[16:]))):
                 raise ValueError("Missing or invalid rendered PNG")
             result["frame_sha256"] = sha(frame)
-        if args.user_data:
+        if args.user_data or (args.quality and read_object(args.quality).get("user_data") is True):
             data = temp / ("APPDATA" if os.name == "nt" else "XDG_DATA_HOME")
             before = snapshot(data)
             launch("--check-user-data")
@@ -173,8 +202,7 @@ def run_player(root, temp, identity, content, args, report):
             result["user_data"] = True
         report["run"] = result
         if args.quality:
-            from game_quality import run_suite
-            run_suite(binary, env, identity, args, report)
+            compare_players(binary, env, identity, args, report, temp)
     finally:
         readonly(root, False, binary.name)
 
@@ -196,15 +224,24 @@ def main():
     parser.add_argument("--vulkan-validation", action="store_true", help="Require a clean Vulkan validation run")
     parser.add_argument("--quality", type=Path, help="Trusted kin.game-quality/1 suite to run after the smoke test")
     parser.add_argument("--quality-out", type=Path, help="Parent for a fresh run directory")
+    parser.add_argument("--references", type=Path, help="Reviewed game_references.py version directory")
+    parser.add_argument("--reference-sha256", help="Pin the approved.json digest")
     parser.add_argument("--record", action="store_true", help="Capture candidates only, never approve or verify them")
     parser.add_argument("--hardware", help="Controlled runner identifier for budget comparisons")
-    parser.add_argument("--baseline", type=Path, help="Previously passed verification report from the same runner")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--baseline", type=Path, help="Previously passed verification report from the same runner")
+    comparison.add_argument("--compare-archive", type=Path, help="Trusted prior archive for alternating paired trials")
+    parser.add_argument("--require-physical-gpu", action="store_true", help="Require hardware graphics diagnostics")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
-    args.gpu = args.gpu or args.vulkan_validation
+    args.gpu = args.gpu or args.vulkan_validation or args.require_physical_gpu
+    if args.require_physical_gpu and not args.quality:
+        parser.error("--require-physical-gpu needs a quality suite")
+    if (args.references or args.reference_sha256) and (not args.quality or args.record):
+        parser.error("Reference options require a quality comparison")
     if not args.quality and (args.quality_out or args.record or args.hardware or args.baseline):
         parser.error("Quality options require --quality")
-    if args.baseline and (args.record or not args.hardware):
+    if (args.baseline or args.compare_archive) and (args.record or not args.hardware):
         parser.error("Baseline comparison requires --hardware and cannot use --record")
     if not args.run and (args.gpu or args.capture or args.user_data or args.quality):
         parser.error("Runtime checks require --run EXECUTABLE")
@@ -212,7 +249,8 @@ def main():
     stem = archive.name[:-7] if archive.name.endswith(".tar.gz") else archive.stem
     sidecars = [archive.with_name(f"{stem}.{kind}.json") for kind in ("release", "size", "components", "assets", "cook")]
     output = args.output or archive.with_name(stem + (".record.json" if args.record else ".verify.json"))
-    if any(path and output.resolve() == path.resolve() for path in [archive, args.manifest, args.quality, args.baseline, *sidecars]):
+    if any(path and output.resolve() == path.resolve() for path in
+           [archive, args.manifest, args.quality, args.baseline, args.compare_archive, *sidecars]):
         parser.error("The output must be separate from the archive and its metadata")
     report = dict(schema="kin.game-verification/1", strict=args.strict, sidecars=[], diagnostics=[], run=None)
     try:
@@ -222,6 +260,9 @@ def main():
             root = extract(archive, temp / "installed game")
             before = check_inventory(root)
             identity = check_release(root, before, sidecars, args, report)
+            if args.run and "quality_sha256" in identity:
+                if not args.quality or sha(args.quality) != identity["quality_sha256"]:
+                    raise ValueError("This package requires the exact --quality suite declared at packaging")
             content = check_content(root, temp, identity, args, report)
             if args.run and not failed(report):
                 run_player(root, temp, identity, content, args, report)
@@ -231,6 +272,10 @@ def main():
             tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         report["diagnostics"].append(dict(severity="error", code="verification", path=archive.name, message=str(error)))
     report["status"] = "failed" if failed(report) else ("recorded" if args.record else "passed")
+    if "quality" in report:
+        from game_report import write_report
+        report["command"] = ["python3", "tools/verify_game.py", *sys.argv[1:]]
+        write_report(report, Path(report["quality"]["directory"]))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for item in report["diagnostics"]:

@@ -19,9 +19,13 @@ from accept_desktop_release import extract, abi, control_flow_guard, private_pat
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
 import game_quality
+import game_references
+import game_report
+import game_feedback
+import check_game_install
 from distribute_game import windows
 from game_update import apply_update, pack_delta, restore_pack
-from package_checks import sha
+from package_checks import renderer_event, sha
 
 
 class GameVerificationTests(unittest.TestCase):
@@ -51,6 +55,61 @@ class GameVerificationTests(unittest.TestCase):
         self.assertEqual(report["package_sha256"], hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.assertIsNone(report["run"])
         return report["diagnostics"]
+
+    def test_private_feedback(self):
+        self.package()
+        suite = self.root / "suite.json"
+        suite.write_text(json.dumps({"schema": "kin.game-quality/1", "cases": [
+            dict(name="intro", scene="Title", frames=8, capture_frames=[1])]}))
+        args = SimpleNamespace(archive=self.archive, quality=suite, consent=False, session=self.root,
+                               driver_version="12.3", symbols=None, pc=None)
+        with self.assertRaises(ValueError):
+            game_feedback.build(args, self.root)
+        args.consent = True
+        data = dict(schema="kin.game-session/1", case="intro", package_sha256=sha(self.archive),
+                    suite_sha256=sha(suite), exit_code=-11, account="private")
+        (self.root / "session.json").write_text(json.dumps(data))
+        event = dict(schema="kin.log/1", category="render", message="3D views available",
+                     fields={"device": "NVIDIA private", "path": "/home/private"})
+        (self.root / "player.log").write_text(json.dumps(event))
+        row = dict(schema="kin.eval-frame/1", view="main", frame=0, cpu={"work_ms": 71},
+                   memory={"allocation_failures": 1})
+        (self.root / "frames.jsonl").write_text(json.dumps(row) + "\n{")
+        report, replay = game_feedback.build(args, self.root / "scratch")
+        self.assertNotIn("private", json.dumps([report, replay]))
+        self.assertTrue(report["gpu_allocation_failure"])
+        self.assertEqual(report["hardware"]["device_family"], "NVIDIA")
+        self.assertEqual(report["outcome"], "abnormal-exit")
+        self.assertEqual(next(game_quality.cases(replay))["frames"], 8)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in
+                         ["cc", "llvm-symbolizer", "nm", "objcopy"]), "DWARF toolchain")
+    def test_symbolicate_verified_stack(self):
+        source = self.root / "fixture.c"
+        source.write_text("int main(void) {return 0;}")
+        exe = self.root / "game"
+        debug = self.root / "game.debug"
+        subprocess.run(["cc", "-g", "-fPIE", "-pie", source, "-o", exe], check=True)
+        subprocess.run(["objcopy", "--only-keep-debug", exe, debug], check=True)
+        output = subprocess.check_output(["nm", exe], text=True)
+        address = next(int(s.split()[0], 16) for s in output.splitlines() if s.endswith(" T main"))
+        manifest = dict(schema="kin.package-symbols/1", package_sha256="hash", files=[
+            dict(path="game", status="dwarf", debug_path=debug.name, binary_sha=sha(exe), debug_sha=sha(debug))])
+        symbols = self.root / "symbols.zip"
+        with zipfile.ZipFile(symbols, "w") as archive:
+            archive.writestr("build/manifest.json", json.dumps(manifest))
+            archive.write(debug, "build/" + debug.name)
+        frame = game_feedback.stack(symbols, "hash", self.root, "game", [address], self.root / "valid")[0]
+        self.assertEqual(frame["function"], "main")
+        self.assertTrue(frame["location"].startswith("fixture.c:1"))
+        with self.assertRaises(ValueError):
+            game_feedback.stack(symbols, "mismatch", self.root, "game", [address], self.root / "bad")
+
+    def test_gui_player_without_console(self):
+        event = dict(schema="kin.log/1", category="render", message="renderer created", fields={"backend": "software"})
+        self.assertIn("renderer created backend=software", renderer_event(json.dumps(event)))
+        event.update(message="3D views available", fields={"device": "GPU 1"})
+        self.assertIn("device=GPU 1", renderer_event(json.dumps(event)))
 
     def test_static_verification_and_bound_sidecars(self):
         self.package()
@@ -100,11 +159,11 @@ class GameVerificationTests(unittest.TestCase):
                 extract(archive, self.root / "out")
 
 
-    def verified_player(self, version, system="Linux"):
+    def verified_player(self, version, system="Linux", **metadata):
         self.archive = self.root / f"game-{version}.zip"
         exe = "game.exe" if system == "Windows" else "game"
         self.files["release.json"] = json.dumps(dict(schema="kin.release/1", target="game", executable=exe,
-            system=system, architecture="x86_64", version=version, content_directory="assets")).encode()
+            system=system, architecture="x86_64", version=version, content_directory="assets", **metadata)).encode()
         self.files[exe] = b"fixture"
         self.package()
         proof = dict(schema="kin.game-verification/1", status="passed", target="game", run={"frames": 10},
@@ -139,6 +198,33 @@ class GameVerificationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.root / "restored"), snapshot(stage / "player"))
         self.assertFalse((self.root / "restored/assets/retired.txt").exists())
         self.assertIn("already exists", self.distribute(passed=False))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop entry")
+    def test_install_update_and_rollback(self):
+        previous = self.verified_player("1.0")
+        self.verified_player("2.0")
+        stage = self.distribute("--previous", previous)
+        steps = []
+        self.assertTrue((stage / "player/game").stat().st_mode & 0o111)
+        with patch("check_game_install.launch") as launch:
+            check_game_install.check(stage, self.root / "profile-run", False, steps)
+        self.assertEqual([call.args[1]["version"] for call in launch.call_args_list], ["1.0", "2.0", "1.0", "2.0"])
+        self.assertIn("interrupted-download", steps)
+        self.assertIn("uninstall", steps)
+        (stage / "game.desktop").write_text("changed")
+        with self.assertRaises(ValueError):
+            check_game_install.check(stage, self.root / "changed", False, [])
+
+    def test_required_suite_blocks_skipped_and_stale_checks(self):
+        self.verified_player("1.0", quality_sha256="approved", quality_cases=["title"])
+        receipt = self.archive.with_suffix(".verify.json")
+        data = json.loads(receipt.read_bytes())
+        self.assertIn("quality", self.distribute(passed=False))
+        for digest, status, passed in [("old", "passed", False), ("approved", "inconclusive", False),
+                                       ("approved", "passed", True)]:
+            data["quality"] = dict(suite_sha256=digest, cases={"title": {"status": status, "failures": []}})
+            receipt.write_text(json.dumps(data))
+            self.distribute(passed=passed)
 
     def test_distribution_needs_runtime_proof(self):
         self.verified_player("1.0")
@@ -212,6 +298,59 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             game_quality.measure(path, case)
 
+    def test_offline_report(self):
+        folder = self.root / "intro"
+        folder.mkdir()
+        (folder / "reference-1.png").touch()
+        (folder / "player.log").touch()
+        case = dict(status="regressed", captures={"frame-1.png": "hash"})
+        data = dict(target="<script>", status="failed", package_sha256="hash", command=["verify"],
+                    quality={"cases": {"intro": case}})
+        game_report.write_report(data, self.root)
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("<script>", html)
+        self.assertIn('href="intro/player.log"', html)
+        self.assertIn('type="range"', html)
+        self.assertEqual(json.loads((self.root / "verification.json").read_bytes()), data)
+
+    def test_gameplay_conditions(self):
+        case = self.case(capture_frames=[], expect=[dict(path="/state/collected", value=1),
+                         dict(path="/state/errors", op="absent")])
+        game_quality.check_report({"state": {"collected": 1}}, case["expect"])
+        for state in [{}, {"collected": True}, {"collected": 1, "errors": []}]:
+            with self.assertRaises(ValueError):
+                game_quality.check_report({"state": state}, case["expect"])
+        with self.assertRaises(ValueError):
+            self.case(steps=[dict(tick=-1)])
+        with self.assertRaises(ValueError):
+            game_quality.check_report({"ui_overflow": ["clipped"]}, [])
+
+    def test_paired_trials(self):
+        for values, expected in [([10, 10, 10], "passed"), ([11, 12, 12], "regressed"),
+                                 ([10, 11, 9], "inconclusive"), ([10, 10], "inconclusive")]:
+            self.assertEqual(game_quality.comparison([10] * len(values), values, 5)["status"], expected)
+        case = self.case(repeats=3, budgets={"frame_p95_ms": 20})
+        order = []
+        def trial(player, *_):
+            order.append(player)
+            return {"frame_p95_ms": 10}
+        item = dict(runs=[], failures=[])
+        with patch("game_quality.trial", side_effect=trial):
+            game_quality.benchmark("B", "A", case, self.root, item, None, 5)
+        self.assertEqual(order, list("ABBAAB"))
+        self.assertFalse(item["failures"])
+
+    def test_memory_growth_and_hitches_exclude_warmup(self):
+        case = self.case(warmup_frames=1, hitch_ms=5)
+        rows = [dict(schema="kin.eval-frame/1", view="main", frame=i, cpu={"work_ms": ms},
+                     memory={"rss_bytes": i * 1048576, "allocation_failures": 0}) for i, ms in enumerate([20, 2, 7, 4])]
+        path = self.root / "frames.jsonl"
+        game_quality.common.write_rows(path, rows)
+        result = game_quality.measure(path, case)
+        self.assertEqual(result["ram_growth_mb"], 2)
+        self.assertEqual(result["hitches"], 1)
+        self.assertNotIn("gpu_growth_mb", result)
+
     def test_baseline_requires_matching_hardware(self):
         args = SimpleNamespace(quality=self.root / "suite.json", quality_out=self.root, hardware="machine-b",
                                record=False, baseline=self.root / "previous.json")
@@ -231,6 +370,32 @@ class QualityTests(unittest.TestCase):
         args.hardware = "machine-a"
         with self.assertRaisesRegex(ValueError, "hardware"):
             game_quality.run_suite(*params, report())
+
+    def test_versioned_approval_requires_unchanged_recording(self):
+        suite = self.root / "suite.json"
+        suite.write_text(json.dumps({"schema": "kin.game-quality/1", "cases": [
+            dict(name="intro", scene="Title", frames=1, capture_frames=[1])]}))
+        recording = self.root / "record.json"
+        source = self.root / "intro/frame-1.png"
+        source.parent.mkdir()
+        source.write_bytes(b"recorded")
+        key = dict(target="game", backend="software", suite=game_quality.common.fingerprint(json.loads(suite.read_bytes())))
+        quality = dict(**key, directory=str(self.root), recording=True,
+                       cases={"intro": {"captures": {source.name: sha(source)}}})
+        recording.write_text(json.dumps(dict(schema="kin.game-verification/1", status="recorded",
+                                              target="game", quality=quality, package_sha256="hash")))
+        root = self.root / "v1"
+        digest = game_references.approve(recording, suite, root)
+        params = (root, digest, key, [self.case(capture_frames=[1])])
+        self.assertEqual(game_references.validate(*params)["version"], "v1")
+        with self.assertRaises(ValueError):
+            game_references.approve(recording, suite, root)
+        (root / "intro/frame-1.png").write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            game_references.validate(*params)
+        source.write_bytes(b"modified")
+        with self.assertRaises(ValueError):
+            game_references.approve(recording, suite, self.root / "v2")
 
     def test_spatial_and_temporal_differences(self):
         try:

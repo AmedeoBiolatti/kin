@@ -97,6 +97,7 @@ public:
         // Tool runs play themselves; a run chosen on the title plays as chosen.
         if (!_from_title) _autoplay = _autoplay || _siege->options.benchmark || ctx.app.headless();
         _power_grid = _siege->options.power_grid;
+        if (!ctx.app.headless()) ctx.app.open_gamepads();
         _siege->audio.set_drone(true);
     }
     void update(SceneContext& ctx) override {
@@ -198,6 +199,8 @@ public:
         json.field("sounds", _siege->audio.stats().played_requests);
         json.field("ui_scale", _display_scale);
         json.field("power_grid", _power_grid).field("available_cores", _arena.available_cores());
+        json.field("paused", _paused).field("grid_selection", _power_state.selected);
+        json.field("width", _siege->options.width).field("height", _siege->options.height);
         json.field("view", _siege->options.view_3d ? "3d" : "2d");
 #if defined(KIN_EXPERIMENTAL_3D)
         if (_siege->options.view_3d) {

@@ -167,6 +167,12 @@ int run_example(int argc, char** argv, bool tracker, const ContentSearch& conten
         input.bind("power_grid", Key::U); input.bind("grid_next", Key::Right);
         input.bind("grid_previous", Key::Left); input.bind("grid_buy", {Key::Enter,Key::KeypadEnter});
         input.bind("grid_up",Key::Up); input.bind("grid_down",Key::Down);
+        if (!tracker) {
+            input.bind("pause", PadControl::Start); input.bind("power_grid", PadControl::Y);
+            input.bind("grid_next", PadControl::DPadRight); input.bind("grid_previous", PadControl::DPadLeft);
+            input.bind("grid_up", PadControl::DPadUp); input.bind("grid_down", PadControl::DPadDown);
+            input.bind("grid_buy", PadControl::A);
+        }
         input.bind("up", Key::W); input.bind("down", Key::S); input.bind("left", Key::A); input.bind("right", Key::D);
         input.bind("fire", MouseButton::Left);
         input.bind("menu_up", {Key::Up, Key::W}); input.bind("menu_down", {Key::Down, Key::S});

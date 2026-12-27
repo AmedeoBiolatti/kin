@@ -7,6 +7,13 @@ on:
     branches: [main, 'ci/**', 'exp/3d-*', 'exp/rendering-*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      record:
+        description: Record replacement visual candidates for manual review
+        type: boolean
+        default: false
+  schedule:
+    - cron: '21 2 * * *'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -34,12 +41,21 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.select.outputs.run }}
+      full: ${{ steps.select.outputs.full }}
+      camp: ${{ steps.select.outputs.camp }}
+      siege: ${{ steps.select.outputs.siege }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - run: node .github/scripts/ci-plan.cjs --test
       - uses: actions/github-script@v7
         id: select
         with:
           script: |
             let run = true;
+            let paths = null;
             if (context.eventName === 'push' && context.ref.startsWith('refs/heads/') && context.ref !== 'refs/heads/main') {
               const branch = context.ref.replace('refs/heads/', '');
               const {data} = await github.rest.pulls.list({
@@ -55,12 +71,12 @@ jobs:
               (path.startsWith('docs/') && path !== 'docs/third_party_notices.md') || /^[^/]+\.md$/.test(path);
             if (run) {
               try {
-                let paths = null;
                 if (context.eventName === 'pull_request') {
                   const files = await github.paginate(github.rest.pulls.listFiles, {
                     ...context.repo, pull_number: context.payload.pull_request.number, per_page: 100
                   });
-                  paths = files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean));
+                  if (files.length === context.payload.pull_request.changed_files && files.length < 3000)
+                    paths = files.flatMap(file => [file.filename, file.previous_filename].filter(Boolean));
                 } else if (context.eventName === 'push' && !/^0+$/.test(context.payload.before)) {
                   const {data} = await github.rest.repos.compareCommitsWithBasehead({
                     ...context.repo, basehead: `${context.payload.before}...${context.payload.after}`, per_page: 100
@@ -78,6 +94,24 @@ jobs:
               }
             }
             core.setOutput('run', String(run));
+            const plan = require('./.github/scripts/ci-plan.cjs')(paths, context.eventName);
+            for (const [key, value] of Object.entries(plan)) core.setOutput(key, String(value));
+            await core.summary.addHeading('Build selection').addCodeBlock(JSON.stringify({run, ...plan})).write();
+  release-tools:
+    needs: select-run
+    if: needs.select-run.outputs.run == 'true'
+    name: Fast release checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-numpy python3-pil nsis
+          /usr/bin/python3 -B tests/release_acceptance_tests.py
+          /usr/bin/python3 -B tests/release_publishing_tests.py
   format-3d:
     needs: select-run
     if: needs.select-run.outputs.run == 'true'
@@ -93,7 +127,7 @@ jobs:
 
   build-2d:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.full == 'true'
     name: Linux 2D-only build
     runs-on: ubuntu-24.04
     steps:
@@ -129,7 +163,7 @@ jobs:
   # tests on it, and its results the same on one Box2D thread as on four.
   physics-box2d-v3:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.full == 'true'
     name: Linux 2D physics on Box2D 3
     runs-on: ubuntu-24.04
     steps:
@@ -311,6 +345,19 @@ jobs:
       - name: Test
         run: ctest --test-dir build -C ${{ matrix.config || 'Release' }} --output-on-failure -j 4 --timeout 300
 
+      - name: Drive gamepad navigation and pause in the development package
+        if: matrix.name == 'Linux GCC' && needs.select-run.outputs.siege == 'true'
+        run: |
+          cmake --build build --target signal_siege_package --parallel 4
+          python3 tools/verify_game.py build/packages/signal_siege-*.tar.gz --run signal_siege \
+            --quality examples/signal_siege/controller.json --quality-out build/controller
+      - uses: actions/upload-artifact@v4
+        if: failure() && matrix.name == 'Linux GCC'
+        with:
+          name: controller-trace
+          path: build/controller
+          if-no-files-found: ignore
+
       # Reuse the configured dependencies and leave the LTO package reports
       # in build/ for the artifact upload. The whole config suite ran above.
       - name: Check the compact Windows export with LTO
@@ -369,7 +416,7 @@ jobs:
   # working folder fails here. The package is kept as an artifact.
   ship-linux:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.siege == 'true'
     name: Ship Linux (Steam Runtime)
     runs-on: ubuntu-24.04
     env:
@@ -433,7 +480,7 @@ jobs:
   # (glslc from the runner's MSYS2), run from another folder.
   ship-windows:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.siege == 'true'
     name: Ship Windows
     runs-on: windows-2022
     steps:
@@ -479,7 +526,10 @@ jobs:
   # another folder.
   ship-3d-linux:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.camp == 'true'
+    permissions:
+      actions: read
+      contents: read
     name: Ship 3D Linux (Steam Runtime)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -495,7 +545,7 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=30
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 -o Acquire::http::Timeout=30 \
-            glslc mesa-vulkan-drivers vulkan-validationlayers xvfb python3-pil
+            glslc mesa-vulkan-drivers vulkan-validationlayers xvfb python3-pil python3-numpy
           cmake -DOUTPUT_DIR="$PWD/spirv" -DKIN_EXPERIMENTAL_3D=ON -P cmake/kin_spirv.cmake
 
       # The runtime's CMake is older than kin needs.
@@ -544,6 +594,32 @@ jobs:
           VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
         run: xvfb-run -a -s "-screen 0 1280x800x24" bash .github/scripts/run-shipped-3d.sh "$PWD/build-ship-3d/packages" "$RUNNER_TEMP/run3d"
 
+      - uses: actions/download-artifact@v4
+        if: vars.KIN_CAMP_REFERENCE_RUN != '' && !inputs.record
+        with:
+          name: camp-approved
+          github-token: ${{ github.token }}
+          run-id: ${{ vars.KIN_CAMP_REFERENCE_RUN }}
+          path: approved
+      - name: Compare packaged visuals, motion, gameplay and budgets
+        env:
+          SDL_VIDEO_DRIVER: x11
+          VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.json
+          REFERENCE_RUN: ${{ !inputs.record && vars.KIN_CAMP_REFERENCE_RUN || '' }}
+          REFERENCE_SHA: ${{ !inputs.record && vars.KIN_CAMP_REFERENCE_SHA256 || '' }}
+        run: xvfb-run -a -s "-screen 0 1280x800x24" bash .github/scripts/check-camp-quality.sh build-ship-3d/packages/camp_walk-*.tar.gz
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: camp-quality
+          path: out/runs/camp-quality
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        if: always() && hashFiles('out/runs/camp-recording/**/verification.json') != ''
+        with:
+          name: camp-recording
+          path: out/runs/camp-recording
+
       # No Vulkan driver (the loader is pointed at none): the game, run as a
       # player runs it (windowed: --frames and --report would make it
       # headless), must stop before its first frame and say why
@@ -579,7 +655,7 @@ jobs:
   # driver, so it only starts (--game-info).
   ship-3d-windows:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.camp == 'true'
     name: Ship 3D Windows
     runs-on: windows-2022
     timeout-minutes: 75
@@ -919,7 +995,7 @@ jobs:
 
   rendering-sanitizers:
     needs: select-run
-    if: needs.select-run.outputs.run == 'true'
+    if: needs.select-run.outputs.run == 'true' && needs.select-run.outputs.full == 'true'
     name: Rendering ASAN and UBSAN (lavapipe)
     runs-on: ubuntu-24.04
     timeout-minutes: 90

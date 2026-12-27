@@ -9,6 +9,12 @@ releases may change APIs.
 
 ### Added
 
+- [Release assessment](game_quality.md) adds versioned visual references, gameplay assertions,
+  paired benchmarks and offline reports. Games declaring `QUALITY` now require passing results
+  for the packaged suite before distribution.
+- [Installation checks](shipping.md#test-a-staged-installation) exercise launch, interrupted updates,
+  rollback and uninstall. [Opt-in local diagnostics](game_quality.md#local-diagnostic-bundles)
+  turn a session into a summary and a runnable regression case.
 - [Game quality suites](game_quality.md) check named camera captures and temporal changes against
   approved images. They compare performance and memory budgets with a previous verified release.
 - [Distribution staging](shipping.md#staging-a-verified-game) prepares installers, desktop entries,

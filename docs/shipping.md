@@ -43,7 +43,7 @@ kin_game(my_game TITLE "My Game")   # content/ beside this CMakeLists.txt
 | `VERIFY_USER_DATA` | off | Exercise the game's save and settings check |
 | `REQUIRED_SHADER_GROUPS <group>...` | none | Fail verification if the linked renderer lacks a listed group |
 | `VERIFY_STRICT` | off | Fail verification on warnings too |
-| `QUALITY <suite.json>` | none | Run [visual comparisons and performance budgets](game_quality.md) after the smoke test |
+| `QUALITY <suite.json>` | none | Bind the package to [gameplay checks, visuals and performance budgets](game_quality.md) and require a passing receipt for distribution |
 
 In the game, `find_content_root` finds the content and gives the folder to read
 it from:
@@ -356,6 +356,28 @@ The destination must be new. Switch to it after checking the result. To
 roll back, redeploy the retained archive. These operations cover installed
 content and binaries. Plan save compatibility separately.
 
+### Test a staged installation
+
+On a disposable native host, exercise a trusted staged game before publication.
+The smoke check uses the verified renderer. GPU games need a display and a
+compatible driver on the host. Include `--user-data` for games
+implementing `--check-user-data`.
+
+```sh
+python3 tools/check_game_install.py "$staged_directory" --user-data \
+  --output out/runs/install/check.json
+```
+
+Linux installs into a temporary root and checks the desktop entry, including
+`desktop-file-validate` when installed. Windows needs a compiled installer.
+It uses [NSIS silent installation and uninstall](https://nsis.sourceforge.io/Docs/Chapter3.html#usageoptions)
+with an isolated install directory and checks the actual per-user Start Menu
+shortcut. It refuses to overwrite an existing shortcut. Use a disposable
+account. Both paths verify launch, installed bytes and preservation of user
+data on uninstall. With a previous archive, the check first launches the
+old game, rejects a truncated update, retries with the intact update, then
+launches the new and previous versions against the same profile.
+
 ### Reusable distribution workflow
 
 An independent game's packaging job can upload the archive and its adjacent
@@ -376,6 +398,8 @@ jobs:
 
 The optional `previous` input names an archive in the same artifact with
 its own proof. `installer: true` compiles an unsigned Windows installer.
+Set `test-install: true` to exercise the staged artifact on a fresh runner,
+and `user-data: true` for the save check. Windows tests need `installer: true`.
 Supply `steam-app-id` and `steam-depot-id` together for depot preparation.
 Private repositories can pass a read-only `kin-read-token` secret.
 The [reusable workflow](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)

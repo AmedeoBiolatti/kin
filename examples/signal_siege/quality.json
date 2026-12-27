@@ -1,0 +1,24 @@
+{
+  "schema": "kin.game-quality/1",
+  "user_data": true,
+  "cases": [
+    {
+      "name": "compact-fr", "scene": "Signal Siege", "frames": 30,
+      "args": ["--width", "800", "--height", "600", "--locale=fr", "--mute"],
+      "expect": [
+        {"path": "/localization/locale", "value": "fr"},
+        {"path": "/scenes/0/state/width", "value": 800},
+        {"path": "/scenes/0/state/ticks", "op": "gt", "value": 0}
+      ]
+    },
+    {
+      "name": "grid-ja", "scene": "Signal Siege", "frames": 4,
+      "args": ["--width", "1440", "--height", "900", "--locale=ja", "--power-grid", "--mute"],
+      "expect": [
+        {"path": "/localization/locale", "value": "ja"},
+        {"path": "/scenes/0/state/height", "value": 900},
+        {"path": "/scenes/0/state/power_grid", "value": true}
+      ]
+    }
+  ]
+}

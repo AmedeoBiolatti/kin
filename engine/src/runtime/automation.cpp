@@ -625,6 +625,13 @@ const JsonValue& automation_protocol() {
       "sim.tick":{"effect":"step","inspect":false,"params":{"type":"object","properties":{"count":{"type":"integer","minimum":0,"maximum":1000000}}}},
       "sim.reset":{"effect":"reset","inspect":false,"params":{"type":"object","properties":{"seed":{"anyOf":[{"type":"integer","minimum":0,"maximum":9007199254740991},{"type":"string"}]}}}},
       "input.action":{"effect":"input","inspect":false,"params":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["press","hold","release"]}}}},
+      "input.pad":{"effect":"input","inspect":false,"params":{"type":"object","properties":{
+        "player":{"type":"integer","minimum":0,"maximum":7},"connected":{"type":"boolean"},
+        "button":{"type":"string","enum":["a","b","x","y","back","start","left_stick","right_stick","left_shoulder","right_shoulder","dpad_up","dpad_down","dpad_left","dpad_right"]},
+        "mode":{"type":"string","enum":["press","hold","release"]},
+        "left_x":{"type":"number"},"left_y":{"type":"number"},"right_x":{"type":"number"},"right_y":{"type":"number"},
+        "left_trigger":{"type":"number"},"right_trigger":{"type":"number"}
+      }}},
       "input.key":{"effect":"input","inspect":false,"params":{"type":"object","required":["name"],"properties":{"name":{"type":"string"},"mode":{"type":"string","enum":["press","hold","release"]},"modifiers":{"type":"array","items":{"type":"string"}}}}},
       "input.mouse":{"effect":"input","inspect":false,"params":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"dx":{"type":"number"},"dy":{"type":"number"},"wheel":{"type":"number"},"button":{"type":"string","enum":["left","middle","right","x1","x2"]},"mode":{"type":"string","enum":["press","hold","release"]},"space":{"type":"string","enum":["logical","window"]}}}},
       "input.text":{"effect":"input","inspect":false,"params":{"type":"object","required":["text"],"properties":{"text":{"type":"string"}}}},
