@@ -701,6 +701,18 @@ if(KIN_EXPERIMENTAL_3D AND KIN_HAS_GPU_RENDERER)
         DEFINITIONS KIN_TEST_MODELS="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/models")
     set_tests_properties(kin-render3d-fidelity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
 endif()
+# These existing executables exercise mesh drawing, native frames and registered ECS components
+# without loading authored assets. Check what the static linker actually kept.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_NM)
+    foreach(client geometry tracking cpu)
+        if(TARGET kin_render3d_${client}_tests)
+            add_test(NAME kin-render3d-${client}-link
+                COMMAND "${CMAKE_COMMAND}" "-DNM=${CMAKE_NM}" "-DCLIENT=${client}"
+                    "-DEXE=$<TARGET_FILE:kin_render3d_${client}_tests>"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/render3d_link_tests.cmake")
+        endif()
+    endforeach()
+endif()
 if(KIN_EXPERIMENTAL_3D AND NOT KIN_ENABLE_SCENE3D_RUNTIME)
     kin_add_test(kin_mesh_cluster_tests kin-mesh-clusters SOURCES mesh_cluster_tests.cpp)
     if(KIN_ENABLE_PHYSICS3D)

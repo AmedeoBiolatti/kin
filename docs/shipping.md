@@ -453,6 +453,13 @@ separate targets (`kin::audio_ecs`, `kin::physics_ecs`, `kin::physics_render`,
 native frame driver and additive scene loader. `kin::scene3d_runtime` adds
 the owning scripted session. See [audio](audio.md) and [scripting](scripting.md).
 
+The static linker can omit the glTF importer and 3D asset loaders when a game
+draws procedural meshes or models built in memory. Running `SceneFrame3D` and
+calling `register_render3d_components` also leave those loaders out. Loading
+models, loading external clip libraries or resolving authored asset references
+brings the corresponding code into the executable. This works with the default
+link settings and does not change which sources Kin compiles into its archive.
+
 Release options are explicit:
 
 - `KIN_ENABLE_LTO`: interprocedural optimization across engine and dependencies.

@@ -582,7 +582,8 @@ if(KIN_EXPERIMENTAL_3D)
         src/render3d/scene3d.cpp src/render3d/shadow_cascades.cpp src/render3d/local_lights.cpp
         src/render3d/taa.cpp src/render3d/explain3d.cpp src/render3d/sky3d.cpp src/render3d/clouds3d.cpp src/render3d/particles3d.cpp
         src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp src/render3d/hdr_decode.c
-        src/render3d/baked_lighting3d.cpp src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
+        src/render3d/baked_lighting3d.cpp src/render3d/light_bake_mode3d.cpp
+        src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
     set(_kin_renderer3d_sources
         src/renderer/gpu/gpu_renderer3d.cpp
         src/renderer/gpu/gpu_post3d.cpp
@@ -627,11 +628,11 @@ if(KIN_EXPERIMENTAL_3D)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/clouds_apply.frag.glsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kin_graph.inc.glsl")
     endif()
-    # Native ECS rendering and attachment poses only need the 3D renderer.
+    # Native ECS draws, component registration and asset resolution can each be linked separately.
     target_sources(kin_engine PRIVATE
-        src/ecs/render3d.cpp src/ecs/joint_attachment3d.cpp src/ecs/scene3d.cpp
-        src/ecs/scene3d_settings.cpp src/ecs/animator3d_asset.cpp src/ecs/surface_details3d.cpp
-        src/ecs/particles3d_asset.cpp src/ecs/particles3d_validation.cpp
+        src/ecs/render3d.cpp src/ecs/joint_attachment3d.cpp src/ecs/scene3d_settings.cpp src/ecs/particles3d_validation.cpp
+        src/ecs/scene3d.cpp src/ecs/scene3d_settings_registry.cpp src/ecs/particles3d_components.cpp src/ecs/surface_details3d.cpp
+        src/ecs/scene3d_assets.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d_asset.cpp
         src/scene/scene_entity3d.cpp src/scene/joint_attachment3d.cpp
         src/scene/scene_frame3d.cpp src/scene/scene_loader3d.cpp)
     if(KIN_ENABLE_PHYSICS3D)
