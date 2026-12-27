@@ -87,7 +87,7 @@ public:
             throw std::runtime_error("runtime 3D renderer was not enabled");
         _assets = std::make_unique<Assets3D>(*_renderer, _root);
         if (_wet) {
-            const auto puddle = _renderer->create_mesh(meshes::plane({5, 3}));
+            const auto puddle = _renderer->create_mesh(meshes::plane({4, 2.25f}));
             if (!puddle)
                 throw std::runtime_error("cannot create puddle mesh");
             _puddle = *puddle;
@@ -122,7 +122,7 @@ public:
                 scene.lights.shadow_area = {{-12, -1, -12}, {12, 6, 12}};
                 scene.ssr.enabled = true;
                 const Material3D water{.color = Color::rgb(66, 94, 103), .metallic = 0.6f, .roughness = 0.08f};
-                (void)scene.draw(_puddle, Mat4f::trs({0, 0.02f, 3}, {}, {1, 1, 1}), water);
+                (void)scene.draw(_puddle, Mat4f::trs({0, 0.02f, 1.7f}, {}, {1, 1, 1}), water);
             }
         };
         _session = std::make_unique<SceneSession3D>(*_renderer, *_assets, options);

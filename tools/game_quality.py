@@ -6,9 +6,11 @@ import platform
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 
 from eval.kineval import common, metrics
+from automation.kintest import runner
 from eval.kineval.report import paired_change
 from package_checks import sha
 from report_game_assets import fields
@@ -25,7 +27,9 @@ def limits(values):
 
 
 def cases(config):
-    fields(config, ("schema", "references", "cases", "budgets", "max_regression_percent"), "quality suite")
+    fields(config, ("schema", "references", "cases", "budgets", "max_regression_percent", "user_data"), "quality suite")
+    if type(config.get("user_data", False)) is not bool:
+        raise ValueError("user_data must be boolean")
     if config.get("schema") != "kin.game-quality/1" or not isinstance(config.get("cases"), list) or not config["cases"]:
         raise ValueError("Expected kin.game-quality/1 with named cases")
     defaults = limits(config.get("budgets", {}))
@@ -33,7 +37,7 @@ def cases(config):
     for case in config["cases"]:
         fields(case, ("name", "scene", "camera", "args", "seed", "frames", "capture_frames", "warmup_frames",
                       "repeats", "timeout_seconds", "budgets", "windows", "fps", "cache", "hitch_ms",
-                      *VISUAL), "quality case")
+                      "expect", "steps", *VISUAL), "quality case")
         name = common.identifier(case["name"])
         if name.casefold() in seen:
             raise ValueError(f"Duplicate case {name}")
@@ -69,12 +73,22 @@ def cases(config):
             every = common.number(window.get("every", frames), "every", last - first + 1, integer=True)
             windows[key] = (first, last, every)
             budgets[key] = common.number(window["max_ms"], "max_ms", 0)
-        if not captures and (not budgets or any(key in case for key in VISUAL)):
-            raise ValueError(f"{name} needs capture frames or performance budgets")
+        expect = case.get("expect", [])
+        if not isinstance(expect, list):
+            raise ValueError("expect requires a list of conditions on the run report")
+        for condition in expect:
+            fields(condition, ("path", "op", "value", "tolerance"), "report assertion")
+            runner.check_scenario(dict(schema="kin.scenario/1", name=name,
+                                       steps=[dict(expect=dict(condition, observe="report"))]))
+        steps = case.get("steps", [])
+        if "steps" in case:
+            runner.check_scenario(dict(schema="kin.scenario/1", name=name, steps=steps))
+        if not captures and (not (budgets or expect or steps) or any(key in case for key in VISUAL)):
+            raise ValueError(f"{name} needs captures, performance budgets or gameplay checks")
         if "max_temporal_error_levels" in case and len(captures) < 2:
             raise ValueError(f"{name} needs multiple captures for temporal comparison")
         yield dict(name=name, scene=case["scene"], camera=case.get("camera"), args=args, windows=windows,
-                   cache=cache, hitch_ms=common.number(case.get("hitch_ms", 50), "hitch_ms", 0),
+                   expect=expect, steps=steps, cache=cache, hitch_ms=common.number(case.get("hitch_ms", 50), "hitch_ms", 0),
                    fps=common.number(case.get("fps", 60), "fps", .001),
                    seed=common.number(case.get("seed", 7), "seed", 0, 2**64 - 1, integer=True),
                    frames=frames, capture_frames=captures, budgets=budgets,
@@ -161,6 +175,35 @@ def compare_frames(case, folder, approved, failures):
     return score
 
 
+def check_report(run, conditions):
+    if run.get("ui_overflow"):
+        raise ValueError(f"UI overflow: {run['ui_overflow'][0]}")
+    if run.get("localization", {}).get("missing_text"):
+        raise ValueError("Missing localization keys in gameplay")
+    for condition in conditions:
+        path = condition.get("path", "")
+        actual = runner.pointer(run, path)
+        if not runner.matches(actual, condition):
+            found = "<missing>" if actual is runner.MISSING else repr(actual)[:160]
+            raise ValueError(f"Expected {condition}, got {found}")
+
+
+def drive(binary, env, folder, case):
+    plan = folder / "scenario.json"
+    steps = [*case["steps"], {"expect": {"observe": "scene.current", "path": "/name", "value": case["scene"]}}]
+    common.write_json(plan, dict(schema="kin.scenario/1", name=case["name"], seed=case["seed"], steps=steps))
+    tool = Path(__file__).resolve().parent / "automation" / "kin_test.py"
+    args = [*case["args"]]
+    if case["camera"]:
+        args.append("--camera=" + case["camera"])
+    with (folder / "scenario.log").open("wb") as stream:
+        proc = subprocess.run([sys.executable, "-B", str(tool), "run", str(plan), "--out", str(folder / "gameplay"),
+                               "--game", str(binary), *args], cwd=folder, env=env, stdout=stream,
+                              stderr=subprocess.STDOUT, timeout=case["timeout"])
+    if proc.returncode:
+        raise ValueError("Driven gameplay failed. Check scenario.log and gameplay/result.json")
+
+
 def play(binary, env, work, case, capture):
     work.mkdir()
     flags = [*case["args"], "--headless", "--render", f"--frames={case['frames']}", f"--seed={case['seed']}",
@@ -198,8 +241,7 @@ def play(binary, env, work, case, capture):
     if case.get("require_physical") and (not device or
             run["scenes"][-1]["state"].get("graphics", {}).get("software") is not False):
         raise common.Unsupported("A confirmed physical GPU is required")
-    if run.get("ui_overflow"):
-        raise ValueError(f"UI overflow: {run['ui_overflow'][0]}")
+    check_report(run, case["expect"])
     return device
 
 
@@ -337,6 +379,11 @@ def run_suite(binary, env, identity, args, report, opponent=None):
             item = result["cases"][name] = dict(failures=failures, runs=[])
             folder.mkdir()
             try:
+                if case["steps"] and not args.record:
+                    drive(binary, env, folder, case)
+                    item["gameplay"] = "passed"
+                if case["expect"] and not (case["budgets"] or case["capture_frames"] or args.record):
+                    play(binary, env, folder / "check", case, False)
                 if case["budgets"] and not args.record:
                     benchmark((binary, env, args.archive), opponent, case, folder, item, previous, threshold)
                 if case["capture_frames"]:

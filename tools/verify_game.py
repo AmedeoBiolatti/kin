@@ -192,7 +192,7 @@ def run_player(root, temp, identity, content, args, report):
                     or not all(struct.unpack(">II", header[16:]))):
                 raise ValueError("Missing or invalid rendered PNG")
             result["frame_sha256"] = sha(frame)
-        if args.user_data:
+        if args.user_data or (args.quality and read_object(args.quality).get("user_data") is True):
             data = temp / ("APPDATA" if os.name == "nt" else "XDG_DATA_HOME")
             before = snapshot(data)
             launch("--check-user-data")

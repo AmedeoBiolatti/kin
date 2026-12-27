@@ -213,6 +213,18 @@ class QualityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             game_quality.measure(path, case)
 
+    def test_gameplay_conditions(self):
+        case = self.case(capture_frames=[], expect=[dict(path="/state/collected", value=1),
+                         dict(path="/state/errors", op="absent")])
+        game_quality.check_report({"state": {"collected": 1}}, case["expect"])
+        for state in [{}, {"collected": True}, {"collected": 1, "errors": []}]:
+            with self.assertRaises(ValueError):
+                game_quality.check_report({"state": state}, case["expect"])
+        with self.assertRaises(ValueError):
+            self.case(steps=[dict(tick=-1)])
+        with self.assertRaises(ValueError):
+            game_quality.check_report({"ui_overflow": ["clipped"]}, [])
+
     def test_paired_trials(self):
         for values, expected in [([10, 10, 10], "passed"), ([11, 12, 12], "regressed"),
                                  ([10, 11, 9], "inconclusive"), ([10, 10], "inconclusive")]:
