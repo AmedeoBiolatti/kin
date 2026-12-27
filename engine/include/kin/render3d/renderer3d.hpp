@@ -41,6 +41,8 @@ class Renderer2D;
 class Assets3D;
 class BakeCache;
 struct BakedLightingData3D;
+struct MeshBuild3D;
+struct MeshBuildInputs3D;
 
 // A picture a 3D scene is drawn into (colour and depth), laid into the frame
 // with Renderer2D::draw_texture(view.texture(), rect). Cheap to copy (copies
@@ -357,6 +359,9 @@ public:
 private:
     // Internal callers must validate every primitive before uploading any of them.
     Mesh3D upload_validated_mesh(const MeshData3D& data, const MeshOptions3D& options);
+    // Its two halves (src/render3d/mesh_build3d.hpp): what is built from the mesh, on any thread, and the upload.
+    MeshBuildInputs3D mesh_build_inputs() const;
+    Mesh3D upload_built_mesh(const MeshData3D& data, MeshBuild3D build);
     Mesh3D create_mesh_operation(const MeshData3D& data, const MeshOptions3D& options);
     Mesh3D create_mesh_operation(const MeshData3D& data);
     bool render_operation(View3D& view, const Scene3D& scene, const View3D* lit_by);
@@ -378,6 +383,7 @@ private:
     bool read_cluster_draws_operation(View3D& view, std::vector<ClusterDraw3D>& out);
     bool read_gi_scene_operation(View3D& view, GiScene3D& out);
     friend class Assets3D;
+    friend class AssetPreload3D;
     Model3D load_model_shared(const std::filesystem::path& path, const MeshOptions3D& options, std::string* error,
                               Assets3D* assets);
     void warn_refused_bake(bool restored);

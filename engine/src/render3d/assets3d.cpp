@@ -448,37 +448,55 @@ AssetHandle<Model3D> Assets3D::load_model_impl(const std::filesystem::path& path
     auto& d = *_data;
     const auto resolved = (d.root / path).lexically_normal();
     trim();
-    for (auto it = d.models.begin(); it != d.models.end(); ++it) {
-        if (it->path == resolved && it->options == options) {
-            if (auto storage = it->storage.lock()) {
-                ++d.counters.model_hits;
-                d.models.splice(d.models.end(), d.models, it);
-                if (error)
-                    error->clear();
-                return AssetHandle<Model3D>{std::move(storage)};
-            }
-        }
+    if (AssetHandle<Model3D> known = known_model(resolved, options)) {
+        if (error)
+            error->clear();
+        return known;
     }
-    ++d.counters.model_loads;
-    auto storage = std::make_shared<AssetStorage<Model3D>>();
+    Model3D model;
     if (d.renderer->available())
-        storage->data = d.renderer->load_model_shared(resolved, options, error, this);
+        model = d.renderer->load_model_shared(resolved, options, error, this);
     else {
         std::string why;
-        storage->data = cpu_model(resolved, why);
-        if (!storage->data)
+        model = cpu_model(resolved, why);
+        if (!model)
             KIN_LOG_WARN_F("render", "3D: model not loaded",
                            (LogFields{{.name = "path", .value = resolved.string()}, {.name = "reason", .value = why}}));
         if (error)
             *error = why;
     }
-    if (!storage->data)
+    if (!model) {
+        ++d.counters.model_loads;
         return {};
+    }
+    return adopt_model(resolved, options, std::move(model));
+}
+
+AssetHandle<Model3D> Assets3D::known_model(const std::filesystem::path& path, const MeshOptions3D& options) {
+    auto& d = *_data;
+    for (auto it = d.models.begin(); it != d.models.end(); ++it) {
+        if (it->path == path && it->options == options) {
+            if (auto storage = it->storage.lock()) {
+                ++d.counters.model_hits;
+                d.models.splice(d.models.end(), d.models, it);
+                return AssetHandle<Model3D>{std::move(storage)};
+            }
+        }
+    }
+    return {};
+}
+
+AssetHandle<Model3D> Assets3D::adopt_model(const std::filesystem::path& path, const MeshOptions3D& options,
+                                           Model3D model) {
+    auto& d = *_data;
+    ++d.counters.model_loads;
+    auto storage = std::make_shared<AssetStorage<Model3D>>();
+    storage->data = std::move(model);
     storage->is_loaded = true;
     if (d.limits.models) {
         while (d.models.size() >= d.limits.models)
             d.models.pop_front();
-        d.models.push_back({resolved, options, storage});
+        d.models.push_back({path, options, storage});
     }
     return AssetHandle<Model3D>{std::move(storage)};
 }
