@@ -8,7 +8,7 @@
 #include <kin/renderer/color.hpp>
 #include <kin/renderer/shader_reflect.hpp>
 
-#include <cmath>
+#include "renderer2d_clip.hpp"
 
 #if KIN_HAS_COMPACT_RENDERER
 #include "compact_renderer2d_backend.hpp"
@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <cstdlib>
@@ -59,23 +60,6 @@ struct Renderer2D::OpenLayer {
     PooledTarget target;
     LayerOptions options;
 };
-
-// An open clip or mask (push_clip, push_mask).
-struct Renderer2D::OpenClip {
-    enum class Kind : u8 {
-        Scissor, // the backend's clip rectangle
-        Mask,    // two layers: the mask, then what it masks
-        Stencil, // the backend's stencil (a hard clip; `mask` kept while a mask layer is read)
-        Through, // nothing to undo: drawn straight through
-    };
-    Kind kind = Kind::Scissor;
-    MaskOptions options;
-    PooledTarget mask;
-    PooledTarget content;
-    IRenderer2DBackend::LayerBounds mask_bounds;
-    std::optional<Rectf> extent; // where the mask can be, when known (a backend may not say)
-};
-
 
 namespace {
 std::mutex g_gpu_backend_error_mutex;
@@ -740,44 +724,6 @@ void Renderer2D::draw_rect(Vec2f pos, Vec2f size, u8 r, u8 g, u8 b, u8 a) {
     draw_rect(pos, size, Color{r, g, b, a});
 }
 
-void Renderer2D::fill_rounded_rect(Rectf rect, f32 radius, Color color) {
-    if (rect.w <= 0.0f || rect.h <= 0.0f || color.a == 0) {
-        return;
-    }
-    const ShapePrimitive primitive{.half_size = {rect.w * 0.5f, rect.h * 0.5f},
-                                   .radius = std::max(0.0f, radius),
-                                   .fill = color,
-                                   .transform = Affine2::translation({rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f})};
-    // Whole where the backend can, tessellated where it draws shapes, and its
-    // own rounded rectangle on a backend that does neither.
-    if (_backend->capabilities().shapes) {
-        draw_primitives({&primitive, 1}, colors::white);
-    } else {
-        KIN_TRACE_DRAW(DrawKind::Fill, rect, color);
-        _backend->fill_rounded_rect(rect, radius, color);
-    }
-}
-
-void Renderer2D::draw_rounded_rect(Rectf rect, f32 radius, Color color, f32 width) {
-    if (rect.w <= 0.0f || rect.h <= 0.0f || color.a == 0 || width <= 0.0f) {
-        return;
-    }
-    // The border lies inside `rect`: a stroke centred half its width in.
-    const f32 inset = std::min(width, std::min(rect.w, rect.h)) * 0.5f;
-    const ShapePrimitive primitive{.half_size = {rect.w * 0.5f - inset, rect.h * 0.5f - inset},
-                                   .radius = std::max(0.0f, radius - inset),
-                                   .stroke = color,
-                                   .stroke_width = 2.0f * inset,
-                                   .round_join = radius > 0.0f,
-                                   .transform = Affine2::translation({rect.x + rect.w * 0.5f, rect.y + rect.h * 0.5f})};
-    if (_backend->capabilities().shapes) {
-        draw_primitives({&primitive, 1}, colors::white);
-    } else {
-        KIN_TRACE_DRAW(DrawKind::Outline, rect, color);
-        _backend->draw_rounded_rect(rect, radius, color, width);
-    }
-}
-
 void Renderer2D::fill_gradient_rect(Rectf rect, const Gradient& gradient) {
     KIN_TRACE_DRAW(DrawKind::Gradient, rect, mix(gradient.start, gradient.end, 0.5f));
     const ColorMix native = _color_space == ColorSpace::Linear ? ColorMix::Linear : ColorMix::Srgb;
@@ -1370,68 +1316,6 @@ void Renderer2D::push_clip(Rectf rect) {
     _clips.push_back(std::make_unique<OpenClip>());
 }
 
-void Renderer2D::push_clip(const ClipRegion& clip) {
-    switch (clip.kind) {
-    case ClipRegion::Kind::Path:
-        if (clip.path) {
-            push_clip(*clip.path, clip.rule, clip.edge);
-            return;
-        }
-        break;
-    case ClipRegion::Kind::Mask:
-        if (clip.mask) {
-            push_mask(clip.mask, clip.options);
-            if (clip.extent) {
-                _clips.back()->extent = transformed_bounds(_transform, *clip.extent);
-            }
-            return;
-        }
-        break;
-    case ClipRegion::Kind::None: break;
-    }
-    auto none = std::make_unique<OpenClip>();
-    none->kind = OpenClip::Kind::Through;
-    _clips.push_back(std::move(none));
-}
-
-void Renderer2D::push_clip(const Path& path, FillRule rule, ClipEdge edge) {
-    // A rectangle that stays one under the transform is the scissor's.
-    if (const std::optional<PathPrimitive>& primitive = path.primitive();
-        primitive && primitive->kind == PathPrimitive::Kind::RoundedRect && primitive->radius <= 0.0f) {
-        const Affine2 m = _transform * primitive->transform;
-        if (m.b == 0.0f && m.c == 0.0f) {
-            const Vec2f h = primitive->half_size;
-            push_clip(transformed_bounds(m, {-h.x, -h.y, 2.0f * h.x, 2.0f * h.y}));
-            return;
-        }
-    }
-    if (edge == ClipEdge::Hard && capabilities().stencil_clips) {
-        // Its triangles straight into the stencil: no layers.
-        _contour_scratch.clear();
-        path.flatten(_contour_scratch, shape_detail().tolerance);
-        _shape_scratch.clear();
-        tessellate_fill(_shape_scratch, _contour_scratch, rule, colors::white, 0.0f);
-        _stencil_scratch.clear();
-        for (const u32 i : _shape_scratch.indices) {
-            _stencil_scratch.push_back(_shape_scratch.vertices[i].position);
-        }
-        if (_backend->push_stencil_clip(_stencil_scratch)) {
-            auto clip = std::make_unique<OpenClip>();
-            clip->kind = OpenClip::Kind::Stencil;
-            _clips.push_back(std::move(clip));
-            return;
-        }
-    }
-    if (!capabilities().masks) {
-        push_clip(transformed_bounds(_transform, path.bounds())); // no masks: the path's bounds
-        return;
-    }
-    // A hard edge: where the anti-aliased fill covers at least half a pixel.
-    const MaskOptions options = edge == ClipEdge::Hard ? MaskOptions{.mode = MaskMode::Stencil} : MaskOptions{};
-    push_mask([&](Renderer2D& renderer) { renderer.fill_path(path, colors::white, rule); }, options);
-    _clips.back()->extent = transformed_bounds(_transform, path.bounds());
-}
-
 void Renderer2D::push_mask(const Texture& mask, Rectf dest, MaskOptions options) {
     push_mask([&](Renderer2D& renderer) { renderer.draw_texture(mask, dest); }, options);
     _clips.back()->extent = transformed_bounds(_transform, dest);
@@ -1530,16 +1414,6 @@ void Renderer2D::end_mask(OpenClip& clip) {
 
 Renderer2D::ClipGuard Renderer2D::scoped_clip(Rectf rect) {
     push_clip(rect);
-    return ClipGuard{this};
-}
-
-Renderer2D::ClipGuard Renderer2D::scoped_clip(const Path& path, FillRule rule, ClipEdge edge) {
-    push_clip(path, rule, edge);
-    return ClipGuard{this};
-}
-
-Renderer2D::ClipGuard Renderer2D::scoped_clip(const ClipRegion& clip) {
-    push_clip(clip);
     return ClipGuard{this};
 }
 

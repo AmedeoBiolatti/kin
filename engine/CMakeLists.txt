@@ -91,10 +91,100 @@ if(KIN_ENABLE_PCH AND KIN_ENABLE_WIDGET_PCH)
     add_library(kin_ui2_widgets OBJECT ${_kin_widget_sources})
 endif()
 
+# Only the backend, its factory and the embedded shader lookup depend on the
+# 3D backend layout or on which shader inventory the archive provides.
+set(_kin_renderer2d_sources src/renderer/renderer2d.cpp)
+# The factory and drawing API share an object, as do the ECS frame and
+# manual entry points. Let a client that dead-strips its final link discard
+# the individual methods it doesn't call.
+if(NOT KIN_ENABLE_SIZE_OPTIMIZATIONS)
+    set_property(SOURCE src/renderer/renderer2d.cpp src/ecs/render3d.cpp src/ecs/render3d_animation.cpp
+        APPEND PROPERTY COMPILE_OPTIONS
+        "$<$<AND:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
+        "$<$<AND:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
+endif()
+set(_kin_renderer2d_common
+    src/assets/compressed_image.cpp
+    src/assets/image.cpp
+    src/assets/texture_file.cpp
+    src/assets/texture_image.cpp
+    src/platform/app.cpp
+    src/platform/input.cpp
+    src/platform/gamepad.cpp
+    src/platform/process.cpp
+    src/platform/window.cpp
+    src/renderer/cached_target.cpp
+    src/renderer/render_graph.cpp
+    src/renderer/resource_graph.cpp
+    src/renderer/graph_resources.cpp
+    src/renderer/render_profile.cpp
+    src/renderer/material.cpp
+    src/renderer/render_queue.cpp
+    src/renderer/render_view.cpp
+    src/renderer/lighting.cpp
+    src/renderer/normal_lighting2d.cpp
+    src/renderer/normal_lighting2d_gpu.cpp
+    src/renderer/post_blur.cpp
+    src/renderer/path.cpp
+    src/renderer/shape.cpp
+    src/renderer/svg.cpp
+    src/renderer/renderer2d_shapes.cpp
+    src/renderer/clip.cpp
+    src/renderer/color.cpp
+    src/renderer/color_grading.cpp
+    src/renderer/static_texture_layer.cpp
+    src/renderer/sprite_catalog.cpp
+    src/renderer/sprite_sheet.cpp
+    src/renderer/rounded_rect_loop.cpp
+    src/renderer/shader_params.cpp
+)
+if(KIN_HAS_SDL_RENDERER)
+    list(APPEND _kin_renderer2d_common src/renderer/sdl_renderer2d_backend.cpp)
+endif()
+if(KIN_ENABLE_RENDER_PROBE)
+    list(APPEND _kin_renderer2d_common src/renderer/draw_trace.cpp)
+endif()
+if(KIN_HAS_COMPACT_RENDERER)
+    list(APPEND _kin_renderer2d_common src/renderer/compact_renderer2d_backend.cpp
+        src/renderer/sdl_framebuffer_host.cpp)
+endif()
+if(KIN_HAS_GPU_RENDERER)
+    include(kin_gpu_shaders)
+    list(APPEND _kin_renderer2d_sources
+        src/renderer/gpu/gpu_renderer2d_backend.cpp
+        src/renderer/gpu/gpu_shader.cpp)
+    list(APPEND _kin_renderer2d_common
+        src/renderer/shader_compiler.cpp
+        src/renderer/shader_reflect.cpp
+        src/renderer/gpu/gpu_buffer.cpp
+        src/renderer/gpu/gpu_device.cpp
+        src/renderer/gpu/gpu_memory.cpp
+        src/renderer/gpu/gpu_frame_timer.cpp
+        src/renderer/gpu/gpu_geometry_batch.cpp
+        src/renderer/gpu/gpu_pipeline_cache.cpp
+        src/renderer/gpu/gpu_shader_features.cpp
+        src/renderer/gpu/gpu_texture.cpp
+    )
+else()
+    list(APPEND _kin_renderer2d_common src/renderer/shader_disabled.cpp)
+endif()
+
+if(KIN_HAS_WEBGL2_RENDERER OR KIN_EXPERIMENTAL_VULKAN_ACCESS)
+    # WebGL has one renderer. The native Vulkan bridge changes the device
+    # layout in kin_engine only, so its objects cannot be shared.
+    list(APPEND _kin_renderer2d_sources ${_kin_renderer2d_common})
+else()
+    add_library(kin_renderer2d_common OBJECT ${_kin_renderer2d_common})
+    list(APPEND _kin_renderer2d_sources $<TARGET_OBJECTS:kin_renderer2d_common>)
+    kin_precompile_target(kin_renderer2d_common)
+endif()
+
 add_library(kin_engine STATIC
+    ${_kin_renderer2d_sources}
     src/anim/animation.cpp
     src/anim/anim_format.cpp
     src/anim/binding.cpp
+    src/anim/event_dispatch.cpp
     src/anim/events.cpp
     src/anim/player.cpp
     src/anim/preview.cpp
@@ -108,8 +198,6 @@ add_library(kin_engine STATIC
     src/assets/asset_memory.cpp
     src/assets/asset_server.cpp
     src/assets/bake_cache.cpp
-    src/assets/image.cpp
-    src/assets/texture_file.cpp
     src/core/bidi.cpp
     src/core/hex.cpp
     src/core/instrumentation.cpp
@@ -142,19 +230,14 @@ add_library(kin_engine STATIC
     src/ecs/tween.cpp
     src/ecs/ui2.cpp
     src/ecs/ui2_sync.cpp
-    src/platform/app.cpp
-    src/platform/input.cpp
     src/platform/input_router.cpp
     src/platform/error_dialog.cpp
     src/platform/file_dialogs.cpp
-    src/platform/gamepad.cpp
     src/platform/resource_paths.cpp
-    src/platform/process.cpp
     src/platform/services.cpp
     src/platform/services_catalog.cpp
     src/platform/services_steam.cpp
     src/platform/user_data.cpp
-    src/platform/window.cpp
     src/particles/animation_particles.cpp
     src/particles/particle_catalog.cpp
     src/particles/particle_field.cpp
@@ -168,30 +251,7 @@ add_library(kin_engine STATIC
     src/prefab/prefab_pool2d.cpp
     src/prefab/prefab_structure.cpp
     src/renderer/animation_import.cpp
-    src/renderer/cached_target.cpp
-    src/renderer/render_graph.cpp
-    src/renderer/resource_graph.cpp
-    src/renderer/graph_resources.cpp
-    src/renderer/render_profile.cpp
-    src/renderer/material.cpp
-    src/renderer/render_queue.cpp
-    src/renderer/render_view.cpp
-    src/renderer/lighting.cpp
-    src/renderer/normal_lighting2d.cpp
-    src/renderer/normal_lighting2d_gpu.cpp
-    src/renderer/post_blur.cpp
-    src/renderer/path.cpp
-    src/renderer/shape.cpp
-    src/renderer/svg.cpp
-    src/renderer/renderer2d.cpp
-    src/renderer/renderer2d_shapes.cpp
-    src/renderer/clip.cpp
-    src/renderer/color.cpp
-    src/renderer/color_grading.cpp
-    src/renderer/static_texture_layer.cpp
-    src/renderer/sprite_catalog.cpp
-    src/renderer/sprite_sheet.cpp
-    src/renderer/rounded_rect_loop.cpp
+    src/renderer/sprite_catalog_assets.cpp
     src/runtime/game_info.cpp
     src/runtime/debug_overlay.cpp
     src/runtime/scene_app.cpp
@@ -243,10 +303,6 @@ target_link_libraries(kin_engine_components INTERFACE kin_engine)
 target_link_libraries(kin_engine PUBLIC kin_foundation)
 include(kin_accessibility)
 
-target_sources(kin_engine PRIVATE src/renderer/shader_params.cpp)
-if(KIN_HAS_SDL_RENDERER)
-    target_sources(kin_engine PRIVATE src/renderer/sdl_renderer2d_backend.cpp)
-endif()
 if(KIN_HAS_WEBGL2_RENDERER)
     set(_kin_webgl_shaders
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/sdf2d.vert.glsl"
@@ -259,35 +315,40 @@ if(KIN_HAS_WEBGL2_RENDERER)
     target_link_options(kin_engine INTERFACE -fexceptions -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
         -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web -sEXIT_RUNTIME=0)
 endif()
-if(KIN_HAS_COMPACT_RENDERER)
-    target_sources(kin_engine PRIVATE src/renderer/compact_renderer2d_backend.cpp
-        src/renderer/sdl_framebuffer_host.cpp)
-endif()
-if(KIN_HAS_GPU_RENDERER)
-    target_sources(kin_engine PRIVATE
-        src/renderer/shader_compiler.cpp
-        src/renderer/shader_reflect.cpp
-        src/renderer/gpu/gpu_buffer.cpp
-        src/renderer/gpu/gpu_device.cpp
-        src/renderer/gpu/gpu_memory.cpp
-        src/renderer/gpu/gpu_frame_timer.cpp
-        src/renderer/gpu/gpu_geometry_batch.cpp
-        src/renderer/gpu/gpu_pipeline_cache.cpp
-        src/renderer/gpu/gpu_renderer2d_backend.cpp
-        src/renderer/gpu/gpu_shader.cpp
-        src/renderer/gpu/gpu_shader_features.cpp
-        src/renderer/gpu/gpu_texture.cpp
-    )
-else()
-    target_sources(kin_engine PRIVATE src/renderer/shader_disabled.cpp)
-endif()
-target_compile_definitions(kin_engine PUBLIC
-    KIN_ENABLE_PHYSICS3D=$<BOOL:${KIN_ENABLE_PHYSICS3D}>
-    KIN_ENABLE_SCENE3D_RUNTIME=$<BOOL:${KIN_ENABLE_SCENE3D_RUNTIME}>
+set(_kin_renderer_definitions
     KIN_HAS_GPU_RENDERER=$<BOOL:${KIN_HAS_GPU_RENDERER}>
     KIN_HAS_WEBGL2_RENDERER=$<BOOL:${KIN_HAS_WEBGL2_RENDERER}>
     KIN_HAS_COMPACT_RENDERER=$<BOOL:${KIN_HAS_COMPACT_RENDERER}>
     KIN_HAS_SDL_RENDERER=$<BOOL:${KIN_HAS_SDL_RENDERER}>)
+
+target_compile_definitions(kin_engine PUBLIC ${_kin_renderer_definitions}
+    KIN_ENABLE_PHYSICS3D=$<BOOL:${KIN_ENABLE_PHYSICS3D}>
+    KIN_ENABLE_SCENE3D_RUNTIME=$<BOOL:${KIN_ENABLE_SCENE3D_RUNTIME}>)
+
+if(NOT KIN_HAS_WEBGL2_RENDERER)
+    add_library(kin_renderer2d STATIC EXCLUDE_FROM_ALL ${_kin_renderer2d_sources})
+    add_library(kin::renderer2d ALIAS kin_renderer2d)
+    foreach(_target IN ITEMS kin_renderer2d kin_renderer2d_common)
+        if(NOT TARGET ${_target})
+            continue()
+        endif()
+        target_link_libraries(${_target} PUBLIC kin_foundation PRIVATE earcut_hpp::earcut_hpp)
+        if(KIN_ENABLE_IMAGE_IO)
+            target_link_libraries(${_target} PUBLIC SDL3_image::SDL3_image)
+        endif()
+        target_compile_definitions(${_target} PUBLIC ${_kin_renderer_definitions}
+            KIN_ENABLE_PHYSICS3D=0 KIN_ENABLE_SCENE3D_RUNTIME=0
+            "$<$<BOOL:${KIN_SHIPPING}>:KIN_SHIPPING>"
+            "$<$<OR:$<BOOL:${KIN_ENABLE_PROFILING}>,$<AND:$<CONFIG:Release>,$<BOOL:${KIN_ENABLE_RELEASE_PROFILING}>>>:KIN_ENABLE_PROFILING>")
+        kin_enable_release_optimizations(${_target})
+    endforeach()
+    # Mixing the two implementations in one executable would make the backend
+    # depend on archive order, particularly in a 3D build.
+    foreach(_target IN ITEMS kin_engine kin_renderer2d)
+        set_property(TARGET ${_target} PROPERTY INTERFACE_KIN_RENDERER_LIBRARY ${_target})
+        set_property(TARGET ${_target} APPEND PROPERTY COMPATIBLE_INTERFACE_STRING KIN_RENDERER_LIBRARY)
+    endforeach()
+endif()
 
 if(KIN_ENABLE_AUDIO)
     add_library(kin_audio STATIC
@@ -435,14 +496,19 @@ endif()
 
 # These usage requirements also reach game sources and their final link.
 if(KIN_ENABLE_SIZE_OPTIMIZATIONS)
-    target_compile_options(kin_engine PUBLIC
-        "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
-        "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_link_options(kin_engine INTERFACE "$<$<NOT:$<CONFIG:Debug>>:LINKER:--gc-sections>")
-    elseif(MSVC)
-        target_link_options(kin_engine INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF>")
-    endif()
+    foreach(_target IN ITEMS kin_engine kin_renderer2d kin_renderer2d_common)
+        if(NOT TARGET ${_target})
+            continue()
+        endif()
+        target_compile_options(${_target} PUBLIC
+            "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
+            "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_link_options(${_target} INTERFACE "$<$<NOT:$<CONFIG:Debug>>:LINKER:--gc-sections>")
+        elseif(MSVC)
+            target_link_options(${_target} INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF>")
+        endif()
+    endforeach()
 endif()
 
 kin_enable_release_optimizations(kin_engine)
@@ -462,7 +528,7 @@ target_include_directories(kin_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 if(KIN_ENABLE_RENDER_PROBE)
-    target_sources(kin_engine PRIVATE src/renderer/draw_trace.cpp src/runtime/render_probe.cpp)
+    target_sources(kin_engine PRIVATE src/runtime/render_probe.cpp)
 endif()
 if(KIN_ENABLE_AGENT_SERVER)
     target_compile_definitions(kin_engine PUBLIC KIN_ENABLE_AGENT_SERVER)
@@ -498,35 +564,50 @@ if(KIN_EXPERIMENTAL_3D)
     set_source_files_properties(${_kin_meshopt_sources} PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>")
     set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};meshoptimizer.txt|${meshoptimizer_SOURCE_DIR}/LICENSE.md" CACHE INTERNAL "")
-    # Lightmap UVs (generate_lightmap_uv, kin/render3d/baked_lighting3d.hpp): xatlas (MIT), one source file. It has no
-    # release tags; pinned at a commit.
-    FetchContent_Declare(xatlas
-        URL https://github.com/jpcy/xatlas/archive/f700c7790aaa030e794b52ba7791a05c085faf0c.tar.gz
-        URL_HASH SHA256=57b56dbedab3bf0a487e4c0ed3cc3fe79210d4a008d59a8326af59196a3487eb
-        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-    )
-    FetchContent_GetProperties(xatlas)
-    if(NOT xatlas_POPULATED)
-        FetchContent_Populate(xatlas)
+    if(KIN_ENABLE_LIGHTMAP_UV_GENERATION)
+        # Lightmap UVs (generate_lightmap_uv, kin/render3d/baked_lighting3d.hpp): xatlas (MIT), one source file. It has no
+        # release tags; pinned at a commit.
+        FetchContent_Declare(xatlas
+            URL https://github.com/jpcy/xatlas/archive/f700c7790aaa030e794b52ba7791a05c085faf0c.tar.gz
+            URL_HASH SHA256=57b56dbedab3bf0a487e4c0ed3cc3fe79210d4a008d59a8326af59196a3487eb
+            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+        )
+        FetchContent_GetProperties(xatlas)
+        if(NOT xatlas_POPULATED)
+            FetchContent_Populate(xatlas)
+        endif()
+        target_sources(kin_engine PRIVATE "${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp")
+        set_source_files_properties("${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp" PROPERTIES COMPILE_OPTIONS
+            "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>" SKIP_PRECOMPILE_HEADERS ON
+            COMPILE_DEFINITIONS XA_MULTITHREADED=0)
+        set_source_files_properties(src/render3d/lightmap_uv3d.cpp PROPERTIES
+            COMPILE_DEFINITIONS KIN_ENABLE_LIGHTMAP_UV_GENERATION
+            INCLUDE_DIRECTORIES "${xatlas_SOURCE_DIR}/source/xatlas")
+        set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};xatlas.txt|${xatlas_SOURCE_DIR}/LICENSE" CACHE INTERNAL "")
     endif()
-    target_sources(kin_engine PRIVATE "${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp")
-    set_source_files_properties("${xatlas_SOURCE_DIR}/source/xatlas/xatlas.cpp" PROPERTIES COMPILE_OPTIONS
-        "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>" SKIP_PRECOMPILE_HEADERS ON
-        COMPILE_DEFINITIONS XA_MULTITHREADED=0)
-    set_source_files_properties(src/render3d/lightmap_uv3d.cpp PROPERTIES
-        INCLUDE_DIRECTORIES "${xatlas_SOURCE_DIR}/source/xatlas")
-    set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};xatlas.txt|${xatlas_SOURCE_DIR}/LICENSE" CACHE INTERNAL "")
-    target_sources(kin_engine PRIVATE src/render3d/model.cpp src/render3d/assets3d.cpp src/render3d/asset_preload3d.cpp src/render3d/material_asset3d.cpp src/render3d/material_graph3d.cpp src/render3d/material_import3d.cpp src/render3d/material_import_unity3d.cpp src/render3d/material_import_unreal3d.cpp src/render3d/image_decode3d.cpp src/render3d/import_decode.c src/render3d/model_batch3d.cpp src/render3d/mesh_lod.cpp src/render3d/mesh_clusters.cpp
-                                      src/render3d/skeleton.cpp src/render3d/animation3d.cpp src/render3d/ik.cpp src/render3d/feet3d.cpp
-                                      src/render3d/gait3d.cpp src/render3d/retarget3d.cpp src/render3d/clip_library3d.cpp
-                                      src/render3d/spring3d.cpp)
+    target_sources(kin_engine PRIVATE
+        src/render3d/model.cpp src/render3d/assets3d.cpp src/render3d/asset_preload3d.cpp
+        src/render3d/material_asset3d.cpp src/render3d/material_graph3d.cpp src/render3d/material_import3d.cpp
+        src/render3d/material_import_unity3d.cpp src/render3d/material_import_unreal3d.cpp
+        src/render3d/image_decode3d.cpp src/render3d/import_decode.c src/render3d/model_batch3d.cpp
+        src/render3d/mesh_lod.cpp src/render3d/mesh_clusters.cpp
+        src/render3d/skeleton.cpp src/render3d/animation3d.cpp src/render3d/ik.cpp src/render3d/feet3d.cpp
+        src/render3d/gait3d.cpp src/render3d/retarget3d.cpp src/render3d/clip_library3d.cpp
+        src/render3d/spring3d.cpp src/render3d/clip_library_load3d.cpp)
+    # Keep model use separate from import so static linking can omit glTF and asset loading.
+    target_sources(kin_engine PRIVATE
+        src/render3d/model_runtime3d.cpp src/render3d/model_draw3d.cpp src/render3d/model_morphs3d.cpp)
     target_sources(kin_engine PRIVATE
         src/render3d/camera3d.cpp src/render3d/frame_graph3d.cpp src/render3d/reflection_probes3d.cpp src/render3d/mesh.cpp
-        src/render3d/renderer3d.cpp
+        src/render3d/renderer3d.cpp src/render3d/mesh_build3d.cpp src/render3d/mesh_cluster_cut3d.cpp
         src/render3d/scene3d.cpp src/render3d/shadow_cascades.cpp src/render3d/local_lights.cpp
         src/render3d/taa.cpp src/render3d/explain3d.cpp src/render3d/sky3d.cpp src/render3d/clouds3d.cpp src/render3d/particles3d.cpp
-        src/render3d/environment.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp src/render3d/hdr_decode.c
-        src/render3d/baked_lighting3d.cpp src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
+        # Live captures and precompiled shaders can link without HDR file I/O or runtime compilation.
+        src/render3d/environment_runtime3d.cpp src/render3d/environment.cpp src/render3d/hdr_decode.c
+        src/render3d/material_shader3d.cpp src/render3d/shader_compile3d.cpp
+        src/render3d/readback3d.cpp src/render3d/snapshot3d.cpp src/render3d/terrain3d.cpp
+        src/render3d/baked_lighting3d.cpp src/render3d/light_bake_mode3d.cpp
+        src/render3d/bake_bvh3d.cpp src/render3d/lightmap_uv3d.cpp)
     set(_kin_renderer3d_sources
         src/renderer/gpu/gpu_renderer3d.cpp
         src/renderer/gpu/gpu_post3d.cpp
@@ -540,7 +621,6 @@ if(KIN_EXPERIMENTAL_3D)
         src/renderer/gpu/gpu_reflections3d.cpp
         src/renderer/gpu/gpu_atmosphere3d.cpp
         src/renderer/gpu/gpu_temporal3d.cpp
-        src/renderer/gpu/gpu_particle_draw3d.cpp
         src/renderer/gpu/gpu_compute3d.cpp
         src/renderer/gpu/gpu_setup3d.cpp
         src/renderer/gpu/gpu_pipelines3d.cpp
@@ -548,9 +628,25 @@ if(KIN_EXPERIMENTAL_3D)
         src/renderer/gpu/gpu_view3d.cpp
         src/renderer/gpu/gpu_surface3d.cpp)
     if(KIN_HAS_GPU_RENDERER)
+        set_property(TARGET kin_engine PROPERTY KIN_GPU_3D_GROUPS "${KIN_GPU_3D_SELECTED_GROUPS}")
+        if("gi" IN_LIST KIN_GPU_3D_SELECTED_GROUPS)
+            target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_gi3d.cpp
+                src/renderer/gpu/gpu_area_lights3d.cpp src/renderer/gpu/gpu_area_lights_ltc.cpp)
+        else()
+            target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_gi3d_disabled.cpp)
+        endif()
+        if("particles" IN_LIST KIN_GPU_3D_SELECTED_GROUPS)
+            list(APPEND _kin_renderer3d_sources src/renderer/gpu/gpu_particle_draw3d.cpp)
+            target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_particles3d.cpp
+                                              src/renderer/gpu/gpu_particle_composition.cpp)
+        else()
+            target_sources(kin_engine PRIVATE src/renderer/gpu/gpu_particles_disabled3d.cpp)
+            # Keep particle pipeline setup and per-view work out of the shared passes.
+            set_property(SOURCE src/renderer/gpu/gpu_setup3d.cpp src/renderer/gpu/gpu_warmup3d.cpp
+                src/renderer/gpu/gpu_temporal3d.cpp src/renderer/gpu/gpu_shadow_pass3d.cpp
+                APPEND PROPERTY COMPILE_DEFINITIONS KIN_OMIT_GPU_PARTICLES)
+        endif()
         target_sources(kin_engine PRIVATE ${_kin_renderer3d_sources}
-                                          src/renderer/gpu/gpu_gi3d.cpp src/renderer/gpu/gpu_particles3d.cpp src/renderer/gpu/gpu_particle_composition.cpp
-                                          src/renderer/gpu/gpu_area_lights3d.cpp src/renderer/gpu/gpu_area_lights_ltc.cpp
                                           src/renderer/gpu/gpu_portal_sun3d.cpp
                                           src/renderer/gpu/gpu_mesh_pool.cpp)
     elseif(KIN_HAS_WEBGL2_RENDERER)
@@ -571,12 +667,19 @@ if(KIN_EXPERIMENTAL_3D)
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/clouds_apply.frag.glsl"
             "${CMAKE_CURRENT_SOURCE_DIR}/shaders/kin_graph.inc.glsl")
     endif()
+    # Native ECS draws, component registration and asset resolution can each be linked separately.
+    target_sources(kin_engine PRIVATE
+        src/ecs/render3d.cpp src/ecs/render3d_animation.cpp src/ecs/joint_attachment3d.cpp
+        src/ecs/scene3d_settings.cpp src/ecs/scene3d_tracks.cpp src/ecs/particles3d_validation.cpp
+        src/ecs/scene3d.cpp src/ecs/scene3d_models.cpp src/ecs/scene3d_lights.cpp
+        src/ecs/scene3d_settings_registry.cpp src/ecs/particles3d_components.cpp src/ecs/surface_details3d.cpp
+        src/ecs/scene3d_assets.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d_asset.cpp
+        src/scene/scene_entity3d.cpp src/scene/joint_attachment3d.cpp
+        src/scene/scene_frame3d.cpp src/scene/scene_loader3d.cpp)
     if(KIN_ENABLE_PHYSICS3D)
         target_sources(kin_engine PRIVATE
-            src/ecs/render3d.cpp src/ecs/joint_attachment3d.cpp src/ecs/scene3d.cpp
-            src/ecs/scene3d_settings.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d.cpp
-            src/scene/scene_loader3d.cpp src/scene/scene_entity3d.cpp src/scene/camera_rig3d.cpp
-            src/scene/interaction3d.cpp src/scene/joint_attachment3d.cpp src/scene/planar_views3d.cpp
+            src/scene/camera_rig3d.cpp
+            src/scene/interaction3d.cpp src/scene/planar_views3d.cpp
             src/scene/reflection_probes3d.cpp src/scene/terrains3d.cpp
             src/scene/baked_lighting_scene3d.cpp
             src/ecs/physics3d.cpp src/ecs/physics3d_asset.cpp src/physics3d/assets3d.cpp)
@@ -594,11 +697,9 @@ if(KIN_EXPERIMENTAL_3D)
     target_include_directories(kin_engine SYSTEM PRIVATE ${_kin_engine_private_system_includes})
     target_compile_definitions(kin_engine PUBLIC KIN_EXPERIMENTAL_3D)
     if(KIN_ENABLE_SCENE3D_RUNTIME)
-        # Scene/frame orchestration sits above the engine and its adapters. The
-        # base renderer must not depend back on scripting or audio ECS archives.
+        # Only the owning session needs the Lua lifecycle.
         add_library(kin_scene3d_runtime STATIC
             src/scene/scene_session3d.cpp
-            src/scene/scene_frame3d.cpp
             src/scripting/lua_scene3d.cpp
             src/scripting/lua_scene3d_physics.cpp)
         add_library(kin::scene3d_runtime ALIAS kin_scene3d_runtime)
@@ -693,23 +794,58 @@ if(KIN_HAS_GPU_RENDERER)
     # the engine (kin_embed_files), so a game needs no shader files beside it.
     # Without glslc the engine still builds; the GPU backend then has no shaders and
     # kin falls back to SDL_Renderer. Shipping builds require them (KIN_REQUIRE_GPU_SHADERS).
-    include(kin_gpu_shaders)
     # The .spv files stay in the build too, for tests that read every engine shader.
     kin_compile_glsl(_kin_gpu_spv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders" SOURCES ${KIN_GPU_SHADER_SOURCES})
     # Isolate generation so dependency pruning retains the small data target,
     # rather than the full engine archive, as a build prerequisite.
     add_library(kin_gpu_shader_data OBJECT)
     kin_enable_release_optimizations(kin_gpu_shader_data)
-    kin_embed_files(kin_gpu_shader_data NAME embedded_gpu_shader NAMESPACE kin::gpu FILES ${_kin_gpu_spv})
+    set(_kin_shader_storage)
+    if(KIN_EXPERIMENTAL_3D AND KIN_COMPRESS_3D_SHADERS)
+        find_package(Python3 QUIET COMPONENTS Interpreter)
+        if(Python3_Interpreter_FOUND)
+            set(_kin_shader_storage COMPRESS_SHADERS)
+            target_include_directories(kin_gpu_shader_data PRIVATE src/renderer/gpu)
+        else()
+            message(STATUS "Python 3 unavailable, embedding native 3D shaders uncompressed")
+        endif()
+    endif()
+    kin_embed_files(kin_gpu_shader_data NAME embedded_gpu_shader NAMESPACE kin::gpu
+        ${_kin_shader_storage} FILES ${_kin_gpu_spv})
     target_include_directories(kin_engine PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_gpu_shader_data")
     target_link_libraries(kin_engine PRIVATE kin_gpu_shader_data)
+    if(KIN_EXPERIMENTAL_3D)
+        # Reuse the compiled 2D files. A separate lookup prevents references to
+        # any 3D payload, even without dead-section elimination at final link.
+        set(_kin_2d_spv)
+        foreach(_shader IN LISTS _kin_gpu_spv)
+            get_filename_component(_name "${_shader}" NAME_WLE)
+            if(_name IN_LIST _kin_gpu_shader_names_2D)
+                list(APPEND _kin_2d_spv "${_shader}")
+            endif()
+        endforeach()
+        kin_embed_files(kin_renderer2d NAME embedded_gpu_shader NAMESPACE kin::gpu FILES ${_kin_2d_spv})
+    else()
+        target_include_directories(kin_renderer2d PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_gpu_shader_data")
+        target_link_libraries(kin_renderer2d PRIVATE kin_gpu_shader_data)
+    endif()
     if(KIN_GLSLC AND NOT KIN_SHIPPING)
         # For runtime compiles of a game's shaders (kin/renderer/shader_compiler.hpp) on this machine.
-        target_compile_definitions(kin_engine PRIVATE KIN_GLSLC_PATH="${KIN_GLSLC}" KIN_SHADER_INCLUDE_DIR="${KIN_SHADER_INCLUDE_DIR}")
+        foreach(_target IN ITEMS kin_engine kin_renderer2d kin_renderer2d_common)
+            if(NOT TARGET ${_target})
+                continue()
+            endif()
+            target_compile_definitions(${_target} PRIVATE KIN_GLSLC_PATH="${KIN_GLSLC}" KIN_SHADER_INCLUDE_DIR="${KIN_SHADER_INCLUDE_DIR}")
+        endforeach()
     endif()
     list(LENGTH KIN_GPU_SHADER_SOURCES _kin_gpu_wanted)
     list(LENGTH _kin_gpu_spv _kin_gpu_built)
+    # Propagate only the shaders supplied by the linked renderer to the game.
+    if(KIN_EXPERIMENTAL_3D AND _kin_gpu_built EQUAL _kin_gpu_wanted)
+        set_property(TARGET kin_engine PROPERTY INTERFACE_KIN_EMBEDDED_3D_GROUPS "${KIN_GPU_3D_SELECTED_GROUPS}")
+        set_property(TARGET kin_engine APPEND PROPERTY COMPATIBLE_INTERFACE_STRING KIN_EMBEDDED_3D_GROUPS)
+    endif()
     if(NOT _kin_gpu_built EQUAL _kin_gpu_wanted)
         if(KIN_REQUIRE_GPU_SHADERS)
             message(FATAL_ERROR "The GPU backend has ${_kin_gpu_built} of its ${_kin_gpu_wanted} shaders: install "

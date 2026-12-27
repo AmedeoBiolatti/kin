@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <kin/platform/app.hpp>
+#include <kin/render3d/baked_lighting3d.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/renderer/backend.hpp>
 #include <kin/renderer/graph_resources.hpp>
@@ -129,12 +130,37 @@ void geometry(Fixture& f) {
     assert(scene.draw_instanced(batch));
     assert(f.draw(scene) == coverage);
     assert(f.r3d.debug_stats().retained_instances == 1);
+    // Both upload paths reject bad indices before any optional processing.
+    auto invalid = quad();
+    invalid.indices[0] = static_cast<u32>(invalid.vertices.size());
+    assert(!f.r3d.create_mesh(invalid) && !f.r3d.diagnostics().empty());
+    assert(!f.r3d.create_mesh(invalid, {.clusters = true}) && !f.r3d.diagnostics().empty());
+    // A shipped layout splits the quad at a seam, even when generation is disabled.
+    const auto source = quad();
+    auto layout = std::make_shared<LightmapLayout3D>();
+    layout->key = lightmap_layout_key(source, 128);
+    layout->source = source.indices;
+    layout->indices = {0, 1, 2, 3, 4, 5};
+    layout->uv = {{0, 0}, {.4f, 0}, {.4f, 1}, {.6f, 0}, {1, 1}, {.6f, 1}};
+    const auto shipped = read_lightmap_layouts(write_lightmap_layouts({layout}));
+    assert(shipped && shipped->size() == 1);
+    f.r3d.set_lightmap_layouts(shipped);
+    const auto mapped = f.r3d.create_mesh(source, {.lightmap_uv = true, .lightmap_resolution = 128}).value_or({});
+    f.r3d.set_lightmap_layouts(nullptr);
+    assert(mapped && mapped.vertex_count() == 6 && mapped.backend()->lightmap_layout == shipped->front());
+    assert(f.r3d.lightmap_layouts_missed() == 0);
+    scene.clear();
+    assert(scene.draw(mapped, {}));
+    assert(f.draw(scene) == coverage);
     // Whole-mesh LOD and CPU/GPU cluster cuts use the same complete finest geometry.
     const auto sphere_data = meshes::sphere(1, 32, 16);
     const auto sphere = f.r3d.create_mesh(sphere_data).value_or({});
+    assert(f.r3d.diagnostics().empty() && sphere.level_count() == 1 && sphere.cluster_count() == 0);
     const auto levels = f.r3d.create_mesh(sphere_data, {.levels = 3}).value_or({});
     const auto clusters = f.r3d.create_mesh(sphere_data, {.clusters = true}).value_or({});
     assert(sphere && levels && clusters);
+    assert(levels.level_count() > 1 && clusters.cluster_count() > 1);
+    assert(clusters.vertex_count() == sphere.vertex_count() && clusters.index_count() == sphere.index_count());
     scene.clear();
     assert(scene.draw(sphere, {}));
     const auto sphere_coverage = f.draw(scene);
@@ -893,6 +919,8 @@ int main(int argc, char** argv) {
     Fixture f{renderer};
     if (!foreign_device) {
         geometry(f);
+        if (argc > 1 && std::string_view(argv[1]) == "--geometry-only")
+            return 0; // The following pass combinations need optional shader groups.
         graph(f);
         history(f);
         prepared_work(f);

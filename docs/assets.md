@@ -511,11 +511,11 @@ tracked automatically using their loader path rules. Lua/custom component loads
 still require declarations. Only explicit roots and their transitive dependencies
 become reachable; recognized files are not automatically rooted. Reports expose
 edge provenance and root-to-file chains, and all files are still packaged. See
-[asset manifests and dry-run reachability](shipping.md#asset-manifests-and-dry-run-reachability)
-for the schema, commands and completeness rules.
+[asset manifests and cooking](shipping.md#asset-manifests-and-cooking) for supported formats
+and [package verification](shipping.md#verifying-a-package) for archive checks.
 
 For export-time processing, enable `KIN_ENABLE_ASSET_COOKING`. The portable cooker
 minifies known Kin JSON assets and losslessly recompresses PNG while retaining
 all files and paths. Other assets pass through unchanged. Per-file hashed caches
 and ZIP-bound cooking reports are separate from runtime asset caches. See
-[lossless asset cooking](shipping.md#lossless-asset-cooking).
+[lossless asset cooking](shipping.md#asset-manifests-and-cooking).

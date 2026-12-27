@@ -4,6 +4,7 @@
 
 #include <kin/render3d/mesh3d.hpp>
 #include <kin/render3d/mesh_lod3d.hpp>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -13,6 +14,13 @@ namespace kin {
 class BakeCache;
 class JobSystem;
 struct MeshClusters3D;
+
+// Both direct uploads and background builds must fit the backend's 32-bit buffer sizes.
+inline bool mesh_fits_buffers(const MeshData3D& data) {
+    const auto indices = data.indices.empty() ? data.vertices.size() : data.indices.size();
+    return data.vertices.size() <= std::numeric_limits<u32>::max() / sizeof(MeshVertex3D) &&
+           indices <= std::numeric_limits<u32>::max() / sizeof(u32);
+}
 
 struct MeshBuildInputs3D {
     BakeCache* bake_cache = nullptr;

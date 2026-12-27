@@ -323,9 +323,8 @@ void GpuRenderer3D::compute_occlusion(SDL_GPUCommandBuffer* commands, GpuView3D&
         if (horizons(_gtao_chain_pipeline, view._ao_chain)) {
             ++stats.ao_dispatches;
             stats.ao_chain_built = 1;
-            // The blurs (this one's, the contact shadows', the merged) read the chain's first level instead of the
-            // depth.
-            _chain_ready = _ao_blur_chain_pipeline && _ao_blur_both_chain_pipeline && _contact_blur_chain_pipeline;
+            // The AO blur can read the chain even when contact shadows aren't in use.
+            _chain_ready = _ao_blur_chain_pipeline != nullptr;
             if (_chain_ready) {
                 depth.texture = view._ao_chain.handle();
             }
@@ -1519,11 +1518,11 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
     ctx.gi_resolved = ctx.gi_lit && gi_resolve(commands, *view, _gi_borrowed, scene, ctx.main_projection,
                                                ctx.temporal && !ctx.taa_reset, stats);
     // Both of them, at one size (the occlusion not at half): one blur serves both.
-    const bool merge = ao.enabled && want_contact && _ao_blur_both_pipeline &&
+    const bool merge = ctx.ao_wanted && want_contact && _ao_blur_both_pipeline &&
                        view->_ao_raw.width() == view->_contact_raw.width() &&
                        view->_ao_raw.height() == view->_contact_raw.height();
     _chain_ready = false;
-    if (ao.enabled) {
+    if (ctx.ao_wanted) {
         f32 detail_reach = ao.radius;
         if (ctx.gi_lit) {
             const auto& gi = (_gi_borrowed ? _gi_borrowed : view)->_gi;
@@ -1536,6 +1535,7 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
                           !merge);
     }
     if (want_contact) {
+        _chain_ready = _chain_ready && _contact_blur_chain_pipeline && _ao_blur_both_chain_pipeline;
         const PassMarker contact_marker{commands, _gpu_markers, "kin3d.contact_shadows"};
         compute_contact_shadows(commands, *view, scene.camera, ctx.main_projection, contact, lights.sun.direction,
                                 stats, !merge);
@@ -1544,7 +1544,7 @@ void GpuRenderer3D::screen_space(FrameCtx& ctx) {
         const PassMarker blur_marker{commands, _gpu_markers, "kin3d.ao_contact_blur"};
         blur_screen_space_both(commands, *view, ctx.main_projection, stats, scene.debug.graph_reference);
     }
-    ctx.occluded = ao.enabled && stats.ao_dispatches > 0;
+    ctx.occluded = ctx.ao_wanted && stats.ao_dispatches > 0;
     ctx.contacted = want_contact && stats.contact_dispatches > 0;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     if (ctx.ray_shadow) {
@@ -1695,31 +1695,6 @@ bool GpuRenderer3D::subsurface_combine(FrameCtx& ctx, SDL_GPURenderPass* pass, S
     SDL_BindGPUFragmentSamplers(pass, 0, &scattered, 1);
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     return true;
-}
-
-void GpuRenderer3D::record_gi_scene(FrameCtx& ctx) {
-    // (A capture borrowing a view's GI builds none of its own: that view's probes light it.)
-    ctx.gi = !_gi_borrowed && gi_scene(ctx.commands, *ctx.view, ctx.scene, ctx.stats);
-}
-
-void GpuRenderer3D::record_gi_probes(FrameCtx& ctx) {
-    if (_gi_borrowed) {
-        ctx.gi_lit = _lights_available && _gi_borrowed->_gi.lit && _gi_borrowed->_gi.irradiance;
-        ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
-    } else if (ctx.gi) {
-        const Mat4f to_environment =
-            Mat4f::rotation_y(ctx.sky_env_used ? 0.0f : -ctx.scene.lights.environment_rotation);
-        ctx.gi_lit =
-            _lights_available &&
-            gi_probes(ctx.commands, *ctx.view, ctx.scene, ctx.environment, to_environment, ctx.stats, ctx.portal_sun,
-                      ctx.sun_depth ? ctx.sun_depth->handle() : nullptr, ctx.sun_size ? 1.0f / f32(ctx.sun_size) : 0
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-                      ,
-                      ctx.gpu_timestamps
-#endif
-            );
-        ctx.lights_variant = ctx.lights_variant || ctx.gi_lit;
-    }
 }
 
 } // namespace kin::gpu

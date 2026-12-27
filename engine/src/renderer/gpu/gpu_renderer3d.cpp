@@ -75,7 +75,7 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
                 "native ray queries were not enabled on this device");
         require(!scene.taa.enabled && view._samples == 1 && view.extent() == view._size,
                 "ray shadows require a full-size single-sample unjittered view");
-        require(_ao_available && _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
+        require(_prepass_available && _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT,
                 "ray shadows require sampled D32F depth and RG16F normals");
         const auto area = scene.lights.shadow_area.size();
         require(ctx.sun_shines && scene.lights.sun_shadow_strength > 0 && area.x > 0 && area.y >= 0 && area.z > 0,
@@ -113,8 +113,7 @@ void GpuRenderer3D::select_ray_shadow(FrameCtx& ctx) {
             throw std::runtime_error(reason);
         if (!view._ray_scene->recordable(reason))
             throw std::runtime_error(reason);
-        require(ensure_ao_targets(view, scene.ambient_occlusion.half_resolution, scene.ambient_occlusion.enabled, false,
-                                  false),
+        require(ensure_ao_targets(view, scene.ambient_occlusion.half_resolution, ctx.ao_wanted, false, false),
                 "ray shadow receiver attachments could not be allocated");
         if (!view._ray_visibility || view._ray_visibility.width() != unsigned(view._size.x) ||
             view._ray_visibility.height() != unsigned(view._size.y))
@@ -198,18 +197,25 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
         return;
     }
 
-    choose_temporal(ctx);
     // A sun with no colour lights nothing and casts nothing: no shadow map, no contact shadows.
     ctx.sun_shines = sun_drawn && scene.lights.sun.color.r + scene.lights.sun.color.g + scene.lights.sun.color.b > 0.0f;
     // Contact shadows are the sun's shadow: they fade with sun_shadow_strength (in the shader, through the lights
     // variant), and at 0 there is nothing to march for.
-    ctx.contact_wanted = scene.contact_shadows.enabled && ctx.sun_shines && scene.lights.sun_shadow_strength > 0.0f;
+    const bool contact = scene.contact_shadows.enabled && ctx.sun_shines && scene.lights.sun_shadow_strength > 0.0f;
+    ensure_effect_pipelines(*view, scene, contact);
+    choose_temporal(ctx);
+    ctx.ao_wanted = scene.ambient_occlusion.enabled && _capabilities.ambient_occlusion;
+    ctx.contact_wanted = contact && _capabilities.contact_shadows;
+    if (scene.ambient_occlusion.enabled && !ctx.ao_wanted)
+        warn_once(_ao_warned, "3D: ambient occlusion asked for, but this device cannot do it: off");
+    if (contact && !ctx.contact_wanted)
+        warn_once(_contact_warned, "3D: contact shadows asked for, but this device cannot do it: off");
     // The velocity comes from the main pass when nothing else needs a pre-pass (prepass() decides, as it knows the
     // frame's draws); the pre-pass's targets are made here only for what does.
     _gpu_markers = scene.debug.gpu_pass_markers;
     // Soft particles read the pre-pass's depth: it is made for them where nothing else needs it (and the velocity then
     // comes from it).
-    ctx.soft_particles = _soft_particles_available && _ao_available && scene_has_soft_particles(scene);
+    ctx.soft_particles = _soft_particles_available && _prepass_available && scene_has_soft_particles(scene);
     // Global illumination's probes are read on what the pre-pass drew (gi_resolve).
     const bool gi_wanted =
         scene.global_illumination.enabled && scene.global_illumination.probes.enabled && _gi_available && !_gi_off;
@@ -217,6 +223,7 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
     const Fog3D& asked_fog = scene.fog;
     // (Added to a float picture: without one, the pre-pass they need is not drawn for them.)
     const bool float_picture = ctx.taa || view->_hdr;
+    ensure_fog_and_reflections(scene, float_picture);
     ctx.fog_sun_wanted = float_picture && _fog_sun_pipeline && _fog_available && asked_fog.enabled &&
                          asked_fog.sun_shadows && asked_fog.sun_scatter > 0.0f && asked_fog.max_opacity > 0.0f &&
                          (asked_fog.density > 0.0f || asked_fog.height_density > 0.0f) &&
@@ -245,7 +252,7 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
         view->_fog_volume_cells = {};
     }
     // Screen-space reflections trace through what the pre-pass drew, for the light variants (as the probes').
-    ctx.ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _ao_available && _lights_available &&
+    ctx.ssr_wanted = scene.ssr.enabled && _ssr_pipeline && _ssr_dummy && _prepass_available && _lights_available &&
                      scene.camera.projection == Projection3D::Perspective;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     // Mixed views keep their normal raster lighting and the single-sample depth/normal prepass, even under MSAA.
@@ -283,9 +290,9 @@ void GpuRenderer3D::setup_frame(FrameCtx& ctx) {
         ctx.sss_profiles = found->profiles;
         ctx.sss_profile_count = found->count;
     }
-    ctx.sss_wanted = ctx.sss_profile_count > 0;
+    ctx.sss_wanted = ctx.sss_profile_count > 0 && ensure_subsurface_pipeline();
     stats.subsurface_profiles = ctx.sss_profile_count;
-    const bool needs_prepass = view->_post.filter || scene.ambient_occlusion.enabled || ctx.contact_wanted ||
+    const bool needs_prepass = view->_post.filter || ctx.ao_wanted || ctx.contact_wanted ||
                                scene.lod.occlusion.enabled || ctx.soft_particles || gi_wanted || ctx.fog_sun_wanted ||
                                ctx.fog_volume_wanted || ctx.ssr_wanted || ctx.sss_wanted;
     setup_temporal(ctx, needs_prepass);
@@ -356,8 +363,8 @@ detail::FrameConfig3D GpuRenderer3D::frame_config(const GpuView3D& view, const S
     config.borrowed_gi = _gi_borrowed != nullptr;
     config.shadow_cache = scene.lights.cache_shadows;
     config.clouds = _clouds_trace_pipeline && _clouds_apply_shader && clouds_possible(scene.clouds, scene.camera);
-    config.geometry = _ao_available && (config.geometry || config.filter || config.gi || config.borrowed_gi ||
-                                        config.ssr || config.fog_volume);
+    config.geometry = _prepass_available && (config.geometry || config.filter || config.gi || config.borrowed_gi ||
+                                             config.ssr || config.fog_volume);
     config.depth =
         _ao_depth_format == SDL_GPU_TEXTUREFORMAT_D32_FLOAT ? TextureFormat::Depth32Float : TextureFormat::Depth24Unorm;
     return config;
@@ -548,7 +555,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     select_ray_gi(*view, scene, stats);
 #endif
     if (!scene.decals().empty()) {
-        ctx.decals = _capabilities.decals && _ao_available;
+        ctx.decals = _capabilities.decals && _prepass_available;
         if (!ctx.decals)
             warn_once(_decals_warned, "3D: decals asked for, but this device cannot draw them: not drawn");
     }
@@ -571,7 +578,7 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
     // Only stock mesh shaders define the main pass's velocity output. Colour-only particle/custom shaders must
     // stay off that attachment: masking an undefined shader output does not preserve it on every backend.
     ctx.main_velocity =
-        ctx.taa && !view->_post.filter && !scene.ambient_occlusion.enabled && !ctx.contact_wanted && !ctx.occlusion &&
+        ctx.taa && !view->_post.filter && !ctx.ao_wanted && !ctx.contact_wanted && !ctx.occlusion &&
         !ctx.soft_particles && !ctx.sss_wanted && !ctx.fog_sun_wanted && !ctx.fog_volume_wanted && !ctx.decals &&
         !ctx.ssr_wanted && !ctx.cloud_shadow_wanted && _particle_batches.empty() &&
         std::none_of(_refs.begin(), _refs.end(), [](const DrawRef& ref) { return ref.mesh->previous != nullptr; }) &&
@@ -580,9 +587,9 @@ bool GpuRenderer3D::render_scene(IViewBackend3D& base, const Scene3D& scene, Ren
                      [](const DrawRef& ref) { return ref.draw->material.shader.backend() != nullptr; });
     const auto config =
         frame_config(*view, scene,
-                     {.geometry = (ctx.taa && !ctx.main_velocity) || scene.ambient_occlusion.enabled ||
-                                  ctx.contact_wanted || ctx.ray_shadow || ctx.soft_particles || ctx.fog_sun_wanted ||
-                                  ctx.decals || ctx.dof_prepass || ctx.sss_wanted || ctx.cloud_shadow_wanted,
+                     {.geometry = (ctx.taa && !ctx.main_velocity) || ctx.ao_wanted || ctx.contact_wanted ||
+                                  ctx.ray_shadow || ctx.soft_particles || ctx.fog_sun_wanted || ctx.decals ||
+                                  ctx.dof_prepass || ctx.sss_wanted || ctx.cloud_shadow_wanted,
                       .velocity = ctx.taa,
                       .gi = scene.global_illumination.enabled && scene.global_illumination.probes.enabled &&
                             _gi_available && !_gi_off,

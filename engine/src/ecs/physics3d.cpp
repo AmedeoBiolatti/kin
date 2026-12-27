@@ -7,12 +7,31 @@
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/render3d/scene3d.hpp>
 #include <kin/render3d/skeleton3d.hpp>
+#include <kin/scene/scene_frame3d.hpp>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
 
 namespace kin {
+
+SceneFrameOptions3D::Bodies::Bodies(WorldPhysicsState3D* state) : _state(state) {
+    _step = [](WorldPhysicsState3D& bodies, f32 dt) { bodies.step(dt); };
+    _present = [](WorldPhysicsState3D& bodies, f32 alpha, WorldRenderState3D::Presentation3D& presentation,
+                  WorldRenderState3D::PosePresentation3D& poses, WorldRenderState3D::IKPresentation3D& ik) {
+        if (alpha < 1) {
+            bodies.prepare_presentation(alpha);
+            presentation = [&bodies](flecs::entity e) { return bodies.presentation_transform(e); };
+            poses = [&bodies](flecs::entity e) { return bodies.presentation_pose(e); };
+        } else {
+            bodies.prepare_hand_presentation(alpha);
+        }
+        ik = [&bodies](const IKConstraint3D& k) { return bodies.presentation_ik_target(k); };
+    };
+    _ropes = [](WorldPhysicsState3D& bodies, Renderer3D& renderer, Scene3D& scene, f32 alpha) {
+        bodies.collect_ropes(renderer, scene, alpha);
+    };
+}
 
 namespace {
 // Native transform writers publish only actual pose changes, so tracked rendering

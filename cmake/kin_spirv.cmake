@@ -1,9 +1,11 @@
-# cmake -DOUTPUT_DIR=<dir> [-DGLSLC=<glslc>] [-DKIN_EXPERIMENTAL_3D=OFF] [-DSOURCES=<file or folder>;...] -P cmake/kin_spirv.cmake
+# cmake -DOUTPUT_DIR=<dir> [-DGLSLC=<glslc>] [-DKIN_EXPERIMENTAL_3D=OFF] [-DKIN_GPU_3D_SHADER_GROUPS=all] [-DSOURCES=<file or folder>;...] -P cmake/kin_spirv.cmake
 #
 # Compiles kin's shaders (the engine's and its demos') and any SOURCES to SPIR-V
 # in OUTPUT_DIR, named as kin_compile_glsl names them. SPIR-V is the same on
 # every machine, so a build where glslc does not run (the Steam Runtime) can use
 # this folder instead: -DKIN_SPIRV_DIR=<dir> (docs/shipping.md).
+
+cmake_minimum_required(VERSION 3.22)
 
 if(NOT OUTPUT_DIR)
     message(FATAL_ERROR "usage: cmake -DOUTPUT_DIR=<dir> [-DGLSLC=<glslc>] [-DSOURCES=...] -P kin_spirv.cmake")

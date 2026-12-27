@@ -49,14 +49,31 @@
 #include <utility>
 #include <vector>
 
+#if KIN_HAS_GPU_RENDERER
+#include "embedded_gpu_shader.hpp"
+#endif
+
 #ifdef KIN_TEST_GPU_FAILURES
 #ifdef KIN_EXPERIMENTAL_3D
 #include <kin/render3d/renderer3d.hpp>
+#include <atomic>
 #endif
 namespace {
 bool fail_submission = false;
 SDL_GPUCommandBuffer* consumed = nullptr;
 int fail_shader = 0;
+#ifdef KIN_EXPERIMENTAL_3D
+std::atomic<const unsigned char*> rejected_shader{};
+std::atomic<int> rejections{};
+std::atomic<int> compute_attempts{};
+
+bool reject_shader(const unsigned char* code) {
+    if (!code || code != rejected_shader.load())
+        return false;
+    ++rejections;
+    return true;
+}
+#endif
 }
 extern "C" {
 bool SDLCALL __real_SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer*);
@@ -76,12 +93,31 @@ bool SDLCALL __wrap_SDL_CancelGPUCommandBuffer(SDL_GPUCommandBuffer* commands) {
     return __real_SDL_CancelGPUCommandBuffer(commands);
 }
 SDL_GPUShader* SDLCALL __wrap_SDL_CreateGPUShader(SDL_GPUDevice* device, const SDL_GPUShaderCreateInfo* info) {
+#ifdef KIN_EXPERIMENTAL_3D
+    if (reject_shader(info->code)) {
+        SDL_SetError("simulated shader failure");
+        return nullptr;
+    }
+#endif
     if (fail_shader && --fail_shader == 0) {
         SDL_SetError("simulated shader failure");
         return nullptr;
     }
     return __real_SDL_CreateGPUShader(device, info);
 }
+#ifdef KIN_EXPERIMENTAL_3D
+SDL_GPUComputePipeline* SDLCALL __real_SDL_CreateGPUComputePipeline(SDL_GPUDevice*,
+                                                                  const SDL_GPUComputePipelineCreateInfo*);
+SDL_GPUComputePipeline* SDLCALL __wrap_SDL_CreateGPUComputePipeline(SDL_GPUDevice* device,
+                                                                  const SDL_GPUComputePipelineCreateInfo* info) {
+    ++compute_attempts;
+    if (reject_shader(info->code)) {
+        SDL_SetError("simulated compute pipeline failure");
+        return nullptr;
+    }
+    return __real_SDL_CreateGPUComputePipeline(device, info);
+}
+#endif
 }
 #endif
 
@@ -135,6 +171,108 @@ std::unique_ptr<kin::Renderer2D> try_create_gpu_renderer(kin::Window& window, st
 }
 
 #ifdef KIN_TEST_GPU_FAILURES
+#ifdef KIN_EXPERIMENTAL_3D
+void test_independent_effects(kin::Window& window) {
+    // Count driver calls, including those from worker threads, independently of the renderer's stats.
+    kin::RendererCapabilities3D baseline{};
+    for (std::string_view reject :
+         {"", "contact.comp.spv", "gtao.comp.spv", "taa.comp.spv", "particle_temporal.vert.spv"}) {
+        const bool reject_particle = reject == "particle_temporal.vert.spv";
+        if (reject_particle && (!baseline.particles || !baseline.temporal_aa))
+            continue;
+        std::string reason;
+        auto renderer = try_create_gpu_renderer(window, reason);
+        assert(renderer);
+        rejections = compute_attempts = 0;
+        rejected_shader = reject.empty() ? nullptr : kin::gpu::embedded_gpu_shader(reject).data();
+        kin::Renderer3D three{*renderer};
+        assert(three.available());
+        auto view = three.create_view({64, 64}, {.samples = 1}).value_or({});
+        auto cube = three.create_mesh(kin::meshes::box({1, 1, 1})).value_or({});
+        kin::Scene3D scene;
+        scene.camera = kin::Camera3D::look_at({2, 2, 4}, {0, 0, 0});
+        scene.lights.sun = {.direction = {1, 1, 1}, .color = {1, 1, 1}};
+        assert(scene.draw(cube, kin::Mat4f{}, {}));
+        const auto draw = [&] {
+            renderer->clear();
+            assert(three.render(view, scene).ok() && three.stats().draws == 1);
+            renderer->present();
+        };
+        assert(three.warm_up(view, scene).ok());
+        draw();
+        assert(compute_attempts == 0);
+
+        scene.ambient_occlusion.enabled = scene.contact_shadows.enabled = scene.taa.enabled = true;
+        const auto supported = three.capabilities();
+        const auto missing = [](const char* name) { return kin::gpu::embedded_gpu_shader(name).empty(); };
+        if (missing("gtao.comp.spv"))
+            assert(!supported.ambient_occlusion);
+        if (missing("contact.comp.spv"))
+            assert(!supported.contact_shadows);
+        if (missing("gi_clear.comp.spv")) {
+            assert(!supported.global_illumination);
+            scene.global_illumination.enabled = true;
+        }
+        if (missing("cluster_cull.comp.spv"))
+            assert(!supported.gpu_driven_clusters && !supported.occlusion_culling);
+        const bool no_particles = missing("particle.vert.spv");
+        if (no_particles) {
+            assert(!supported.particles && !supported.gpu_particles && !supported.soft_particles &&
+                   !supported.surface_particles && !supported.surface_soft_particles && !supported.particle_shadows);
+            assert(!three.create_gpu_particles({}));
+            kin::ParticleSprite3D sprite{};
+            assert(scene.draw_particles({}, std::span{&sprite, 1}));
+            scene.weather.rain.intensity = 1;
+        }
+        if (missing("mesh_light.frag.spv"))
+            assert(!supported.local_shadows && !supported.local_shadow_pass);
+        if (missing("glow_down.comp.spv"))
+            assert(!supported.glow && !supported.motion_blur && !supported.depth_of_field && !supported.auto_exposure);
+        if (reject == "taa.comp.spv")
+            draw(); // direct first use also remembers a failure
+        else
+            assert(three.warm_up(view, scene).ok());
+        const int attempts = compute_attempts.load();
+        const auto caps = three.capabilities();
+        if (reject.empty())
+            baseline = caps;
+        const bool ao = baseline.ambient_occlusion && reject != "gtao.comp.spv";
+        const bool contact = baseline.contact_shadows && reject != "contact.comp.spv";
+        assert(caps.ambient_occlusion == ao && caps.contact_shadows == contact);
+        assert(caps.temporal_aa == (baseline.temporal_aa && reject != "taa.comp.spv"));
+        if (reject_particle)
+            assert(!caps.particles && !caps.gpu_particles && !caps.surface_particles);
+        assert(caps.decals == baseline.decals && caps.geometry_pass == baseline.geometry_pass);
+        assert(caps.camera_filter == baseline.camera_filter && caps.subsurface == baseline.subsurface);
+        assert(caps.depth_of_field == baseline.depth_of_field && caps.glow == baseline.glow);
+        if (reject != "taa.comp.spv") {
+            assert(caps.temporal_upscaling == baseline.temporal_upscaling);
+            assert(caps.motion_blur == baseline.motion_blur);
+        }
+        draw();
+        assert(compute_attempts == attempts);
+        assert((three.debug_stats().ao_dispatches > 0) == ao);
+        assert((three.debug_stats().contact_dispatches > 0) == contact);
+        assert((three.debug_stats().taa_dispatches > 0) == caps.temporal_aa);
+        if (no_particles) {
+            const auto& stats = three.debug_stats();
+            assert(stats.particles_drawn == 0 && stats.particle_batches == 0 && stats.weather_particles == 0);
+        }
+        if (scene.global_illumination.enabled) {
+            assert(!three.global_illumination_lit(view) && three.debug_stats().gi_dispatches == 0);
+            kin::GiScene3D voxels;
+            const auto read = three.read_gi_scene(view, voxels);
+            assert(read.ok() && !*read);
+        }
+        if ((reject == "contact.comp.spv" && supported.contact_shadows) ||
+            (reject == "gtao.comp.spv" && supported.ambient_occlusion) ||
+            (reject == "taa.comp.spv" && supported.temporal_aa) || reject_particle)
+            assert(rejected_shader && rejections == 1);
+        rejected_shader = nullptr;
+    }
+}
+#endif
+
 void test_gpu_failure_cleanup() {
     kin::App app;
     auto& window = app.create_window({.width = 32, .height = 32, .hidden = true});
@@ -170,6 +308,7 @@ void test_gpu_failure_cleanup() {
             assert(kin::gpu_backend_error().find("simulated shader failure") != std::string::npos);
         }
     }
+    test_independent_effects(window);
 #endif
 }
 #endif
@@ -760,6 +899,13 @@ void test_sdl_render_targets_and_gradients() {
         assert(pixels[center + 1] == 100);
         assert(pixels[center + 2] == 50);
         assert(pixels[center + 3] == 255);
+#if KIN_ENABLE_IMAGE_IO
+        const auto path = std::filesystem::temp_directory_path() / "kin_sdl_rt_save_test.png";
+        assert(renderer.save_png(path.string()));
+        const kin::Image shot = kin::load_image(path);
+        std::filesystem::remove(path);
+        assert(shot.size == size && shot.rgba == pixels);
+#endif
     }
 
     // Horizontal gradient: left edge ≈ start (red), right edge ≈ end (blue).
@@ -2893,8 +3039,21 @@ void test_gpu_shader_geometry() {
     }
 }
 
+#if KIN_HAS_GPU_RENDERER
 // Shader layouts read from SPIR-V: the test shaders' and the engine's.
 void test_shader_reflection() {
+    // The engine keeps shader spans for later pipeline variants. Check both
+    // local and precompiled input. A reduced build can leave stale files on disk.
+    const auto files = kin::gpu::embedded_gpu_shader_files();
+    assert(std::ranges::is_sorted(files));
+    assert(kin::gpu::embedded_gpu_shader("absent.spv").empty());
+    for (const auto name : files) {
+        const auto original = read_spirv(std::filesystem::path{KIN_GPU_SHADER_DIR_FOR_TESTS} / name);
+        const auto bytes = kin::gpu::embedded_gpu_shader(name);
+        assert(!bytes.empty() && std::ranges::equal(bytes, original));
+        assert(reinterpret_cast<std::uintptr_t>(bytes.data()) % alignof(kin::u32) == 0);
+        assert(kin::gpu::embedded_gpu_shader(name).data() == bytes.data());
+    }
     const std::filesystem::path tests{KIN_TEST_SHADER_DIR};
     if (!std::filesystem::exists(tests / "four_sources.frag.spv")) {
         return; // glslc not found: nothing compiled to read
@@ -2917,12 +3076,8 @@ void test_shader_reflection() {
     const kin::ShaderParamInfo* u = formats.find("u");
     assert(u && u->offset == 0 && u->size == 128);
     assert(reflect(tests / "custom_vertex.frag.spv").samplers == 1);
-    // Every engine shader reads.
-    for (const auto& entry : std::filesystem::directory_iterator{KIN_GPU_SHADER_DIR_FOR_TESTS}) {
-        if (entry.path().extension() == ".spv") {
-            reflect(entry.path());
-        }
-    }
+    for (const auto name : files)
+        reflect(std::filesystem::path{KIN_GPU_SHADER_DIR_FOR_TESTS} / name);
     // Not SPIR-V: refused, with a reason.
     const std::array<kin::u8, 8> junk{1, 2, 3, 4, 5, 6, 7, 8};
     std::string error;
@@ -2939,6 +3094,7 @@ void test_shader_reflection() {
     assert(!params.set("nope", 1.0f));
     assert(!params.set("u", std::vector<float>(33, 0.0f))); // past the member
 }
+#endif
 
 // Max and Min blending: a fill and a texture over a cleared target. Returns
 // the pixels at (8, 8) (the fill) and (24, 8) (the texture) for each mode.

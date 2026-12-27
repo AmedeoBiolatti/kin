@@ -730,6 +730,12 @@ class WorldRenderState3D {
 public:
     explicit WorldRenderState3D(flecs::world& world);
     explicit WorldRenderState3D(EcsWorld& world) : WorldRenderState3D(world.raw()) { _ecs = &world; }
+    // For worlds of rigid models and meshes. No Animator3D stepping, IK, skinned draws or joint attachments.
+    // Property tracks in SceneFrame3D are independent (SceneFrameOptions3D::animate_properties).
+    struct WithoutAnimation {};
+    static constexpr WithoutAnimation without_animation{};
+    WorldRenderState3D(flecs::world& world, WithoutAnimation);
+    WorldRenderState3D(EcsWorld& world, WithoutAnimation mode) : WorldRenderState3D(world.raw(), mode) {}
     ~WorldRenderState3D();
     WorldRenderState3D(const WorldRenderState3D&) = delete;
     WorldRenderState3D& operator=(const WorldRenderState3D&) = delete;
@@ -802,15 +808,19 @@ private:
     std::unique_ptr<Tracking> _tracking;
     u64 history_id(flecs::entity entity) const;
     u64 _history_identity; // collection scope, separate from simulation/rollback state
+    struct Animation;
+    std::unique_ptr<Animation> _animation;
+    void advance_animators(f32 dt);
+    void solve_animators();
+    void collect_skinned(Scene3D& scene);
+    std::span<const Mat4f> animated_nodes(flecs::entity entity, const WorldTransform3D& world,
+                                          const ModelRenderer3D& renderer, Animator3D& animator,
+                                          const Mat4f& placement);
     const PosePresentation3D* _pose_presentation = nullptr;
     const IKPresentation3D* _ik_presentation = nullptr;
     const PoseOverride3D& pose_override_for(flecs::entity entity, const Animator3D& animator) const;
     const Presentation3D* _presentation = nullptr; // borrowed only during collect
     f32 _alpha = 1.0f;                             // collect()'s, during it
-    u64 _step = 0;                                 // counts animate()
-    f64 _clock = 0.0;                              // the seconds they made, and the last of them
-    f32 _step_seconds = 0.0f;
-    Pose3D _drawn_pose, _leaning_pose; // drawn_pose()'s and solve_pose()'s, reused
     // How far between its last two steps to draw `animator`, its entity standing at `world` and drawn at `placement`
     // (see collect()); and the clips' pose there.
     f32 drawn_alpha(const Animator3D& animator, const Mat4f& world, const Mat4f& placement) const;
@@ -830,19 +840,11 @@ private:
                                         const RenderTransform3D* presentation) const;
     bool attachment_pose_prepared(EcsId entity) const;
     EcsWorld* _ecs = nullptr; // checked scene targets need the owning registry
-    flecs::query<JointAttachment3D> _attachments;
-    std::array<EcsId, max_joint_attachments3d> _attachment_poses{};
-    std::size_t _attachment_pose_count = 0, _active_attachments = 0;
-    u64 _attachment_frame = 0;
     flecs::observer _transform_observer;
     flecs::query<WorldTransform3D, const Transform3D, const WorldTransform3D> _transforms;
     flecs::query<const WorldTransform3D, const MeshRenderer3D, const RenderTransform3D*> _meshes;
     flecs::query<const WorldTransform3D, const ModelRenderer3D, const RenderTransform3D*, Animator3D*>
         _models; // the animator is optional
-    flecs::query<const SkinnedMeshRenderer3D*, const ModelRenderer3D*, Animator3D, Transform3D*>
-        _animators; // optional renderers/transform: clear stale events even after renderer removal
-    flecs::query<const WorldTransform3D, const SkinnedMeshRenderer3D, Animator3D*, const RenderTransform3D*>
-        _skinned; // the animator is optional
     flecs::query<TimeOfDay3D> _time_of_day;
     flecs::query<const WorldTransform3D, const PointLight3D, const RenderTransform3D*> _point_lights;
     flecs::query<const WorldTransform3D, const SpotLight3D, const RenderTransform3D*> _spot_lights;
@@ -852,8 +854,6 @@ private:
     std::vector<f32> _morph_scratch;
     std::vector<ParticleSprite3D> _particle_sprites;
     flecs::query<Weather3D> _weather;
-    std::vector<Mat4f> _pose_scratch; // collect()'s matrices of one entity, reused
-    Pose3D _rest_pose;                // a skeleton's rest pose for a model with no animator, reused
     struct RetainedBudget;
     struct Bucket {
         Mesh3D mesh;

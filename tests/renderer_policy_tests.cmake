@@ -8,6 +8,14 @@ function(reject choice expected)
 endfunction()
 
 reject(typo "KIN_RENDER_BACKEND must be")
+if(RENDERER STREQUAL "auto" OR RENDERER STREQUAL "software")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E env
+        "SDL_VIDEO_DRIVER=dummy" "KIN_RENDER_BACKEND=sdl" "${EXECUTABLE}"
+        RESULT_VARIABLE result OUTPUT_VARIABLE out ERROR_VARIABLE err TIMEOUT 20)
+    if(NOT result STREQUAL "0")
+        message(FATAL_ERROR "Standalone 2D sprite drawing failed: ${result}\n${out}${err}")
+    endif()
+endif()
 if(NOT RENDERER STREQUAL "webgl2")
     reject(webgl2 "requires KIN_RENDERER=webgl2")
 endif()

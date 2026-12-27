@@ -1,15 +1,31 @@
 #include <cassert>
 #include <iostream>
 #include <kin/ecs/render3d.hpp>
+#include <kin/ecs/scene3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
 using namespace kin;
 
-// A state over a plain flecs world (no EcsWorld: no scene entities to resolve) animates too.
-void raw_world() {
-    flecs::world world;
-    WorldRenderState3D state{world};
-    world.entity().set(Transform3D{}).set(Animator3D{});
-    state.animate(0.1f);
+// A rigid-only frame still advances clocks and draws models. It must leave an animator
+// alone even when another view or game system has put one on the same entity.
+void rigid_frame() {
+    kin::EcsWorld world;
+    WorldRenderState3D state{world, WorldRenderState3D::without_animation};
+    SceneFrame3D frame{world, state, {.animate_properties = nullptr}};
+    struct Fake final : IMeshBackend3D {};
+    auto model = std::make_shared<Model3D>();
+    model->parts.push_back({.mesh = Mesh3D{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}},
+                            .transform = Mat4f::translation({1, 0, 0})});
+    auto prop =
+        world.entity().set(Transform3D{.position = {2, 0, 0}}).set(ModelRenderer3D{.model = model}).set(Animator3D{});
+    prop.get_mut<Animator3D>()->events.dropped = 1;
+    auto clock = world.entity().set(TimeOfDay3D{.hours = 12, .speed = 3600});
+    assert(frame.step(0.25f));
+    state.apply_ik();
+    Scene3D scene;
+    assert(frame.collect(scene));
+    assert(clock.get<TimeOfDay3D>()->hours == 12.25f);
+    assert(prop.get<Animator3D>()->events.dropped == 1);
+    assert(scene.instances().size() == 1 && scene.instances()[0].transform.m[12] == 3);
 }
 
 // A retained batch takes in a lightmap given to its copies (a bake made while they are drawn).
@@ -17,7 +33,7 @@ void lightmaps() {
     struct Fake final : IMeshBackend3D {};
     const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
     kin::EcsWorld world;
-    WorldRenderState3D state{world};
+    WorldRenderState3D state{world, WorldRenderState3D::without_animation};
     std::vector<flecs::entity> entities;
     for (u32 i = 0; i < 600; ++i)
         entities.push_back(world.raw()
@@ -52,7 +68,7 @@ void tracked_with_lights() {
     const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
     const auto play = [&](SceneMutationMode3D mode, u64& reuses) {
         kin::EcsWorld world;
-        WorldRenderState3D state{world};
+        WorldRenderState3D state{world, WorldRenderState3D::without_animation};
         state.mutation_mode(mode);
         std::vector<flecs::entity> boxes;
         for (u32 i = 0; i < 500; ++i)
@@ -93,13 +109,16 @@ void tracked_with_lights() {
 }
 
 int main() {
+    rigid_frame();
     tracked_with_lights();
-    raw_world();
     lightmaps();
     struct Fake final : IMeshBackend3D {};
     const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
     kin::EcsWorld world;
-    WorldRenderState3D state{world};
+    register_model3d_components(world);
+    assert(world.components().find("ModelRenderer3D") && !world.components().find("Animator3D"));
+    assert(!world.components().find("PointLight3D") && !world.components().find("SceneEnvironment3D"));
+    WorldRenderState3D state{world, WorldRenderState3D::without_animation};
     state.mutation_mode(SceneMutationMode3D::Tracked);
     std::vector<flecs::entity> entities;
     for (u32 i = 0; i < 10000; ++i)
@@ -139,7 +158,7 @@ int main() {
     state.propagate_transforms();
     state.collect(scene);
     state.reset_work_stats();
-    prop.set(Transform3D{.position = {0, 5, 0}});
+    assert(world.components().patch_field(kin::EcsEntity{prop}, "Transform3D", "position", Vec3f{0, 5, 0}));
     state.propagate_transforms();
     scene.clear();
     state.collect(scene);
@@ -178,7 +197,7 @@ int main() {
     assert(child.get<WorldTransform3D>()->position().y == 11);
     // Independent states have independent queues and callback lifetimes.
     {
-        WorldRenderState3D second{world};
+        WorldRenderState3D second{world, WorldRenderState3D::without_animation};
         second.mutation_mode(SceneMutationMode3D::Tracked);
         second.propagate_transforms();
     }
@@ -188,7 +207,7 @@ int main() {
     kin::EcsWorld inherited;
     inherited.raw().component<Transform3D>().add(flecs::OnInstantiate, flecs::Inherit);
     inherited.raw().component<MeshRenderer3D>().add(flecs::OnInstantiate, flecs::Inherit);
-    WorldRenderState3D inherited_state{inherited};
+    WorldRenderState3D inherited_state{inherited, WorldRenderState3D::without_animation};
     inherited_state.mutation_mode(SceneMutationMode3D::Tracked);
     auto prefab = inherited.raw().prefab().set(Transform3D{.position = {0, 1, 0}});
     prefab.set(MeshRenderer3D{.mesh = mesh});
@@ -208,7 +227,7 @@ int main() {
     inherited_state.propagate_transforms();
     assert(instance.get<WorldTransform3D>()->position().y == 6);
     // Pending events can outlive a render state whose observer deletion is deferred.
-    auto transient = std::make_unique<WorldRenderState3D>(world);
+    auto transient = std::make_unique<WorldRenderState3D>(world, WorldRenderState3D::without_animation);
     transient->mutation_mode(SceneMutationMode3D::Tracked);
     transient->propagate_transforms();
     world.raw().defer_begin();
@@ -219,7 +238,7 @@ int main() {
     assert(entities[2].get<WorldTransform3D>()->position().y == 30);
     // Validation reuses both success and failure, including disabled retained emitters.
     kin::EcsWorld particles;
-    WorldRenderState3D particle_state{particles};
+    WorldRenderState3D particle_state{particles, WorldRenderState3D::without_animation};
     particle_state.mutation_mode(SceneMutationMode3D::Tracked);
     auto emitter = particles.raw().entity().set(Transform3D{});
     ParticleEmitter3D config;
@@ -227,7 +246,9 @@ int main() {
     emitter.set(config);
     emitter.disable();
     SceneFrame3D frame{
-        particles, particle_state, {.particles = {.emitters = 2, .per_emitter = 16, .total_particles = 32}}};
+        particles,
+        particle_state,
+        {.particles = {.emitters = 2, .per_emitter = 16, .total_particles = 32}, .animate_properties = nullptr}};
     assert(frame.after_phase(SystemPhase::Editor, 1.f / 60));
     assert(frame.after_phase(SystemPhase::Editor, 1.f / 60));
     assert(particle_state.work_stats().particle_validation_runs == 1);

@@ -67,8 +67,27 @@ def audit(build, manifest_path=None):
             if consumer in targets:
                 raise ValueError(f'{name}: disabled standalone test target remains')
         rows[name]=record
-    return {'schema':'kin.component-target-audit/1','components':rows,'valid':True,
+    report={'schema':'kin.component-target-audit/1','components':rows,'valid':True,
             'note':'Ninja build/link plan audit; runtime behavior is checked by component tests.'}
+    if cache.get('KIN_RENDERER') != 'webgl2':
+        commands=run('commands','kin_renderer_startup')
+        forbidden=('libkin_engine.a', 'libflecs_static.a', 'libJolt.a', 'libkin_scene3d_runtime.a',
+                   'libkin_audio.a', 'libkin_scripting.a', 'libkin_physics.a', '/engine/src/render3d/',
+                   '-DKIN_EXPERIMENTAL_3D', 'mesh.vert.spv', 'gtao.comp.spv', 'gi_probe_trace.comp.spv')
+        if 'libkin_renderer2d.a' not in commands:
+            raise ValueError('renderer2d: startup client must link the standalone renderer')
+        for item in forbidden:
+            if item in commands:
+                raise ValueError(f'renderer2d: unexpected build dependency {item}')
+        if cache.get('KIN_EXPERIMENTAL_VULKAN_ACCESS') != 'ON':
+            # Compiling both clients should reuse the same platform and draw code.
+            for source in ('/engine/src/platform/app.cpp', '/engine/src/renderer/render_queue.cpp'):
+                standalone = [line for line in commands.splitlines() if source in line]
+                engine = [line for line in umbrella.splitlines() if source in line]
+                if len(standalone) != 1 or standalone != engine:
+                    raise ValueError(f'renderer2d: expected one shared compilation of {source}')
+        report['renderer2d']={'standalone_link':commands.splitlines()[-1]}
+    return report
 
 
 def main():

@@ -3,7 +3,10 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <kin/ecs/animator.hpp>
+#if KIN_ENABLE_PHYSICS3D
 #include <kin/ecs/physics3d.hpp>
+#endif
 #include <kin/platform/app.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/runtime/scene_app.hpp>
@@ -76,6 +79,31 @@ void loader() {
     assert(!prop.alive() && existing.alive() && existing.get<Transform3D>()->position == Vec3f(4, 5, 6));
 }
 
+void custom_physics_step() {
+    kin::EcsWorld world;
+    register_render3d_components(world);
+    WorldRenderState3D rendering{world};
+    int native_steps = 0;
+    SceneFrame3D raw{world, rendering, {.physics_step = [&](f32 dt) {
+                         ++native_steps;
+                         assert(dt == 1.f / 60);
+                     }}};
+    assert(raw.step(1.f / 60) && native_steps == 1);
+    SystemPhaseHooks stop;
+    stop.after = [](SystemPhase phase, std::string& error) {
+        if (phase == SystemPhase::Physics) {
+            error = "stop before native physics";
+            return false;
+        }
+        return true;
+    };
+    assert(!raw.step(1.f / 60, stop) && native_steps == 1);
+    assert(!raw.diagnostics().empty());
+    Scene3D scene;
+    assert(raw.collect(scene));
+}
+
+#if KIN_ENABLE_PHYSICS3D
 World3DConfig small_physics() {
     return {.max_bodies = 16,
             .max_body_pairs = 64,
@@ -107,22 +135,6 @@ void external_frame() {
     assert(frame.step(1.f / 60, hooks) && boundaries == system_phase_count);
     assert(physics.body_count() == 2 && physics.contains(native));
     assert(!frame.step(std::numeric_limits<float>::quiet_NaN()));
-    int native_steps = 0;
-    SceneFrame3D raw{world, rendering, {.physics_step = [&](f32 dt) {
-                         ++native_steps;
-                         (void)physics.step(dt);
-                     }}};
-    assert(raw.step(1.f / 60) && native_steps == 1);
-    SystemPhaseHooks stop;
-    stop.after = [](SystemPhase phase, std::string& error) {
-        if (phase == SystemPhase::Physics) {
-            error = "stop before native physics";
-            return false;
-        }
-        return true;
-    };
-    assert(!raw.step(1.f / 60, stop) && native_steps == 1);
-    assert(!raw.diagnostics().empty());
     bool rejected = false;
     try {
         SceneFrame3D invalid{world, rendering, {.bodies = &bodies, .physics_step = [](f32) {}}};
@@ -147,6 +159,8 @@ void external_frame() {
     assert(scene3d_view_options({.samples = 8, .pick = true}, {.samples = 2, .pick = false}).samples == 8 &&
            !scene3d_view_options({.samples = 8, .pick = true}, {.samples = 2, .pick = false}).pick);
 }
+
+#endif
 
 // Existing scene/prefab RGB triples keep their linear/HDR meaning through
 // reflected edits and collection, including checks on malformed edits.
@@ -221,7 +235,11 @@ void retained_snapshots() {
 
 void light_fields() {
     kin::EcsWorld world;
+    register_light3d_components(world);
+    register_scene3d_settings(world);
+    assert(!world.components().find("ModelRenderer3D"));
     register_render3d_components(world);
+    assert(world.components().find("ModelRenderer3D"));
     WorldRenderState3D rendering{world};
     const auto lamp = world.entity("lamp").set(Transform3D{}).set(PointLight3D{});
     auto environment = world.entity("environment").set(SceneEnvironment3D{});
@@ -301,6 +319,7 @@ void runtime() {
                               .rendering_3d = enabled},
                              scenes) == 0);
         assert(state.enters == 1 && state.updates == 1 && state.exits == 1 && state.renders == 2);
+#if KIN_ENABLE_SCENE_SERVER
         RuntimeState server_state;
         server_state.enabled = enabled;
         SceneManager server_scenes;
@@ -314,8 +333,33 @@ void runtime() {
                                  .rendering_3d = enabled},
                                 server_scenes) == 0);
         assert(server_state.enters == 1 && server_state.updates == 2 && server_state.exits == 1);
+#endif
     }
 }
+void independent_property_tracks() {
+    Scratch scratch;
+    scratch.write("slide.kinanim", R"(
+animation slide
+  clip 1
+    track Transform3D.position
+      key 0 vec3 0 0 0 linear
+      key 1 vec3 2 0 0 linear
+)");
+    kin::EcsWorld world;
+    register_model3d_components(world);
+    auto prop = world.entity().set(Transform3D{}).set(Animator{.asset = {"slide.kinanim"}, .animation = "slide"});
+    assert(resolve_animators3d(world, scratch.path));
+    WorldRenderState3D rendering{world, WorldRenderState3D::without_animation};
+    SceneFrame3D frame{world, rendering};
+    assert(frame.step(0.25f));
+    assert(prop.get<WorldTransform3D>()->position().x == 0.5f);
+    SceneFrame3D paused{world, rendering, {.animate_properties = nullptr}};
+    assert(paused.step(0.25f));
+    assert(prop.get<WorldTransform3D>()->position().x == 0.5f);
+    assert(frame.step(0.25f));
+    assert(prop.get<WorldTransform3D>()->position().x == 1.0f);
+}
+
 void particle_presentation() {
     kin::EcsWorld world;
     register_render3d_components(world);
@@ -348,9 +392,13 @@ void particle_presentation() {
 
 int main() {
     temporal_identity();
+    independent_property_tracks();
     particle_presentation();
     loader();
+    custom_physics_step();
+#if KIN_ENABLE_PHYSICS3D
     external_frame();
+#endif
     light_fields();
     retained_snapshots();
     runtime();

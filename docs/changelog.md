@@ -9,6 +9,15 @@ releases may change APIs.
 
 ### Added
 
+- [Desktop package verification](shipping.md#verifying-a-package) gives each native Linux and Windows
+  game a `<game>_verify` target with Python 3. It checks the exported content and shader requirements,
+  then runs the game from a read-only installation. Asset reports also follow 3D scene dependencies.
+- [Native rendering paths](rendering_3d.md#choosing-a-native-rendering-path) now include a standalone
+  `kin::renderer2d` target. Native 3D applications can use the ECS frame driver and additive scene loader
+  without Lua or Jolt. Plain mesh uploads can leave the asset loaders and mesh builders out of the executable.
+- [Native 3D shipping options](shipping.md#selecting-native-3d-shaders) let games select shader groups,
+  compress embedded shaders and use saved lightmap layouts without building xatlas. All shader groups
+  remain enabled by default.
 - 3D scenes load [in the background](rendering_3d.md#loading-a-scene-in-the-background): `SceneSession3D::begin_prepare`
   reads and readies a scene's models on a `JobSystem`, and `pump_prepare` sends them to the GPU a few milliseconds a
   frame, while a loading screen or the scene before goes on. `AssetPreload3D` does it for a list of models. `Assets3D`

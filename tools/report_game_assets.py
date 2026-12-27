@@ -90,7 +90,7 @@ def measure(path):
     return size, digest.hexdigest()
 
 
-def analyze(root, manifest_file):
+def analyze(root, manifest_file, *, packaged=False, shader_groups=None):
     diagnostics = []
 
     def diagnostic(severity, code, path, message):
@@ -137,22 +137,36 @@ def analyze(root, manifest_file):
             diagnostic("error", "invalid-manifest", "", str(error))
     else:
         diagnostic("warning", "no-manifest", "", "No declarations; every file remains uncertain and kept")
+    discovery = discovery or packaged
     edges = [{"source": path, "target": target, "origin": "manifest", "location": "dependencies"}
              for path, node in sorted(nodes.items()) for target in node["dependencies"]]
     scans = {}
     if discovery:
-        for path in sorted(inventory):
+        # A game can have unrelated JSON named lighting.json. Only parse bakes
+        # referenced by scene components, after scanning scenes and prefabs.
+        lighting = set()
+        for path in sorted(inventory, key=lambda p: (Path(p).name == "lighting.json", p)):
             try:
-                scanned = discover(root, path, inventory, unique_object)
+                scanned = discover(root, path, inventory, unique_object, packaged=packaged, lighting=path in lighting)
                 if scanned is None:
                     continue
+                lighting.update(edge["target"] for edge in scanned["edges"]
+                                if edge["location"].endswith("/SceneEnvironment3D/baked_lighting"))
                 scans[path] = {key: scanned[key] for key in ("format", "notes")}
+                requests = scanned.get("shader_requests", [])
+                if requests:
+                    scans[path]["shader_requests"] = requests
+                    if shader_groups is not None:
+                        for item in requests:
+                            if item["group"] not in shader_groups:
+                                diagnostic("warning", "missing-shader-group", path,
+                                           f"{item['location']} requests omitted shader group '{item['group']}'")
                 node = nodes.setdefault(path, {"dependencies": [], "completeness_declared": False})
                 node["dependencies"] = sorted(set(node["dependencies"]) | {edge["target"] for edge in scanned["edges"]})
                 if not node["completeness_declared"]:
                     node["dependencies_complete"] = scanned["complete"]
                 edges.extend(scanned["edges"])
-            except (OSError, ValueError) as error:
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
                 diagnostic("error", "dependency-discovery", path, str(error))
     starts = set(roots)
     reasons = {path: {"entry-root"} for path in roots}
@@ -174,8 +188,15 @@ def analyze(root, manifest_file):
     declared = set(nodes) | starts
     for node in nodes.values():
         declared.update(node["dependencies"])
+    origins = {}
+    for edge in edges:
+        origins.setdefault(edge["target"], f"{edge['source']} {edge['location']}")
     for path in sorted(declared - set(inventory)):
-        diagnostic("error", "missing-file", path, "Declared asset/root/dependency does not exist")
+        spelling = portable.get(unicodedata.normalize("NFC", path).casefold())
+        message = f"Path spelling differs from '{spelling}'" if spelling else "Required file does not exist"
+        if path in origins:
+            message += f" (referenced by {origins[path]})"
+        diagnostic("error", "missing-file", path, message)
     reachable = set()
     queue = deque(sorted(starts))
     chains = {path: [path] for path in starts}

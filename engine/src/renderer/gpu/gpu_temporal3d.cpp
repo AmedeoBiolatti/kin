@@ -57,7 +57,7 @@ void GpuRenderer3D::choose_temporal(FrameCtx& ctx) {
     const TemporalAA3D& taa_settings = ctx.taa_settings;
     ctx.taa = taa_settings.enabled;
     ctx.temporal = ctx.taa && taa_settings.blend > 0.0f;
-    if (ctx.taa && !_taa_available) {
+    if (ctx.taa && !_capabilities.temporal_aa) {
         warn_once(_taa_warned, "3D: temporal anti-aliasing asked for, but this device cannot do it: off");
         ctx.taa = ctx.temporal = false;
     }
@@ -75,11 +75,10 @@ void GpuRenderer3D::setup_temporal(FrameCtx& ctx, bool needs_prepass) {
     // exact. It replaces MSAA, and the sums that need the main pass's own
     // depth (the occlusion's, the contact shadows') are given the jittered
     // projection, so that they unproject what the pre-pass drew.
-    if (ctx.taa &&
-        !(ensure_taa_targets(*view, taa_settings.sharpness > 0.0f) &&
-          (needs_prepass ? ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution,
-                                             scene.ambient_occlusion.enabled, ctx.contact_wanted, /*velocity=*/true)
-                         : ensure_velocity_target(*view)))) {
+    if (ctx.taa && !(ensure_taa_targets(*view, taa_settings.sharpness > 0.0f) &&
+                     (needs_prepass ? ensure_ao_targets(*view, scene.ambient_occlusion.half_resolution, ctx.ao_wanted,
+                                                        ctx.contact_wanted, /*velocity=*/true)
+                                    : ensure_velocity_target(*view)))) {
         ctx.taa = false;
     }
     if (!ctx.taa) {
@@ -89,7 +88,7 @@ void GpuRenderer3D::setup_temporal(FrameCtx& ctx, bool needs_prepass) {
     const DepthOfField3D& dof = scene.camera_effects.depth_of_field;
     ctx.dof_wanted = dof.enabled && _capabilities.depth_of_field &&
                      scene.camera.projection == Projection3D::Perspective && (ctx.taa || view->_hdr) &&
-                     (ctx.taa ? _taa_depth_sampled : _ao_available);
+                     (ctx.taa ? _taa_depth_sampled : _prepass_available);
     ctx.dof_prepass = ctx.dof_wanted && !ctx.taa;
     ctx.drawn = ctx.view_projections;
     if (ctx.taa) {
@@ -1010,6 +1009,7 @@ void GpuRenderer3D::resolve_history(FrameCtx& ctx) {
             }
         }
         std::swap(view->_taa_last, view->_taa_now);
+#ifndef KIN_OMIT_GPU_PARTICLES
         view->_taa_particles.swap(_particle_history_now);
         // Snapshot the raw ring slots after this view's consumers. Each view owns
         // its previous draw, even with several updates or other views in between.
@@ -1034,6 +1034,7 @@ void GpuRenderer3D::resolve_history(FrameCtx& ctx) {
             if (copy)
                 SDL_EndGPUCopyPass(copy);
         }
+#endif
         view->_taa_shadow_revision = ctx.shadow_revision;
         view->_taa_coverage_key = ctx.coverage_key;
         if (ctx.velocity_drawn) {

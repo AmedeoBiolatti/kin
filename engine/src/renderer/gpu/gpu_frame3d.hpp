@@ -270,6 +270,7 @@ struct GpuRenderer3D::FrameCtx {
     bool ray_shadow = false;
     bool sun_shines = false;
     bool decals = false; // Scene3D::decals to draw (they need the pre-pass)
+    bool ao_wanted = false;
     bool contact_wanted =
         false; // contact shadows asked for, with a sun that shines and casts (sun_shadow_strength > 0)
 

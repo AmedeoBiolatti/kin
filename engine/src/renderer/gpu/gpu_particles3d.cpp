@@ -40,6 +40,8 @@ std::shared_ptr<IGpuParticleBackend3D> GpuRenderer3D::create_gpu_particles(const
              !texture_format_compressed(desc.look.texture.format())))
             return {};
     }
+    if (!ensure_particle_pipelines())
+        return {};
     auto p = std::make_shared<GpuParticles3D>();
     p->desc = desc;
     p->seed = seed;

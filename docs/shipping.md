@@ -38,6 +38,11 @@ kin_game(my_game TITLE "My Game")   # content/ beside this CMakeLists.txt
 | `COMPRESS_TEXTURES <pattern>=<use>...` | none | Images its pack holds compressed for the GPU ([Compressed textures](#compressed-textures)) |
 | `INFO <file>` | none | A game info file (`project.kin`): `TITLE`, `VERSION` and `ICON` default to its `title`, `version` and `icon` |
 | `NO_CONTENT` | | The game has no content folder |
+| `MANIFEST <file>` | none | Declare [asset roots and dependencies](#asset-manifests-and-cooking) |
+| `VERIFY_GPU` | off | Require SDL_GPU during [package verification](#verifying-a-package) |
+| `VERIFY_USER_DATA` | off | Exercise the game's save and settings check |
+| `REQUIRED_SHADER_GROUPS <group>...` | none | Fail verification if the linked renderer lacks a listed group |
+| `VERIFY_STRICT` | off | Fail verification on warnings too |
 
 In the game, `find_content_root` finds the content and gives the folder to read
 it from:
@@ -236,6 +241,63 @@ and licenses without archiving them; the exporter adds identity and checksum
 reports. With `KIN_PACK_CONTENT=OFF` the content ships as a loose
 `<name>/` folder instead of a pack.
 
+## Verifying a package
+
+When CMake finds Python 3 on a native Linux or Windows build, each `kin_game`
+has a `<game>_verify` target. It builds the package and tests the resulting
+archive. The player needs no Python installation. For example, with the
+shipping presets configured, run either command.
+
+```sh
+cmake --build --preset ship --target signal_siege_verify
+cmake --build --preset ship-3d --target camp_walk_verify
+```
+
+The verifier extracts the archive into a fresh path with spaces. It checks the
+file inventory and SHA-256 hashes, release identity, executable, core license
+notices and any adjacent release, size, component, asset and cooking reports.
+It checks the contents of the actual pack or loose folder. A missing reference
+fails the check and identifies the referring file and field where known.
+
+The target then runs the game from an unrelated directory with a temporary
+user profile and a read-only installation. Games must honor Kin's
+`run_scene_app` flags for headless rendering, frame count, seed and JSON report.
+Verification requires ten frames, a successful shutdown and an unchanged
+installation. With image I/O it also captures a PNG and records its hash.
+The default uses SDL software rendering. A 3D game needs `VERIFY_GPU` and a
+working display and GPU driver. A software Vulkan device under Xvfb works too.
+
+```cmake
+kin_game(my_game TITLE "My Game" VERIFY_GPU VERIFY_STRICT
+    REQUIRED_SHADER_GROUPS core particles)
+```
+
+Declare groups that code needs even when there are no scenes to inspect.
+Missing declared groups always fail. Features inferred from packaged scenes
+and materials can be optional, so omitted groups warn by default.
+`VERIFY_STRICT` also fails on warnings such as missing localization keys,
+reported stale lighting, or a test account that bypasses read-only permissions.
+Use `VERIFY_USER_DATA` only when the game implements `--check-user-data`,
+writes into Kin's user data folder and exits with an error on a failed round
+trip. The verifier calls it twice with the same profile. Signal Siege shows
+how to implement this check.
+
+The adjacent `<package>.verify.json` contains the archive hash, diagnostics,
+shader groups, asset counts and run result. Repackaging clears the old result.
+To inspect an existing archive without launching it, use the first command
+below. The second runs a **trusted** Linux game under Vulkan validation and
+requires the Khronos layer to load without validation errors.
+
+```sh
+python3 tools/verify_game.py build-ship-3d/packages/camp_walk-*.tar.gz --strict
+python3 tools/verify_game.py build-ship-3d/packages/camp_walk-*.tar.gz --run camp_walk --vulkan-validation --capture --strict
+```
+
+For direct checks, pass `--manifest <file>` to include the game's declarations
+and repeat `--require-group <name>` for each requirement. Static checks leave
+`run` null. A successful launch covers the startup path on that host. Keep
+gameplay, visual comparisons, OS baselines and hardware tests in the release suite.
+
 ## What a shipping build changes
 
 `KIN_SHIPPING=ON`, which the `ship` preset sets, changes these defaults (in a
@@ -298,7 +360,89 @@ cmake -DOUTPUT_DIR=$PWD/spirv -P cmake/kin_spirv.cmake   # where glslc runs
 cmake --preset ship -DKIN_SPIRV_DIR=$PWD/spirv            # on the build machine
 ```
 
-A game's own shaders can be built in the same way:
+### Selecting native 3D shaders
+
+With `KIN_EXPERIMENTAL_3D=ON`, the SDL_GPU backend builds all groups by
+default. Set `KIN_GPU_3D_SHADER_GROUPS=core` for the base set, or pass a
+quoted CMake list of additions. For example, a game using particles and
+ambient occlusion can configure with
+
+```sh
+cmake --preset ship -DKIN_EXPERIMENTAL_3D=ON '-DKIN_GPU_3D_SHADER_GROUPS=particles;ao'
+```
+
+The base set includes 2D, stock meshes, skinning, morphs, sun shadows,
+geometry and surface passes, sky, fog, environment maps, temporal AA and
+view output. The following additions control which SPIR-V files are compiled
+and embedded. The public C++ API stays the same for every selection.
+
+| Group | Adds |
+|---|---|
+| `batching` | Merging draws across materials. Ordinary draws still work without it. |
+| `lighting` | Local shadows, extended light grid, reflection probes and screen-space reflections |
+| `baked` | Lightmaps and baked probes. Includes `lighting`. |
+| `gi` | Dynamic global illumination, including its native implementation and area-light tables. Includes `lighting`. |
+| `particles` | Native particle and weather rendering, GPU simulation and composition |
+| `decals` | Decal projection |
+| `clouds` | Volumetric clouds and their shadows |
+| `clusters` | GPU cluster culling and occlusion. The CPU can still cut clusters without this group. |
+| `ao` | Ambient occlusion |
+| `contact` | Contact shadows |
+| `post` | Motion blur, depth of field, glow, auto exposure and subsurface scattering |
+
+Combined variants are included only when their groups are present. Pass
+the same settings to `cmake/kin_spirv.cmake` when preparing a reduced
+offline set. A complete offline set also works with a smaller selection.
+Use `Renderer3D::capabilities()` to check availability on the target device.
+Use `-DKIN_GPU_3D_SHADER_GROUPS=all` for the full rendering test suite and
+samples that exercise all effects.
+
+Without `gi`, the native renderer reports `global_illumination` as unavailable
+and renders scenes that request it with their other lighting. With `gi`, the
+renderer uploads the area-light lookup tables when it first draws exact emitters.
+
+Without `particles`, CPU particle simulation remains available. The native
+renderer skips submitted particles and weather, logs a warning once and
+draws the rest of the scene. Creating a GPU particle system returns an error.
+
+Live reflection probes use the `lighting` group. Calling `create_reflection_capture`
+and `capture_reflection` leaves HDR file handling and material compilation out of
+a static executable unless another feature uses them. To supply custom shaders
+without runtime compilation, pass precompiled SPIR-V to `create_material_shader`
+or `create_surface_shader`.
+
+For procedural meshes, [`Renderer3D::create_mesh(data)`](rendering_3d.md#meshes)
+can omit the mesh builders and their bake-cache support. The renderer still
+optimizes shadow indices and can select clusters at draw time.
+
+Set `-DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF` to skip fetching, building and
+linking xatlas when meshes already have lightmap UVs, the bake includes
+`layouts.bin` or the game uses no lightmaps. Scene loading and background
+preparation still apply saved layouts.
+If a model changes and its saved layout no longer fits, rebuild the bake
+before shipping. With generation off, Kin cannot generate a replacement at
+runtime. This CPU option defaults to `ON` independently of shader selection.
+For example, to keep baked lighting with pregenerated UVs and omit dynamic GI,
+
+```sh
+cmake --preset ship -DKIN_EXPERIMENTAL_3D=ON -DKIN_GPU_3D_SHADER_GROUPS=baked -DKIN_ENABLE_LIGHTMAP_UV_GENERATION=OFF
+```
+
+New native 3D shipping builds default to `KIN_COMPRESS_3D_SHADERS=ON`.
+With Python 3 on the build host, Kin packs each selected shader separately
+using Python's standard library. The engine restores its original SPIR-V on
+first use and keeps the bytes in memory for later pipeline variants. Checking
+which shaders are available does not unpack them. Games need no Python runtime.
+
+Set `-DKIN_COMPRESS_3D_SHADERS=OFF` to keep the shader bytes directly in
+the executable and avoid the first-use work and heap storage. This is the
+development default and the fallback if Python is unavailable. The setting
+also works with `KIN_SPIRV_DIR`. The standalone `kin::renderer2d` target
+always uses the ordinary 2D shader table.
+
+### Game shaders
+
+Compile and embed a game's own shaders with the same CMake helpers.
 
 ```cmake
 kin_compile_glsl(spirv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders" SOURCES shaders/water.frag.glsl)
@@ -386,18 +530,30 @@ explicit component, renderer, size and profiling configurations; they are not
 the smallest). Each build has one component
 selection; the generated `kin/components.hpp` exposes `KIN_HAS_*` and
 `kin::components` constants. Disabled scripting, physics and audio omit their
-sources, external dependencies and owned tests. `KIN_EXPERIMENTAL_3D` currently
-requires scripting for its scene-session lifecycle and a GPU-capable renderer.
+sources, external dependencies and owned tests. `KIN_EXPERIMENTAL_3D` requires
+a GPU-capable renderer. Native ECS rendering works without Jolt or Lua when
+`KIN_ENABLE_SCENE3D_RUNTIME` is off. The scene-session runtime requires both.
 `KIN_ENABLE_SCENE_SERVER` controls the server component and honors the existing
 `KIN_ENABLE_AGENT_SERVER` option as its default.
 `KIN_ENABLE_DEVELOPMENT` builds development sessions (`--dev`, safe live
 reload; [hot reload](hot_reload.md)); shipping builds turn it off.
 
 `kin::engine` remains the umbrella target. Narrow consumers can link
-`kin::audio`, `kin::physics` or `kin::scripting`; ECS/render/scene adapters are
+[`kin::renderer2d`](rendering.md#standalone-native-rendering), `kin::audio`,
+`kin::physics` or `kin::scripting`. ECS, rendering and scene adapters are
 separate targets (`kin::audio_ecs`, `kin::physics_ecs`, `kin::physics_render`,
-`kin::scripting_scenes`). The experimental 3D scene/frame orchestration is
-`kin::scene3d_runtime`, composed by the umbrella. See [audio](audio.md) and [scripting](scripting.md).
+`kin::scripting_scenes`). With experimental 3D, `kin::engine` provides the
+native frame driver and additive scene loader. `kin::scene3d_runtime` adds
+the owning scripted session. See [audio](audio.md) and [scripting](scripting.md).
+
+The static linker can omit the glTF importer and 3D asset loaders when a game
+draws procedural meshes or models built in memory. Running `SceneFrame3D` and
+calling `register_render3d_components` also leave those loaders out. Loading
+models, loading external clip libraries or resolving authored asset references
+brings the corresponding code into the executable. This works with the default
+link settings and does not change which sources Kin compiles into its archive.
+Native hosts can also [omit animation from rigid frames](rendering_3d.md#frames-without-animation)
+and [register only the 3D components they edit](rendering_3d.md#selective-3d-registration).
 
 Release options are explicit:
 
@@ -422,6 +578,15 @@ Pass `MANIFEST <file>` to `kin_game` to audit explicit roots, dynamic content
 groups and discovered dependencies. `<game>_asset_report` reports reachable,
 candidate and uncertain files; it never removes files. The same report verifies
 the installed content, including bytes extracted from its `.kinpak`.
+
+With `"discover_dependencies": true` in the manifest, the asset report follows
+scene and prefab references, including overrides, material variants and texture
+parameters, external glTF and GLB files, animator assets, collider meshes and
+baked lighting pages and probes. Package verification always scans recognized
+formats, even without a manifest. It also checks referenced material SPIR-V
+and cooked graph headers. A cooked graph can ship without its source.
+Custom fields, scripts and paths built in code still need explicit declarations.
+Incomplete declarations keep uncertain files and do not fail verification.
 
 `KIN_ENABLE_ASSET_COOKING=ON` requires an explicit manifest. It minifies known
 Kin JSON formats without changing tokens, recompresses PNGs only when smaller,

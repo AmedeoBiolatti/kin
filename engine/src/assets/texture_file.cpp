@@ -1,20 +1,18 @@
-#include <kin/assets/content.hpp>
 #include <kin/assets/texture_file.hpp>
-#include <kin/platform/log.hpp>
+
+#include "texture_levels.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
-#include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace kin {
 namespace {
 
-// Longer sides than any GPU samples. It also keeps every byte count below in range.
-constexpr u32 MaxSide = 1u << 15;
+using namespace texture_levels;
 
 constexpr std::array<u8, 12> Ktx2Identifier{0xAB, 'K', 'T', 'X', ' ', '2', '0', 0xBB, '\r', '\n', 0x1A, '\n'};
 
@@ -37,19 +35,6 @@ std::optional<CompressedImage> fail(std::string* error, std::string why) {
 
 std::string size_text(u32 width, u32 height) {
     return std::to_string(width) + " x " + std::to_string(height);
-}
-
-// Levels in a whole chain, down to 1 x 1 (the longer side's).
-u32 full_chain(Vec2i size) {
-    u32 levels = 1;
-    while ((std::max(size.x, size.y) >> levels) > 0) {
-        ++levels;
-    }
-    return levels;
-}
-
-Vec2i level_size(Vec2i size, u32 level) {
-    return {std::max(1, size.x >> level), std::max(1, size.y >> level)};
 }
 
 bool starts_with(std::span<const u8> bytes, std::span<const u8> magic) {
@@ -106,20 +91,6 @@ std::optional<std::string> check_size(const char* what, u32 width, u32 height, u
 }
 
 } // namespace
-
-bool CompressedImage::valid() const {
-    if (!texture_format_compressed(format) || size.x <= 0 || size.y <= 0 || size.x > static_cast<i32>(MaxSide) ||
-        size.y > static_cast<i32>(MaxSide) || levels.empty() || levels.size() > full_chain(size)) {
-        return false;
-    }
-    for (std::size_t i = 0; i < levels.size(); ++i) {
-        const Vec2i expected = level_size(size, static_cast<u32>(i));
-        if (levels[i].size != expected || levels[i].bytes.size() != texture_level_bytes(format, expected)) {
-            return false;
-        }
-    }
-    return true;
-}
 
 bool is_compressed_image(std::span<const u8> bytes) {
     return starts_with(bytes, Ktx2Identifier) || starts_with(bytes, DdsMagic);
@@ -309,34 +280,6 @@ std::optional<CompressedImage> decode_compressed_image(std::span<const u8> bytes
         return decode_dds(bytes, error);
     }
     return fail(error, "neither a KTX2 nor a DDS file");
-}
-
-TextureImage load_texture_image(const std::filesystem::path& path) {
-    const std::optional<ContentBytes> file = view_content_file(path);
-    const std::span<const u8> bytes =
-        file ? std::span{reinterpret_cast<const u8*>(file->bytes.data()), file->bytes.size()} : std::span<const u8>{};
-    if (!is_compressed_image(bytes)) {
-        return {load_image(path), std::nullopt}; // (it says why itself, a missing file included)
-    }
-    std::string error;
-    TextureImage out{{}, decode_compressed_image(bytes, &error)};
-    if (!out.compressed) {
-        throw std::runtime_error(path.string() + ": " + error);
-    }
-    return out;
-}
-
-TextureImage decode_texture_image(std::span<const u8> bytes, std::string_view name) {
-    if (!is_compressed_image(bytes)) {
-        return {decode_image(bytes, name), std::nullopt};
-    }
-    std::string error;
-    TextureImage out{{}, decode_compressed_image(bytes, &error)};
-    if (!out.compressed) {
-        KIN_LOG_ERROR_F("asset", "compressed image not read",
-                        (LogFields{{.name = "name", .value = std::string{name}}, {.name = "error", .value = error}}));
-    }
-    return out;
 }
 
 } // namespace kin

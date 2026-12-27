@@ -2,6 +2,7 @@
 #include <kin/platform/log.hpp>
 #if defined(KIN_EXPERIMENTAL_3D)
 #include <kin/ecs/scene3d.hpp>
+#include <kin/scene/scene_frame3d.hpp>
 #endif
 
 #include <algorithm>
@@ -12,6 +13,16 @@
 #include <vector>
 
 namespace kin {
+#if defined(KIN_EXPERIMENTAL_3D)
+SceneFrameOptions3D::Audio::Audio(AudioEngine* engine) : _engine(engine) {
+    _update = [](EcsWorld& world, AudioEngine& audio, const AudioCatalog& catalog) {
+        update_audio_listeners(world, audio);
+        update_audio_emitters(world, audio, catalog);
+        consume_audio_one_shots(world, audio, catalog);
+    };
+}
+#endif
+
 namespace {
 
 Vec2f entity_position(flecs::entity entity) {
