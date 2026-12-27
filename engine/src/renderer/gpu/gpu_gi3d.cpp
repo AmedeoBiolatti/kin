@@ -728,6 +728,12 @@ void GpuRenderer3D::make_gi() {
     } catch (const std::exception&) {
     }
     try {
+        // Local lights bind the area buffers even when no GI shaders were shipped.
+        const std::array<u8, 64> zeros{};
+        _area_dummy = std::make_shared<GpuBuffer>(
+            _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
+        if (embedded_gpu_shader("gi_clear.comp.spv").empty())
+            return;
         const SDL_GPUTextureUsageFlags usage =
             SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
         for (const SDL_GPUTextureFormat format :
@@ -766,14 +772,11 @@ void GpuRenderer3D::make_gi() {
             throw std::runtime_error(std::string{"sampler not made: "} + SDL_GetError());
         }
         // Bound for the skin and the joints of a draw without them (every binding a shader declares is bound).
-        const std::array<u8, 64> zeros{};
         _gi_empty = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ, zeros.data(), zeros.size()));
         _area_ltc = std::make_shared<GpuBuffer>(
             _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ,
                                    area_light_ltc, sizeof(f32) * area_light_ltc_floats));
-        _area_dummy = std::make_shared<GpuBuffer>(
-            _device->create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, zeros.data(), zeros.size()));
         _area_cache_none = _device->create_volume(1, 1, 1, SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT,
                                                   SDL_GPU_TEXTUREUSAGE_SAMPLER |
                                                       SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_SIMULTANEOUS_READ_WRITE);

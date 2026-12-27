@@ -1,4 +1,4 @@
-"""Check incremental shader builds with real glslc dependency files."""
+"""Check built-in shader selection and incremental builds with real glslc dependency files."""
 
 import argparse
 import hashlib
@@ -24,6 +24,51 @@ class ShaderBuildTests(unittest.TestCase):
                                 stderr=subprocess.STDOUT)
         self.assertEqual(result.returncode, 0, result.stdout)
         return result.stdout
+
+    def test_native_shader_groups(self):
+        with tempfile.TemporaryDirectory(prefix="kin shader groups ") as directory:
+            script = Path(directory) / "manifest.cmake"
+            script.write_text(
+                'cmake_minimum_required(VERSION 3.22)\n'
+                f'include("{ROOT.as_posix()}/cmake/kin_gpu_shaders.cmake")\n'
+                'file(WRITE "${CMAKE_CURRENT_LIST_DIR}/files" "${KIN_GPU_SHADER_SOURCES}")\n')
+
+            def inventory(groups=None, *, three=True, vulkan=False):
+                args = [ARGS.cmake, f"-DKIN_EXPERIMENTAL_3D={int(three)}",
+                        f"-DKIN_EXPERIMENTAL_VULKAN_ACCESS={int(vulkan)}"]
+                if groups is not None:
+                    args.append(f"-DKIN_GPU_3D_SHADER_GROUPS={groups}")
+                self.run_command(*args, "-P", script)
+                files = [Path(p).stem for p in (script.parent / "files").read_text().split(";")]
+                self.assertEqual(len(files), len(set(files)))
+                return set(files)
+
+            two = inventory(three=False)
+            core = inventory("core")
+            full = inventory()
+            self.assertTrue(two < core < full)
+            self.assertNotIn("mesh.vert", two)
+            self.assertIn("mesh.vert", core)
+            self.assertEqual(full, inventory("all"))
+            self.assertEqual(inventory(vulkan=True), {
+                path.stem for path in (ROOT / "engine/shaders").glob("*.glsl")
+                if path.stem.endswith((".vert", ".frag", ".comp"))
+            })
+            self.assertEqual(inventory("core", vulkan=True), core)
+            self.assertNotIn("mesh_light.frag", core)
+            self.assertNotIn("mesh_material_light.frag", inventory("batching"))
+            mixed = inventory("batching;baked;ao;ao")
+            self.assertIn("mesh_light.frag", mixed)
+            self.assertIn("mesh_material_opaque_baked.frag", mixed)
+            self.assertIn("gtao.comp", mixed)
+            self.assertTrue(mixed.isdisjoint({"gi_light.comp", "particle.vert", "ao_blur_both.comp"}))
+            self.assertIn("ao_blur_both.comp", inventory("contact;ao"))
+            self.assertIn("gi_probe_update_adaptive.comp", inventory("gi", vulkan=True))
+            result = subprocess.run([ARGS.cmake, "-DKIN_EXPERIMENTAL_3D=ON",
+                                     "-DKIN_GPU_3D_SHADER_GROUPS=typo", "-P", script],
+                                    text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("typo", result.stdout)
 
     def test_selective_transitive_dependencies_and_unchanged_embedding(self):
         with tempfile.TemporaryDirectory(prefix="kin shader build ") as directory:

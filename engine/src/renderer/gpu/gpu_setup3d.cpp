@@ -425,6 +425,8 @@ bool GpuRenderer3D::ensure_subsurface_pipeline() {
 
 void GpuRenderer3D::ensure_cloud_pipelines() {
     _tried_clouds = true;
+    if (embedded_gpu_shader("clouds_trace.comp.spv").empty())
+        return;
     GpuDevice& device = *_device;
     auto* handle = device.handle();
     constexpr ComputeShader cloud_compute[] = {
@@ -572,6 +574,10 @@ SDL_GPUComputePipeline* GpuRenderer3D::make_near_light_pipeline() const {
 
 GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     : _owner(&owner), _device(&device), _post(owner, device, _fullscreen_shader, _capabilities) {
+    // Use the actual embedded inventory for both local and offline SPIR-V.
+    // Omitted groups are normal, and should not produce driver failures or warnings.
+    const auto built = [](const char* name) { return !embedded_gpu_shader(name).empty(); };
+    const bool lighting = built("mesh_light.frag.spv");
     _capabilities.shared_preparation = true;
     for (std::size_t i = 0; i < _srgb_to_linear.size(); ++i) {
         _srgb_to_linear[i] = srgb_to_linear(static_cast<f32>(i) / 255.0f);
@@ -697,31 +703,33 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                            (LogFields{{.name = "reason", .value = e.what()}}));
         }
     }
-    try {
-        _draw_material_vertex =
-            GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_material.vert.spv", 1, 0, 2);
-        const std::array<const char*, 4> names{"mesh_material.frag.spv", "mesh_material_fog.frag.spv",
-                                               "mesh_material_light.frag.spv", "mesh_material_light_fog.frag.spv"};
-        for (u32 i = 0; i < names.size(); ++i)
-            _draw_material_fragments[i] =
-                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 2 + u32(i & 1) + u32(i >= 2),
-                                         (i >= 2 ? 15 : 10) + u32(i & 1), i >= 2 ? 6 : 1); // (a fog one: uFogVolume)
-        _draw_materials_available = true;
-    } catch (const std::exception& e) {
-        KIN_LOG_WARN_F("render", "3D: retained draw materials unavailable",
-                       (LogFields{{.name = "reason", .value = e.what()}}));
-    }
-    try {
-        const std::array<const char*, 4> names{"mesh_material_opaque.frag.spv", "mesh_material_opaque_fog.frag.spv",
-                                               "mesh_material_opaque_light.frag.spv",
-                                               "mesh_material_opaque_light_fog.frag.spv"};
-        for (u32 i = 0; i < names.size(); ++i)
-            _opaque_material_fragments[i] =
-                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 2 + u32(i & 1) + u32(i >= 2),
-                                         (i >= 2 ? 15 : 10) + u32(i & 1), i >= 2 ? 6 : 1);
-    } catch (const std::exception& e) {
-        KIN_LOG_WARN_F("render", "3D: discard-free opaque materials unavailable; using general shaders",
-                       (LogFields{{.name = "reason", .value = e.what()}}));
+    if (built("mesh_material.vert.spv")) {
+        try {
+            _draw_material_vertex =
+                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_material.vert.spv", 1, 0, 2);
+            const std::array<const char*, 4> names{"mesh_material.frag.spv", "mesh_material_fog.frag.spv",
+                                                   "mesh_material_light.frag.spv", "mesh_material_light_fog.frag.spv"};
+            for (u32 i = 0; i < (lighting ? names.size() : 2u); ++i)
+                _draw_material_fragments[i] = GpuShader::from_embedded(
+                    device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 2 + u32(i & 1) + u32(i >= 2),
+                    (i >= 2 ? 15 : 10) + u32(i & 1), i >= 2 ? 6 : 1); // (a fog one: uFogVolume)
+            _draw_materials_available = true;
+        } catch (const std::exception& e) {
+            KIN_LOG_WARN_F("render", "3D: retained draw materials unavailable",
+                           (LogFields{{.name = "reason", .value = e.what()}}));
+        }
+        try {
+            const std::array<const char*, 4> names{"mesh_material_opaque.frag.spv", "mesh_material_opaque_fog.frag.spv",
+                                                   "mesh_material_opaque_light.frag.spv",
+                                                   "mesh_material_opaque_light_fog.frag.spv"};
+            for (u32 i = 0; i < (lighting ? names.size() : 2u); ++i)
+                _opaque_material_fragments[i] = GpuShader::from_embedded(
+                    device, SDL_GPU_SHADERSTAGE_FRAGMENT, names[i], 2 + u32(i & 1) + u32(i >= 2),
+                    (i >= 2 ? 15 : 10) + u32(i & 1), i >= 2 ? 6 : 1);
+        } catch (const std::exception& e) {
+            KIN_LOG_WARN_F("render", "3D: discard-free opaque materials unavailable; using general shaders",
+                           (LogFields{{.name = "reason", .value = e.what()}}));
+        }
     }
     {
         try {
@@ -809,23 +817,29 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         // The two effects share depth and normals, but have distinct storage formats and pipelines.
         constexpr auto storage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
         _capabilities.ambient_occlusion =
-            SDL_GPUTextureSupportsFormat(handle, ao_format, SDL_GPU_TEXTURETYPE_2D, storage);
+            built("gtao.comp.spv") && SDL_GPUTextureSupportsFormat(handle, ao_format, SDL_GPU_TEXTURETYPE_2D, storage);
         _capabilities.contact_shadows =
+            built("contact.comp.spv") &&
             SDL_GPUTextureSupportsFormat(handle, contact_format, SDL_GPU_TEXTURETYPE_2D, storage);
         // Decals read the pre-pass's depth and normals: made with it.
-        try {
-            _decal_vertex_shader =
-                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "decal.vert.spv",
-                                         /*uniform_buffers=*/1, /*samplers=*/0, /*storage_buffers=*/1);
-            _decal_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal.frag.spv",
-                                                     /*uniform_buffers=*/4, /*samplers=*/14);
-            _decal_baked_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal_baked.frag.spv",
-                                                           /*uniform_buffers=*/4, /*samplers=*/15);
-            _decal_cover_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal_cover.frag.spv",
-                                                           /*uniform_buffers=*/1, /*samplers=*/4);
-            _capabilities.decals = true;
-        } catch (const std::exception& e) {
-            KIN_LOG_INFO_F("render", "3D: decals not available", (LogFields{{.name = "reason", .value = e.what()}}));
+        if (built("decal.vert.spv")) {
+            try {
+                _decal_vertex_shader =
+                    GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "decal.vert.spv",
+                                             /*uniform_buffers=*/1, /*samplers=*/0, /*storage_buffers=*/1);
+                _decal_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal.frag.spv",
+                                                         /*uniform_buffers=*/4, /*samplers=*/14);
+                _decal_baked_shader =
+                    GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal_baked.frag.spv",
+                                             /*uniform_buffers=*/4, /*samplers=*/15);
+                _decal_cover_shader =
+                    GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "decal_cover.frag.spv",
+                                             /*uniform_buffers=*/1, /*samplers=*/4);
+                _capabilities.decals = true;
+            } catch (const std::exception& e) {
+                KIN_LOG_INFO_F("render", "3D: decals not available",
+                               (LogFields{{.name = "reason", .value = e.what()}}));
+            }
         }
     } catch (const std::exception& e) {
         KIN_LOG_INFO_F("render", "3D: depth and normal prepass not available",
@@ -886,12 +900,12 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         SDL_GPUTextureSupportsFormat(handle, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, SDL_GPU_TEXTURETYPE_2D,
                                      SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE);
     // Motion blur reads the temporal resolve's velocity. Depth of field can also read the prepass.
-    _capabilities.motion_blur = _capabilities.temporal_aa;
-    _capabilities.depth_of_field = hdr_storage && _prepass_available;
-    _capabilities.glow = hdr_storage;
+    _capabilities.motion_blur = _capabilities.temporal_aa && built("motion_blur.comp.spv");
+    _capabilities.depth_of_field = hdr_storage && _prepass_available && built("dof_focus.comp.spv");
+    _capabilities.glow = hdr_storage && built("glow_down.comp.spv");
     // Subsurface scattering: the spread in compute over four-half targets, the add-back a full-screen draw; it reads
     // the pre-pass's depth (so needs the ambient occlusion's targets).
-    if (hdr_storage && _prepass_available) {
+    if (hdr_storage && _prepass_available && built("subsurface_combine.frag.spv")) {
         try {
             _sss_combine_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
                                                            "subsurface_combine.frag.spv", /*uniform_buffers=*/0,
@@ -903,7 +917,8 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     }
     _capabilities.subsurface = bool(_sss_combine_shader);
     // Global illumination (G5): its compute, before any mesh is made (their buffers are made for it to read).
-    make_gi();
+    if (lighting)
+        make_gi();
     // Fog and the sky (P3a): the fog variants of the stock mesh shaders (one more uniform block, in the slot custom
     // parameters have elsewhere), the sky pass's shaders, the panorama pass of the sky's image-based light. Each its
     // own try: a device without them draws as before (said once when a scene asks).
@@ -940,41 +955,43 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     }
     // Particles (P3c): billboards from a storage buffer, fogged in the vertex shader; the soft variant reads the
     // pre-pass's depth.
-    try {
-        _particle_vertex_shader =
-            GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "particle.vert.spv", /*uniform_buffers=*/2,
-                                     /*samplers=*/0, /*storage_buffers=*/1);
-        _particle_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle.frag.spv",
-                                                    /*uniform_buffers=*/1, /*samplers=*/1);
-        _particle_reactive_shader =
-            GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_reactive.frag.spv", 1, 1);
-        _particle_light_vertex =
-            GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "particle_light.vert.spv", 3, 0, 1);
-        _particle_light_shader =
-            GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_light.frag.spv", 1, 1);
-        _particle_reactive_light_shader =
-            GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_reactive_light.frag.spv", 1, 1);
-        _capabilities.gpu_particles = true;
-        _particles_available = true;
-        _capabilities.particles = true;
+    if (built("particle.vert.spv")) {
         try {
-            _particle_soft_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
-                                                             "particle_soft.frag.spv", /*uniform_buffers=*/1,
-                                                             /*samplers=*/2);
-            _particle_soft_reactive_shader =
-                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_soft_reactive.frag.spv", 1, 2);
-            _particle_soft_light_shader =
-                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_soft_light.frag.spv", 1, 2);
-            _particle_soft_reactive_light_shader = GpuShader::from_embedded(
-                device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_soft_reactive_light.frag.spv", 1, 2);
-            _soft_particles_available = true;
-            _capabilities.soft_particles = true;
+            _particle_vertex_shader =
+                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "particle.vert.spv", /*uniform_buffers=*/2,
+                                         /*samplers=*/0, /*storage_buffers=*/1);
+            _particle_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle.frag.spv",
+                                                        /*uniform_buffers=*/1, /*samplers=*/1);
+            _particle_reactive_shader =
+                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_reactive.frag.spv", 1, 1);
+            _particle_light_vertex =
+                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "particle_light.vert.spv", 3, 0, 1);
+            _particle_light_shader =
+                GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_light.frag.spv", 1, 1);
+            _particle_reactive_light_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                                       "particle_reactive_light.frag.spv", 1, 1);
+            _capabilities.gpu_particles = true;
+            _particles_available = true;
+            _capabilities.particles = true;
+            try {
+                _particle_soft_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                                 "particle_soft.frag.spv", /*uniform_buffers=*/1,
+                                                                 /*samplers=*/2);
+                _particle_soft_reactive_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                                          "particle_soft_reactive.frag.spv", 1, 2);
+                _particle_soft_light_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT,
+                                                                       "particle_soft_light.frag.spv", 1, 2);
+                _particle_soft_reactive_light_shader = GpuShader::from_embedded(
+                    device, SDL_GPU_SHADERSTAGE_FRAGMENT, "particle_soft_reactive_light.frag.spv", 1, 2);
+                _soft_particles_available = true;
+                _capabilities.soft_particles = true;
+            } catch (const std::exception& e) {
+                KIN_LOG_INFO_F("render", "3D: soft particles not available",
+                               (LogFields{{.name = "reason", .value = e.what()}}));
+            }
         } catch (const std::exception& e) {
-            KIN_LOG_INFO_F("render", "3D: soft particles not available",
-                           (LogFields{{.name = "reason", .value = e.what()}}));
+            KIN_LOG_INFO_F("render", "3D: particles not available", (LogFields{{.name = "reason", .value = e.what()}}));
         }
-    } catch (const std::exception& e) {
-        KIN_LOG_INFO_F("render", "3D: particles not available", (LogFields{{.name = "reason", .value = e.what()}}));
     }
     if (_particles_available && _shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID) {
         try {
@@ -1018,7 +1035,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     }
     // The cluster cut in compute (Scene3D::debug.gpu_culling): four compute pipelines over storage buffers, and buffers
     // that are storage and index or indirect arguments at once. Unsupported devices use the CPU cut.
-    {
+    if (built("cluster_cull.comp.spv")) {
         {
             bool usable = true;
             for (const SDL_GPUBufferUsageFlags usage :
@@ -1097,7 +1114,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     // They sample two more depth arrays (the dummy `_no_shadow` where there is no map), and global illumination's
     // light on the view (G5; dummies where there is none), so they need the shadow format;
     // absent, and the features off (said once, when a scene asks).
-    if (_shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID && _no_shadow) {
+    if (lighting && _shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID && _no_shadow) {
         try {
             // (And the light grid's two storage buffers: its lights, its cells and their lists.)
             // (And the area lights' LTC tables and emitters, for their reflections.)
@@ -1118,43 +1135,45 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
             _lights_available = true;
             // Baked lighting's variants (Scene3D::baked_lighting): the light variants' layout, the bake's pages and
             // probes in the GI's first two samplers; the lightmapped vertex shaders read one more storage buffer.
-            try {
-                _lightmap_vertex =
-                    GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_lightmap.vert.spv", 1, 0, 2);
-                if (_retained_enabled)
-                    _lightmap_indexed_vertex = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX,
-                                                                        "mesh_lightmap_indexed.vert.spv", 1, 0, 3);
-                if (_mesh_velocity_shader)
-                    _velocity_lightmap_vertex = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX,
-                                                                         "mesh_velocity_lightmap.vert.spv", 1, 0, 3);
-                const std::array<const char*, 4> baked{"mesh_baked.frag.spv", "mesh_baked_fog.frag.spv",
-                                                       "mesh_velocity_baked.frag.spv",
-                                                       "mesh_velocity_baked_fog.frag.spv"};
-                for (u32 i = 0; i < 4; ++i) {
-                    if (i >= 2 && !_mesh_velocity_light_shader)
-                        continue;
-                    // (Six storage buffers: the light variants' five and the copies' probe light, KinProbeCopies.)
-                    _baked_fragments[i] = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, baked[i],
-                                                                   3 + (i & 1), 15 + (i & 1), 6);
+            if (built("mesh_baked.frag.spv")) {
+                try {
+                    _lightmap_vertex =
+                        GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_lightmap.vert.spv", 1, 0, 2);
+                    if (_retained_enabled)
+                        _lightmap_indexed_vertex = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX,
+                                                                            "mesh_lightmap_indexed.vert.spv", 1, 0, 3);
+                    if (_mesh_velocity_shader)
+                        _velocity_lightmap_vertex = GpuShader::from_embedded(
+                            device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh_velocity_lightmap.vert.spv", 1, 0, 3);
+                    const std::array<const char*, 4> baked{"mesh_baked.frag.spv", "mesh_baked_fog.frag.spv",
+                                                           "mesh_velocity_baked.frag.spv",
+                                                           "mesh_velocity_baked_fog.frag.spv"};
+                    for (u32 i = 0; i < 4; ++i) {
+                        if (i >= 2 && !_mesh_velocity_light_shader)
+                            continue;
+                        // (Six storage buffers: the light variants' five and the copies' probe light, KinProbeCopies.)
+                        _baked_fragments[i] = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, baked[i],
+                                                                       3 + (i & 1), 15 + (i & 1), 6);
+                    }
+                    auto none = std::make_shared<GpuBakedLighting3D>();
+                    const std::array<u16, 4> black{};
+                    const std::array<u16, 24> black6{};
+                    none->pages = device.create_half_texture(1, 1, 1, false, black);
+                    none->probes = device.create_half_texture(1, 1, 6, true, black6);
+                    const std::array<f32, 8> nowhere{0, 0, 0, 0, -1, 0, 0, 0};
+                    none->placements = device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, nowhere.data(),
+                                                            sizeof(nowhere));
+                    _no_baked_lighting = std::move(none);
+                    // The copies' probe light (probe_copies.comp) and a buffer with none in it (cover -1).
+                    std::array<f32, 16> no_copy;
+                    no_copy.fill(-1.0f);
+                    _probe_copy_dummy = std::make_shared<GpuBuffer>(device.create_buffer(
+                        SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, no_copy.data(), sizeof(no_copy)));
+                    _baked_available = true;
+                } catch (const std::exception& e) {
+                    KIN_LOG_WARN_F("render", "3D: baked lighting unavailable",
+                                   (LogFields{{.name = "reason", .value = e.what()}}));
                 }
-                auto none = std::make_shared<GpuBakedLighting3D>();
-                const std::array<u16, 4> black{};
-                const std::array<u16, 24> black6{};
-                none->pages = device.create_half_texture(1, 1, 1, false, black);
-                none->probes = device.create_half_texture(1, 1, 6, true, black6);
-                const std::array<f32, 8> nowhere{0, 0, 0, 0, -1, 0, 0, 0};
-                none->placements =
-                    device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, nowhere.data(), sizeof(nowhere));
-                _no_baked_lighting = std::move(none);
-                // The copies' probe light (probe_copies.comp) and a buffer with none in it (cover -1).
-                std::array<f32, 16> no_copy;
-                no_copy.fill(-1.0f);
-                _probe_copy_dummy = std::make_shared<GpuBuffer>(
-                    device.create_buffer(SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ, no_copy.data(), sizeof(no_copy)));
-                _baked_available = true;
-            } catch (const std::exception& e) {
-                KIN_LOG_WARN_F("render", "3D: baked lighting unavailable",
-                               (LogFields{{.name = "reason", .value = e.what()}}));
             }
             // Temporal anti-aliasing over retained tables (each row's matrix of the frame before after the visible
             // rows' indices): all of these, or TAA streams every copy as before.
@@ -1250,7 +1269,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     _capabilities.custom_bloom = _capabilities.bloom_pass && _capabilities.output_pass;
     _capabilities.camera_filter = _prepass_available && _capabilities.output_pass && _capabilities.bloom_pass;
     // ViewOptions3D::auto_exposure: the metering's two compute pipelines and the output's variants that read it.
-    if (_capabilities.output_pass) {
+    if (_capabilities.output_pass && built("view_output_auto.frag.spv")) {
         try {
             _post._output_auto_shader =
                 GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "view_output_auto.frag.spv",

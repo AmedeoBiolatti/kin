@@ -298,7 +298,46 @@ cmake -DOUTPUT_DIR=$PWD/spirv -P cmake/kin_spirv.cmake   # where glslc runs
 cmake --preset ship -DKIN_SPIRV_DIR=$PWD/spirv            # on the build machine
 ```
 
-A game's own shaders can be built in the same way:
+### Selecting native 3D shaders
+
+With `KIN_EXPERIMENTAL_3D=ON`, the SDL_GPU backend builds all groups by
+default. Set `KIN_GPU_3D_SHADER_GROUPS=core` for the base set, or pass a
+quoted CMake list of additions. For example, a game using particles and
+ambient occlusion can configure with
+
+```sh
+cmake --preset ship -DKIN_EXPERIMENTAL_3D=ON '-DKIN_GPU_3D_SHADER_GROUPS=particles;ao'
+```
+
+The base set includes 2D, stock meshes, skinning, morphs, sun shadows,
+geometry and surface passes, sky, fog, environment maps, temporal AA and
+view output. The following additions control which SPIR-V files are compiled
+and embedded. The renderer's C++ code remains available in every 3D build.
+
+| Group | Adds |
+|---|---|
+| `batching` | Merging draws across materials. Ordinary draws still work without it. |
+| `lighting` | Local shadows, extended light grid, reflection probes and screen-space reflections |
+| `baked` | Lightmaps and baked probes. Includes `lighting`. |
+| `gi` | Dynamic global illumination. Includes `lighting`. |
+| `particles` | Particles and weather |
+| `decals` | Decal projection |
+| `clouds` | Volumetric clouds and their shadows |
+| `clusters` | GPU cluster culling and occlusion. The CPU can still cut clusters without this group. |
+| `ao` | Ambient occlusion |
+| `contact` | Contact shadows |
+| `post` | Motion blur, depth of field, glow, auto exposure and subsurface scattering |
+
+Combined variants are included only when their groups are present. Pass
+the same settings to `cmake/kin_spirv.cmake` when preparing a reduced
+offline set. A complete offline set also works with a smaller selection.
+Use `Renderer3D::capabilities()` to check availability on the target device.
+Use `-DKIN_GPU_3D_SHADER_GROUPS=all` for the full rendering test suite and
+samples that exercise all effects.
+
+### Game shaders
+
+Compile and embed a game's own shaders with the same CMake helpers.
 
 ```cmake
 kin_compile_glsl(spirv OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders" SOURCES shaders/water.frag.glsl)

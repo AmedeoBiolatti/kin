@@ -14,6 +14,9 @@ SDL_Renderer (and in headless runs without `KIN_RENDER_BACKEND=gpu`) meshes
 come back empty and a view shows only its background, so a game still runs
 and its state can still be tested.
 
+Native builds include all shader groups by default. To omit unused SPIR-V
+from the build and executable, see [Selecting native 3D shaders](shipping.md#selecting-native-3d-shaders).
+
 For native ECS rendering, link `kin::engine` and include `<kin/ecs/scene3d.hpp>`.
 Call `register_render3d_components(world)`, then use `WorldRenderState3D` to
 propagate transforms and collect draws into a `Scene3D`. This works with

@@ -185,6 +185,21 @@ void test_independent_effects(kin::Window& window) {
 
         scene.ambient_occlusion.enabled = scene.contact_shadows.enabled = scene.taa.enabled = true;
         const auto supported = three.capabilities();
+        const auto missing = [](const char* name) { return kin::gpu::embedded_gpu_shader(name).empty(); };
+        if (missing("gtao.comp.spv"))
+            assert(!supported.ambient_occlusion);
+        if (missing("contact.comp.spv"))
+            assert(!supported.contact_shadows);
+        if (missing("gi_clear.comp.spv"))
+            assert(!supported.global_illumination);
+        if (missing("cluster_cull.comp.spv"))
+            assert(!supported.gpu_driven_clusters && !supported.occlusion_culling);
+        if (missing("particle.vert.spv"))
+            assert(!supported.particles && !supported.gpu_particles && !supported.surface_particles);
+        if (missing("mesh_light.frag.spv"))
+            assert(!supported.local_shadows && !supported.local_shadow_pass);
+        if (missing("glow_down.comp.spv"))
+            assert(!supported.glow && !supported.motion_blur && !supported.depth_of_field && !supported.auto_exposure);
         if (reject == "taa.comp.spv")
             draw(); // direct first use also remembers a failure
         else
