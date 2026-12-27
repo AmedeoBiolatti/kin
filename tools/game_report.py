@@ -28,7 +28,13 @@ input{{width:100%}} pre{{white-space:pre-wrap}}
 </style><main><h1>{title}</h1>
 <a href="verification.json">Verification JSON</a> · <a href="suite.json">Suite</a>
 <p>{text(quality.get("system"))} · {text(quality.get("backend"))} · {text(quality.get("hardware") or "local")}</p>
+<p>Quality · {text(quality.get("status", report["status"]))}</p>
 <p>Package SHA-256 <code>{text(report["package_sha256"])}</code></p>"""]
+    if quality.get("references"):
+        page.append(f'<p>References · {text(quality["references"]["version"])} · '
+                    f'<code>{text(quality["references"]["sha256"])}</code></p>')
+    if quality.get("baseline_sha256"):
+        page.append(f'<p>Baseline · <code>{text(quality["baseline_sha256"])}</code></p>')
     for row in report.get("diagnostics", []):
         page.append(f'<p class="error">{text(row["code"])} · {text(row["path"])} · {text(row["message"])}</p>')
     page.append("<details><summary>Package, runtime and reproduction command</summary><pre>" +

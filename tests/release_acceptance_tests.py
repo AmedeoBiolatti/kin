@@ -25,7 +25,7 @@ import game_feedback
 import check_game_install
 from distribute_game import windows
 from game_update import apply_update, pack_delta, restore_pack
-from package_checks import sha
+from package_checks import renderer_event, sha
 
 
 class GameVerificationTests(unittest.TestCase):
@@ -104,6 +104,12 @@ class GameVerificationTests(unittest.TestCase):
         self.assertTrue(frame["location"].startswith("fixture.c:1"))
         with self.assertRaises(ValueError):
             game_feedback.stack(symbols, "mismatch", self.root, "game", [address], self.root / "bad")
+
+    def test_gui_player_without_console(self):
+        event = dict(schema="kin.log/1", category="render", message="renderer created", fields={"backend": "software"})
+        self.assertIn("renderer created backend=software", renderer_event(json.dumps(event)))
+        event.update(message="3D views available", fields={"device": "GPU 1"})
+        self.assertIn("device=GPU 1", renderer_event(json.dumps(event)))
 
     def test_static_verification_and_bound_sidecars(self):
         self.package()
@@ -199,6 +205,7 @@ class GameVerificationTests(unittest.TestCase):
         self.verified_player("2.0")
         stage = self.distribute("--previous", previous)
         steps = []
+        self.assertTrue((stage / "player/game").stat().st_mode & 0o111)
         with patch("check_game_install.launch") as launch:
             check_game_install.check(stage, self.root / "profile-run", False, steps)
         self.assertEqual([call.args[1]["version"] for call in launch.call_args_list], ["1.0", "2.0", "1.0", "2.0"])

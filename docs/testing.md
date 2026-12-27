@@ -71,6 +71,14 @@ failure bundles, see [gameplay automation](automation.md). The Workshop's
 `kin-workflow-automation` CTest runs JSON/Lua scenarios, both recording paths,
 replay and failure capture through real game processes.
 
+For [packaged game assessment](game_quality.md), start locally with
+`python3 -B tests/release_acceptance_tests.py` and the affected game's suite.
+Use `node .github/scripts/ci-plan.cjs path/to/changed/file` to see which
+optional jobs a pull request selects. The compiler jobs and four required
+Release GPU checks stay enabled on code changes. Shared changes, unknown
+paths and incomplete file lists select full coverage. Nightly runs exercise
+the full CI and desktop matrices.
+
 `kin-workflow-development` additionally tests live Lua/scene reload, invalid edit
 rollback, active leases/jobs, replay, and actual edits through the development
 launcher/import watcher. See [safe development reload](hot_reload.md).

@@ -7,6 +7,8 @@ on:
   pull_request:
     paths: ['**', '!docs/**', '!*.md', 'docs/third_party_notices.md']
   workflow_dispatch:
+  schedule:
+    - cron: '41 2 * * *'
   push:
     branches: [main, 'ci/**']
     paths: ['**', '!docs/**', '!*.md', 'docs/third_party_notices.md']
@@ -77,6 +79,35 @@ jobs:
         run: |
           package=$(find build/${{ matrix.preset }}/packages -maxdepth 1 -name 'signal_siege-*.zip' ! -name '*-symbols.zip')
           python tools/accept_desktop_release.py --package "$package" --output build/${{ matrix.preset }}/acceptance --expected-revision "$GITHUB_SHA" --require-clean --require-readonly
+      - name: Install NSIS
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $folder = "${env:ProgramFiles(x86)}\NSIS"
+          if (!(Test-Path "$folder\makensis.exe")) { choco install nsis -y --no-progress }
+          if (!(Test-Path "$folder\makensis.exe")) { throw "Missing NSIS compiler" }
+          "$folder" | Out-File $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Run packaged gameplay and test native installation and uninstall
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=build/${{ matrix.preset }}
+          package=$(find "$base/packages" -maxdepth 1 -name 'signal_siege-*.zip' ! -name '*-symbols.zip')
+          game=signal_siege
+          flags=()
+          if [[ "$RUNNER_OS" == Windows ]]; then game+=.exe; flags+=(--installer); fi
+          python tools/verify_game.py "$package" --run "$game" --quality examples/signal_siege/quality.json \
+            --quality-out "$base/quality" --output "$base/quality/game.json"
+          python tools/distribute_game.py "$package" --verification "$base/quality/game.json" \
+            --output "$base/distribution" "${flags[@]}"
+          python tools/check_game_install.py "$base"/distribution/* --user-data --output "$base/quality/install.json"
+      - name: Keep verification and installation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gameplay-${{ matrix.artifact }}
+          path: build/${{ matrix.preset }}/quality
+          if-no-files-found: warn
       - name: Retain player ZIP, matching symbols, reports and acceptance together
         uses: actions/upload-artifact@v4
         with:

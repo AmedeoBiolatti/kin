@@ -12,7 +12,7 @@ import tempfile
 from eval.kineval import common, metrics
 from automation.kintest import runner
 from eval.kineval.report import paired_change
-from package_checks import sha
+from package_checks import renderer_event, sha
 from report_game_assets import fields
 
 BUDGETS = ("startup_ms", "frame_p95_ms", "frame_p99_ms", "frame_max_ms", "ram_mb",
@@ -234,6 +234,7 @@ def play(binary, env, work, case, capture):
         if path.is_file():
             with path.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
+                    line = renderer_event(line)
                     found |= f"renderer created backend={expected}" in line
                     if "3D views available device=" in line:
                         device = line.split("3D views available device=", 1)[1].split(" depth_bits=")[0].strip()
@@ -274,10 +275,13 @@ def check_budgets(case, measurements, previous, threshold, failures):
 
 
 def trial(player, case, work, item):
+    with tempfile.TemporaryDirectory(prefix="kin-cache-") as directory:
+        return timed_launch(player, case, work, item, Path(directory))
+
+
+def timed_launch(player, case, work, item, cache):
     binary, env, archive = player
     if case["cache"] != "default":
-        cache = work.with_name(work.name + "-cache")
-        cache.mkdir()
         env = dict(env, KIN_EVAL_PIPELINE_FILE=str(cache / "pipelines.txt"), XDG_CACHE_HOME=str(cache),
                    MESA_SHADER_CACHE_DIR=str(cache), __GL_SHADER_DISK_CACHE_PATH=str(cache))
         if case["cache"] == "warm":
@@ -310,7 +314,7 @@ def comparison(reference, candidate, threshold):
         return dict(status="inconclusive", reason="Intermittent zero baseline")
     delta = paired_change(dict(enumerate(reference)), dict(enumerate(candidate)))
     low, high = delta["interval_percent"]
-    status = "regressed" if low > threshold else "passed" if high <= threshold else "inconclusive"
+    status = "regressed" if low > threshold + 1e-10 else "passed" if high <= threshold + 1e-10 else "inconclusive"
     return dict(delta, status=status, threshold_percent=threshold)
 
 
@@ -324,7 +328,7 @@ def benchmark(candidate, opponent, case, folder, item, previous, threshold):
             if index % 2 == 0:
                 players.reverse()
         for label, player, rows in players:
-            trial_case = dict(case, package_sha256=case["baseline_sha256"]) if label == "base" and "baseline_sha256" in case else case
+            trial_case = dict(case, package_sha256=case.get("baseline_sha256")) if label == "base" else case
             rows.append(trial(player, trial_case, folder / f"{label}-{index + 1}", item))
     if previous is not None and previous["cases"][name].get("device") != item["device"]:
         raise ValueError("Renderer device differs from the baseline")
@@ -346,6 +350,8 @@ def benchmark(candidate, opponent, case, folder, item, previous, threshold):
                     regressed = True
     if regressed:
         item["status"] = "regressed"
+    elif item.get("unstable"):
+        item["status"] = "inconclusive"
 
 
 def run_suite(binary, env, identity, args, report, opponent=None):
@@ -416,16 +422,21 @@ def run_suite(binary, env, identity, args, report, opponent=None):
                         shutil.move(work / image, folder / image)
                         item["captures"][image] = sha(folder / image)
                     if not args.record:
+                        prior_failures = len(failures)
                         item["score"] = compare_frames(case, folder, refs / name, failures)
+                        if len(failures) > prior_failures:
+                            item["status"] = "regressed"
             except common.Unsupported as error:
                 item["status"] = "unsupported"
                 failures.append(str(error))
             except (OSError, common.EvalError, ValueError, subprocess.SubprocessError, KeyError, TypeError) as error:
                 item["status"] = "failed"
                 failures.append(str(error))
-            item.setdefault("status", "inconclusive" if item.get("unstable") else "regressed" if failures
-                            else "recorded" if args.record else "passed")
+            item.setdefault("status", "recorded" if args.record else "passed")
             for message in failures:
                 report["diagnostics"].append(dict(severity="error", code="quality", path=name, message=message))
+        statuses = {item["status"] for item in result["cases"].values()}
+        result["status"] = next(s for s in ("failed", "regressed", "unsupported", "inconclusive", "recorded", "passed")
+                                if s in statuses)
     except common.EvalError as error:
         raise ValueError(str(error)) from error

@@ -37,7 +37,8 @@ def verified(archive, receipt, temp):
         if (quality.get("suite_sha256") != release["quality_sha256"] or not cases
                 or set(cases) != set(release["quality_cases"])):
             raise ValueError("Missing or stale required quality evidence")
-    if (any(item.get("status", "passed" if "quality_sha256" not in release else None) != "passed"
+    if (quality.get("status", "passed") != "passed"
+            or any(item.get("status", "passed" if "quality_sha256" not in release else None) != "passed"
             or item.get("failures") for item in cases.values())
             or any(d.get("severity") == "error" for d in proof.get("diagnostics", []))):
         raise ValueError("Unresolved verification failures or inconclusive results")
@@ -49,6 +50,9 @@ def verified(archive, receipt, temp):
             raise ValueError("Invalid release " + field)
     if not (root / release["executable"]).is_file():
         raise ValueError("Missing game executable")
+    if release["system"] == "Linux" and archive.suffix == ".zip":
+        # zipfile extraction does not preserve the executable bit.
+        (root / release["executable"]).chmod(0o755)
     return root, release, receipt
 
 

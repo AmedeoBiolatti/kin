@@ -14,7 +14,7 @@ import zipfile
 from distribute_game import read, verified
 from eval.kineval.common import write_json
 from game_update import apply_update
-from package_checks import check_inventory, sha, snapshot
+from package_checks import check_inventory, renderer_event, snapshot
 from report_game_assets import asset_path
 
 
@@ -79,13 +79,15 @@ def install(stage, game, temp, expected, steps):
     require(not shortcut.exists() and set(snapshot(root)) <= {"uninstall.exe"}, "Incomplete uninstall")
 
 
-def launch(root, game, temp, save):
+def launch(root, game, temp, save, gpu):
     data = temp / "profile"
     data.mkdir(exist_ok=True)
     env = dict(os.environ, HOME=str(data), USERPROFILE=str(data), APPDATA=str(data), LOCALAPPDATA=str(data),
                XDG_DATA_HOME=str(data), XDG_CONFIG_HOME=str(data), XDG_CACHE_HOME=str(data),
-               KIN_NO_ERROR_DIALOG="1", SDL_VIDEO_DRIVER="dummy", SDL_AUDIO_DRIVER="dummy",
-               KIN_RENDER_BACKEND="sdl", SDL_RENDER_DRIVER="software", KIN_LOG_FILE=str(temp / "player.log"))
+               KIN_NO_ERROR_DIALOG="1", SDL_AUDIO_DRIVER="dummy", KIN_LOG_FILE=str(temp / "player.log"),
+               KIN_RENDER_BACKEND="gpu" if gpu else "sdl")
+    if not gpu:
+        env.update(SDL_VIDEO_DRIVER="dummy", SDL_RENDER_DRIVER="software")
     for name in ("KIN_CONTENT", "KIN_EVAL_FRAME_LOG", "KIN_EVAL_CAPTURE_FRAMES", "KIN_EVAL_PIPELINE_FILE"):
         env.pop(name, None)
     if not game.get("static_runtime"):
@@ -99,21 +101,27 @@ def launch(root, game, temp, save):
         require(any(not p.endswith(".log") for p in snapshot(data)), "No saved data")
     run = temp / "run.json"
     run.unlink(missing_ok=True)
+    log = temp / "player.log"
+    log.unlink(missing_ok=True)
     subprocess.run([str(binary), "--headless", "--render", "--frames=10", "--seed=7", "--report=run.json"],
                    cwd=temp, env=env, check=True, timeout=120)
     report = read(run)
     require(report.get("status") == "ok" and report.get("frames") == 10 and report.get("seed") == 7,
             "Installed game did not complete its smoke run")
+    expected = "SDL_GPU" if gpu else "software"
+    with log.open(encoding="utf-8", errors="replace") as stream:
+        require(any(f"renderer created backend={expected}" in renderer_event(line) for line in stream),
+                "Installed game used a different renderer")
     require(snapshot(root) == before, "Installed game wrote to its installation")
 
 
-def upgrade(stage, spec, game, expected, temp, save, steps):
+def upgrade(stage, spec, game, expected, temp, save, steps, gpu):
     backup = stage / "rollback"
     previous = backup / asset_path(spec["rollback"])
     old, prior, _ = verified(previous, backup / "verification.json", temp / "old")
     require(all(prior[k] == game[k] for k in ("target", "system", "architecture"))
             and prior["version"] == spec["previous_version"], "Rollback identity changed")
-    launch(old, prior, temp, save)
+    launch(old, prior, temp, save, gpu)
     before = snapshot(old)
     saved = snapshot(temp / "profile")
     update = stage / asset_path(spec["update"])
@@ -131,10 +139,10 @@ def upgrade(stage, spec, game, expected, temp, save, steps):
     steps.append("interrupted-download")
     apply_update(previous, update, new, spec["update_sha256"])
     require(check_inventory(new) == expected and snapshot(temp / "profile") == saved, "Update damaged data")
-    launch(new, game, temp, save)
+    launch(new, game, temp, save, gpu)
     steps.append("updated")
     require(snapshot(old) == before, "Previous installation changed")
-    launch(old, prior, temp, save)
+    launch(old, prior, temp, save, gpu)
     steps.append("rollback")
 
 
@@ -146,10 +154,11 @@ def check(stage, temp, save, steps):
     source, game, _ = verified(archive, stage / "verification.json", temp / "source")
     require(game["system"] == platform.system(), "Run on the target operating system")
     expected = check_inventory(source)
+    gpu = read(stage / "verification.json")["run"].get("backend") == "SDL_GPU"
     if "update" in spec:
-        upgrade(stage, spec, game, expected, temp, save, steps)
+        upgrade(stage, spec, game, expected, temp, save, steps, gpu)
     with install(stage, game, temp, expected, steps) as root:
-        launch(root, game, temp, save)
+        launch(root, game, temp, save, gpu)
         steps.append("launch")
         saved = snapshot(temp / "profile")
     require(snapshot(temp / "profile") == saved, "Uninstall removed player data")

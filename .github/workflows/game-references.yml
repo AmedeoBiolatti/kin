@@ -1,0 +1,47 @@
+name: Approve reviewed Camp Walk captures
+on:
+  workflow_dispatch:
+    inputs:
+      recording:
+        description: Run ID of a reviewed camp-recording artifact
+        required: true
+        type: string
+      version:
+        description: New reference version
+        required: true
+        type: string
+permissions:
+  contents: read
+  actions: read
+jobs:
+  approve:
+    if: github.ref == 'refs/heads/main'
+    environment: visual-approval
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: camp-recording
+          path: candidate
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.recording }}
+      - name: Seal the reviewed captures
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]]
+          runs=(candidate/run-*)
+          test "${#runs[@]}" -eq 1
+          digest=$(python3 -B tools/game_references.py "${runs[0]}/verification.json" "${runs[0]}/suite.json" \
+            "sealed/$VERSION" --artifacts "${runs[0]}" --approve)
+          printf 'KIN_CAMP_REFERENCE_RUN=%s\n\nKIN_CAMP_REFERENCE_SHA256=%s\n' "$GITHUB_RUN_ID" "$digest" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: camp-approved
+          path: sealed/${{ inputs.version }}
+          if-no-files-found: error
+          retention-days: 90

@@ -15,7 +15,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 from content_pack import extract_content_pack
-from package_checks import check_inventory, extract, readonly, readonly_enforced, sha, snapshot
+from package_checks import check_inventory, extract, readonly, readonly_enforced, renderer_event, sha, snapshot
 from report_game_assets import analyze, asset_path, unique_object
 
 
@@ -167,7 +167,7 @@ def run_player(root, temp, identity, content, args, report):
                 or run.get("frames") != 10 or run.get("seed") != 7):
             raise ValueError("Player did not complete the requested ten frames with seed 7")
         backend = "SDL_GPU" if args.gpu else "software"
-        if f"renderer created backend={backend}" not in log:
+        if not any(f"renderer created backend={backend}" in renderer_event(line) for line in log.splitlines()):
             raise ValueError(f"The game did not use the requested renderer ({backend})")
         missing = run.get("localization", {}).get("missing_text", [])
         if missing:

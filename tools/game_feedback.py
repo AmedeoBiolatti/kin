@@ -2,10 +2,12 @@
 """Convert a consented local session into diagnostics and a replayable quality case. No upload."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import zipfile
 
@@ -74,33 +76,70 @@ def stack(symbols, package_digest, root, exe, offsets, temp):
     return result
 
 
+def launch(args, temp, root, exe, game, suite, digest):
+    """Run a bounded windowed reproduction without touching the player's profile."""
+    plan = next((c for c in cases(suite) if c["name"] == args.launch), None)
+    if not plan or plan["steps"]:
+        raise ValueError("Choose a windowed reproduction case without server steps")
+    session = temp / "local"
+    session.mkdir()
+    profile = temp / "profile"
+    profile.mkdir()
+    env = dict(os.environ, KIN_EVAL_FRAME_LOG=str(session / "frames.jsonl"), KIN_LOG_FILE=str(session / "player.log"),
+               KIN_LOG_LEVEL="info", KIN_NO_ERROR_DIALOG="1")
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
+        env[key] = str(profile)
+    for key in ("KIN_CONTENT", "KIN_EVAL_CAPTURE_FRAMES", "KIN_EVAL_PIPELINE_FILE"):
+        env.pop(key, None)
+    if not game.get("static_runtime"):
+        for key in ("content_pack", "content_directory"):
+            if key in game:
+                env["KIN_CONTENT"] = str(common.within(root, game[key]))
+    if os.name != "nt" and args.archive.suffix == ".zip":
+        (root / exe).chmod(0o755)
+    flags = [*plan["args"], f"--seed={plan['seed']}", f"--frames={plan['frames']}"]
+    if plan["camera"]:
+        flags.append("--camera=" + plan["camera"])
+    data = dict(schema="kin.game-session/1", case=plan["name"], package_sha256=digest, suite_sha256=sha(args.quality),
+                exit_code=None)
+    try:
+        run = subprocess.run([str(root / exe), *flags], cwd=session, env=env, timeout=plan["timeout"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        data["exit_code"] = run.returncode
+    except subprocess.TimeoutExpired:
+        data["timeout"] = True
+    common.write_json(session / "session.json", data)
+    return session
+
+
 def build(args, temp):
     if not args.consent:
         raise ValueError("Session processing requires --consent")
-    session = common.read_json(args.session / "session.json")
     digest = sha(args.archive)
-    if (session["schema"] != "kin.game-session/1" or session["package_sha256"] != digest or
-            session["suite_sha256"] != sha(args.quality)):
-        raise ValueError("Session requires the matching archive and trusted suite")
     suite = common.read_json(args.quality)
-    plans = list(cases(suite))
-    selected = [i for i, c in enumerate(plans) if c["name"] == session["case"]]
-    if len(selected) != 1:
-        raise ValueError("Unknown reproduction case")
-    index = selected[0]
-    case = plans[index]
     root = extract(args.archive, temp / "player")
     inventory = check_inventory(root)
     game = common.read_json(root / "release.json")
     exe = common.identifier(game["executable"])
     if exe not in inventory:
         raise ValueError("Executable not found")
+    source = args.session or launch(args, temp, root, exe, game, suite, digest)
+    session = common.read_json(source / "session.json")
+    if (session["schema"] != "kin.game-session/1" or session["package_sha256"] != digest or
+            session["suite_sha256"] != sha(args.quality)):
+        raise ValueError("Session requires the matching archive and trusted suite")
+    plans = list(cases(suite))
+    selected = [i for i, c in enumerate(plans) if c["name"] == session["case"]]
+    if len(selected) != 1:
+        raise ValueError("Unknown reproduction case")
+    index = selected[0]
+    case = plans[index]
     code = session["exit_code"]
     if code is not None:
         common.number(code, "exit code", -(2**31), 2**32 - 1, True)
     outcome = "timeout" if session.get("timeout") is True else "exited" if code == 0 else "abnormal-exit"
     report = dict(schema="kin.game-feedback/1", package_sha256=digest, case=case["name"], exit_code=code,
-                  outcome=outcome, hardware=hardware(args.session / "player.log"))
+                  outcome=outcome, hardware=hardware(source / "player.log"))
     if args.driver_version:
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){1,5}", args.driver_version):
             raise ValueError("Use a numeric driver version")
@@ -109,7 +148,7 @@ def build(args, temp):
         if not args.pc or not args.symbols:
             raise ValueError("Symbolication requires both --symbols and --pc")
         report["stack"] = stack(args.symbols, digest, root, exe, args.pc, temp)
-    frames = args.session / "frames.jsonl"
+    frames = source / "frames.jsonl"
     if frames.is_file():
         # A crash can truncate the last write. Aggregate complete rows only.
         complete = temp / "complete.jsonl"
@@ -137,7 +176,9 @@ def build(args, temp):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
-    parser.add_argument("--session", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--session", type=Path)
+    mode.add_argument("--launch", metavar="CASE", help="Run this trusted case in a window with an isolated profile")
     parser.add_argument("--quality", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--consent", required=True, action="store_true")
@@ -152,7 +193,7 @@ def main():
         common.write_json(args.output / "feedback.json", report)
         common.write_json(args.output / "regression.json", replay)
     except (OSError, KeyError, TypeError, ValueError, common.EvalError, subprocess.SubprocessError,
-            zipfile.BadZipFile) as error:
+            tarfile.TarError, zipfile.BadZipFile) as error:
         parser.error(str(error))
 
 

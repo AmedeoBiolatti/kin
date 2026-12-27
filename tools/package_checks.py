@@ -1,11 +1,31 @@
 """Shared desktop archive and installation checks for Kin games."""
 import hashlib
+import json
 import os
 import shutil
 import stat
 import subprocess
 import tarfile
 import zipfile
+
+
+def renderer_event(line):
+    """GUI players may have only a structured file log and no console."""
+    if not line.startswith("{"):
+        return line
+    try:
+        event = json.loads(line)
+    except ValueError:
+        return line
+    if (not isinstance(event, dict) or event.get("schema") != "kin.log/1" or
+            event.get("category") != "render" or not isinstance(event.get("fields"), dict)):
+        return line
+    fields = event["fields"]
+    if event.get("message") == "renderer created":
+        return "renderer created backend=" + str(fields.get("backend", ""))
+    if event.get("message") == "3D views available":
+        return "3D views available device=" + str(fields.get("device", ""))
+    return line
 
 
 def sha(path):
