@@ -9,6 +9,7 @@ class AudioEngine;
 class AudioCatalog;
 class Renderer3D;
 class WorldPhysicsState3D;
+void update_animators(EcsWorld& world, f32 dt, bool announce);
 
 struct SceneFrameOptions3D {
     // Bind the optional adapters at the call site. An empty option has no
@@ -50,6 +51,8 @@ struct SceneFrameOptions3D {
     // For an existing native simulation (e.g. Summit), instead of bodies->step;
     // specifying both is rejected so physics cannot accidentally advance twice.
     std::function<void(f32)> physics_step;
+    // Run .kinanim field tracks before model clips. Set to nullptr to omit their player at link time.
+    void (*animate_properties)(EcsWorld&, f32, bool announce) = update_animators;
 };
 
 // Non-owning frame driver. The world, render state and option pointers outlive

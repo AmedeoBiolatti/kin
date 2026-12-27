@@ -472,6 +472,8 @@ calling `register_render3d_components` also leave those loaders out. Loading
 models, loading external clip libraries or resolving authored asset references
 brings the corresponding code into the executable. This works with the default
 link settings and does not change which sources Kin compiles into its archive.
+Native hosts can also [omit animation from rigid frames](rendering_3d.md#frames-without-animation)
+and [register only the 3D components they edit](rendering_3d.md#selective-3d-registration).
 
 Release options are explicit:
 

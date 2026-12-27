@@ -3,6 +3,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <kin/ecs/animator.hpp>
 #if KIN_ENABLE_PHYSICS3D
 #include <kin/ecs/physics3d.hpp>
 #endif
@@ -335,6 +336,30 @@ void runtime() {
 #endif
     }
 }
+void independent_property_tracks() {
+    Scratch scratch;
+    scratch.write("slide.kinanim", R"(
+animation slide
+  clip 1
+    track Transform3D.position
+      key 0 vec3 0 0 0 linear
+      key 1 vec3 2 0 0 linear
+)");
+    kin::EcsWorld world;
+    register_model3d_components(world);
+    auto prop = world.entity().set(Transform3D{}).set(Animator{.asset = {"slide.kinanim"}, .animation = "slide"});
+    assert(resolve_animators3d(world, scratch.path));
+    WorldRenderState3D rendering{world, WorldRenderState3D::without_animation};
+    SceneFrame3D frame{world, rendering};
+    assert(frame.step(0.25f));
+    assert(prop.get<WorldTransform3D>()->position().x == 0.5f);
+    SceneFrame3D paused{world, rendering, {.animate_properties = nullptr}};
+    assert(paused.step(0.25f));
+    assert(prop.get<WorldTransform3D>()->position().x == 0.5f);
+    assert(frame.step(0.25f));
+    assert(prop.get<WorldTransform3D>()->position().x == 1.0f);
+}
+
 void particle_presentation() {
     kin::EcsWorld world;
     register_render3d_components(world);
@@ -367,6 +392,7 @@ void particle_presentation() {
 
 int main() {
     temporal_identity();
+    independent_property_tracks();
     particle_presentation();
     loader();
     custom_physics_step();

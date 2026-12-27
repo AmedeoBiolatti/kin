@@ -27,6 +27,8 @@ This works with
 `KIN_ENABLE_SCRIPTING=OFF`. Register physics components separately when using Jolt.
 The same build supports `SceneFrame3D` and additive loading with
 `SceneAssetRuntime::instantiate3d`. Leave `physics_assets` empty without Jolt.
+For a world of rigid models, you can [omit animation](#frames-without-animation)
+from the executable.
 
 For a game, use `SceneSession3D` to own the world, scene lifecycle, frame stages and view. The
 [camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components, physics and error reporting;
@@ -3386,6 +3388,31 @@ one). `apply_root_motion` moves the entity's `Transform3D` by the base layer's r
 (in place). The base animator settings and model asset reference can be authored
 through the shared scene/prefab registry below. `AnimatorAsset3D` adds authored
 state machines, blend spaces, layers, fades and IK descriptions.
+
+### Frames without animation
+
+The default constructors support animated models and property tracks. A native
+host that only draws rigid models and meshes can omit both from its frame.
+
+```cpp
+kin::EcsWorld world;
+kin::WorldRenderState3D rendering{world, kin::WorldRenderState3D::without_animation};
+kin::SceneFrame3D frame{world, rendering, {.animate_properties = nullptr}};
+```
+
+`without_animation` skips model playback, IK, skinned draws and joint
+attachments. Calls to `animate()` and `apply_ik()` on this state do nothing.
+Rigid parts use their stored transforms. Named morph weights, transform
+propagation, lights, clocks, weather and particles still work.
+
+The frame's `animate_properties` binding is independent. Leave it at its
+default to move rigid props with `.kinanim` tracks. Setting it to `nullptr`
+skips the call to `update_animators`, including standalone `AnimationPlayer`
+updates. ECS systems and phase hooks still run.
+
+These choices apply per state and frame. The static linker can discard the
+unused code when no other caller needs it. A default render state or an
+owning `SceneSession3D` in the same executable still brings in model animation.
 
 ### Authored scenes and prefabs
 

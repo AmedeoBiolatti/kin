@@ -24,6 +24,7 @@ PATTERNS = (
     "engine/include/kin/ecs/render3d.hpp",
     "engine/include/kin/ecs/scene3d.hpp",
     "engine/src/ecs/render3d.cpp",
+    "engine/src/ecs/render3d_animation.*pp",
     "engine/src/ecs/scene3d*.*pp",
     "engine/src/ecs/surface_details3d*.cpp",
     "engine/src/ecs/animator3d_asset.cpp",

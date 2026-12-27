@@ -94,10 +94,12 @@ endif()
 # Only the backend, its factory and the embedded shader lookup depend on the
 # 3D backend layout or on which shader inventory the archive provides.
 set(_kin_renderer2d_sources src/renderer/renderer2d.cpp)
-# The factory and the drawing API share one object. Keep individual methods
-# discardable for clients that enable dead stripping on their final link.
+# The factory and drawing API share an object, as do the ECS frame and
+# manual entry points. Let a client that dead-strips its final link discard
+# the individual methods it doesn't call.
 if(NOT KIN_ENABLE_SIZE_OPTIMIZATIONS)
-    set_property(SOURCE src/renderer/renderer2d.cpp APPEND PROPERTY COMPILE_OPTIONS
+    set_property(SOURCE src/renderer/renderer2d.cpp src/ecs/render3d.cpp src/ecs/render3d_animation.cpp
+        APPEND PROPERTY COMPILE_OPTIONS
         "$<$<AND:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
         "$<$<AND:$<CONFIG:Release,RelWithDebInfo,MinSizeRel>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
 endif()
@@ -182,6 +184,7 @@ add_library(kin_engine STATIC
     src/anim/animation.cpp
     src/anim/anim_format.cpp
     src/anim/binding.cpp
+    src/anim/event_dispatch.cpp
     src/anim/events.cpp
     src/anim/player.cpp
     src/anim/preview.cpp
@@ -649,7 +652,8 @@ if(KIN_EXPERIMENTAL_3D)
     endif()
     # Native ECS draws, component registration and asset resolution can each be linked separately.
     target_sources(kin_engine PRIVATE
-        src/ecs/render3d.cpp src/ecs/joint_attachment3d.cpp src/ecs/scene3d_settings.cpp src/ecs/particles3d_validation.cpp
+        src/ecs/render3d.cpp src/ecs/render3d_animation.cpp src/ecs/joint_attachment3d.cpp
+        src/ecs/scene3d_settings.cpp src/ecs/scene3d_tracks.cpp src/ecs/particles3d_validation.cpp
         src/ecs/scene3d.cpp src/ecs/scene3d_models.cpp src/ecs/scene3d_lights.cpp
         src/ecs/scene3d_settings_registry.cpp src/ecs/particles3d_components.cpp src/ecs/surface_details3d.cpp
         src/ecs/scene3d_assets.cpp src/ecs/animator3d_asset.cpp src/ecs/particles3d_asset.cpp src/ecs/surface_details3d_asset.cpp

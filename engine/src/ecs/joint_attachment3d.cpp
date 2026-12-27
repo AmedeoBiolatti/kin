@@ -1,15 +1,10 @@
+#include "render3d_animation.hpp"
+
 #include <algorithm>
 #include <cmath>
-#include <kin/ecs/render3d.hpp>
 
 namespace kin {
 namespace {
-bool finite_matrix(const Mat4f& m) {
-    for (auto value : m.m)
-        if (!std::isfinite(value))
-            return false;
-    return true;
-}
 // One ancestor chain, no per-socket copy of the skeleton's pose/matrix vectors.
 std::optional<Mat4f> joint_matrix(const Skeleton3D& skeleton, const Pose3D* pose, i32 joint) {
     Mat4f result;
@@ -27,23 +22,24 @@ std::optional<Mat4f> joint_matrix(const Skeleton3D& skeleton, const Pose3D* pose
 }
 } // namespace
 bool WorldRenderState3D::attachment_pose_prepared(EcsId entity) const {
-    return std::find(_attachment_poses.begin(), _attachment_poses.begin() + _attachment_pose_count, entity) !=
-           _attachment_poses.begin() + _attachment_pose_count;
+    return std::find(_animation->attachment_poses.begin(),
+                     _animation->attachment_poses.begin() + _animation->attachment_pose_count,
+                     entity) != _animation->attachment_poses.begin() + _animation->attachment_pose_count;
 }
 void WorldRenderState3D::prepare_joint_attachments() {
-    ++_attachment_frame;
-    _attachment_pose_count = 0;
-    _active_attachments = 0;
+    ++_animation->attachment_frame;
+    _animation->attachment_pose_count = 0;
+    _animation->active_attachments = 0;
     std::size_t processed = 0;
-    _attachments.each([&](flecs::entity root, JointAttachment3D& attachment) {
+    _animation->attachments.each([&](flecs::entity root, JointAttachment3D& attachment) {
         using Status = JointAttachmentStatus3D;
-        attachment._frame = _attachment_frame;
+        attachment._frame = _animation->attachment_frame;
         attachment._status = Status::Unbound;
         if (!attachment.enabled) {
             attachment._status = Status::Disabled;
             return;
         }
-        ++_active_attachments;
+        ++_animation->active_attachments;
         if (processed++ >= max_joint_attachments3d) {
             attachment._status = Status::LimitExceeded;
             return;
@@ -115,10 +111,10 @@ void WorldRenderState3D::prepare_joint_attachments() {
         if (solved) {
             if (!attachment_pose_prepared(target.id())) {
                 if (!playing)
-                    _rest_pose.joints = skeleton.rest;
-                solve_pose(*animator, skeleton, pose ? *pose : _rest_pose, root_placement, target.raw().world(), _epoch,
-                           between, override);
-                _attachment_poses[_attachment_pose_count++] = target.id();
+                    _animation->rest_pose.joints = skeleton.rest;
+                solve_pose(*animator, skeleton, pose ? *pose : _animation->rest_pose, root_placement,
+                           target.raw().world(), _epoch, between, override);
+                _animation->attachment_poses[_animation->attachment_pose_count++] = target.id();
             }
             if (std::size_t(attachment._index) < animator->ik_world.size())
                 joint = animator->ik_world[std::size_t(attachment._index)];
@@ -129,39 +125,12 @@ void WorldRenderState3D::prepare_joint_attachments() {
             return;
         }
         const auto placement = root_placement * *joint * attachment._offset * local->matrix();
-        if (!finite_matrix(placement)) {
+        if (!Animation::finite_matrix(placement)) {
             attachment._status = Status::InvalidTransform;
             return;
         }
         attachment._placement = placement;
         attachment._status = Status::Ready;
     });
-}
-std::optional<Mat4f> WorldRenderState3D::draw_placement(flecs::entity entity, const WorldTransform3D& world,
-                                                        const RenderTransform3D* presentation) const {
-    if (_active_attachments) {
-        auto root = entity;
-        for (std::size_t depth = 0; root; ++depth, root = root.parent()) {
-            if (depth >= 64)
-                return {}; // bounded traversal, also protects malformed graphs
-            if (!root.owns<JointAttachment3D>())
-                continue;
-            const auto* attachment = root.get<JointAttachment3D>();
-            if (!attachment->enabled)
-                continue;
-            if (attachment->_frame != _attachment_frame || attachment->_status != JointAttachmentStatus3D::Ready)
-                return {};
-            Mat4f relative;
-            for (auto child = entity; child != root; child = child.parent()) {
-                if (const auto* transform = child.get<Transform3D>())
-                    relative = transform->matrix() * relative;
-            }
-            const auto result = attachment->_placement * relative;
-            return finite_matrix(result) ? std::optional<Mat4f>{result} : std::nullopt;
-        }
-    }
-    if (presentation && presentation->enabled)
-        return presentation->matrix;
-    return _presentation && *_presentation ? (*_presentation)(entity).value_or(world.matrix) : world.matrix;
 }
 } // namespace kin

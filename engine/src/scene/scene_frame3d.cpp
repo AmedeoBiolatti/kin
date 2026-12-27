@@ -1,5 +1,4 @@
 #include <cmath>
-#include <kin/ecs/animator.hpp>
 #include <kin/render3d/renderer3d.hpp>
 #include <kin/scene/scene_frame3d.hpp>
 #include <stdexcept>
@@ -65,7 +64,8 @@ bool SceneFrame3D::after_phase_operation(SystemPhase phase, f32 dt) {
                 return false;
             // Animators' tracks first (resolve_animators3d bound them): they place entities the models' clips are
             // then played on.
-            update_animators(_world, dt, true);
+            if (_options.animate_properties)
+                _options.animate_properties(_world, dt, true);
             _rendering.animate(dt);
             _rendering.advance_time_of_day(dt);
             _rendering.advance_weather(dt);

@@ -278,7 +278,9 @@ struct BlendPlayback3D {
 // the Model3D is copied or changed).
 class AnimationPlayer3D {
 public:
-    AnimationPlayer3D() : AnimationPlayer3D(nullptr) {}
+    // The member defaults already describe an unbound player. Registering an optional
+    // Animator3D query with Flecs should not link playback just to construct one.
+    AnimationPlayer3D() = default;
     explicit AnimationPlayer3D(const Skeleton3D* skeleton);
 
     void set_skeleton(const Skeleton3D* skeleton);

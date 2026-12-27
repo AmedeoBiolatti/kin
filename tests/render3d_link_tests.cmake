@@ -18,10 +18,16 @@ if(NOT "gi" IN_LIST GROUPS)
 endif()
 if(CLIENT STREQUAL "geometry")
     list(APPEND unused ecs_init "kin::Model3D::part_transform(")
+elseif(CLIENT STREQUAL "cpu")
+    # This client animates a model directly, without running the property player.
+    list(APPEND unused "kin::update_animators(" "kin::advance_animation_players(" "kin::AnimationEventDispatch::run(")
 elseif(CLIENT STREQUAL "tracking")
     list(APPEND unused "kin::register_render3d_components(" "kin::register_light3d_components("
         "kin::register_scene3d_settings(" "kin::register_particle3d_components("
-        "kin::register_surface_details3d_components(")
+        "kin::register_surface_details3d_components(" "kin::update_animators(" "kin::advance_animation_players("
+        "kin::AnimationPlayer3D::update("
+        "kin::solve_two_bone(" "kin::plan_foot_placement(" "kin::retarget_clip("
+        "kin::WorldRenderState3D::prepare_joint_attachments(")
 endif()
 foreach(symbol IN LISTS unused)
     string(FIND "${symbols}" " ${symbol}" found)

@@ -104,6 +104,14 @@ Mesh3D test_mesh() {
     return Mesh3D{std::make_shared<Fake>(), 24, 36, {{-0.5f, -1.0f, -0.25f}, {0.5f, 1.0f, 0.25f}}};
 }
 
+// A state over a plain flecs world (no EcsWorld: no scene entities to resolve) animates too.
+void raw_world() {
+    flecs::world world;
+    WorldRenderState3D state{world};
+    world.entity().set(Transform3D{}).set(Animator3D{});
+    state.animate(0.1f);
+}
+
 void test_native_ecs_rendering() {
     kin::EcsWorld world;
     register_render3d_components(world);
@@ -948,6 +956,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_frame_plans();
+    raw_world();
     test_native_ecs_rendering();
     test_draw_again_lightmap();
     test_unbounded_skin_pose();
