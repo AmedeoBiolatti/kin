@@ -21,6 +21,7 @@ from content_pack import extract_content_pack
 import game_quality
 import game_references
 import game_report
+import check_game_install
 from distribute_game import windows
 from game_update import apply_update, pack_delta, restore_pack
 from package_checks import sha
@@ -141,6 +142,21 @@ class GameVerificationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.root / "restored"), snapshot(stage / "player"))
         self.assertFalse((self.root / "restored/assets/retired.txt").exists())
         self.assertIn("already exists", self.distribute(passed=False))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux desktop entry")
+    def test_install_update_and_rollback(self):
+        previous = self.verified_player("1.0")
+        self.verified_player("2.0")
+        stage = self.distribute("--previous", previous)
+        steps = []
+        with patch("check_game_install.launch") as launch:
+            check_game_install.check(stage, self.root / "profile-run", False, steps)
+        self.assertEqual([call.args[1]["version"] for call in launch.call_args_list], ["1.0", "2.0", "1.0", "2.0"])
+        self.assertIn("interrupted-download", steps)
+        self.assertIn("uninstall", steps)
+        (stage / "game.desktop").write_text("changed")
+        with self.assertRaises(ValueError):
+            check_game_install.check(stage, self.root / "changed", False, [])
 
     def test_required_suite_blocks_skipped_and_stale_checks(self):
         self.verified_player("1.0", quality_sha256="approved", quality_cases=["title"])
