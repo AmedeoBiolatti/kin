@@ -212,10 +212,19 @@ def play(binary, env, work, case, capture):
         flags.append("--camera=" + case["camera"])
     extra = ({"KIN_EVAL_CAPTURE_FRAMES": ",".join(map(str, case["capture_frames"]))} if capture
              else {"KIN_EVAL_FRAME_LOG": "frames.jsonl"})
-    with (work / "process.log").open("wb") as log:
-        proc = subprocess.run([str(binary), *flags], cwd=work, timeout=case["timeout"],
-                              env={**env, **extra, "KIN_LOG_FILE": str(work / "player.log")},
-                              stdout=log, stderr=subprocess.STDOUT)
+    outcome = dict(schema="kin.game-session/1", case=case["name"], package_sha256=case["package_sha256"],
+                   suite_sha256=case["suite_sha256"], exit_code=None)
+    try:
+        with (work / "process.log").open("wb") as log:
+            proc = subprocess.run([str(binary), *flags], cwd=work, timeout=case["timeout"],
+                                  env={**env, **extra, "KIN_LOG_FILE": str(work / "player.log")},
+                                  stdout=log, stderr=subprocess.STDOUT)
+            outcome["exit_code"] = proc.returncode
+    except subprocess.TimeoutExpired:
+        outcome["timeout"] = True
+        raise
+    finally:
+        common.write_json(work / "session.json", outcome)
     if proc.returncode:
         raise ValueError(f"Game exited with {proc.returncode} in {work}")
     expected = "SDL_GPU" if env["KIN_RENDER_BACKEND"] == "gpu" else "software"
@@ -315,7 +324,8 @@ def benchmark(candidate, opponent, case, folder, item, previous, threshold):
             if index % 2 == 0:
                 players.reverse()
         for label, player, rows in players:
-            rows.append(trial(player, case, folder / f"{label}-{index + 1}", item))
+            trial_case = dict(case, package_sha256=case["baseline_sha256"]) if label == "base" and "baseline_sha256" in case else case
+            rows.append(trial(player, trial_case, folder / f"{label}-{index + 1}", item))
     if previous is not None and previous["cases"][name].get("device") != item["device"]:
         raise ValueError("Renderer device differs from the baseline")
     prior = previous["cases"][name]["budgets"] if previous is not None else None
@@ -378,6 +388,8 @@ def run_suite(binary, env, identity, args, report, opponent=None):
             from game_references import validate
             result["references"] = validate(refs, args.reference_sha256, key, scenarios)
         for case in scenarios:
+            case.update(package_sha256=report.get("package_sha256"), suite_sha256=result["suite_sha256"],
+                        baseline_sha256=result.get("baseline_sha256"))
             case["require_physical"] = getattr(args, "require_physical_gpu", False)
             name = case["name"]
             folder = output / name

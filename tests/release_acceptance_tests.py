@@ -21,6 +21,7 @@ from content_pack import extract_content_pack
 import game_quality
 import game_references
 import game_report
+import game_feedback
 import check_game_install
 from distribute_game import windows
 from game_update import apply_update, pack_delta, restore_pack
@@ -54,6 +55,55 @@ class GameVerificationTests(unittest.TestCase):
         self.assertEqual(report["package_sha256"], hashlib.sha256(self.archive.read_bytes()).hexdigest())
         self.assertIsNone(report["run"])
         return report["diagnostics"]
+
+    def test_private_feedback(self):
+        self.package()
+        suite = self.root / "suite.json"
+        suite.write_text(json.dumps({"schema": "kin.game-quality/1", "cases": [
+            dict(name="intro", scene="Title", frames=8, capture_frames=[1])]}))
+        args = SimpleNamespace(archive=self.archive, quality=suite, consent=False, session=self.root,
+                               driver_version="12.3", symbols=None, pc=None)
+        with self.assertRaises(ValueError):
+            game_feedback.build(args, self.root)
+        args.consent = True
+        data = dict(schema="kin.game-session/1", case="intro", package_sha256=sha(self.archive),
+                    suite_sha256=sha(suite), exit_code=-11, account="private")
+        (self.root / "session.json").write_text(json.dumps(data))
+        event = dict(schema="kin.log/1", category="render", message="3D views available",
+                     fields={"device": "NVIDIA private", "path": "/home/private"})
+        (self.root / "player.log").write_text(json.dumps(event))
+        row = dict(schema="kin.eval-frame/1", view="main", frame=0, cpu={"work_ms": 71},
+                   memory={"allocation_failures": 1})
+        (self.root / "frames.jsonl").write_text(json.dumps(row) + "\n{")
+        report, replay = game_feedback.build(args, self.root / "scratch")
+        self.assertNotIn("private", json.dumps([report, replay]))
+        self.assertTrue(report["gpu_allocation_failure"])
+        self.assertEqual(report["hardware"]["device_family"], "NVIDIA")
+        self.assertEqual(report["outcome"], "abnormal-exit")
+        self.assertEqual(next(game_quality.cases(replay))["frames"], 8)
+
+    @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(x) for x in
+                         ["cc", "llvm-symbolizer", "nm", "objcopy"]), "DWARF toolchain")
+    def test_symbolicate_verified_stack(self):
+        source = self.root / "fixture.c"
+        source.write_text("int main(void) {return 0;}")
+        exe = self.root / "game"
+        debug = self.root / "game.debug"
+        subprocess.run(["cc", "-g", "-fPIE", "-pie", source, "-o", exe], check=True)
+        subprocess.run(["objcopy", "--only-keep-debug", exe, debug], check=True)
+        output = subprocess.check_output(["nm", exe], text=True)
+        address = next(int(s.split()[0], 16) for s in output.splitlines() if s.endswith(" T main"))
+        manifest = dict(schema="kin.package-symbols/1", package_sha256="hash", files=[
+            dict(path="game", status="dwarf", debug_path=debug.name, binary_sha=sha(exe), debug_sha=sha(debug))])
+        symbols = self.root / "symbols.zip"
+        with zipfile.ZipFile(symbols, "w") as archive:
+            archive.writestr("build/manifest.json", json.dumps(manifest))
+            archive.write(debug, "build/" + debug.name)
+        frame = game_feedback.stack(symbols, "hash", self.root, "game", [address], self.root / "valid")[0]
+        self.assertEqual(frame["function"], "main")
+        self.assertTrue(frame["location"].startswith("fixture.c:1"))
+        with self.assertRaises(ValueError):
+            game_feedback.stack(symbols, "mismatch", self.root, "game", [address], self.root / "bad")
 
     def test_static_verification_and_bound_sidecars(self):
         self.package()
