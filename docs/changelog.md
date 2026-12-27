@@ -148,6 +148,7 @@ releases may change APIs.
 
 ### Fixed
 
+- Python scripts (experimental) run from a game's pack. They were looked for on the disk alone, so a packed game had none.
 - Cancelled jobs can release objects that call back into the job pool without deadlocking it.
 - GPU cleanup leaves submitted command buffers alone even when submission fails. A missing required mesh
   shader now stops 3D startup with the shader error.

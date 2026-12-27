@@ -10,6 +10,7 @@
 // runaway loop or allocation stops its call; two worlds have their own;
 // physics queries, scene travel and saves reach what the game gives.
 
+#include <kin/assets/content.hpp>
 #include <kin/ecs/component.hpp>
 #include <kin/ecs/render.hpp>
 #include <kin/ecs/saving.hpp>
@@ -567,6 +568,45 @@ def count(dt, c):
 
 // No files, eval, os or sys; a runaway loop or allocation stops its call,
 // not the game; a module that never ends its load is told.
+// A shipped game's scripts are in its pack: found (in folders too), imported and run without the folder on the disk,
+// and never taken for changed.
+void test_scripts_in_a_pack() {
+    const fs::path dir = fresh_directory("kin_python_pack");
+    write(dir / "content/scripts/a_record.py", record_module);
+    write(dir / "content/scripts/helpers.py", "def factor():\n    return 7\n");
+    write(dir / "content/scripts/levels/forest.py", R"py(from kin import component, system
+import helpers
+
+@component
+class Counter:
+    value: int = 0
+
+@system(Counter)
+def count(dt, c):
+    c.value += helpers.factor()
+)py");
+    write(dir / "content/scripts/notes.txt", "not a script");
+    assert(kin::write_content_pack(dir / "content", dir / "game.kinpak").ok);
+    fs::remove_all(dir / "content");
+    const fs::path content = dir / "shipped"; // (no such folder)
+    const auto pack = kin::ContentPack::open(dir / "game.kinpak");
+    assert(pack);
+    kin::mount_content_pack(content, pack);
+    {
+        kin::EcsWorld world;
+        kin::register_builtin_editor_components(world);
+        kin::PythonScripts scripts{world, {.content = content, .check_frames = 1}};
+        make_record(world);
+        kin::EcsEntity counted = world.entities().create({.name = "counted"});
+        assert(world.components().add(counted, "Counter"));
+        kin::Input input;
+        step(scripts, input, 3);
+        assert_clean(scripts);
+        assert(std::get<kin::i32>(world.components().snapshot(counted, "Counter")->fields[0].value) == 21);
+    }
+    kin::unmount_content_pack(content);
+}
+
 void test_sandbox() {
     const fs::path dir = fresh_directory("kin_python_sandbox");
     write(dir / "scripts/a_record.py", record_module);
@@ -927,6 +967,7 @@ int main() {
     test_tasks();
     test_reload();
     test_engine_events();
+    test_scripts_in_a_pack();
     test_sandbox();
     test_two_worlds();
     test_services();
