@@ -655,6 +655,18 @@ AnimationPlayer3D::Playing AnimationPlayer3D::blend_of(std::span<const BlendPoin
     return p;
 }
 
+void AnimationPlayer3D::set_loop(bool loop) {
+    if (_base.loop == loop)
+        return;
+    _base.loop = loop;
+    if (loop) {
+        std::tie(_base.strides, _base.lead) = steps_of(_base.blend);
+    } else {
+        _base.strides = 0;
+        _base.lead = 0.0f;
+    }
+}
+
 std::vector<AnimationPlayer3D::ClipShare> AnimationPlayer3D::base_clips() const {
     if (_base.blend.empty())
         return _base.clip ? std::vector<ClipShare>{{_base.clip, 1.0f}} : std::vector<ClipShare>{};

@@ -466,8 +466,11 @@ void App::pace_frame(u64& next_frame_ns) {
     if (_config.unseen_max_fps > 0.0f && unseen()) {
         // At half the most steps a frame may take, game time keeps up with some to spare.
         const f32 fixed_dt = _config.fixed_dt > 0.0f ? _config.fixed_dt : default_fixed_dt;
-        const f32 enough = 2.0f / (fixed_dt * static_cast<f32>(std::max(_config.max_steps, 1)));
-        const f32 slow = std::max(_config.unseen_max_fps, enough);
+        // step_loop also clamps elapsed time before counting steps. Leave the same
+        // scheduling margin for a short clamp so covering a window cannot slow the game.
+        const f32 step_budget = fixed_dt * static_cast<f32>(std::max(_config.max_steps, 1));
+        const f32 budget = _config.max_frame_time > 0 ? std::min(step_budget, _config.max_frame_time) : step_budget;
+        const f32 slow = std::max(_config.unseen_max_fps, 2.0f / budget);
         rate = rate > 0.0f ? std::min(rate, slow) : slow;
     }
     if (rate <= 0.0f) {

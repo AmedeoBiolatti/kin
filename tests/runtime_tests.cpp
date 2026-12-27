@@ -28,6 +28,32 @@
 #include <utility>
 #include <vector>
 
+#ifdef KIN_TEST_COVERED_WINDOW
+#include <SDL3/SDL.h>
+static bool covered = false;
+extern "C" SDL_WindowFlags SDLCALL __real_SDL_GetWindowFlags(SDL_Window*);
+extern "C" SDL_WindowFlags SDLCALL __wrap_SDL_GetWindowFlags(SDL_Window* window) {
+    return __real_SDL_GetWindowFlags(window) | (covered ? SDL_WINDOW_OCCLUDED : 0);
+}
+
+void test_covered_frame_rate() {
+    // At 20 Hz the 33 ms clamp would throw away a third of the simulation time.
+    kin::App app{{.fixed_dt = 1.f / 60, .max_frame_time = 1.f / 30, .max_steps = 8, .unseen_max_fps = 20}};
+    app.create_window({.width = 32, .height = 32});
+    covered = true;
+    float elapsed = 0, simulated = 0;
+    app.run([&](float dt) { simulated += dt; }, [&](float) {
+        const auto& stats = app.frame_stats();
+        // Ignore time lost to unrelated scheduling stalls on a busy builder.
+        elapsed += std::min(stats.raw_frame_time, 0.045f);
+        if (elapsed >= 0.30f)
+            app.quit();
+    });
+    covered = false;
+    assert(simulated > 0.85f * elapsed);
+}
+#endif
+
 namespace {
 
 bool has_log_event(const std::vector<kin::LogEvent>& events,
@@ -215,6 +241,9 @@ int main() {
     }
 #endif
     test_frame_rate_cap();
+#ifdef KIN_TEST_COVERED_WINDOW
+    test_covered_frame_rate();
+#endif
     test_vsync_while_running();
     char arg0[] = "game";
     char arg1[] = "--headless";
@@ -593,11 +622,15 @@ int main() {
                                       windowed) == 0);
         };
         kin::set_user_data_game_id({});
-        run(nullptr);
-        assert(std::filesystem::exists(dir / "data" / "kin" / "my-game" / "pipelines.txt"));
         const kin::GameInfo game{.id = "my_id"};
         run(&game);
         assert(std::filesystem::exists(kin::game_data_dir("my_id") / "pipelines.txt"));
+        assert(kin::user_data_game_id().empty());
+        run(nullptr);
+        assert(std::filesystem::exists(dir / "data" / "kin" / "my-game" / "pipelines.txt"));
+        kin::set_user_data_game_id("host");
+        run(&game);
+        assert(kin::user_data_game_id() == "host");
         kin::set_user_data_game_id(id_before);
         kin::clear_user_data_dir_override();
         std::filesystem::remove_all(dir);

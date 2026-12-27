@@ -21,6 +21,7 @@ struct ReflectionProbes3D::Data {
         u32 recapture = 0;
         f32 captured_at = 0.0f;
         bool captured = false;
+        bool placed = false;      // this update installed a capture at the current transform and size
         bool waiting = false;     // due, left for a later update (max_captures)
         u64 seen = 0;             // the update it was last in
         std::string baked;        // the picture it was loaded from (ReflectionProbe3D::baked), if any
@@ -82,6 +83,7 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
         const Quatf rotation = Quatf::look_rotation(-(z / scale.z), y / scale.y);
         Data::Probe& p = d.probes[entity.id()];
         p.seen = d.updates;
+        p.placed = false;
         const u32 side = std::clamp(c.resolution, 16u, 1024u);
         // Baked: loaded from its picture (once), captured only when asked to (`recapture`).
         // A picture that cannot be read fails one update, then the probe is left out until `baked` names another.
@@ -161,6 +163,7 @@ Status3D ReflectionProbes3D::update(EcsWorld& world, Scene3D& scene, const View3
                                                   .diffuse = c.diffuse,
                                                   .priority = c.priority,
                                                   .capture = p.capture});
+        p.placed = true;
         ++d.placed;
     });
     // Probes whose entities are gone: their captures go.
@@ -216,9 +219,17 @@ Status3D ReflectionProbes3D::bake(EcsWorld& world, Scene3D& scene, const std::fi
             probes.push_back(entity);
     });
     for (flecs::entity entity : probes) {
+        // Named after its authored id (the scene file's), else its name, else its id.
+        const auto authored = world.entities().authored_id(EcsEntity{entity});
+        const std::string name = authored && !authored->empty() ? *authored
+                                 : entity.name()                ? std::string(entity.name().c_str())
+                                                                : std::to_string(entity.id());
         auto it = d.probes.find(entity.id());
-        if (it == d.probes.end() || !it->second.capture)
+        // An update can omit a probe and retain an older capture after a failed resize or load.
+        if (it == d.probes.end() || !it->second.placed) {
+            errors.push_back("Cannot bake reflection probe " + name + ": no current capture");
             continue;
+        }
         Data::Probe& p = it->second;
         const auto* c = entity.get<ReflectionProbe3D>();
         if (!d.renderer.capture_reflection(
@@ -230,11 +241,6 @@ Status3D ReflectionProbes3D::bake(EcsWorld& world, Scene3D& scene, const std::fi
             errors.insert(errors.end(), why.begin(), why.end());
             continue;
         }
-        // Named after its authored id (the scene file's), else its name, else its id.
-        const auto authored = world.entities().authored_id(EcsEntity{entity});
-        const std::string name = authored && !authored->empty() ? *authored
-                                 : entity.name()                ? std::string(entity.name().c_str())
-                                                                : std::to_string(entity.id());
         const std::filesystem::path relative = folder / (name + ".hdr");
         if (!d.renderer.save_reflection_capture(p.capture, content / relative)) {
             const auto& why = d.renderer.diagnostics();
@@ -245,7 +251,8 @@ Status3D ReflectionProbes3D::bake(EcsWorld& world, Scene3D& scene, const std::fi
         p.baked = relative.generic_string(); // (what it holds is that picture already)
         p.captured = true;
     }
-    return status3d(errors.empty(), std::move(errors));
+    const bool success = errors.empty();
+    return status3d(success, std::move(errors));
 }
 
 } // namespace kin

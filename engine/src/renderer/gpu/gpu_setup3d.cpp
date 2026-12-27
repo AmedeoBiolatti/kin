@@ -121,6 +121,12 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         KIN_LOG_WARN("render", "3D: the device has no depth format");
         return;
     }
+    // Every render needs both mesh shaders. Fail construction before allocating
+    // the optional pipelines, so the owner can report that 3D is unavailable.
+    _vertex_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh.vert.spv",
+                                              /*uniform_buffers=*/1, /*samplers=*/0, /*storage_buffers=*/1);
+    _fragment_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "mesh.frag.spv",
+                                                /*uniform_buffers=*/2, /*samplers=*/10);
     _depth_format = depth->format;
     _capabilities.depth_bits = depth->bits;
     _capabilities.morph_targets = true; // a vertex buffer rewritten by an upload: every device
@@ -164,10 +170,6 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                    {.name = "max_samples_hdr", .value = std::to_string(_capabilities.max_samples_hdr)},
                    {.name = "shadows", .value = _shadow_format != SDL_GPU_TEXTUREFORMAT_INVALID ? "true" : "false"}}));
     try {
-        _vertex_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_VERTEX, "mesh.vert.spv",
-                                                  /*uniform_buffers=*/1, /*samplers=*/0, /*storage_buffers=*/1);
-        _fragment_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "mesh.frag.spv",
-                                                    /*uniform_buffers=*/2, /*samplers=*/10);
         _shadow_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "shadow.frag.spv");
         // The shadow vertex shaders also read a cascade's list of copies.
         _shadow_mask_vertex_shader =
@@ -188,7 +190,8 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
         _pick_mask_shader = GpuShader::from_embedded(device, SDL_GPU_SHADERSTAGE_FRAGMENT, "pick_mask.frag.spv",
                                                      /*uniform_buffers=*/1, /*samplers=*/1);
     } catch (const std::exception& e) {
-        KIN_LOG_WARN_F("render", "3D: meshes not drawn", (LogFields{{.name = "reason", .value = e.what()}}));
+        KIN_LOG_WARN_F("render", "3D: some view effects unavailable",
+                       (LogFields{{.name = "reason", .value = e.what()}}));
     }
     try {
         _sun_unclipped_vertex_shader =

@@ -136,7 +136,7 @@ void open_file_sink(LoggerState& state) {
         std::error_code error;
         const std::uintmax_t bytes = std::filesystem::file_size(state.config.file_path, error);
         state.file_bytes = error ? 0 : static_cast<u64>(bytes);
-        state.file.open(state.config.file_path, std::ios::app);
+        state.file.open(state.config.file_path, std::ios::app | std::ios::binary);
     }
 }
 
@@ -144,9 +144,16 @@ void write_file_line(LoggerState& state, const LogEvent& event) {
     if (!state.file.is_open()) {
         return;
     }
-    const std::string line = format_log_json_line(event) + '\n';
+    std::string line = format_log_json_line(event) + '\n';
     const u64 limit = state.config.max_file_bytes;
-    if (limit > 0 && state.file_bytes > 0 && state.file_bytes + line.size() > limit) {
+    if (limit && line.size() > limit) {
+        // Never split a JSON line or let a single record exceed an entire file.
+        line = format_log_json_line({.time_ns = event.time_ns, .level = event.level, .category = "log",
+                                     .message = "Log record exceeded the file size limit"}) + '\n';
+        if (line.size() > limit)
+            return;
+    }
+    if (limit && state.file_bytes > limit - line.size()) {
         const std::filesystem::path& path = state.config.file_path;
         std::filesystem::path older = path;
         older.replace_filename(path.stem());
@@ -159,6 +166,8 @@ void write_file_line(LoggerState& state, const LogEvent& event) {
             std::filesystem::remove(path, error); // (its older lines are lost, not the bound)
         }
         open_file_sink(state);
+        if (!state.file.is_open() || state.file_bytes > limit - line.size())
+            return;
     }
     state.file << line;
     state.file.flush();

@@ -63,13 +63,14 @@ JobSystem::JobSystem(JobSystemConfig config) {
 
 JobSystem::~JobSystem() {
     std::deque<StatePtr> queued;
+    std::deque<StatePtr> callbacks;
     std::vector<StatePtr> running;
     {
         std::lock_guard lock{_mutex};
         _stopping = true;
         queued.swap(_queue);
         running = _running;
-        _awaiting_then.clear();
+        callbacks.swap(_awaiting_then);
     }
     for (const StatePtr& job : queued) {
         job->cancel();
@@ -154,8 +155,9 @@ void JobSystem::run_job(std::unique_lock<std::mutex>& lock, const StatePtr& job)
 void JobSystem::worker_loop() {
     t_worker_pool = this;
     u64 seen_parallel = 0;
-    std::unique_lock lock{_mutex};
     for (;;) {
+        StatePtr job; // Destroy captures and discarded results after unlocking, as in run_one().
+        std::unique_lock lock{_mutex};
         _work_cv.wait(lock, [&] {
             return _stopping || (_parallel && _parallel_generation != seen_parallel) ||
                    (!_queue.empty() && _running.size() < static_cast<std::size_t>(_max_background));
@@ -169,10 +171,9 @@ void JobSystem::worker_loop() {
             const std::shared_ptr<ParallelRun> run = _parallel;
             lock.unlock();
             run_parallel_items(*run);
-            lock.lock();
             continue;
         }
-        StatePtr job = std::move(_queue.front());
+        job = std::move(_queue.front());
         _queue.pop_front();
         run_job(lock, job);
     }

@@ -55,7 +55,9 @@ for (const kin::AssetEvent& e : server.events()) {
 
 A dependency-aware loader declares nested assets via `LoadContext::require<U>`. The
 asset is `ready()` only once it and its whole transitive dependency tree are
-`Loaded`. The headline case is a sprite catalog pulling in its textures:
+`Loaded`. The original request's locale and fallback order apply to all its
+dependencies, even if the game switches languages before the loader finishes.
+For example, a sprite catalog can pull in its textures.
 
 ```cpp
 kin::register_sprite_catalog_async_loader(server);

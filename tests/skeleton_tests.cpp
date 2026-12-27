@@ -2959,6 +2959,39 @@ AnimClip3D walk_with_steps(const Skeleton3D& sk, std::string name, const Walk& w
     return clip;
 }
 
+// Switching looping in either direction changes gait alignment for poses and marker crossings together.
+void test_change_blend_loop() {
+    Skeleton3D skeleton;
+    skeleton.names = {"root"};
+    skeleton.parents = {-1};
+    skeleton.rest.resize(1);
+    skeleton.inverse_bind.resize(1);
+    AnimClip3D left;
+    left.duration = 1;
+    left.channels.resize(1);
+    left.channels[0].translation.times = {0, 1};
+    left.channels[0].translation.values = {{0, 0, 0}, {1, 0, 0}};
+    left.gait.strides = 1;
+    left.gait.steps = {{0, 0, 0.5f}, {1, 0.5f, 1}};
+    auto right = left;
+    right.gait.steps = {{1, 0, 0.5f}, {0, 0.5f, 1}};
+    left.name = "left";
+    right.name = "right";
+    const BlendPoint3D points[] = {{&right, 0}, {&left, 1}};
+    const AnimationEventTracks3D tracks{{"left", {{0.125f, {.name = "early"}}, {0.625f, {.name = "late"}}}}};
+    AnimationEventBatch3D events;
+    AnimationPlayer3D player{&skeleton};
+    for (bool loop : {false, true}) {
+        player.play_blend(points, 1.0f, !loop, 0.25f);
+        player.set_loop(loop);
+        assert(close(player.time(), 0.25f));
+        player.update(loop ? 0.5f : 0.75f, tracks, events);
+        assert(player.finished() == !loop);
+        assert(events.count == 1 && events.entries[0]->name == (loop ? "early" : "late"));
+        assert(close(player.pose().joints[0].translation.x, loop ? 0.25f : 1.0f));
+    }
+}
+
 // How a clip walks is told by its feet alone: whichever way it goes, on the spot or not, and whichever foot starts.
 void test_gait() {
     const Skeleton3D person = skin_fixtures::make_biped_toes(), stranger = make_stranger();
@@ -7109,6 +7142,7 @@ int main() {
     test_humanoids_by_name();
     test_retarget_between_humans();
     test_clip_library();
+    test_change_blend_loop();
     test_gait();
     test_player_steps();
     test_player_foot_step();

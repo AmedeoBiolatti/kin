@@ -27,6 +27,8 @@
 #include <vector>
 
 namespace kin {
+void set_gpu_backend_error(std::string error);
+
 class IGpuParticleBackend3D;
 struct GeometryTargets3D;
 
@@ -495,6 +497,7 @@ private:
     std::vector<std::vector<SDL_Rect>> _saved_clip_stacks; // clip per pushed target
 #if defined(KIN_EXPERIMENTAL_3D)
     std::unique_ptr<gpu::GpuRenderer3D> _renderer_3d; // made when a Renderer3D first asks
+    bool _renderer_3d_failed = false;
 #endif
     std::vector<gpu::GpuShader> _shaders;   // custom material fragment shaders (handle = index+1)
     Vec2f _view_offset{0.0f, 0.0f};         // active viewport origin (coord space); added to all verts

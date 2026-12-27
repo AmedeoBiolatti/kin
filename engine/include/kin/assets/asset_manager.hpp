@@ -161,13 +161,7 @@ public:
     // completion, and a concurrent sync load_handle completes it in place.
     template<typename T>
     std::shared_ptr<AssetStorage<T>> reserve_storage(std::string_view relative_path) {
-        const std::string key = cache_key<T>(relative_path);
-        if (auto found = _assets.find(key); found != _assets.end()) {
-            return std::static_pointer_cast<AssetStorage<T>>(found->second);
-        }
-        auto storage = std::make_shared<AssetStorage<T>>();
-        _assets[key] = storage;
-        return storage;
+        return reserve_storage_key<T>(cache_key<T>(relative_path));
     }
 
     // Runs a registered loader without touching the cache. Safe to call from a
@@ -184,7 +178,7 @@ public:
     // language change gets that language's file.
     template<typename T>
     std::string cache_key(std::string_view relative_path) const {
-        return std::string(typeid(T).name()) + ":" + localized_path(relative_path);
+        return key_for_file<T>(localized_path(relative_path));
     }
     // `relative_path` as the active localization has it: its variant at
     // l10n/<locale>/<relative_path> if the shown language (or one it falls
@@ -256,6 +250,21 @@ public:
 
 private:
     friend class AssetServer;
+
+    template<typename T>
+    static std::string key_for_file(const std::string& path) {
+        return std::string(typeid(T).name()) + ":" + path;
+    }
+
+    template<typename T>
+    std::shared_ptr<AssetStorage<T>> reserve_storage_key(const std::string& key) {
+        if (auto found = _assets.find(key); found != _assets.end()) {
+            return std::static_pointer_cast<AssetStorage<T>>(found->second);
+        }
+        auto storage = std::make_shared<AssetStorage<T>>();
+        _assets[key] = storage;
+        return storage;
+    }
 
     // An async load must finish against its original key and file even if
     // the active language has changed since the request.

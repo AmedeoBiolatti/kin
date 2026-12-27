@@ -146,6 +146,11 @@ void test_pack_excludes(const fs::path& work) {
     assert(kin::content_pack_excludes("a/b.txt", std::vector<std::string>{"b?txt"}));
     assert(!kin::content_pack_excludes("other/docs/x.md", exclude) && !kin::content_pack_excludes("keep.txt", exclude));
     assert(kin::is_editor_source_file("scene.blend12") && !kin::is_editor_source_file("blend"));
+    const std::vector<std::string> filters{"debug", "docs/*", "level?.bak"};
+    for (const char* path : {"characters.psd/model.glb", "debug/test.txt", "extra/level11.bak"})
+        assert(!kin::content_pack_excludes(path, filters));
+    for (const char* path : {"art/hero.PSD", "art/debug", "docs/deep/notes.txt", "extra/level1.bak"})
+        assert(kin::content_pack_excludes(path, filters));
 }
 
 void test_damaged_packs(const fs::path& work) {

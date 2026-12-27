@@ -49,6 +49,42 @@
 #include <utility>
 #include <vector>
 
+#ifdef KIN_TEST_GPU_FAILURES
+#ifdef KIN_EXPERIMENTAL_3D
+#include <kin/render3d/renderer3d.hpp>
+#endif
+namespace {
+bool fail_submission = false;
+SDL_GPUCommandBuffer* consumed = nullptr;
+int fail_shader = 0;
+}
+extern "C" {
+bool SDLCALL __real_SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer*);
+bool SDLCALL __real_SDL_CancelGPUCommandBuffer(SDL_GPUCommandBuffer*);
+SDL_GPUShader* SDLCALL __real_SDL_CreateGPUShader(SDL_GPUDevice*, const SDL_GPUShaderCreateInfo*);
+bool SDLCALL __wrap_SDL_SubmitGPUCommandBuffer(SDL_GPUCommandBuffer* commands) {
+    assert(!consumed || commands != consumed);
+    const bool submitted = __real_SDL_SubmitGPUCommandBuffer(commands);
+    if (submitted && std::exchange(fail_submission, false)) {
+        consumed = commands;
+        return SDL_SetError("simulated GPU submission failure");
+    }
+    return submitted;
+}
+bool SDLCALL __wrap_SDL_CancelGPUCommandBuffer(SDL_GPUCommandBuffer* commands) {
+    assert(!consumed || commands != consumed);
+    return __real_SDL_CancelGPUCommandBuffer(commands);
+}
+SDL_GPUShader* SDLCALL __wrap_SDL_CreateGPUShader(SDL_GPUDevice* device, const SDL_GPUShaderCreateInfo* info) {
+    if (fail_shader && --fail_shader == 0) {
+        SDL_SetError("simulated shader failure");
+        return nullptr;
+    }
+    return __real_SDL_CreateGPUShader(device, info);
+}
+}
+#endif
+
 namespace {
 
 bool has_log_event(const std::vector<kin::LogEvent>& events,
@@ -97,6 +133,46 @@ std::unique_ptr<kin::Renderer2D> try_create_gpu_renderer(kin::Window& window, st
     }
     return {};
 }
+
+#ifdef KIN_TEST_GPU_FAILURES
+void test_gpu_failure_cleanup() {
+    kin::App app;
+    auto& window = app.create_window({.width = 32, .height = 32, .hidden = true});
+    std::string reason;
+    auto renderer = try_create_gpu_renderer(window, reason);
+    if (!renderer) {
+        skip_or_require_gpu_test("GPU failure cleanup", reason);
+        return;
+    }
+    renderer->clear();
+    renderer->present();
+    renderer->clear();
+    fail_submission = true;
+    try {
+        renderer->present();
+        assert(false);
+    } catch (const std::exception&) {
+        assert(consumed);
+    }
+    renderer.reset(); // wrappers reject either reuse of the consumed command buffer
+    consumed = nullptr;
+#ifdef KIN_EXPERIMENTAL_3D
+    for (int shader : {1, 2, 3}) {
+        auto backend = try_create_gpu_renderer(window, reason);
+        assert(backend);
+        fail_shader = shader;
+        kin::Renderer3D renderer3d{*backend};
+        assert(!fail_shader);
+        if (shader == 3) { // the first optional effect
+            assert(renderer3d.available() && backend->capabilities().rendering_3d);
+        } else {
+            assert(!renderer3d.available() && !backend->capabilities().rendering_3d);
+            assert(kin::gpu_backend_error().find("simulated shader failure") != std::string::npos);
+        }
+    }
+#endif
+}
+#endif
 
 bool pixel_near(const std::vector<kin::u8>& px, kin::Vec2i size, int x, int y, kin::Color color, int tolerance = 4) {
     if (x < 0 || y < 0 || x >= size.x || y >= size.y || px.empty()) {
@@ -4328,6 +4404,9 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_facade_with_fake_backend();
+#ifdef KIN_TEST_GPU_FAILURES
+    test_gpu_failure_cleanup();
+#endif
     test_post_process_degrades_on_fake_backend();
     test_shader_surface_sources_on_fake_backend();
     test_sprite_sheet();

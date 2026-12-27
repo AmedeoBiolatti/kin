@@ -316,6 +316,10 @@ void Localization::resolve_chain() {
 }
 
 std::string Localization::localized_path(const std::filesystem::path& root, std::string_view relative) const {
+    return asset_path(root, relative, asset_locales(), this);
+}
+
+std::vector<std::string> Localization::asset_locales() const {
     const std::string& shown = pseudo() ? _base_locale : _locale;
     std::vector<std::string> tags = locale_fallbacks(shown);
     for (std::string& tag : locale_fallbacks(_base_locale)) {
@@ -323,21 +327,29 @@ std::string Localization::localized_path(const std::filesystem::path& root, std:
             tags.push_back(std::move(tag));
         }
     }
+    return tags;
+}
+
+std::string Localization::asset_path(const std::filesystem::path& root, std::string_view relative,
+                                     std::span<const std::string> tags, const Localization* cache) {
     const std::string root_key = root.generic_string() + "|";
     for (const std::string& tag : tags) {
         std::string candidate = "l10n/" + tag + "/";
         candidate += relative;
-        const std::string key = root_key + candidate;
-        bool exists = false;
-        {
-            const std::scoped_lock lock(_mutex);
-            const auto found = _asset_exists.find(key);
-            if (found != _asset_exists.end()) {
+        bool exists;
+        if (cache) {
+            const std::scoped_lock lock(cache->_mutex);
+            auto& files = cache->_asset_exists;
+            const std::string key = root_key + candidate;
+            const auto found = files.find(key);
+            if (found != files.end()) {
                 exists = found->second;
             } else {
                 exists = content_file_exists(root / candidate);
-                _asset_exists.emplace(key, exists);
+                files.emplace(key, exists);
             }
+        } else {
+            exists = content_file_exists(root / candidate);
         }
         if (exists) {
             return candidate;
