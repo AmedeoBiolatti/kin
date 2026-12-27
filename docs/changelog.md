@@ -9,6 +9,10 @@ releases may change APIs.
 
 ### Added
 
+- [Game audits](game_quality.md#find-defects-without-approved-images) check UI layout,
+  flicker, 3D surfaces and gameplay signals across reproducible test variants.
+  The verification report links each finding to its evidence.
+
 - [Release assessment](game_quality.md) adds versioned visual references, gameplay assertions,
   paired benchmarks and offline reports. Games declaring `QUALITY` now require passing results
   for the packaged suite before distribution.

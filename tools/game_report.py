@@ -11,6 +11,48 @@ def text(value):
     return escape(str(value))
 
 
+def audit_page(name, result):
+    base = quote(name + "/" + result["directory"])
+    findings = result.get("findings", [])
+    page = [f'<h3>{text(result["directory"])} · {len(findings)} findings</h3>',
+            f'<p>Seed {text(result["seed"])} · {text(json.dumps(result["variant"]))}</p>']
+    if "findings" not in result:
+        return "".join(page) + "<p>Incomplete pass</p>"
+    page.append(f'<a href="{base}/findings.json">Findings</a> · <a href="{base}/probe.json">Render probe</a> · '
+                f'<a href="{base}/audit.jsonl">Frame trace</a>')
+    for limit in result["limits"]:
+        page.append(f'<p>Coverage · {text(limit)}</p>')
+    width, height = result["size"]
+    for row in findings:
+        level = "suppressed" if row["suppressed"] else row["severity"]
+        color = "error" if row["blocking"] else "inconclusive" if level == "warning" else ""
+        when = f'frame {row["frame"]}' if row["frame"] else "runtime log"
+        page.append(f'<details><summary class="{color}">{text(level)} · {text(row["code"])} · '
+                    f'{text(row["target"])} · {when} · {row["hits"]} hits</summary>'
+                    f'<p>{text(row["detail"])}</p>')
+        if row["suppressed"]:
+            page.append(f'<p>Suppressed · {text(row["suppressed"])}</p>')
+        if "image" in row:
+            path = quote(name + "/" + row["image"])
+            page.append(f'<a href="{path}">Open frame {row["frame"]}</a>')
+            rect = row["rect"]
+            if rect and min(rect[2:]) > 0:
+                x, y, w, h = rect
+                pad = max(24, .3*max(w, h))
+                box = f"{x-pad:g} {y-pad:g} {w+2*pad:g} {h+2*pad:g}"
+                page.append('<p>Red marks the finding. Green marks the comparison bounds.</p>'
+                            f'<svg width="100%" style="max-height:370px" viewBox="{box}">'
+                            f'<image href="{path}" width="{width}" height="{height}"/>')
+                for bounds, stroke in ((row["parent"], "#43efaf"), (rect, "#ff5040")):
+                    if bounds:
+                        x, y, w, h = bounds
+                        page.append(f'<rect x="{x:g}" y="{y:g}" width="{max(0,w):g}" height="{max(0,h):g}" '
+                                    f'fill="none" stroke="{stroke}" vector-effect="non-scaling-stroke" stroke-width="2"/>')
+                page.append("</svg>")
+        page.append("</details>")
+    return "".join(page)
+
+
 def write_report(report, root):
     common.write_json(root / "verification.json", report)
     quality = report.get("quality", {})
@@ -47,6 +89,8 @@ input{{width:100%}} pre{{white-space:pre-wrap}}
         page.append(f'<section><h2>{text(name)} · <span class="{status}">{status}</span></h2>')
         if case.get("device"):
             page.append(f'<p>{text(case["device"])}</p>')
+        for result in case.get("audit", []):
+            page.append(audit_page(name, result))
         if case.get("budgets"):
             page.append("<table><tr><th>Metric<th>Limit<th>Median<th>Worst<th>Change and 95% interval")
             for key, row in case["budgets"].items():

@@ -2,6 +2,7 @@
 #include <kin/ecs/ui2_sync.hpp>
 
 #include "ui2_internal.hpp"
+#include "../ui2/layout_audit.hpp"
 
 #include <kin/l10n/localization.hpp>
 
@@ -490,6 +491,21 @@ void solve_ui2_layout(flecs::world& world, ui2::Context& ui, Ui2WorldRenderScrat
 
         ui2::solve(nodes, 0, root.bounds, scratch.layout_scratch);
 
+#ifdef KIN_ENABLE_RENDER_PROBE
+        if (auto* trace = audit::active; trace && trace->ui) {
+            const auto context = trace->id(&cache);
+            ui2::trace_layout_node(context, 0, nodes[0], root_entity.id(), nodes[0].solved);
+            for (std::size_t i = 1; i < nodes.size(); ++i) {
+                const auto entity = layouts[node_to_layout[i]].entity;
+                auto node = nodes[i];
+                if (const auto* scroll = entity.get<Ui2ScrollContainer>()) {
+                    node.style.scroll_x = scroll->horizontal;
+                    node.style.scroll_y = true;
+                }
+                ui2::trace_layout_node(context, i32(i), node, entity.id(), node.solved);
+            }
+        }
+#endif
         // --- scatter: iterative pre-order DFS to write solved bounds back to entities ---
         // descendant_scroll_hovered is inlined as an iterative sub-search.
         bool runtime_dirty = false;

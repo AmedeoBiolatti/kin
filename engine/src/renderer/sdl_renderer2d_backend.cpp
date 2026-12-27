@@ -437,7 +437,11 @@ bool SdlRenderer2DBackend::read_rgba(Rectf logical_region, std::vector<u8>& out,
     const int y1 = static_cast<int>(std::floor(std::min(a.y, b.y)));
     const int x2 = static_cast<int>(std::ceil(std::max(a.x, b.x)));
     const int y2 = static_cast<int>(std::ceil(std::max(a.y, b.y)));
-    const Vec2i output = output_size();
+    // The converted region is in window coordinates. SDL's current output
+    // size can be the logical size and would clip a letterboxed read twice.
+    Vec2i output = output_size();
+    if (!SDL_GetRenderTarget(_handle))
+        SDL_GetRenderOutputSize(_handle, &output.x, &output.y);
     SDL_Rect rect{
         std::clamp(x1, 0, output.x),
         std::clamp(y1, 0, output.y),
