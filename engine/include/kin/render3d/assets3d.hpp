@@ -31,8 +31,8 @@ public:
         // Bounds on weak lookup metadata, not a limit on caller-owned assets or
         // total GPU memory. Oldest lookup entries are forgotten at capacity;
         // live handles stay valid. Zero disables that lookup cache.
-        std::size_t models = 128;
-        std::size_t textures = 512;
+        std::size_t models = 1024;
+        std::size_t textures = 4096;
         std::size_t materials = 128;
         std::size_t shaders = 64;
     };
@@ -104,6 +104,10 @@ private:
                                                             const std::shared_ptr<const Model3D>& model,
                                                             std::string_view variant = {});
     friend class Renderer3D;
+    friend class AssetPreload3D;
+    // One of the models it still knows (`path` resolved), and one made elsewhere from now on.
+    AssetHandle<Model3D> known_model(const std::filesystem::path& path, const MeshOptions3D& options);
+    AssetHandle<Model3D> adopt_model(const std::filesystem::path& path, const MeshOptions3D& options, Model3D model);
     Texture share_texture(const std::filesystem::path& source, u32 embedded_image, bool nearest, bool srgb,
                           const std::function<Texture()>& load);
     struct Data;
