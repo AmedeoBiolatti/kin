@@ -260,6 +260,9 @@ def main():
             root = extract(archive, temp / "installed game")
             before = check_inventory(root)
             identity = check_release(root, before, sidecars, args, report)
+            if args.run and "quality_sha256" in identity:
+                if not args.quality or sha(args.quality) != identity["quality_sha256"]:
+                    raise ValueError("This package requires the exact --quality suite declared at packaging")
             content = check_content(root, temp, identity, args, report)
             if args.run and not failed(report):
                 run_player(root, temp, identity, content, args, report)
@@ -269,6 +272,10 @@ def main():
             tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         report["diagnostics"].append(dict(severity="error", code="verification", path=archive.name, message=str(error)))
     report["status"] = "failed" if failed(report) else ("recorded" if args.record else "passed")
+    if "quality" in report:
+        from game_report import write_report
+        report["command"] = ["python3", "tools/verify_game.py", *sys.argv[1:]]
+        write_report(report, Path(report["quality"]["directory"]))
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     for item in report["diagnostics"]:

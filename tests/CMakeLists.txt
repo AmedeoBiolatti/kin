@@ -362,6 +362,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "^(Windows|Linux)$")
     kin_configure_asset_pipeline(kin_desktop_package_fixture package_fixture
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/desktop_package/assets"
         "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/desktop_package/assets.manifest.json")
+    set_property(TARGET kin_desktop_package_fixture PROPERTY KIN_GAME_QUALITY
+        "${CMAKE_CURRENT_SOURCE_DIR}/../examples/signal_siege/quality.json")
     kin_package_game(kin_desktop_package_fixture RUNTIME_TARGETS kin_desktop_package_library)
     get_target_property(_package_script kin_desktop_package_fixture KIN_PACKAGE_SCRIPT)
     get_target_property(_package_name kin_desktop_package_fixture KIN_PACKAGE_NAME)

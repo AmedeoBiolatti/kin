@@ -18,6 +18,12 @@ execute_process(COMMAND "${PYTHON}" "${CMAKE_CURRENT_LIST_DIR}/../tools/verify_g
     --strict --manifest "${CMAKE_CURRENT_LIST_DIR}/fixtures/desktop_package/assets.manifest.json"
     COMMAND_ERROR_IS_FATAL ANY)
 file(SHA256 "${BUILD_EXECUTABLE}" after_digest)
+file(SHA256 "${CMAKE_CURRENT_LIST_DIR}/../examples/signal_siege/quality.json" required)
+file(READ "${stage}/release.json" release)
+string(JSON recorded GET "${release}" quality_sha256)
+if(NOT required STREQUAL recorded)
+    message(FATAL_ERROR "Package omitted the required quality suite digest")
+endif()
 if(NOT original_digest STREQUAL after_digest)
     message(FATAL_ERROR "Packaging changed the build executable")
 endif()

@@ -20,6 +20,7 @@ from check_bundled_fonts import check
 from content_pack import extract_content_pack
 import game_quality
 import game_references
+import game_report
 from distribute_game import windows
 from game_update import apply_update, pack_delta, restore_pack
 from package_checks import sha
@@ -101,11 +102,11 @@ class GameVerificationTests(unittest.TestCase):
                 extract(archive, self.root / "out")
 
 
-    def verified_player(self, version, system="Linux"):
+    def verified_player(self, version, system="Linux", **metadata):
         self.archive = self.root / f"game-{version}.zip"
         exe = "game.exe" if system == "Windows" else "game"
         self.files["release.json"] = json.dumps(dict(schema="kin.release/1", target="game", executable=exe,
-            system=system, architecture="x86_64", version=version, content_directory="assets")).encode()
+            system=system, architecture="x86_64", version=version, content_directory="assets", **metadata)).encode()
         self.files[exe] = b"fixture"
         self.package()
         proof = dict(schema="kin.game-verification/1", status="passed", target="game", run={"frames": 10},
@@ -140,6 +141,17 @@ class GameVerificationTests(unittest.TestCase):
         self.assertEqual(snapshot(self.root / "restored"), snapshot(stage / "player"))
         self.assertFalse((self.root / "restored/assets/retired.txt").exists())
         self.assertIn("already exists", self.distribute(passed=False))
+
+    def test_required_suite_blocks_skipped_and_stale_checks(self):
+        self.verified_player("1.0", quality_sha256="approved", quality_cases=["title"])
+        receipt = self.archive.with_suffix(".verify.json")
+        data = json.loads(receipt.read_bytes())
+        self.assertIn("quality", self.distribute(passed=False))
+        for digest, status, passed in [("old", "passed", False), ("approved", "inconclusive", False),
+                                       ("approved", "passed", True)]:
+            data["quality"] = dict(suite_sha256=digest, cases={"title": {"status": status, "failures": []}})
+            receipt.write_text(json.dumps(data))
+            self.distribute(passed=passed)
 
     def test_distribution_needs_runtime_proof(self):
         self.verified_player("1.0")
@@ -212,6 +224,21 @@ class QualityTests(unittest.TestCase):
         game_quality.common.write_rows(path, rows)
         with self.assertRaises(ValueError):
             game_quality.measure(path, case)
+
+    def test_offline_report(self):
+        folder = self.root / "intro"
+        folder.mkdir()
+        (folder / "reference-1.png").touch()
+        (folder / "player.log").touch()
+        case = dict(status="regressed", captures={"frame-1.png": "hash"})
+        data = dict(target="<script>", status="failed", package_sha256="hash", command=["verify"],
+                    quality={"cases": {"intro": case}})
+        game_report.write_report(data, self.root)
+        html = (self.root / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("<script>", html)
+        self.assertIn('href="intro/player.log"', html)
+        self.assertIn('type="range"', html)
+        self.assertEqual(json.loads((self.root / "verification.json").read_bytes()), data)
 
     def test_gameplay_conditions(self):
         case = self.case(capture_frames=[], expect=[dict(path="/state/collected", value=1),

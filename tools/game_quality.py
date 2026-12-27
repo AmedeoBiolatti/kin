@@ -352,7 +352,12 @@ def run_suite(binary, env, identity, args, report, opponent=None):
         key = dict(target=identity["target"], system=platform.system(), architecture=platform.machine(),
                    backend=report["run"]["backend"], hardware=args.hardware,
                    suite=common.fingerprint(config))
-        result = report["quality"] = dict(**key, directory=str(output), recording=args.record, cases={})
+        result = report["quality"] = dict(**key, suite_sha256=sha(args.quality), directory=str(output),
+                                         recording=args.record, cases={})
+        shutil.copyfile(args.quality, output / "suite.json")
+        if sha(output / "suite.json") != result["suite_sha256"] or (
+                "quality_sha256" in identity and result["suite_sha256"] != identity["quality_sha256"]):
+            raise ValueError("Quality suite changed during verification")
         previous = None
         if opponent:
             if not any(case["budgets"] for case in scenarios):
@@ -367,7 +372,8 @@ def run_suite(binary, env, identity, args, report, opponent=None):
                 raise ValueError("Baseline must have passed on the same hardware, platform, game, backend and suite")
             result["baseline_sha256"] = baseline["package_sha256"]
         refs = getattr(args, "references", None) or args.quality.parent / config.get("references", "references")
-        if not args.record and (getattr(args, "references", None) or getattr(args, "reference_sha256", None)
+        if not args.record and (("quality_sha256" in identity and any(c["capture_frames"] for c in scenarios))
+                                or getattr(args, "references", None) or getattr(args, "reference_sha256", None)
                                 or (refs / "approved.json").exists()):
             from game_references import validate
             result["references"] = validate(refs, args.reference_sha256, key, scenarios)
