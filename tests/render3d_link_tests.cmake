@@ -35,6 +35,11 @@ endif()
 if(NOT "gi" IN_LIST GROUPS)
     list(APPEND unused "kin::gpu::GpuRenderer3D::gi_scene(" "kin::gpu::area_light_ltc" "kin::gpu::build_area_light_mesh(")
 endif()
+if(NOT "particles" IN_LIST GROUPS)
+    list(APPEND unused "kin::gpu::GpuRenderer3D::ensure_particle_pipelines(" "kin::gpu::GpuRenderer3D::particle_pipeline("
+        "kin::gpu::GpuRenderer3D::prepare_gpu_particle_order(" "kin::gpu::GpuRenderer3D::prepare_particle_atlas("
+        "kin::gpu::GpuRenderer3D::select_particles(" "kin::gpu::GpuRenderer3D::prepare_weather(")
+endif()
 if(CLIENT STREQUAL "geometry" OR CLIENT STREQUAL "draw_commands" OR CLIENT STREQUAL "material_inputs")
     list(APPEND unused ecs_init "kin::Model3D::part_transform(")
 elseif(CLIENT STREQUAL "cpu")

@@ -577,9 +577,11 @@ bool GpuRenderer3D::portal_shadow_pass(FrameCtx& ctx) {
         return true;
     }
     ctx.portal_shadow_pass = true;
+#ifndef KIN_OMIT_GPU_PARTICLES
     if (!_particle_cast_batches.empty())
         for (const auto& view : _local_views)
             build_particle_cast_view(ctx, view.view_projection, false);
+#endif
     const u32 maps = ctx.stats.local_shadow_maps, drawn = ctx.stats.local_shadow_drawn;
     build_local_shadows(ctx);
     ctx.stats.local_shadow_maps += maps;

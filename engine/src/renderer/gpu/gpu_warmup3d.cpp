@@ -257,6 +257,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
         for (const bool cull : {true, false})
             velocity_pipeline(_ao_depth_format, cull, false, false);
     }
+#ifndef KIN_OMIT_GPU_PARTICLES
     // Particles and weather: the blend modes and soft variants the scene's batches use.
     if (_particles_available) {
         const auto warm = [&](const ParticleLook3D& look, bool gpu = false) {
@@ -302,6 +303,7 @@ bool GpuRenderer3D::warm_up(IViewBackend3D& base, const Scene3D& scene) {
             }
         }
     }
+#endif
     SDL_GPUShader* guide = nullptr;
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
     if (taa && ssr_wanted && scene.ssr.native_ray_query && scene.ssr.native_glossy &&

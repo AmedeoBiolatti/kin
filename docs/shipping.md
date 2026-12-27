@@ -320,7 +320,7 @@ and embedded. The public C++ API stays the same for every selection.
 | `lighting` | Local shadows, extended light grid, reflection probes and screen-space reflections |
 | `baked` | Lightmaps and baked probes. Includes `lighting`. |
 | `gi` | Dynamic global illumination, including its native implementation and area-light tables. Includes `lighting`. |
-| `particles` | Particles and weather |
+| `particles` | Native particle and weather rendering, GPU simulation and composition |
 | `decals` | Decal projection |
 | `clouds` | Volumetric clouds and their shadows |
 | `clusters` | GPU cluster culling and occlusion. The CPU can still cut clusters without this group. |
@@ -338,6 +338,10 @@ samples that exercise all effects.
 Without `gi`, the native renderer reports `global_illumination` as unavailable
 and renders scenes that request it with their other lighting. With `gi`, the
 renderer uploads the area-light lookup tables when it first draws exact emitters.
+
+Without `particles`, CPU particle simulation remains available. The native
+renderer skips submitted particles and weather, logs a warning once and
+draws the rest of the scene. Creating a GPU particle system returns an error.
 
 Live reflection probes use the `lighting` group. Calling `create_reflection_capture`
 and `capture_reflection` leaves HDR file handling and material compilation out of

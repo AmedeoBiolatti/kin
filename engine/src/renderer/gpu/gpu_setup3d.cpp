@@ -484,6 +484,7 @@ void GpuRenderer3D::ensure_cloud_pipelines() {
     }
 }
 
+#ifndef KIN_OMIT_GPU_PARTICLES
 bool GpuRenderer3D::ensure_particle_pipelines() {
     if (!_capabilities.gpu_particles || _particle_simulate)
         return _capabilities.gpu_particles;
@@ -549,6 +550,7 @@ bool GpuRenderer3D::ensure_particle_pipelines() {
     }
     return _capabilities.gpu_particles;
 }
+#endif
 
 bool GpuRenderer3D::supported(SDL_GPUDevice* device) {
     return device && best_depth_format(device);
@@ -970,6 +972,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
     } catch (const std::exception& e) {
         KIN_LOG_INFO_F("render", "3D: sky not available", (LogFields{{.name = "reason", .value = e.what()}}));
     }
+#ifndef KIN_OMIT_GPU_PARTICLES
     // Particles (P3c): billboards from a storage buffer, fogged in the vertex shader; the soft variant reads the
     // pre-pass's depth.
     if (built("particle.vert.spv")) {
@@ -1033,6 +1036,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
                            (LogFields{{.name = "reason", .value = e.what()}}));
         }
     }
+#endif
     try {
         // The camera's lens, film and grade (CameraEffects3D): the output's variant with them (two LUTs and the
         // adapted exposure's buffer, always bound).
@@ -1307,6 +1311,7 @@ GpuRenderer3D::GpuRenderer3D(GpuRenderer2DBackend& owner, GpuDevice& device)
 }
 
 GpuRenderer3D::~GpuRenderer3D() {
+#ifndef KIN_OMIT_GPU_PARTICLES
     if (_particle_simulate)
         SDL_ReleaseGPUComputePipeline(_device->handle(), _particle_simulate);
     if (_particle_order_init)
@@ -1316,6 +1321,7 @@ GpuRenderer3D::~GpuRenderer3D() {
     for (auto* pipeline : {_composition_gather, _composition_keys, _composition_args})
         if (pipeline)
             SDL_ReleaseGPUComputePipeline(_device->handle(), pipeline);
+#endif
     release_gi_pipelines();
     if (_compare_sampler) {
         SDL_ReleaseGPUSampler(_device->handle(), _compare_sampler);

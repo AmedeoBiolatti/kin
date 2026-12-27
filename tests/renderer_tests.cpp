@@ -215,8 +215,15 @@ void test_independent_effects(kin::Window& window) {
         }
         if (missing("cluster_cull.comp.spv"))
             assert(!supported.gpu_driven_clusters && !supported.occlusion_culling);
-        if (missing("particle.vert.spv"))
-            assert(!supported.particles && !supported.gpu_particles && !supported.surface_particles);
+        const bool no_particles = missing("particle.vert.spv");
+        if (no_particles) {
+            assert(!supported.particles && !supported.gpu_particles && !supported.soft_particles &&
+                   !supported.surface_particles && !supported.surface_soft_particles && !supported.particle_shadows);
+            assert(!three.create_gpu_particles({}));
+            kin::ParticleSprite3D sprite{};
+            assert(scene.draw_particles({}, std::span{&sprite, 1}));
+            scene.weather.rain.intensity = 1;
+        }
         if (missing("mesh_light.frag.spv"))
             assert(!supported.local_shadows && !supported.local_shadow_pass);
         if (missing("glow_down.comp.spv"))
@@ -247,6 +254,10 @@ void test_independent_effects(kin::Window& window) {
         assert((three.debug_stats().ao_dispatches > 0) == ao);
         assert((three.debug_stats().contact_dispatches > 0) == contact);
         assert((three.debug_stats().taa_dispatches > 0) == caps.temporal_aa);
+        if (no_particles) {
+            const auto& stats = three.debug_stats();
+            assert(stats.particles_drawn == 0 && stats.particle_batches == 0 && stats.weather_particles == 0);
+        }
         if (scene.global_illumination.enabled) {
             assert(!three.global_illumination_lit(view) && three.debug_stats().gi_dispatches == 0);
             kin::GiScene3D voxels;

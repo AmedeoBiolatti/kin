@@ -1009,6 +1009,7 @@ void GpuRenderer3D::resolve_history(FrameCtx& ctx) {
             }
         }
         std::swap(view->_taa_last, view->_taa_now);
+#ifndef KIN_OMIT_GPU_PARTICLES
         view->_taa_particles.swap(_particle_history_now);
         // Snapshot the raw ring slots after this view's consumers. Each view owns
         // its previous draw, even with several updates or other views in between.
@@ -1033,6 +1034,7 @@ void GpuRenderer3D::resolve_history(FrameCtx& ctx) {
             if (copy)
                 SDL_EndGPUCopyPass(copy);
         }
+#endif
         view->_taa_shadow_revision = ctx.shadow_revision;
         view->_taa_coverage_key = ctx.coverage_key;
         if (ctx.velocity_drawn) {
