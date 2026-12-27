@@ -1,14 +1,12 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <kin/ecs/physics3d.hpp>
 #include <kin/ecs/scene3d.hpp>
 #include <kin/renderer/color_grading.hpp>
 
 namespace kin {
 
 void register_scene3d_settings(EcsWorld& world);
-void register_character3d_components(EcsWorld& world);
 void register_particle3d_components(EcsWorld& world);
 void register_surface_details3d_components(EcsWorld& world);
 
@@ -289,98 +287,6 @@ void register_render3d_components(EcsWorld& world) {
     };
     light_fields.template operator()<PointLight3D>("PointLight3D");
     light_fields.template operator()<SpotLight3D>("SpotLight3D");
-}
-
-void register_physics3d_components(EcsWorld& world) {
-    register_character3d_components(world);
-    auto& registry = world.components();
-    if (!registry.find("Collider3D"))
-        registry.native<Collider3D>("Collider3D")
-            .property<std::string>(
-                "kind",
-                [](const Collider3D& collider) {
-                    switch (collider.kind) {
-                    case Collider3D::Kind::Box:
-                        return std::string("box");
-                    case Collider3D::Kind::Sphere:
-                        return std::string("sphere");
-                    case Collider3D::Kind::Capsule:
-                        return std::string("capsule");
-                    case Collider3D::Kind::Cylinder:
-                        return std::string("cylinder");
-                    default:
-                        return std::string("runtime_shape");
-                    }
-                },
-                [](Collider3D& collider, const std::string& kind) {
-                    if (kind == "box")
-                        collider.kind = Collider3D::Kind::Box;
-                    else if (kind == "sphere")
-                        collider.kind = Collider3D::Kind::Sphere;
-                    else if (kind == "capsule")
-                        collider.kind = Collider3D::Kind::Capsule;
-                    else if (kind == "cylinder")
-                        collider.kind = Collider3D::Kind::Cylinder;
-                    else
-                        return false;
-                    return true;
-                })
-            .choices({"box", "sphere", "capsule", "cylinder"})
-            .field("asset", &Collider3D::asset)
-            .asset_type("Collider3D")
-            .description(
-                "A kin.collider3d/1 recipe (.kincollider): a hull, a mesh or a compound, in place of the kind's shape.")
-            .field("half_extents", &Collider3D::half_extents)
-            .units("m")
-            .field("radius", &Collider3D::radius)
-            .units("m")
-            .field("half_height", &Collider3D::half_height)
-            .units("m")
-            .field("offset", &Collider3D::offset)
-            .field("rotation", &Collider3D::rotation)
-            .field("scale", &Collider3D::scale);
-    if (!registry.find("RigidBody3D"))
-        registry.native<RigidBody3D>("RigidBody3D")
-            .property<std::string>(
-                "motion",
-                [](const RigidBody3D& body) {
-                    return std::string(body.motion == Body3DMotion::Dynamic     ? "dynamic"
-                                       : body.motion == Body3DMotion::Kinematic ? "kinematic"
-                                                                                : "static");
-                },
-                [](RigidBody3D& body, const std::string& motion) {
-                    if (motion == "dynamic")
-                        body.motion = Body3DMotion::Dynamic;
-                    else if (motion == "kinematic")
-                        body.motion = Body3DMotion::Kinematic;
-                    else if (motion == "static")
-                        body.motion = Body3DMotion::Static;
-                    else
-                        return false;
-                    return true;
-                })
-            .choices({"static", "dynamic", "kinematic"})
-            .field("mass", &RigidBody3D::mass)
-            .units("kg")
-            .field("density", &RigidBody3D::density)
-            .field("friction", &RigidBody3D::friction)
-            .field("restitution", &RigidBody3D::restitution)
-            .field("linear_damping", &RigidBody3D::linear_damping)
-            .field("angular_damping", &RigidBody3D::angular_damping)
-            .field("gravity_factor", &RigidBody3D::gravity_factor)
-            .field("sensor", &RigidBody3D::sensor)
-            .field("allow_sleeping", &RigidBody3D::allow_sleeping)
-            .field("continuous", &RigidBody3D::continuous)
-            .field("linear_velocity", &RigidBody3D::linear_velocity)
-            .field("angular_velocity", &RigidBody3D::angular_velocity)
-            .property<u32>(
-                "layer", [](const RigidBody3D& body) { return u32(body.layer); },
-                [](RigidBody3D& body, const u32& layer) {
-                    if (layer >= 32 && layer != layers3d::Auto)
-                        return false;
-                    body.layer = u8(layer);
-                    return true;
-                });
 }
 
 static std::vector<std::string> resolve_render3d_assets_impl(EcsWorld& world, Assets3D& assets,

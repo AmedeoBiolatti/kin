@@ -14,6 +14,12 @@ SDL_Renderer (and in headless runs without `KIN_RENDER_BACKEND=gpu`) meshes
 come back empty and a view shows only its background, so a game still runs
 and its state can still be tested.
 
+For native ECS rendering, link `kin::engine` and include `<kin/ecs/scene3d.hpp>`.
+Call `register_render3d_components(world)`, then use `WorldRenderState3D` to
+propagate transforms and collect draws into a `Scene3D`. This works with
+`KIN_ENABLE_SCENE3D_RUNTIME=OFF`, `KIN_ENABLE_PHYSICS3D=OFF` and
+`KIN_ENABLE_SCRIPTING=OFF`. Register physics components separately when using Jolt.
+
 For a game, use `SceneSession3D` to own the world, scene lifecycle, frame stages and view. The
 [camp walkthrough](#owning-a-3d-scene-session) shows loading, authored components, physics and error reporting;
 `examples/camp_walk` and `examples/projectile_range` are the starting points.
