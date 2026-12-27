@@ -1,6 +1,6 @@
 name: Compiler cache
 description: >-
-  Restores ccache's compiles for this job and, on pushes, saves them. CMake picks
+  Restores ccache's compiles for this job and refreshes them on main. CMake picks
   ccache up from the CMAKE_C_COMPILER_LAUNCHER and CMAKE_CXX_COMPILER_LAUNCHER
   environment variables this action sets, for every configure that follows, so
   presets and -D arguments need no change.
@@ -10,7 +10,9 @@ inputs:
     required: true
   max-size:
     description: ccache's size limit. The repository's caches share 10 GB.
-    default: 400M
+  save:
+    description: Set to false for additional jobs reading the same cache.
+    default: 'true'
 
 runs:
   using: composite
@@ -21,13 +23,13 @@ runs:
       env:
         KEY: ${{ inputs.key }}
       run: echo "value=${KEY//[^A-Za-z0-9 ._()-]/-}" >> "$GITHUB_OUTPUT"
-    # Pull requests reuse main's cache and never save one: a branch's caches
-    # cannot be read by other branches, so saving them would only crowd main's out.
+    # Branch and tag caches cannot be read by other branches. Keep space for
+    # one working set per configuration on main, shared by all pull requests.
     - uses: hendrikmuhs/ccache-action@v1.2
       with:
         key: ${{ steps.key.outputs.value }}
-        max-size: ${{ inputs.max-size }}
-        save: ${{ github.event_name == 'push' }}
+        max-size: ${{ inputs.max-size || '400M' }}
+        save: ${{ inputs.save == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     - name: Use ccache for CMake builds
       shell: bash
       run: |

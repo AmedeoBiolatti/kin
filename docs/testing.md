@@ -157,14 +157,19 @@ default, registers every test. `config` leaves out the tests listed in
 animation, pathfinding, prefabs, ...) and the Python checks of the tools, whose results
 cannot depend on how kin is configured.
 
-CI uses `config` for the builds that exist to check one set of options (the minimal
-shipping build, the software-renderer and compact exports, direct SDL on Windows). They
-build with link-time optimization, where every test executable costs a link of the
-whole engine, and the default builds (`Linux GCC`, `Linux Clang`, `Windows MSVC`, the
-2D-only build) already run the same tests. A test whose outcome can depend on an option
-must not be added to the list: one that reads a `KIN_ENABLE_*` macro, or goes through the
-renderer, image or font support, the platform layer, a shipping feature or a component.
+CI uses `config` for the builds that check one set of options (the minimal
+shipping build, the software-renderer and compact exports, direct SDL on Windows).
+The default builds (`Linux GCC`, `Linux Clang`, `Windows MSVC` and the 2D-only
+build) already run the independent tests. Keep option-dependent tests off the
+list. These include tests that read a `KIN_ENABLE_*` macro or use the renderer,
+image or font support, the platform layer, a shipping feature or a component.
 A new test is registered in every build until someone lists it.
+
+On branch pushes and pull requests, Windows runs the compact `config` suite
+without link-time optimization (LTO). MSVC would otherwise optimize the engine
+again for each test executable. CI then enables LTO in the same build and reruns
+the Hex demo, compact renderer, desktop package and release policy checks.
+Manual and release runs keep LTO on for the entire compact suite.
 
 ## Failure Workflow
 
