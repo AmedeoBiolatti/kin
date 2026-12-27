@@ -3575,6 +3575,8 @@ kin::register_light3d_components(world);
 Include the model group for authored transforms. Use the full registration
 call for skinned meshes, animators, mirrors, portals, terrain or reflection
 probes. Calling it after individual groups adds the missing components.
+Finish registration before creating render state or adding these components
+to entities. Flecs fixes their inheritance policy once they are in use.
 The static linker can omit unused groups as long as the executable never
 calls full registration, directly or through the built-in editor setup.
 

@@ -96,7 +96,9 @@ def run_player(root, temp, identity, content, args, report):
         (temp / key).mkdir()
         env[key] = str(temp / key)
     if os.name == "nt":
-        env["PATH"] = os.pathsep.join([str(Path(env["SystemRoot"]) / "System32"), env["SystemRoot"]])
+        # Windows environment lookups ignore case. The plain dict copy has uppercase keys.
+        system_root = os.environ["SystemRoot"]
+        env["PATH"] = os.pathsep.join([str(Path(system_root) / "System32"), system_root])
     # Dev builds also know the absolute source tree. Exercise the exported bytes.
     if content and not identity.get("static_runtime"):
         env["KIN_CONTENT"] = str(content)

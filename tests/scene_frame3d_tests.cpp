@@ -238,6 +238,8 @@ void light_fields() {
     register_light3d_components(world);
     register_scene3d_settings(world);
     assert(!world.components().find("ModelRenderer3D"));
+    register_render3d_components(world);
+    assert(world.components().find("ModelRenderer3D"));
     WorldRenderState3D rendering{world};
     const auto lamp = world.entity("lamp").set(Transform3D{}).set(PointLight3D{});
     auto environment = world.entity("environment").set(SceneEnvironment3D{});
@@ -248,8 +250,6 @@ void light_fields() {
     assert(!fields.patch_field(environment, "SceneEnvironment3D", "sun_color",
                                Vec3f{std::numeric_limits<float>::quiet_NaN(), 1, 1}));
     assert((lamp.get<PointLight3D>()->color == LinearRgb{4.0f, 0.5f, 0.125f}));
-    register_render3d_components(world);
-    assert(fields.find("ModelRenderer3D"));
     const auto snapshot = fields.snapshot(lamp, "PointLight3D");
     assert(snapshot);
     const auto color =

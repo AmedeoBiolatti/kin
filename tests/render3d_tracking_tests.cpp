@@ -115,6 +115,9 @@ int main() {
     struct Fake final : IMeshBackend3D {};
     const Mesh3D mesh{std::make_shared<Fake>(), 8, 36, {{-1, -1, -1}, {1, 1, 1}}};
     kin::EcsWorld world;
+    register_model3d_components(world);
+    assert(world.components().find("ModelRenderer3D") && !world.components().find("Animator3D"));
+    assert(!world.components().find("PointLight3D") && !world.components().find("SceneEnvironment3D"));
     WorldRenderState3D state{world, WorldRenderState3D::without_animation};
     state.mutation_mode(SceneMutationMode3D::Tracked);
     std::vector<flecs::entity> entities;
@@ -147,9 +150,6 @@ int main() {
     assert(scene.draws()[0].batch.instances()[0].transform.m[13] == 2);
     old.clear();
     // Static imported-style model parts share the incremental path and preserve part transforms.
-    register_model3d_components(world);
-    assert(world.components().find("ModelRenderer3D") && !world.components().find("Animator3D"));
-    assert(!world.components().find("PointLight3D") && !world.components().find("SceneEnvironment3D"));
     auto model = std::make_shared<Model3D>();
     model->parts.push_back({.mesh = mesh, .transform = Mat4f::translation({1, 0, 0})});
     model->parts.push_back({.mesh = mesh, .transform = Mat4f::translation({0, 2, 0})});
