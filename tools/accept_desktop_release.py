@@ -34,6 +34,30 @@ def abi(root, maximum_glibc, maximum_glibcxx, enforce=True):
     return {key:'.'.join(map(str,value)) for key,value in measured.items()}
 
 
+def private_paths(root, folder):
+    """No program or library names `folder`, where it was built."""
+    wanted=str(folder).replace('\\','/').lower().encode()
+    for path in sorted(root.rglob('*')):
+        if not path.is_file(): continue
+        data=path.read_bytes()
+        if data[:4]!=b'\x7fELF' and data[:2]!=b'MZ': continue
+        data=data.replace(b'\\',b'/').lower()
+        at=data.find(wanted)
+        if at>=0:
+            text=re.match(rb'[\x20-\x7e]*',data[at:at+240]).group().decode()
+            raise ValueError(f'{path.name} names a folder of the build machine: {text}')
+
+
+def control_flow_guard(binary):
+    """A Windows program is linked with Control Flow Guard and relocatable."""
+    data=binary.read_bytes()
+    if data[:2]!=b'MZ': raise ValueError('Not a Windows program: '+binary.name)
+    header=int.from_bytes(data[0x3c:0x40],'little')
+    if data[header:header+4]!=b'PE\0\0': raise ValueError('Not a Windows program: '+binary.name)
+    flags=int.from_bytes(data[header+24+70:header+24+72],'little') # DllCharacteristics
+    if not flags&0x4000 or not flags&0x40: raise ValueError(f'{binary.name} has no Control Flow Guard (flags {flags:#x})')
+
+
 def accept(package, output, backend='software', expected_revision=None, require_clean=False, require_readonly=False, video_driver=None, smoke_only=False):
     from PIL import Image
     archive=package.resolve();output=output.resolve();output.mkdir(parents=True,exist_ok=True)
@@ -94,6 +118,8 @@ def accept(package, output, backend='software', expected_revision=None, require_
                 raise ValueError('Player platform policy differs from the acceptance policy')
             if policy['id']!='desktop-v1' or sha(root/'PLATFORM.json')!=release['contract_sha256']:
                 raise ValueError('Platform policy mismatch')
+            private_paths(root,Path(__file__).resolve().parents[1])
+            if os.name=='nt': control_flow_guard(binary)
             if os.name!='nt':
                 abi_result=abi(root,policy['linux']['maximum_glibc'],policy['linux']['maximum_glibcxx'],enforce=not smoke_only)
             else:

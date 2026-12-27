@@ -15,7 +15,7 @@ import zipfile
 sys.dont_write_bytecode=True
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'tools'))
-from accept_desktop_release import extract, abi, readonly, snapshot
+from accept_desktop_release import extract, abi, control_flow_guard, private_paths, readonly, snapshot
 from check_bundled_fonts import check
 from content_pack import extract_content_pack
 import game_quality
@@ -329,6 +329,27 @@ class ReleaseAcceptanceTests(unittest.TestCase):
             with self.assertRaises(ValueError): abi(self.root,'2.39','3.4.33')
             read.side_effect=['ARM','']
             with self.assertRaises(ValueError): abi(self.root,'2.39','3.4.33')
+
+    def test_programs_name_no_build_folder(self):
+        (self.root/'game').write_bytes(b'\x7fELF..\0./engine/log.cpp\0')
+        (self.root/'notes.txt').write_bytes(b'/home/ci/kin/readme') # (not a program)
+        private_paths(self.root,Path('/home/ci/kin'))
+        for data in (b'\x7fELF..\0/home/ci/kin/engine/log.cpp\0', b'MZ..\0\\Home\\CI\\kin\\game.pdb\0'):
+            (self.root/'game').write_bytes(data)
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError,'game names a folder.*/home/ci/kin/'):
+                private_paths(self.root,Path('/home/ci/kin'))
+
+    def test_control_flow_guard_flag(self):
+        def program(flags):
+            data=bytearray(0x200);data[:2]=b'MZ';data[0x3c]=0x80;data[0x80:0x84]=b'PE\0\0'
+            data[0x80+24+70:0x80+24+72]=flags.to_bytes(2,'little')
+            (self.root/'game.exe').write_bytes(data);return self.root/'game.exe'
+        control_flow_guard(program(0xc160))
+        for flags in (0x8160,0x4000):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError,'Control Flow Guard'):
+                control_flow_guard(program(flags))
+        (self.root/'game.exe').write_bytes(b'\x7fELF')
+        with self.assertRaises(ValueError): control_flow_guard(self.root/'game.exe')
 
     def test_readonly_roundtrip(self):
         import os

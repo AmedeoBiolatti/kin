@@ -10,7 +10,9 @@ endif()
 # MSVC debug information for packaged symbols. /Zi writes every compile to a
 # shared PDB, which ccache cannot cache and parallel compiles under Ninja contend
 # for; /Z7 keeps it in the object files and the link writes the one PDB that ships.
-if(CMAKE_C_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER)
+# A shipping build needs /Z7 too: /pathmap below also renames the PDB an object
+# points to, and the linker leaves out the debug information it cannot find.
+if(KIN_SHIPPING OR CMAKE_C_COMPILER_LAUNCHER OR CMAKE_CXX_COMPILER_LAUNCHER)
     set(KIN_MSVC_DEBUG_INFORMATION /Z7 CACHE INTERNAL "MSVC debug information format")
 else()
     set(KIN_MSVC_DEBUG_INFORMATION /Zi CACHE INTERNAL "MSVC debug information format")
@@ -28,6 +30,50 @@ if(KIN_ENABLE_LTO AND KIN_BUILD_TESTS AND NOT KIN_LTO_TESTS AND CMAKE_CXX_COMPIL
 else()
     set(KIN_LTO_FAT_OBJECTS OFF CACHE INTERNAL "Objects keep their normal code beside the LTO form")
 endif()
+
+# "folder=name" for the folders of this machine that a program's sources come from, the inner ones last: of several that
+# match, GCC and Clang take the last given (and MSVC the first).
+function(_kin_release_source_names out)
+    get_filename_component(kin "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/.." ABSOLUTE)
+    set(names "${kin}=kin" "${CMAKE_SOURCE_DIR}=." "${CMAKE_BINARY_DIR}=build")
+    if(FETCHCONTENT_BASE_DIR)
+        list(APPEND names "${FETCHCONTENT_BASE_DIR}=deps")
+    endif()
+    get_cmake_property(cached CACHE_VARIABLES)
+    list(FILTER cached INCLUDE REGEX "^FETCHCONTENT_SOURCE_DIR_.+")
+    foreach(variable IN LISTS cached)
+        if(${variable})
+            string(REGEX REPLACE "^FETCHCONTENT_SOURCE_DIR_" "" name "${variable}")
+            string(TOLOWER "${name}" name)
+            list(APPEND names "${${variable}}=deps/${name}")
+        endif()
+    endforeach()
+    set(${out} "${names}" PARENT_SCOPE)
+endfunction()
+
+# What a program for players has besides (KIN_SHIPPING): no folder of the machine that built it, and on Windows
+# Control Flow Guard. GCC's and Clang's debug information keeps the folders: it is packaged apart, for the developer.
+# MSVC has one option for both, so its PDB has the short names.
+function(_kin_apply_shipping_policy target)
+    _kin_release_source_names(names)
+    foreach(entry IN LISTS names)
+        target_compile_options(${target} PRIVATE
+            "$<$<OR:$<COMPILE_LANG_AND_ID:C,GNU,Clang>,$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>>:-fmacro-prefix-map=${entry}>")
+    endforeach()
+    if(MSVC AND NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+        set(maps)
+        list(REVERSE names)
+        foreach(entry IN LISTS names)
+            string(REGEX MATCH "^(.*)=([^=]*)$" matched "${entry}")
+            file(TO_NATIVE_PATH "${CMAKE_MATCH_1}" folder)
+            list(APPEND maps "/pathmap:${folder}=${CMAKE_MATCH_2}")
+        endforeach()
+        target_compile_options(${target} PRIVATE
+            "$<$<COMPILE_LANGUAGE:C,CXX>:/guard:cf;/experimental:deterministic;${maps}>")
+        # The program names its debug file, by its whole path unless told otherwise.
+        target_link_options(${target} PRIVATE /guard:cf "/PDBALTPATH:%_PDB%")
+    endif()
+endfunction()
 
 function(kin_apply_release_policy target)
     get_target_property(applied ${target} KIN_RELEASE_POLICY_APPLIED)
@@ -68,6 +114,9 @@ function(kin_apply_release_policy target)
         elseif(MSVC)
             target_link_options(${target} PRIVATE "$<${optimized}:/OPT:REF;/OPT:ICF>")
         endif()
+    endif()
+    if(KIN_SHIPPING)
+        _kin_apply_shipping_policy(${target})
     endif()
     if(KIN_PACKAGE_DEBUG_SYMBOLS)
         # Add debug information without changing Release/MinSizeRel optimization.
