@@ -585,10 +585,15 @@ if(KIN_EXPERIMENTAL_3D)
             INCLUDE_DIRECTORIES "${xatlas_SOURCE_DIR}/source/xatlas")
         set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};xatlas.txt|${xatlas_SOURCE_DIR}/LICENSE" CACHE INTERNAL "")
     endif()
-    target_sources(kin_engine PRIVATE src/render3d/model.cpp src/render3d/assets3d.cpp src/render3d/material_asset3d.cpp src/render3d/material_graph3d.cpp src/render3d/material_import3d.cpp src/render3d/material_import_unity3d.cpp src/render3d/material_import_unreal3d.cpp src/render3d/image_decode3d.cpp src/render3d/import_decode.c src/render3d/model_batch3d.cpp src/render3d/mesh_lod.cpp src/render3d/mesh_clusters.cpp
-                                      src/render3d/skeleton.cpp src/render3d/animation3d.cpp src/render3d/ik.cpp src/render3d/feet3d.cpp
-                                      src/render3d/gait3d.cpp src/render3d/retarget3d.cpp src/render3d/clip_library3d.cpp
-                                      src/render3d/spring3d.cpp src/render3d/clip_library_load3d.cpp)
+    target_sources(kin_engine PRIVATE
+        src/render3d/model.cpp src/render3d/assets3d.cpp src/render3d/asset_preload3d.cpp
+        src/render3d/material_asset3d.cpp src/render3d/material_graph3d.cpp src/render3d/material_import3d.cpp
+        src/render3d/material_import_unity3d.cpp src/render3d/material_import_unreal3d.cpp
+        src/render3d/image_decode3d.cpp src/render3d/import_decode.c src/render3d/model_batch3d.cpp
+        src/render3d/mesh_lod.cpp src/render3d/mesh_clusters.cpp
+        src/render3d/skeleton.cpp src/render3d/animation3d.cpp src/render3d/ik.cpp src/render3d/feet3d.cpp
+        src/render3d/gait3d.cpp src/render3d/retarget3d.cpp src/render3d/clip_library3d.cpp
+        src/render3d/spring3d.cpp src/render3d/clip_library_load3d.cpp)
     # Keep model use separate from import so static linking can omit glTF and asset loading.
     target_sources(kin_engine PRIVATE
         src/render3d/model_runtime3d.cpp src/render3d/model_draw3d.cpp src/render3d/model_morphs3d.cpp)

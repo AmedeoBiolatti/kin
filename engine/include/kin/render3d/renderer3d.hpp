@@ -41,6 +41,8 @@ class Renderer2D;
 class Assets3D;
 class BakeCache;
 struct BakedLightingData3D;
+struct MeshBuild3D;
+struct MeshBuildInputs3D;
 
 // A picture a 3D scene is drawn into (colour and depth), laid into the frame
 // with Renderer2D::draw_texture(view.texture(), rect). Cheap to copy (copies
@@ -152,6 +154,14 @@ public:
     // the meshes made while it is set (Assets3D and load_model make theirs through create_mesh, and use it too).
     void set_bake_cache(BakeCache* cache) { _bake_cache = cache; }
     BakeCache* bake_cache() const { return _bake_cache; }
+    // The layouts create_mesh takes lightmap UVs from where they are asked for (MeshOptions3D::lightmap_uv), instead of
+    // laying them out: a bake's (load_lightmap_layouts), so that its lightmaps fall where they were baked. A mesh they
+    // have none for is laid out as without them, and counted. resolve_render3d_assets sets the scene's bake's while it
+    // loads its models. Null (the default): none.
+    void set_lightmap_layouts(std::shared_ptr<const LightmapLayouts3D> layouts) {
+        _lightmap_layouts = std::move(layouts);
+    }
+    u64 lightmap_layouts_missed() const { return _lightmap_layouts_missed; }
     // A view `size` pixels (at least 1 x 1). Where 3D isn't available, a
     // render target that render() fills with the background.
     Result3D<View3D> create_view(Vec2i size, const ViewOptions3D& options = {});
@@ -355,6 +365,9 @@ private:
     // Clusters use welded GPU buffers but keep the original mesh's bounds and counts.
     Mesh3D upload_mesh(const MeshData3D& data, const MeshData3D& buffers, const MeshLodChain3D* chain = nullptr,
                        std::shared_ptr<const MeshClusters3D> clusters = {});
+    // Its two halves (src/render3d/mesh_build3d.hpp): what is built from the mesh, on any thread, and the upload.
+    MeshBuildInputs3D mesh_build_inputs() const;
+    Mesh3D upload_built_mesh(const MeshData3D& data, MeshBuild3D build);
     bool render_operation(View3D& view, const Scene3D& scene, const View3D* lit_by);
     View3D create_view_operation(Vec2i size, const ViewOptions3D& options = {});
     Model3D load_model_operation(const std::filesystem::path& path, const MeshOptions3D& options);
@@ -374,9 +387,9 @@ private:
     bool read_cluster_draws_operation(View3D& view, std::vector<ClusterDraw3D>& out);
     bool read_gi_scene_operation(View3D& view, GiScene3D& out);
     friend class Assets3D;
+    friend class AssetPreload3D;
     Model3D load_model_shared(const std::filesystem::path& path, const MeshOptions3D& options, std::string* error,
                               Assets3D* assets);
-    void warn_refused_bake(bool restored);
     // A mesh with morph targets from `source` (shared), at weights 0, then at `weights`.
     Mesh3D upload_morph_mesh(std::shared_ptr<const MeshData3D> source, std::span<const f32> weights);
     bool apply_morph_weights(const Mesh3D& mesh, std::span<const f32> weights);
@@ -386,6 +399,8 @@ private:
     RenderDebugStats3D _stats{};
     Diagnostics3D _errors;
     BakeCache* _bake_cache = nullptr;
+    std::shared_ptr<const LightmapLayouts3D> _lightmap_layouts;
+    u64 _lightmap_layouts_missed = 0;
     bool _warned = false;
     bool _bake_warned = false;
 };

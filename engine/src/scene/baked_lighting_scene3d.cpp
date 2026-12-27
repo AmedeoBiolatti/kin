@@ -237,6 +237,7 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
     // Read back once a mesh, however many copies of it stand about.
     std::unordered_map<const IMeshBackend3D*, const MeshData3D*> read_meshes;
     std::vector<BakeSurface3D> surfaces;
+    LightmapLayouts3D layouts; // of the meshes that had no lightmap UVs of their own
     Pictures pictures{renderer, {}};
     const auto add = [&](Entity& owner, const Mesh3D& mesh, const Mat4f& transform, const Material3D& material,
                          Color tint, bool lightmapped, f32 texel_scale) -> bool {
@@ -261,6 +262,9 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
         surface.transform = transform;
         material_light(material, tint, pictures, surface);
         surface.lightmapped = lightmapped && surface.mesh->lightmapped();
+        if (const auto& layout = mesh.backend()->lightmap_layout;
+            surface.lightmapped && layout && std::ranges::find(layouts, layout) == layouts.end())
+            layouts.push_back(layout);
         surface.texel_scale = texel_scale;
         surface.double_sided = material.double_sided;
         surface.blend = material.blend;
@@ -348,6 +352,7 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
     out.probes = std::move(baked->probes);
     out.stats = baked->stats;
     out.made_from = bake_inputs(world, settings);
+    out.layouts = std::move(layouts);
     std::vector<u32> first(entities.size(), 0);
     for (std::size_t e = 0; e < entities.size(); ++e) {
         first[e] = static_cast<u32>(out.placements.size());

@@ -9,6 +9,13 @@ releases may change APIs.
 
 ### Added
 
+- 3D scenes load [in the background](rendering_3d.md#loading-a-scene-in-the-background): `SceneSession3D::begin_prepare`
+  reads and readies a scene's models on a `JobSystem`, and `pump_prepare` sends them to the GPU a few milliseconds a
+  frame, while a loading screen or the scene before goes on. `AssetPreload3D` does it for a list of models. `Assets3D`
+  remembers 1,024 models and 4,096 textures by default (128 and 512 before), enough for a large scene.
+- A scene's baked lighting keeps the lightmap UVs laid out for its models (`layouts.bin`), and the game uses them instead
+  of laying them out at every start: it loads sooner, and the lightmaps fall where they were baked on every machine. A
+  model changed since the bake is named in the log. **Bake a scene once more to add them**; older bakes load as before.
 - [Compressed textures in packs](shipping.md#compressed-textures): `kin_game(... COMPRESS_TEXTURES "*_normal.png=normal")`
   (`kin_pack create ... --texture`) holds a game's images as BC7 or BC5, a quarter of the graphics memory and nothing to
   decode, under their own names. An image that would show the difference is kept as it is. `load_texture_image` and
@@ -88,6 +95,8 @@ releases may change APIs.
 
 ### Changed
 
+- Content files outside a pack are read whole and not a byte at a time: the Bistro's models and textures load in 2.6 s
+  and not 3.9.
 - 3D games start sooner with a cold driver cache (a player's first start). The renderer's compute pipelines are made on
   four threads at once on desktop Vulkan, and global illumination's only with the first scene that has it, or by
   `Renderer3D::warm_up`.

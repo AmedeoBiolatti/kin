@@ -254,9 +254,13 @@ struct SceneFieldEdit3D {
     ComponentFieldValue value;
 };
 
+// SceneSession3D::pump_prepare: no scene is being prepared, it is, it is ready to activate, or it failed (told once, in
+// diagnostics(); then None).
+enum class ScenePreparing3D : u8 { None, Loading, Ready, Failed };
+
 // Authored 3D scene ownership and transactional replacement. The renderer
 // and renderer-scoped Assets3D must outlive this object and retained handles.
-// Synchronous, renderer-thread-only. No background jobs or implicit file polling.
+// Synchronous, renderer-thread-only, but for begin_prepare. No implicit file polling.
 // Headless with a renderer that has no 3D (Renderer3D::available() false: a server,
 // a test without a GPU): everything but drawing runs the same, on CPU-only models
 // (Assets3D::load_model); there is no view, and render() and pick() fail with
@@ -278,6 +282,20 @@ public:
     Status3D prepare(const std::filesystem::path& scene, bool refresh_all_assets = false);
     Status3D activate();
     Status3D load(const std::filesystem::path& scene, bool refresh_all_assets = false);
+    // prepare, while the active scene (or a loading screen) goes on: the scene file is read at once, its models are
+    // read on `jobs` (which must outlive it) and sent to the GPU a little a frame (AssetPreload3D), and the rest is
+    // done as they are ready. One at a time: a prepare, a load, cancel or unload drops it.
+    //
+    //   session.begin_prepare("levels/harbour.kinscene", jobs);
+    //   ... each frame: switch (session.pump_prepare()) {
+    //         case ScenePreparing3D::Ready: session.activate(); break;     // the swap, at once
+    //         case ScenePreparing3D::Failed: show(session.diagnostics()); break;
+    //         default: draw_loading_screen(session.prepare_progress()); }
+    Status3D begin_prepare(const std::filesystem::path& scene, JobSystem& jobs);
+    // Goes on for about `budget_ms`; the frame its models are all there takes longer (what else the scene has: bodies,
+    // scripts, shaders). Outside a frame, as prepare. Ready until it is activated or dropped.
+    ScenePreparing3D pump_prepare(f32 budget_ms = 4.0f);
+    f32 prepare_progress() const; // 0 to 1
     Status3D cancel();
     Status3D unload();
     Status3D reload(bool refresh_all_assets = false);

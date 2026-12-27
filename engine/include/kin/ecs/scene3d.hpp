@@ -161,4 +161,16 @@ Status3D resolve_particles3d_assets(EcsWorld& world, Assets3D& assets, ParticleL
 Status3D resolve_render3d_assets(EcsWorld& world, Assets3D& assets, ParticleLimits3D particles = {},
                                  std::span<const EcsId> entities = {});
 
+// The models resolve_render3d_assets loads for `world`, each once, as it asks for them: to load them ahead
+// (AssetPreload3D; SceneSession3D::begin_prepare does).
+struct SceneModels3D {
+    struct Model {
+        std::string path;
+        MeshOptions3D options;
+    };
+    std::vector<Model> models;
+    std::shared_ptr<const LightmapLayouts3D> lightmap_layouts; // its bake's
+};
+SceneModels3D scene_models3d(EcsWorld& world, const std::filesystem::path& content_root);
+
 } // namespace kin

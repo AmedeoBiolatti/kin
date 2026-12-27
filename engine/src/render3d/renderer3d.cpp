@@ -1,4 +1,5 @@
 #include "explain3d.hpp"
+#include "mesh_build3d.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -111,10 +112,7 @@ bool Renderer3D::validate_mesh(const MeshData3D& data) {
 }
 
 bool Renderer3D::can_upload_mesh(const MeshData3D& data) {
-    const std::size_t vertices = data.vertices.size();
-    const std::size_t indices = data.indices.empty() ? vertices : data.indices.size();
-    if (vertices > std::numeric_limits<u32>::max() / sizeof(MeshVertex3D) ||
-        indices > std::numeric_limits<u32>::max() / 4) {
+    if (!mesh_fits_buffers(data)) {
         fail3d(_errors, "Renderer3D::create_mesh", "mesh too big for one buffer");
         KIN_LOG_WARN("render", "3D: mesh not made: too big for one buffer");
         return false;

@@ -1,4 +1,5 @@
 #include "model_bounds3d.hpp"
+#include "model_loading3d.hpp"
 
 #include <kin/assets/bake_cache.hpp>
 #include <kin/assets/content.hpp>
@@ -23,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -1315,105 +1317,139 @@ void add_source(std::vector<std::filesystem::path>& files, const std::filesystem
     files.push_back((path.parent_path() / decoded).lexically_normal());
 }
 
-class Loader {
+class Loader final : public ModelLoading3D {
 public:
-    using TextureResolver =
-        std::function<Texture(const std::filesystem::path&, u32, bool, bool, const std::function<Texture()>&)>;
     Loader(Renderer3D& r3d, std::filesystem::path path, TextureResolver resolver = {})
         : _r3d(r3d), _path(std::move(path)), _resolve_texture(std::move(resolver)) {}
 
-    using MeshUploader = std::function<Result3D<Mesh3D>(const MeshData3D&)>;
-    Model3D load(std::string& error, const MeshUploader& upload) {
-        const std::optional<std::string> bytes = read_content_file(_path);
+    bool read(std::string& error, const Ahead* ahead) override {
+        std::optional<std::string> bytes = read_content_file(_path);
         if (!bytes) {
             error = "cannot read " + _path.string();
-            return {};
+            return false;
         }
-        const auto owned = parse_gltf(*bytes, _path, error);
-        if (!owned) {
-            return {};
+        _bytes = std::move(*bytes);
+        _gltf = parse_gltf(_bytes, _path, error);
+        if (!_gltf) {
+            return false;
         }
-        _data = owned.get();
-        Model3D model;
-        model.source_files.push_back(_path.lexically_normal());
+        _data = _gltf.get();
+        _model.source_files.push_back(_path.lexically_normal());
         for (cgltf_size i = 0; i < _data->buffers_count; ++i)
-            add_source(model.source_files, _path, _data->buffers[i].uri);
+            add_source(_model.source_files, _path, _data->buffers[i].uri);
         for (cgltf_size i = 0; i < _data->images_count; ++i)
-            add_source(model.source_files, _path, _data->images[i].uri);
-        std::ranges::sort(model.source_files);
-        model.source_files.erase(std::unique(model.source_files.begin(), model.source_files.end()),
-                                 model.source_files.end());
+            add_source(_model.source_files, _path, _data->images[i].uri);
+        std::ranges::sort(_model.source_files);
+        _model.source_files.erase(std::unique(_model.source_files.begin(), _model.source_files.end()),
+                                  _model.source_files.end());
         GltfReader reader{_data, _path.string(), &_issues};
-        struct Pending {
-            ModelPartData3D part;
-            const cgltf_material* material;
-        };
-        std::vector<Pending> pending;
         ModelData3D read = reader.read([&](ModelPartData3D&& part, const cgltf_material* material) {
-            pending.push_back({std::move(part), material});
+            _pending.push_back({std::move(part), material, {}, {}});
         });
         // Validate the complete asset before allocating any meshes or resolving materials.
         // In particular, a rejected last primitive must not upload earlier ones.
         if (!_issues.empty()) {
             error = diagnostics3d_text(_issues);
-            return {};
+            return false;
         }
-        if (pending.empty()) {
+        if (_pending.empty()) {
             error = _path.string() + ": no triangles";
-            return {};
+            return false;
         }
-        for (const auto& item : pending) {
+        for (const auto& item : _pending) {
             const auto valid = item.part.mesh.validate();
             if (!valid) {
                 error = _path.string() + ": " + item.part.name + ": " + diagnostics3d_text(valid.diagnostics);
-                return {};
+                return false;
             }
         }
-        std::vector<Material3D> materials;
-        materials.reserve(pending.size());
-        for (const auto& item : pending)
-            materials.push_back(this->material(item.material));
-        if (!_issues.empty()) {
-            error = diagnostics3d_text(_issues);
-            return {};
-        }
-        // A mesh that several nodes place is one mesh on the GPU (known by its bytes), whose copies are drawn together.
-        std::map<std::pair<u64, u64>, Mesh3D> made;
-        for (std::size_t i = 0; i < pending.size(); ++i) {
-            auto& item = pending[i];
-            auto& part = item.part;
-            const bool shared = !part.mesh.skinned() && !part.mesh.morphed();
-            std::pair<u64, u64> key{0xcbf29ce484222325ull, 0x9e3779b97f4a7c15ull};
-            if (shared)
-                for (u64* half : {&key.first, &key.second}) {
-                    *half =
-                        bake_hash(part.mesh.vertices.data(), part.mesh.vertices.size() * sizeof(MeshVertex3D), *half);
-                    *half = bake_hash(part.mesh.indices.data(), part.mesh.indices.size() * sizeof(u32), *half);
-                    *half =
-                        bake_hash(part.mesh.lightmap_uv.data(), part.mesh.lightmap_uv.size() * sizeof(Vec2f), *half);
+        _model.skeletons = std::move(read.skeletons);
+        _model.clips = std::move(read.clips);
+        _model.node_skeleton = read.node_skeleton;
+        // Its textures in the order its materials ask for them, each once.
+        for (const auto& item : _pending)
+            if (const cgltf_material* m = item.material) {
+                const auto wanted = [&](const cgltf_texture_view& view, bool srgb) {
+                    const cgltf_image* image = image_of(view.texture);
+                    if (image && std::ranges::find(_pictures, std::pair{image, srgb}) == _pictures.end())
+                        _pictures.push_back({image, srgb});
+                };
+                if (m->has_pbr_metallic_roughness) {
+                    wanted(m->pbr_metallic_roughness.base_color_texture, true);
+                    wanted(m->pbr_metallic_roughness.metallic_roughness_texture, false);
                 }
-            const auto known = shared ? made.find(key) : made.end();
-            Result3D<Mesh3D> mesh = known != made.end() ? result3d(Mesh3D{known->second}) : upload(part.mesh);
-            if (!mesh) {
-                error = _path.string() + ": " + part.name + ": " + diagnostics3d_text(mesh.diagnostics);
-                return {};
+                wanted(m->normal_texture, false);
+                wanted(m->occlusion_texture, false);
+                wanted(m->emissive_texture, true);
             }
-            if (shared && known == made.end())
-                made.emplace(key, *mesh);
-            model.parts.push_back({std::move(part.name), std::move(*mesh), std::move(materials[i]), part.transform,
-                                   part.skin, part.node, part.node_offset});
-            part.mesh = {};
+        // A mesh that several nodes place is one mesh on the GPU (known by its bytes), whose copies are drawn together.
+        std::set<std::pair<u64, u64>> known;
+        for (Pending& item : _pending) {
+            const MeshData3D& mesh = item.part.mesh;
+            if (!mesh.skinned() && !mesh.morphed()) {
+                std::pair<u64, u64> key{0xcbf29ce484222325ull, 0x9e3779b97f4a7c15ull};
+                for (u64* half : {&key.first, &key.second}) {
+                    *half = bake_hash(mesh.vertices.data(), mesh.vertices.size() * sizeof(MeshVertex3D), *half);
+                    *half = bake_hash(mesh.indices.data(), mesh.indices.size() * sizeof(u32), *half);
+                    *half = bake_hash(mesh.lightmap_uv.data(), mesh.lightmap_uv.size() * sizeof(Vec2f), *half);
+                }
+                item.shared = key;
+            }
+            if (ahead && (!item.shared || known.insert(*item.shared).second))
+                item.build = build_mesh3d(mesh, ahead->options, ahead->inputs);
         }
-        model.skeletons = std::move(read.skeletons);
-        model.clips = std::move(read.clips);
-        model.node_skeleton = read.node_skeleton;
+        if (ahead)
+            for (const auto& [image, srgb] : _pictures)
+                if (const PictureFile file = picture_file(image); !file.outside)
+                    ahead->pictures.read_ahead(file.id, [&] { return read_picture(image); });
+        return true;
+    }
+
+    bool upload_next(std::string& error, const MeshUploader& upload, PictureStore3D* pictures) override {
+        _read_ahead = pictures;
+        const auto fail = [&](std::string why) {
+            error = std::move(why);
+            _model = {};
+            return true;
+        };
+        if (_next_picture < _pictures.size()) {
+            const auto [image, srgb] = _pictures[_next_picture++];
+            (void)texture(image, false, srgb);
+            return false;
+        }
+        if (_materials.empty()) {
+            _materials.reserve(_pending.size());
+            for (const auto& item : _pending)
+                _materials.push_back(this->material(item.material));
+            if (!_issues.empty())
+                return fail(diagnostics3d_text(_issues));
+        }
+        Pending& item = _pending[_next_part];
+        auto& part = item.part;
+        const auto known = item.shared ? _made.find(*item.shared) : _made.end();
+        Result3D<Mesh3D> mesh =
+            known != _made.end() ? result3d(Mesh3D{known->second}) : upload(part.mesh, std::move(item.build));
+        if (!mesh)
+            return fail(_path.string() + ": " + part.name + ": " + diagnostics3d_text(mesh.diagnostics));
+        if (item.shared && known == _made.end())
+            _made.emplace(*item.shared, *mesh);
+        _model.parts.push_back({std::move(part.name), std::move(*mesh), std::move(_materials[_next_part]),
+                                part.transform, part.skin, part.node, part.node_offset});
+        part.mesh = {};
+        item.build.reset();
+        if (++_next_part < _pending.size())
+            return false;
         detail::ModelBounds3D bounds;
-        for (const ModelPart3D& part : model.parts) {
-            const Bounds3D& b = part.mesh.bounds();
-            bounds.add(b, part.transform);
-        }
-        model.bounds = bounds.bounds;
-        return model;
+        for (const ModelPart3D& placed : _model.parts)
+            bounds.add(placed.mesh.bounds(), placed.transform);
+        _model.bounds = bounds.bounds;
+        return true;
+    }
+
+    Model3D take() override { return std::move(_model); }
+    f32 uploaded() const override {
+        const std::size_t all = _pictures.size() + _pending.size();
+        return all ? static_cast<f32>(_next_picture + _next_part) / static_cast<f32>(all) : 1.0f;
     }
 
 private:
@@ -1518,10 +1554,56 @@ private:
         // Images and available mips are shared independently of sampling; a per-map sampler selects them.
         // KHR_texture_basisu's KTX2 is read only
         // where there is no other image (it needs a transcoder: said as it fails).
-        return texture(t->image        ? t->image
-                       : t->has_basisu ? t->basisu_image
-                                       : nullptr,
-                       false, srgb); // image/mips shared independently of per-map sampler state
+        return texture(image_of(t), false, srgb); // image/mips shared independently of per-map sampler state
+    }
+    static const cgltf_image* image_of(const cgltf_texture* t) {
+        return !t ? nullptr : t->image ? t->image : t->has_basisu ? t->basisu_image : nullptr;
+    }
+
+    // Where a picture is: a file of its own, shared across models, or inside the model's, by its number.
+    struct PictureFile {
+        PictureStore3D::Id id;
+        bool outside = false; // of the model's content: not read
+    };
+    PictureFile picture_file(const cgltf_image* image) const {
+        if (image->buffer_view || !image->uri || std::strncmp(image->uri, "data:", 5) == 0)
+            return {{_path, static_cast<u32>(image - _data->images)}, false};
+        std::string uri = image->uri;
+        cgltf_decode_uri(uri.data());
+        uri.resize(std::strlen(uri.c_str()));
+        return {{_path.parent_path() / uri, ~0u}, outside_content(_path, image->uri)};
+    }
+    // Any thread.
+    ReadPicture3D read_picture(const cgltf_image* image) const {
+        std::span<const u8> bytes;
+        std::optional<std::string> file;
+        std::vector<u8> inline_bytes;
+        std::string name = image->name ? image->name : "texture";
+        if (image->buffer_view) {
+            const auto* data = static_cast<const u8*>(cgltf_buffer_view_data(image->buffer_view));
+            if (data)
+                bytes = {data, image->buffer_view->size};
+        } else if (image->uri && std::strncmp(image->uri, "data:", 5) != 0) {
+            const PictureFile at = picture_file(image);
+            name = image->uri;
+            cgltf_decode_uri(name.data());
+            name.resize(std::strlen(name.c_str()));
+            // A file outside the model's content is not read: the texture is missing.
+            if (!at.outside)
+                file = read_content_file(at.id.first);
+            if (file)
+                bytes = {reinterpret_cast<const u8*>(file->data()), file->size()};
+        } else if (image->uri) {
+            // An image inside the file as a base64 data: URI (Blender's "glTF Embedded" export).
+            inline_bytes = data_uri_bytes(image->uri);
+            bytes = inline_bytes;
+        }
+        ReadPicture3D out;
+        if (is_compressed_image(bytes))
+            out.image.compressed = decode_compressed_image(bytes, &out.why);
+        else if (!bytes.empty())
+            out.image.pixels = decode_image(bytes, name);
+        return out;
     }
 
     Texture texture(const cgltf_image* image, bool nearest, bool srgb) {
@@ -1534,70 +1616,36 @@ private:
         }
         // External files share across models; embedded images are namespaced by
         // their owning model and image index. Decode/upload only on a miss.
-        std::filesystem::path source = _path;
-        u32 embedded = static_cast<u32>(image - _data->images);
-        bool outside = false;
-        if (!image->buffer_view && image->uri && std::strncmp(image->uri, "data:", 5) != 0) {
-            std::string uri = image->uri;
-            cgltf_decode_uri(uri.data());
-            uri.resize(std::strlen(uri.c_str()));
-            source = _path.parent_path() / uri;
-            embedded = ~0u;
-            outside = outside_content(_path, image->uri);
-            if (outside) {
-                KIN_LOG_WARN_F(
-                    "render", "3D: a model names a file outside its content: not read",
-                    (LogFields{{.name = "model", .value = _path.string()}, {.name = "uri", .value = image->uri}}));
-            }
+        const PictureFile at = picture_file(image);
+        const std::filesystem::path& source = at.id.first;
+        if (at.outside) {
+            KIN_LOG_WARN_F(
+                "render", "3D: a model names a file outside its content: not read",
+                (LogFields{{.name = "model", .value = _path.string()}, {.name = "uri", .value = image->uri}}));
         }
         const auto load = [&]() -> Texture {
-            std::span<const u8> bytes;
-            std::optional<std::string> file;
-            std::vector<u8> inline_bytes;
-            std::string name = image->name ? image->name : "texture";
-            if (image->buffer_view) {
-                const auto* data = static_cast<const u8*>(cgltf_buffer_view_data(image->buffer_view));
-                if (data)
-                    bytes = {data, image->buffer_view->size};
-            } else if (image->uri && std::strncmp(image->uri, "data:", 5) != 0) {
-                name = image->uri;
-                cgltf_decode_uri(name.data());
-                name.resize(std::strlen(name.c_str()));
-                // A file outside the model's content is not read: the texture is missing.
-                if (!outside)
-                    file = read_content_file(_path.parent_path() / name);
-                if (file)
-                    bytes = {reinterpret_cast<const u8*>(file->data()), file->size()};
-            } else if (image->uri) {
-                // An image inside the file as a base64 data: URI (Blender's "glTF Embedded" export).
-                inline_bytes = data_uri_bytes(image->uri);
-                bytes = inline_bytes;
-            }
+            std::optional<ReadPicture3D> ready = _read_ahead ? _read_ahead->take(at.id) : std::nullopt;
+            if (!ready)
+                ready = read_picture(image);
             Texture texture;
-            std::string why;
-            if (is_compressed_image(bytes)) {
+            std::string why = std::move(ready->why);
+            if (ready->image.compressed) {
                 // KTX2 (image/ktx2, as KHR_texture_basisu names it) or DDS: compressed texels and their mip chain,
                 // uploaded as they are. The file's format says whether they are colour; a map that wants the other is
                 // told once.
-                if (const auto compressed = decode_compressed_image(bytes, &why)) {
-                    if (compressed->srgb() != srgb) {
-                        KIN_LOG_WARN_F(
-                            "render",
-                            srgb ? "3D: a model's colour texture holds linear (UNORM) texels: sampled as stored"
-                                 : "3D: a model's data texture holds sRGB colour: sampled decoded",
-                            (LogFields{{.name = "model", .value = _path.string()}, {.name = "image", .value = name}}));
-                    }
-                    texture = _r3d.renderer().create_texture_compressed(*compressed);
-                    if (!texture)
-                        why = "its format cannot be sampled here";
+                if (ready->image.compressed->srgb() != srgb) {
+                    KIN_LOG_WARN_F(
+                        "render",
+                        srgb ? "3D: a model's colour texture holds linear (UNORM) texels: sampled as stored"
+                             : "3D: a model's data texture holds sRGB colour: sampled decoded",
+                        (LogFields{{.name = "model", .value = _path.string()},
+                                   {.name = "image", .value = image->name ? image->name : source.string()}}));
                 }
-            } else if (!bytes.empty()) {
-                const Image decoded = decode_image(bytes, name);
-                if (decoded.valid()) {
-                    texture =
-                        srgb ? _r3d.renderer().create_texture_from_rgba(decoded.rgba.data(), decoded.size)
-                             : _r3d.renderer().create_texture(decoded.size, TextureFormat::Rgba8, decoded.rgba.data());
-                }
+                texture = _r3d.renderer().create_texture_compressed(*ready->image.compressed);
+                if (!texture)
+                    why = "its format cannot be sampled here";
+            } else if (ready->image.valid()) {
+                texture = _r3d.renderer().create_texture(ready->image, srgb);
             }
             if (texture) {
                 _r3d.renderer().set_scale_mode(texture, nearest ? ScaleMode::Nearest : ScaleMode::Mipmapped);
@@ -1612,7 +1660,7 @@ private:
         };
         // A file outside the content is not looked for among the shared ones either.
         Texture texture =
-            _resolve_texture && !outside ? _resolve_texture(source, embedded, nearest, srgb, load) : load();
+            _resolve_texture && !at.outside ? _resolve_texture(source, at.id.second, nearest, srgb, load) : load();
         if (!texture)
             _issues.push_back("required model texture could not be decoded/uploaded: " + source.string());
         _textures[key] = texture;
@@ -1622,8 +1670,23 @@ private:
     Renderer3D& _r3d;
     std::filesystem::path _path;
     TextureResolver _resolve_texture;
+    std::string _bytes; // what _gltf points into
+    GltfData _gltf;
     const cgltf_data* _data = nullptr;
     std::vector<std::string> _issues;
+    struct Pending {
+        ModelPartData3D part;
+        const cgltf_material* material;
+        std::optional<std::pair<u64, u64>> shared; // its bytes', where copies of it are one mesh
+        std::optional<MeshBuild3D> build;
+    };
+    std::vector<Pending> _pending;
+    std::vector<std::pair<const cgltf_image*, bool>> _pictures; // and whether as sRGB colour
+    std::vector<Material3D> _materials;
+    std::map<std::pair<u64, u64>, Mesh3D> _made;
+    std::size_t _next_picture = 0, _next_part = 0;
+    PictureStore3D* _read_ahead = nullptr;
+    Model3D _model;
     using Key = std::tuple<const cgltf_image*, bool, bool>; // image, nearest, sRGB
     std::map<Key, Texture> _textures;
 };
@@ -1852,6 +1915,56 @@ Model3D Renderer3D::load_model_operation(const std::filesystem::path& path, cons
     return result;
 }
 
+std::unique_ptr<ModelLoading3D> make_model_loading3d(Renderer3D& renderer, std::filesystem::path path,
+                                                     ModelLoading3D::TextureResolver resolver) {
+    return std::make_unique<Loader>(renderer, std::move(path), std::move(resolver));
+}
+
+u64 ReadPicture3D::bytes() const {
+    u64 out = image.pixels.rgba.size();
+    if (image.compressed)
+        for (const CompressedImage::Level& level : image.compressed->levels)
+            out += level.bytes.size();
+    return out;
+}
+
+void PictureStore3D::read_ahead(const Id& id, const std::function<ReadPicture3D()>& read) {
+    std::promise<void> done;
+    std::shared_ptr<Entry> entry;
+    std::shared_future<void> wait;
+    {
+        const std::lock_guard lock{_mutex};
+        std::shared_ptr<Entry>& held = _entries[id];
+        if (held)
+            wait = held->read;
+        else
+            held = std::make_shared<Entry>(Entry{done.get_future().share(), {}});
+        entry = held;
+    }
+    if (wait.valid()) {
+        wait.wait(); // (by a thread that is reading it: it depends on no other)
+        return;
+    }
+    struct Done { // whatever the read throws
+        std::promise<void>& promise;
+        ~Done() { promise.set_value(); }
+    } release{done};
+    ReadPicture3D picture = read();
+    const std::lock_guard lock{_mutex};
+    _bytes += picture.bytes();
+    entry->picture = std::move(picture);
+}
+
+std::optional<ReadPicture3D> PictureStore3D::take(const Id& id) {
+    const std::lock_guard lock{_mutex};
+    const auto it = _entries.find(id);
+    if (it == _entries.end() || !it->second->picture)
+        return std::nullopt;
+    std::optional<ReadPicture3D> out = std::exchange(it->second->picture, std::nullopt);
+    _bytes -= out->bytes();
+    return out;
+}
+
 Model3D Renderer3D::load_model_shared(const std::filesystem::path& path, const MeshOptions3D& options,
                                       std::string* error, Assets3D* assets) {
     std::string why;
@@ -1859,15 +1972,21 @@ Model3D Renderer3D::load_model_shared(const std::filesystem::path& path, const M
     if (!_backend) {
         why = "3D is not available";
     } else {
-        Loader::TextureResolver resolver;
+        ModelLoading3D::TextureResolver resolver;
         if (assets)
             resolver = [assets](const auto& source, u32 embedded, bool nearest, bool srgb, const auto& load) {
                 return assets->share_texture(source, embedded, nearest, srgb, load);
             };
-        model = Loader{*this, path, std::move(resolver)}.load(why, [&](const MeshData3D& data) {
+        Loader loader{*this, path, std::move(resolver)};
+        const auto upload = [&](const MeshData3D& data, std::optional<MeshBuild3D>) {
             auto mesh = upload_validated_mesh(data, options);
             return result3d(std::move(mesh), _errors);
-        });
+        };
+        if (loader.read(why, nullptr)) {
+            while (!loader.upload_next(why, upload, nullptr)) {
+            }
+            model = loader.take();
+        }
     }
     if (!model.valid()) {
         KIN_LOG_WARN_F("render", "3D: model not loaded",

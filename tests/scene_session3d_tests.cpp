@@ -2023,6 +2023,151 @@ void gpu_baked_lighting(Renderer2D& renderer) {
                               "a cut-out, cut away");
     check(solid < 20 && glass > baked - 30 && cut > baked - 12, "the bake takes glass or a cut-out as solid");
     std::cout << "baked lighting: baked from entities, drawn by the session\n";
+
+    // Another run of the game: the box's lightmap UVs are the bake's, not laid out again. The bake's are turned round
+    // here, which laying out would not give.
+    const auto shipped = load_lightmap_layouts(scratch.path / "lighting");
+    check(shipped && !shipped->empty(), "the bake kept no lightmap layouts");
+    const auto ship = [&](const std::function<void(LightmapLayout3D&)>& change) {
+        LightmapLayouts3D changed;
+        for (const auto& layout : *shipped) {
+            auto copy = std::make_shared<LightmapLayout3D>(*layout);
+            change(*copy);
+            changed.push_back(std::move(copy));
+        }
+        write(scratch.path / "lighting" / "layouts.bin", write_lightmap_layouts(changed));
+    };
+    write(scratch.path / "shipped.kinscene", R"({"schema":"kin.scene/1","entities":[
+      {"id":"camera","components":{"Transform3D":{"position":[0,0,5]},"SceneCamera3D":{"fov":50}}},
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1,"ambient":[0,0,0],"sun_color":[0,0,0],
+        "baked_lighting":"lighting"}}},
+      {"id":"box","components":{"Transform3D":{"position":[0,0,0]},"ModelRenderer3D":{"asset":"parts.glb"},
+        "StaticLighting3D":{"lightmap":1}}}]})");
+    // The first lightmap UV of the box's first part, and what the log said of the model.
+    const auto loaded = [&]() -> std::pair<Vec2f, int> {
+        const LoggerConfig before = logger_config();
+        std::vector<LogEvent> events;
+        set_logger_config({.sdl_sink = false, .memory_events = &events});
+        Assets3D fresh{r3d, scratch.path};
+        SceneSession3D run{r3d, fresh, options};
+        const bool ok = bool(run.load("shipped.kinscene")) && bool(run.render());
+        renderer.present();
+        set_logger_config(before);
+        check(ok, "the shipped scene failed");
+        const auto mesh = r3d.read_mesh(run.entity("box").get<ModelRenderer3D>()->model->parts[0].mesh);
+        check(mesh && mesh->lightmapped(), "the shipped box has no lightmap UVs");
+        const auto told = std::ranges::count_if(events, [](const LogEvent& event) {
+            return event.message.find("is not the one the scene's lighting was baked with") != std::string::npos;
+        });
+        return {mesh->lightmap_uv[0], static_cast<int>(told)};
+    };
+    const auto [baked_uv, quiet] = loaded();
+    ship([](LightmapLayout3D& layout) {
+        for (Vec2f& uv : layout.uv)
+            uv = {1.0f - uv.x, 1.0f - uv.y};
+    });
+    const auto [turned_uv, still_quiet] = loaded();
+    check(std::abs(turned_uv.x - (1.0f - baked_uv.x)) < 1e-4f && std::abs(turned_uv.y - (1.0f - baked_uv.y)) < 1e-4f,
+          "the box was laid out again and not as the bake has it");
+    // A model changed since the bake: laid out as without one, and said once with its name.
+    ship([](LightmapLayout3D& layout) { layout.key.shape[6] *= 1.1f; });
+    const auto [own_uv, told] = loaded();
+    check(std::abs(own_uv.x - baked_uv.x) < 1e-4f && std::abs(own_uv.y - baked_uv.y) < 1e-4f,
+          "the box is laid out otherwise");
+    check(quiet == 0 && still_quiet == 0 && told == 1, "a model changed since the bake was not told once");
+    // A bake from before kin kept them: as it was then, nothing said.
+    std::filesystem::remove(scratch.path / "lighting" / "layouts.bin");
+    const auto [old_uv, old_told] = loaded();
+    check(std::abs(old_uv.x - baked_uv.x) < 1e-4f && old_told == 0, "an older bake no longer loads as it did");
+    std::cout << "baked lighting: the bake's lightmap layouts used where the scene is loaded\n";
+}
+
+// A scene prepared in the background is the scene prepare makes, picture for picture; the active one goes on meanwhile,
+// and a drop, a missing model or a broken one leaves it as it was.
+void gpu_begin_prepare(Renderer2D& renderer) {
+    Scratch scratch;
+    for (const char* name : {"parts.glb", "textured.glb"})
+        if (std::filesystem::exists(std::filesystem::path(KIN_TEST_MODELS) / name))
+            std::filesystem::copy_file(std::filesystem::path(KIN_TEST_MODELS) / name, scratch.path / name);
+    const auto scene_of = [](std::string_view model, std::string_view more = "") {
+        return std::string{R"({"schema":"kin.scene/1","entities":[
+      {"id":"camera","components":{"Transform3D":{"position":[0,1,6]},"SceneCamera3D":{"fov":50}}},
+      {"id":"environment","components":{"SceneEnvironment3D":{"samples":1,"lod_enabled":true,"lod_levels":3}}},
+      {"id":"still","components":{"Transform3D":{"position":[-1.5,0,0]},"ModelRenderer3D":{"asset":")"} +
+               std::string{model} + R"("},"StaticLighting3D":{}}},
+      {"id":"moving","components":{"Transform3D":{"position":[1.5,0,0]},"ModelRenderer3D":{"asset":")" +
+               std::string{model} + R"("}}})" + std::string{more} + "]}";
+    };
+    write(scratch.path / "a.kinscene", scene_of("parts.glb"));
+    write(scratch.path / "missing.kinscene", scene_of("nowhere.glb"));
+    write(scratch.path / "broken.glb", "not a model");
+    write(scratch.path / "broken.kinscene", scene_of("broken.glb"));
+    Renderer3D r3d{renderer};
+    SceneSession3DOptions options;
+    options.viewport = {160, 120};
+    options.view.samples = 1;
+    const auto picture = [&](SceneSession3D& session) {
+        renderer.clear();
+        check(session.render(), "the scene did not draw");
+        renderer.draw_texture(session.view()->texture(), {0, 0, 160, 120});
+        std::vector<u8> pixels;
+        Vec2i size;
+        check(renderer.read_rgba({0, 0, 160, 120}, pixels, size), "read failed");
+        renderer.present();
+        return pixels;
+    };
+    std::vector<u8> at_once;
+    {
+        Assets3D assets{r3d, scratch.path};
+        SceneSession3D session{r3d, assets, options};
+        const Status3D loaded = session.load("a.kinscene");
+        for (const auto& e : loaded.diagnostics)
+            std::cerr << e << '\n';
+        check(loaded.ok(), "the scene does not load");
+        at_once = picture(session);
+    }
+    for (const int workers : {0, 3}) {
+        JobSystem jobs{{.workers = std::max(workers, 1), .single_threaded = workers == 0}};
+        Assets3D assets{r3d, scratch.path};
+        SceneSession3D session{r3d, assets, options};
+        const auto finish = [&] {
+            f32 last = 0.0f;
+            for (int frame = 0; frame < 20000; ++frame) {
+                const ScenePreparing3D state = session.pump_prepare(0.0f); // a texture or a mesh a frame
+                if (state != ScenePreparing3D::Loading)
+                    return state;
+                check(session.prepare_progress() >= last && session.prepare_progress() <= 1.0f, "progress went back");
+                last = session.prepare_progress();
+                if (session.scene())
+                    (void)picture(session); // the active scene goes on
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+            }
+            return ScenePreparing3D::Loading;
+        };
+        check(session.pump_prepare() == ScenePreparing3D::None, "nothing is being prepared");
+        check(session.begin_prepare("a.kinscene", jobs), "begin_prepare failed");
+        check(!session.activate(), "a scene still loading was activated");
+        check(finish() == ScenePreparing3D::Ready && session.prepare_progress() == 1.0f, "it did not get ready");
+        check(assets.stats().model_loads == 2, "a model was loaded again"); // (with and without lightmap UVs)
+        check(session.activate(), "it does not activate");
+        check(picture(session) == at_once, "prepared in the background it looks otherwise");
+        // What fails, fails as prepare does, once, and the active scene stays.
+        for (const char* bad : {"missing.kinscene", "broken.kinscene"}) {
+            check(session.begin_prepare(bad, jobs), "a scene file that reads was refused");
+            check(finish() == ScenePreparing3D::Failed && !session.diagnostics().empty(), "a bad model was not told");
+            check(session.pump_prepare() == ScenePreparing3D::None, "it failed twice");
+        }
+        check(!session.begin_prepare("nowhere.kinscene", jobs) && !session.diagnostics().empty(), "no scene file");
+        // Dropped half-way.
+        check(session.begin_prepare("a.kinscene", jobs), "begin_prepare failed");
+        (void)session.pump_prepare(0.0f);
+        check(session.cancel() && session.pump_prepare() == ScenePreparing3D::None, "cancel did not drop it");
+        check(picture(session) == at_once, "the active scene changed");
+        check(session.begin_prepare("a.kinscene", jobs), "begin_prepare failed");
+        check(session.load("a.kinscene") && session.pump_prepare() == ScenePreparing3D::None, "a load did not drop it");
+        check(session.begin_prepare("a.kinscene", jobs), "begin_prepare failed"); // (and gone with the session)
+    }
+    std::cout << "Scenes prepared in the background\n";
 }
 
 int main(int argc, char** argv) {
@@ -2059,6 +2204,7 @@ int main(int argc, char** argv) {
         gpu_terrain(renderer);
         gpu_probes(renderer);
         gpu_baked_lighting(renderer);
+        gpu_begin_prepare(renderer);
         gpu_frame_pick(renderer);
         gpu_frame_cost(renderer);
         std::cout << "Transactional scene lifecycle, reload, budgets and ownership checks passed\n";
