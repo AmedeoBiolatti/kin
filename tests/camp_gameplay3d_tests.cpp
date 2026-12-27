@@ -1,7 +1,9 @@
 #include <kin/renderer/backend.hpp>
 #include "../examples/camp_walk/gameplay.hpp"
+#include "../examples/camp_walk/graphics.hpp"
 #include <kin/platform/app.hpp>
 #include <kin/renderer/renderer2d.hpp>
+#include <chrono>
 #include <cstdlib>
 #include <iostream>
 
@@ -14,6 +16,35 @@ SceneSession3DOptions options() {
     options.physics=World3DConfig{.max_bodies=128,.max_body_pairs=512,.max_contact_constraints=512,.temp_memory_bytes=2u*1024u*1024u,.single_threaded=true,.max_events=256};
     options.max_runtime_prefabs=8;options.max_runtime_entities=16;options.max_spawn_entities=4;options.max_pending_commands=8;
     options.register_components=camp::register_components;options.initialize=camp::install;return options;
+}
+void graphics(Renderer3D& renderer,Assets3D& assets) {
+    using Preset=GraphicsPreset3D;
+    const auto can=renderer.capabilities();
+    auto config=options();
+    config.initialize=[&](SceneSession3DContext& context) {
+        camp::install(context);
+        camp::install_graphics(context,Preset::Low,can);
+    };
+    SceneSession3D session{renderer,assets,config};
+    check(session.load("scenes/camp-play.kinscene")&&camp::prepare(session),"camp graphics load failed");
+    const auto supply=camp::state(*session.world()).supplies[0];
+    const auto environment=session.handle(session.entity("environment"));
+    check(session.resolve(environment).get<SceneEnvironment3D>()->lights.shadow_resolution==512,"low preset ignored");
+    check(session.reconfigure<SceneEnvironment3D>(environment,[](auto& scene){scene.view.exposure=1.5f;}),"live exposure edit failed");
+    check(camp::change_graphics(session,Preset::High,can),"switch to high failed");
+    const auto& selection=session.world()->raw().get<camp::Graphics>()->selection;
+    check(selection.selected==Preset::High&&session.view_options()->samples==selection.samples,"new view was not applied");
+    check(session.resolve(environment).get<SceneEnvironment3D>()->lights.shadow_resolution==2048,"low shadow cap stuck");
+    check(session.view_options()->exposure==1.5f&&session.alive(supply),"changing graphics reset live state");
+    check(camp::change_graphics(session,Preset::Auto,can)&&session.step(1.f/60),"returning to auto failed");
+
+    const auto root=std::filesystem::temp_directory_path()/("kin-camp-settings-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    SaveStore settings{{.game_id="camp_walk",.root_override=root}};
+    check(camp::saved_graphics(settings)==Preset::Auto,"missing preference should select auto");
+    check(camp::save_graphics(settings,Preset::High).ok&&camp::saved_graphics(settings)==Preset::High,"graphics preference lost");
+    check(settings.write_settings([](JsonWriter& json){json.begin_object().field("graphics","unknown").end_object();}).ok
+          &&camp::saved_graphics(settings)==Preset::Auto,"invalid preference should select auto");
+    std::filesystem::remove_all(root);
 }
 struct Result { camp::Progress progress;int collected;Vec3f position; };
 Result route(Renderer3D& renderer,Assets3D& assets,int device) {
@@ -189,6 +220,7 @@ int main(int argc,char** argv) {
             check(argc==3&&std::string_view(argv[1])=="action","invalid test mode");const int mode=std::stoi(argv[2]);
             check(mode>=0&&mode<8,"invalid action interruption index");interruption(r3d,assets,mode);return 0;
         }
+        graphics(r3d,assets);
         const auto scripted=route(r3d,assets,0),keyboard=route(r3d,assets,1),pad=route(r3d,assets,2);
         check(length_squared(scripted.position-keyboard.position)<1e-10f&&length_squared(scripted.position-pad.position)<1e-10f&&scripted.progress.grounded==keyboard.progress.grounded&&scripted.progress.grounded==pad.progress.grounded&&scripted.progress.footsteps==keyboard.progress.footsteps&&scripted.progress.footsteps==pad.progress.footsteps,"script/keyboard/gamepad gameplay diverged");
         boundaries(r3d,assets);visibility(r3d,assets);std::cout<<"shared device/script command routes, phase ordering, collection, reset and failure behavior passed\n";

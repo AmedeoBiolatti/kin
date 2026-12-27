@@ -342,6 +342,25 @@ log's path when the game keeps a log. Nothing is shown under SDL's dummy or
 offscreen video driver, or with `KIN_NO_ERROR_DIALOG=1`: automated runs of a
 shipping build set it, as CI's do.
 
+For games using [graphics presets](rendering_3d.md#player-graphics-presets),
+call `write_graphics_diagnostics3d(json, selection, renderer, view)` after a
+successful draw of the main view. The `kin.graphics3d/1` object records the
+request, chosen preset and reason, device limits, output and shading dimensions,
+sample counts, filtering and shadow settings. Compare `target_samples` with
+`selected_samples` after device limits, `view_samples` after view creation and
+`rendered_samples` for the draw. A device can support 4× but lack 2× MSAA.
+In that case `sample_fallback` explains a reduction at view creation.
+`reductions` lists effects dropped while applying the preset. `inactive` explains
+features the renderer left out of that draw. Reading this snapshot needs no
+GPU readback or debug profiler.
+
+Camp Walk logs the snapshot on the first successful frame after loading a level
+or changing presets. The same snapshot appears in `scenes[0].state.graphics`
+in a rendered `--report`. Try `camp_walk --graphics=low` to reproduce a player's
+settings. **F7** cycles Auto, Low, Medium and High and saves the choice to the
+game's settings. A command-line override alone leaves the saved preference
+intact. Headless runs and `--demo` default to Auto regardless of saved settings.
+
 ## GPU shaders
 
 The engine's shaders are compiled with glslc and built into it. Without glslc a

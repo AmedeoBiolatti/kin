@@ -41,9 +41,21 @@ fi
 # A drawn scene: at least a quarter of the pixels differ from the commonest
 # colour, in many colours (a cleared or one-colour frame fails both).
 python3 - camp.png <<'EOF'
+import json
 import sys
 from collections import Counter
 from PIL import Image
+
+with open("report.json", encoding="utf-8") as report:
+    graphics = json.load(report)["scenes"][0]["state"]["graphics"]
+if graphics["schema"] != "kin.graphics3d/1" or graphics["requested"] != "auto":
+    sys.exit("Missing default graphics diagnostics")
+if graphics["software"] and graphics["selected"] != "low":
+    sys.exit("Software rendering should start on Low")
+if not 1 <= graphics["rendered_samples"] <= graphics["view_samples"] <= graphics["selected_samples"]:
+    sys.exit("Invalid graphics sample counts")
+if graphics["rendered_samples"] < graphics["target_samples"] and not graphics.get("sample_fallback"):
+    sys.exit("Missing graphics fallback reason")
 
 image = Image.open(sys.argv[1]).convert("RGB")
 pixels = list(image.getdata())
