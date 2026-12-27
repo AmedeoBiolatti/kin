@@ -386,15 +386,17 @@ explicit component, renderer, size and profiling configurations; they are not
 the smallest). Each build has one component
 selection; the generated `kin/components.hpp` exposes `KIN_HAS_*` and
 `kin::components` constants. Disabled scripting, physics and audio omit their
-sources, external dependencies and owned tests. `KIN_EXPERIMENTAL_3D` currently
-requires scripting for its scene-session lifecycle and a GPU-capable renderer.
+sources, external dependencies and owned tests. `KIN_EXPERIMENTAL_3D` requires
+a GPU-capable renderer. Native ECS rendering works without Jolt or Lua when
+`KIN_ENABLE_SCENE3D_RUNTIME` is off. The scene-session runtime requires both.
 `KIN_ENABLE_SCENE_SERVER` controls the server component and honors the existing
 `KIN_ENABLE_AGENT_SERVER` option as its default.
 `KIN_ENABLE_DEVELOPMENT` builds development sessions (`--dev`, safe live
 reload; [hot reload](hot_reload.md)); shipping builds turn it off.
 
 `kin::engine` remains the umbrella target. Narrow consumers can link
-`kin::audio`, `kin::physics` or `kin::scripting`; ECS/render/scene adapters are
+[`kin::renderer2d`](rendering.md#standalone-native-rendering), `kin::audio`,
+`kin::physics` or `kin::scripting`. ECS, rendering and scene adapters are
 separate targets (`kin::audio_ecs`, `kin::physics_ecs`, `kin::physics_render`,
 `kin::scripting_scenes`). The experimental 3D scene/frame orchestration is
 `kin::scene3d_runtime`, composed by the umbrella. See [audio](audio.md) and [scripting](scripting.md).

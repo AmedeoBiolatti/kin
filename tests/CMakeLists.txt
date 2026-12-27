@@ -826,7 +826,11 @@ kin_add_component_test(SCRIPTING kin_scripting_tests kin-scripting
 
 
 add_executable(kin_renderer_startup renderer_startup.cpp)
-target_link_libraries(kin_renderer_startup PRIVATE kin::engine)
+if(TARGET kin_renderer2d)
+    target_link_libraries(kin_renderer_startup PRIVATE kin::renderer2d)
+else()
+    target_link_libraries(kin_renderer_startup PRIVATE kin::engine)
+endif()
 add_test(NAME kin-renderer-policy
     COMMAND "${CMAKE_COMMAND}" "-DEXECUTABLE=$<TARGET_FILE:kin_renderer_startup>"
         "-DRENDERER=${KIN_RENDERER}" -P "${CMAKE_CURRENT_SOURCE_DIR}/renderer_policy_tests.cmake")

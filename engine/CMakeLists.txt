@@ -91,7 +91,73 @@ if(KIN_ENABLE_PCH AND KIN_ENABLE_WIDGET_PCH)
     add_library(kin_ui2_widgets OBJECT ${_kin_widget_sources})
 endif()
 
+# The native renderer can be built independently of the ECS, scene services and 3D.
+# Both archives use the same source list, with their own backend and shader table.
+set(_kin_renderer2d_sources
+    src/assets/image.cpp
+    src/assets/texture_file.cpp
+    src/platform/app.cpp
+    src/platform/input.cpp
+    src/platform/gamepad.cpp
+    src/platform/process.cpp
+    src/platform/window.cpp
+    src/renderer/cached_target.cpp
+    src/renderer/render_graph.cpp
+    src/renderer/resource_graph.cpp
+    src/renderer/graph_resources.cpp
+    src/renderer/render_profile.cpp
+    src/renderer/material.cpp
+    src/renderer/render_queue.cpp
+    src/renderer/render_view.cpp
+    src/renderer/lighting.cpp
+    src/renderer/normal_lighting2d.cpp
+    src/renderer/normal_lighting2d_gpu.cpp
+    src/renderer/post_blur.cpp
+    src/renderer/path.cpp
+    src/renderer/shape.cpp
+    src/renderer/svg.cpp
+    src/renderer/renderer2d.cpp
+    src/renderer/renderer2d_shapes.cpp
+    src/renderer/clip.cpp
+    src/renderer/color.cpp
+    src/renderer/color_grading.cpp
+    src/renderer/static_texture_layer.cpp
+    src/renderer/sprite_catalog.cpp
+    src/renderer/sprite_sheet.cpp
+    src/renderer/rounded_rect_loop.cpp
+    src/renderer/shader_params.cpp
+)
+if(KIN_HAS_SDL_RENDERER)
+    list(APPEND _kin_renderer2d_sources src/renderer/sdl_renderer2d_backend.cpp)
+endif()
+if(KIN_ENABLE_RENDER_PROBE)
+    list(APPEND _kin_renderer2d_sources src/renderer/draw_trace.cpp)
+endif()
+if(KIN_HAS_COMPACT_RENDERER)
+    list(APPEND _kin_renderer2d_sources src/renderer/compact_renderer2d_backend.cpp
+        src/renderer/sdl_framebuffer_host.cpp)
+endif()
+if(KIN_HAS_GPU_RENDERER)
+    list(APPEND _kin_renderer2d_sources
+        src/renderer/shader_compiler.cpp
+        src/renderer/shader_reflect.cpp
+        src/renderer/gpu/gpu_buffer.cpp
+        src/renderer/gpu/gpu_device.cpp
+        src/renderer/gpu/gpu_memory.cpp
+        src/renderer/gpu/gpu_frame_timer.cpp
+        src/renderer/gpu/gpu_geometry_batch.cpp
+        src/renderer/gpu/gpu_pipeline_cache.cpp
+        src/renderer/gpu/gpu_renderer2d_backend.cpp
+        src/renderer/gpu/gpu_shader.cpp
+        src/renderer/gpu/gpu_shader_features.cpp
+        src/renderer/gpu/gpu_texture.cpp
+    )
+else()
+    list(APPEND _kin_renderer2d_sources src/renderer/shader_disabled.cpp)
+endif()
+
 add_library(kin_engine STATIC
+    ${_kin_renderer2d_sources}
     src/anim/animation.cpp
     src/anim/anim_format.cpp
     src/anim/binding.cpp
@@ -108,8 +174,6 @@ add_library(kin_engine STATIC
     src/assets/asset_memory.cpp
     src/assets/asset_server.cpp
     src/assets/bake_cache.cpp
-    src/assets/image.cpp
-    src/assets/texture_file.cpp
     src/core/bidi.cpp
     src/core/hex.cpp
     src/core/instrumentation.cpp
@@ -142,19 +206,14 @@ add_library(kin_engine STATIC
     src/ecs/tween.cpp
     src/ecs/ui2.cpp
     src/ecs/ui2_sync.cpp
-    src/platform/app.cpp
-    src/platform/input.cpp
     src/platform/input_router.cpp
     src/platform/error_dialog.cpp
     src/platform/file_dialogs.cpp
-    src/platform/gamepad.cpp
     src/platform/resource_paths.cpp
-    src/platform/process.cpp
     src/platform/services.cpp
     src/platform/services_catalog.cpp
     src/platform/services_steam.cpp
     src/platform/user_data.cpp
-    src/platform/window.cpp
     src/particles/animation_particles.cpp
     src/particles/particle_catalog.cpp
     src/particles/particle_field.cpp
@@ -168,30 +227,7 @@ add_library(kin_engine STATIC
     src/prefab/prefab_pool2d.cpp
     src/prefab/prefab_structure.cpp
     src/renderer/animation_import.cpp
-    src/renderer/cached_target.cpp
-    src/renderer/render_graph.cpp
-    src/renderer/resource_graph.cpp
-    src/renderer/graph_resources.cpp
-    src/renderer/render_profile.cpp
-    src/renderer/material.cpp
-    src/renderer/render_queue.cpp
-    src/renderer/render_view.cpp
-    src/renderer/lighting.cpp
-    src/renderer/normal_lighting2d.cpp
-    src/renderer/normal_lighting2d_gpu.cpp
-    src/renderer/post_blur.cpp
-    src/renderer/path.cpp
-    src/renderer/shape.cpp
-    src/renderer/svg.cpp
-    src/renderer/renderer2d.cpp
-    src/renderer/renderer2d_shapes.cpp
-    src/renderer/clip.cpp
-    src/renderer/color.cpp
-    src/renderer/color_grading.cpp
-    src/renderer/static_texture_layer.cpp
-    src/renderer/sprite_catalog.cpp
-    src/renderer/sprite_sheet.cpp
-    src/renderer/rounded_rect_loop.cpp
+    src/renderer/sprite_catalog_assets.cpp
     src/runtime/game_info.cpp
     src/runtime/debug_overlay.cpp
     src/runtime/scene_app.cpp
@@ -243,10 +279,6 @@ target_link_libraries(kin_engine_components INTERFACE kin_engine)
 target_link_libraries(kin_engine PUBLIC kin_foundation)
 include(kin_accessibility)
 
-target_sources(kin_engine PRIVATE src/renderer/shader_params.cpp)
-if(KIN_HAS_SDL_RENDERER)
-    target_sources(kin_engine PRIVATE src/renderer/sdl_renderer2d_backend.cpp)
-endif()
 if(KIN_HAS_WEBGL2_RENDERER)
     set(_kin_webgl_shaders
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders/webgl2/sdf2d.vert.glsl"
@@ -259,35 +291,35 @@ if(KIN_HAS_WEBGL2_RENDERER)
     target_link_options(kin_engine INTERFACE -fexceptions -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2
         -sALLOW_MEMORY_GROWTH=1 -sENVIRONMENT=web -sEXIT_RUNTIME=0)
 endif()
-if(KIN_HAS_COMPACT_RENDERER)
-    target_sources(kin_engine PRIVATE src/renderer/compact_renderer2d_backend.cpp
-        src/renderer/sdl_framebuffer_host.cpp)
-endif()
-if(KIN_HAS_GPU_RENDERER)
-    target_sources(kin_engine PRIVATE
-        src/renderer/shader_compiler.cpp
-        src/renderer/shader_reflect.cpp
-        src/renderer/gpu/gpu_buffer.cpp
-        src/renderer/gpu/gpu_device.cpp
-        src/renderer/gpu/gpu_memory.cpp
-        src/renderer/gpu/gpu_frame_timer.cpp
-        src/renderer/gpu/gpu_geometry_batch.cpp
-        src/renderer/gpu/gpu_pipeline_cache.cpp
-        src/renderer/gpu/gpu_renderer2d_backend.cpp
-        src/renderer/gpu/gpu_shader.cpp
-        src/renderer/gpu/gpu_shader_features.cpp
-        src/renderer/gpu/gpu_texture.cpp
-    )
-else()
-    target_sources(kin_engine PRIVATE src/renderer/shader_disabled.cpp)
-endif()
-target_compile_definitions(kin_engine PUBLIC
-    KIN_ENABLE_PHYSICS3D=$<BOOL:${KIN_ENABLE_PHYSICS3D}>
-    KIN_ENABLE_SCENE3D_RUNTIME=$<BOOL:${KIN_ENABLE_SCENE3D_RUNTIME}>
+set(_kin_renderer_definitions
     KIN_HAS_GPU_RENDERER=$<BOOL:${KIN_HAS_GPU_RENDERER}>
     KIN_HAS_WEBGL2_RENDERER=$<BOOL:${KIN_HAS_WEBGL2_RENDERER}>
     KIN_HAS_COMPACT_RENDERER=$<BOOL:${KIN_HAS_COMPACT_RENDERER}>
     KIN_HAS_SDL_RENDERER=$<BOOL:${KIN_HAS_SDL_RENDERER}>)
+
+target_compile_definitions(kin_engine PUBLIC ${_kin_renderer_definitions}
+    KIN_ENABLE_PHYSICS3D=$<BOOL:${KIN_ENABLE_PHYSICS3D}>
+    KIN_ENABLE_SCENE3D_RUNTIME=$<BOOL:${KIN_ENABLE_SCENE3D_RUNTIME}>)
+
+if(NOT KIN_HAS_WEBGL2_RENDERER)
+    add_library(kin_renderer2d STATIC EXCLUDE_FROM_ALL ${_kin_renderer2d_sources})
+    add_library(kin::renderer2d ALIAS kin_renderer2d)
+    target_link_libraries(kin_renderer2d PUBLIC kin_foundation PRIVATE earcut_hpp::earcut_hpp)
+    if(KIN_ENABLE_IMAGE_IO)
+        target_link_libraries(kin_renderer2d PUBLIC SDL3_image::SDL3_image)
+    endif()
+    target_compile_definitions(kin_renderer2d PUBLIC ${_kin_renderer_definitions}
+        KIN_ENABLE_PHYSICS3D=0 KIN_ENABLE_SCENE3D_RUNTIME=0
+        "$<$<BOOL:${KIN_SHIPPING}>:KIN_SHIPPING>"
+        "$<$<OR:$<BOOL:${KIN_ENABLE_PROFILING}>,$<AND:$<CONFIG:Release>,$<BOOL:${KIN_ENABLE_RELEASE_PROFILING}>>>:KIN_ENABLE_PROFILING>")
+    kin_enable_release_optimizations(kin_renderer2d)
+    # Mixing the two implementations in one executable would make the backend
+    # depend on archive order, particularly in a 3D build.
+    foreach(_target IN ITEMS kin_engine kin_renderer2d)
+        set_property(TARGET ${_target} PROPERTY INTERFACE_KIN_RENDERER_LIBRARY ${_target})
+        set_property(TARGET ${_target} APPEND PROPERTY COMPATIBLE_INTERFACE_STRING KIN_RENDERER_LIBRARY)
+    endforeach()
+endif()
 
 if(KIN_ENABLE_AUDIO)
     add_library(kin_audio STATIC
@@ -435,14 +467,19 @@ endif()
 
 # These usage requirements also reach game sources and their final link.
 if(KIN_ENABLE_SIZE_OPTIMIZATIONS)
-    target_compile_options(kin_engine PUBLIC
-        "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
-        "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-        target_link_options(kin_engine INTERFACE "$<$<NOT:$<CONFIG:Debug>>:LINKER:--gc-sections>")
-    elseif(MSVC)
-        target_link_options(kin_engine INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF>")
-    endif()
+    foreach(_target IN ITEMS kin_engine kin_renderer2d)
+        if(NOT TARGET ${_target})
+            continue()
+        endif()
+        target_compile_options(${_target} PUBLIC
+            "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:GNU,Clang>>:-ffunction-sections;-fdata-sections>"
+            "$<$<AND:$<NOT:$<CONFIG:Debug>>,$<CXX_COMPILER_ID:MSVC>>:/Gy;/Gw>")
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_link_options(${_target} INTERFACE "$<$<NOT:$<CONFIG:Debug>>:LINKER:--gc-sections>")
+        elseif(MSVC)
+            target_link_options(${_target} INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/OPT:REF;/OPT:ICF>")
+        endif()
+    endforeach()
 endif()
 
 kin_enable_release_optimizations(kin_engine)
@@ -462,7 +499,7 @@ target_include_directories(kin_engine PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 if(KIN_ENABLE_RENDER_PROBE)
-    target_sources(kin_engine PRIVATE src/renderer/draw_trace.cpp src/runtime/render_probe.cpp)
+    target_sources(kin_engine PRIVATE src/runtime/render_probe.cpp)
 endif()
 if(KIN_ENABLE_AGENT_SERVER)
     target_compile_definitions(kin_engine PUBLIC KIN_ENABLE_AGENT_SERVER)
@@ -707,9 +744,26 @@ if(KIN_HAS_GPU_RENDERER)
     target_include_directories(kin_engine PRIVATE
         "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_gpu_shader_data")
     target_link_libraries(kin_engine PRIVATE kin_gpu_shader_data)
+    if(KIN_EXPERIMENTAL_3D)
+        # Reuse the compiled 2D files. A separate lookup prevents references to
+        # any 3D payload, even without dead-section elimination at final link.
+        set(_kin_2d_spv)
+        foreach(_shader IN LISTS _kin_gpu_spv)
+            get_filename_component(_name "${_shader}" NAME_WLE)
+            if(_name IN_LIST _kin_gpu_shader_names_2D)
+                list(APPEND _kin_2d_spv "${_shader}")
+            endif()
+        endforeach()
+        kin_embed_files(kin_renderer2d NAME embedded_gpu_shader NAMESPACE kin::gpu FILES ${_kin_2d_spv})
+    else()
+        target_include_directories(kin_renderer2d PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/kin_embed/kin_gpu_shader_data")
+        target_link_libraries(kin_renderer2d PRIVATE kin_gpu_shader_data)
+    endif()
     if(KIN_GLSLC AND NOT KIN_SHIPPING)
         # For runtime compiles of a game's shaders (kin/renderer/shader_compiler.hpp) on this machine.
-        target_compile_definitions(kin_engine PRIVATE KIN_GLSLC_PATH="${KIN_GLSLC}" KIN_SHADER_INCLUDE_DIR="${KIN_SHADER_INCLUDE_DIR}")
+        foreach(_target IN ITEMS kin_engine kin_renderer2d)
+            target_compile_definitions(${_target} PRIVATE KIN_GLSLC_PATH="${KIN_GLSLC}" KIN_SHADER_INCLUDE_DIR="${KIN_SHADER_INCLUDE_DIR}")
+        endforeach()
     endif()
     list(LENGTH KIN_GPU_SHADER_SOURCES _kin_gpu_wanted)
     list(LENGTH _kin_gpu_spv _kin_gpu_built)

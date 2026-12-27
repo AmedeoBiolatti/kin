@@ -1,5 +1,21 @@
 # Rendering And Sprites
 
+## Standalone native rendering
+
+For a native application that owns its frame loop and uses `App`, `Window`
+and `Renderer2D`, link the standalone renderer.
+
+```cmake
+target_link_libraries(my_app PRIVATE kin::renderer2d)
+```
+
+It uses the configured native backends and image support. It links the 2D
+shaders only, even when another executable in the same build uses 3D.
+You can add standalone components such as `kin::audio` or `kin::physics`.
+Sprite catalogues work with textures you supply. Use `kin::engine` for loading
+through the asset manager, the ECS, UI, 3D or WebGL2. Select one renderer library
+per executable. Building both variants compiles the shared rendering sources twice.
+
 ## Normal-mapped sprites
 
 Normal-mapped sprites are lit per pixel ("forward" lighting): Lambert diffuse,
