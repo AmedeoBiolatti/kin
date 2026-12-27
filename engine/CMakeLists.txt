@@ -254,6 +254,7 @@ add_library(kin_engine STATIC
     src/renderer/sprite_catalog_assets.cpp
     src/runtime/game_info.cpp
     src/runtime/debug_overlay.cpp
+    src/runtime/eval_telemetry.cpp
     src/runtime/scene_app.cpp
     src/runtime/windowed_app.cpp
     src/scene/scene_asset.cpp

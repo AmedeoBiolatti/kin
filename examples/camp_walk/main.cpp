@@ -20,9 +20,12 @@
 
 namespace {
 using namespace kin;
+enum class Demo { Off, Once, Loop };
+
 class Camp final : public Scene {
     std::filesystem::path _root;
-    bool _script;
+    Demo _demo;
+    bool _overview;
     std::optional<GraphicsPreset3D> _preset;
     SaveStore _settings{{.game_id = "camp_walk", .game_version = KIN_GAME_VERSION}};
     std::string _graphics_report, _graphics_label;
@@ -72,8 +75,8 @@ class Camp final : public Scene {
     }
 
 public:
-    Camp(std::filesystem::path root, bool script, std::optional<GraphicsPreset3D> preset)
-        : _root(std::move(root)), _script(script), _preset(preset) {}
+    Camp(std::filesystem::path root, Demo demo, bool overview, std::optional<GraphicsPreset3D> preset)
+        : _root(std::move(root)), _demo(demo), _overview(overview), _preset(preset) {}
     std::string_view name() const override { return "Camp walk"; }
     void on_enter(SceneContext& context) override {
         _renderer = context.renderer3d;
@@ -95,12 +98,18 @@ public:
         options.max_pending_commands = 8;
         options.register_components = camp_walk::register_components;
         if (!_preset)
-            _preset = context.app.headless() || _script ? GraphicsPreset3D::Auto : camp_walk::saved_graphics(_settings);
+            _preset = context.app.headless() || _demo != Demo::Off ? GraphicsPreset3D::Auto
+                                                                   : camp_walk::saved_graphics(_settings);
         options.initialize = [this](SceneSession3DContext& scene) {
             camp_walk::install(scene);
             camp_walk::install_graphics(scene, *_preset, _renderer->capabilities());
         };
-        options.compose = camp_walk::compose;
+        options.compose = [this](SceneSession3DContext& context, Scene3D& scene) {
+            if (_overview)
+                scene.camera = Camera3D::look_at({7, 10, 9}, {0, 0, 0}, 50);
+            else
+                camp_walk::compose(context, scene);
+        };
         _session = std::make_unique<SceneSession3D>(*_renderer, *_assets, options);
         if (auto loaded = _session->load("scenes/camp-play.kinscene"); !loaded) {
             diagnostic(loaded.diagnostics);
@@ -128,8 +137,9 @@ public:
             ctx.app.quit();
             return;
         }
-        const auto commands =
-            _script ? camp_walk::demo_commands(camp_walk::state(*_session->world()).progress.steps) : live;
+        const auto steps = camp_walk::state(*_session->world()).progress.steps;
+        const auto script_step = _demo == Demo::Loop ? steps % 240 : steps;
+        const auto commands = _demo != Demo::Off ? camp_walk::demo_commands(script_step) : live;
         if (commands.restart || commands.refresh || camp_walk::state(*_session->world()).restart_requested) {
             if (!camp_walk::restart(*_session, commands.refresh)) {
                 diagnostic(_session->diagnostics());
@@ -181,7 +191,7 @@ public:
         listener.position = camera.get<Transform3D>()->position;
         listener.rotation = camera.get<Transform3D>()->rotation;
         _audio->step({game.footstep_positions.data(), game.footstep_count}, listener, ctx.dt);
-        if (_script && game.progress.steps == 230 &&
+        if (_demo != Demo::Off && script_step == 229 &&
             (!camp_walk::demo_passed(game) || _session->runtime_prefabs() != 2)) {
             if (ctx.report)
                 ctx.report->fail("camp gameplay movement/collection/pushing/reset/lifetime check failed");
@@ -238,6 +248,7 @@ public:
                            Color::rgb(255, 170, 100));
     }
     void write_report(JsonWriter& json) const override {
+        json.field("camera", _overview ? "overview" : "follow");
         if (!_graphics_report.empty())
             json.key("graphics").raw(_graphics_report);
         const auto& game = camp_walk::state(*_session->world());
@@ -301,14 +312,19 @@ public:
 } // namespace
 int main(int argc, char** argv) {
     try {
-        bool script = false;
+        Demo demo = Demo::Off;
+        bool overview = false;
         std::optional<kin::GraphicsPreset3D> preset;
         std::vector<char*> args{argv[0]};
         for (int i = 1; i < argc; ++i) {
             const std::string_view arg = argv[i];
-            if (arg == "--demo")
-                script = true;
-            else if (arg.starts_with("--graphics=") || arg == "--graphics") {
+            if (arg == "--demo" || arg == "--loop-demo")
+                demo = arg == "--demo" ? Demo::Once : Demo::Loop;
+            else if (arg.starts_with("--camera=")) {
+                if (arg != "--camera=overview" && arg != "--camera=follow")
+                    throw std::invalid_argument("--camera must be overview or follow");
+                overview = arg == "--camera=overview";
+            } else if (arg.starts_with("--graphics=") || arg == "--graphics") {
                 if (arg == "--graphics" && i + 1 == argc)
                     throw std::invalid_argument("--graphics needs a preset");
                 preset =
@@ -321,7 +337,7 @@ int main(int argc, char** argv) {
         auto headless = kin::parse_headless_options(int(args.size()), args.data());
         const auto root = kin::find_content_root(KIN_GAME_CONTENT, argc, argv);
         kin::SceneManager scenes;
-        scenes.push(std::make_unique<Camp>(root, script, preset));
+        scenes.push(std::make_unique<Camp>(root, demo, overview, preset));
         return kin::run_scene_app({.window = {.title = "Camp walk",
                                               .width = 960,
                                               .height = 540,

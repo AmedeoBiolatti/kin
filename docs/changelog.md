@@ -9,6 +9,10 @@ releases may change APIs.
 
 ### Added
 
+- [Game quality suites](game_quality.md) check named camera captures and temporal changes against
+  approved images. They compare performance and memory budgets with a previous verified release.
+- [Distribution staging](shipping.md#staging-a-verified-game) prepares installers, desktop entries,
+  Steam depots, incremental updates and rollback archives.
 - [3D graphics presets](rendering_3d.md#player-graphics-presets) adapt sampling and effects to
   device capabilities. Camp Walk adds **F7**, `--graphics` and a graphics snapshot in the log and run report.
 - [Desktop package verification](shipping.md#verifying-a-package) gives each native Linux and Windows

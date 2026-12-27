@@ -1,0 +1,44 @@
+{
+  "schema": "kin.game-quality/1",
+  "references": "references",
+  "max_regression_percent": 5,
+  "cases": [
+    {
+      "name": "camp-overview",
+      "scene": "Camp walk",
+      "camera": "overview",
+      "args": ["--graphics=low"],
+      "seed": 7,
+      "frames": 4,
+      "capture_frames": [4]
+    },
+    {
+      "name": "camp-restart",
+      "scene": "Camp walk",
+      "camera": "follow",
+      "args": ["--demo", "--graphics=low"],
+      "seed": 7,
+      "frames": 30,
+      "capture_frames": [26, 27, 28],
+      "channel_tolerance": 2,
+      "max_changed_pixels": 100,
+      "min_ssim": 0.999,
+      "max_temporal_error_levels": 0.1,
+      "warmup_frames": 3,
+      "repeats": 3,
+      "windows": [
+        {"name": "first-draw", "first": 1, "last": 1, "max_ms": 10000},
+        {"name": "level-reload", "first": 26, "last": 28, "max_ms": 5000}
+      ],
+      "budgets": {
+        "startup_ms": 10000,
+        "frame_p95_ms": 2000,
+        "frame_p99_ms": 3000,
+        "frame_max_ms": 5000,
+        "ram_mb": 2048,
+        "gpu_resources_mb": 512,
+        "package_mb": 64
+      }
+    }
+  ]
+}

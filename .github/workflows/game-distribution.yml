@@ -1,0 +1,76 @@
+name: Stage a verified Kin game
+on:
+  workflow_call:
+    inputs:
+      kin-ref:
+        description: Kin commit used by the game
+        required: true
+        type: string
+      artifact:
+        description: Artifact containing the archive and adjacent runtime verification report
+        required: true
+        type: string
+      archive:
+        description: Archive filename relative to the artifact root
+        required: true
+        type: string
+      previous:
+        description: Optional previous archive inside the same artifact, with its own verification report
+        type: string
+        default: ''
+      installer:
+        description: Compile an unsigned NSIS installer for a Windows archive
+        type: boolean
+        default: false
+      steam-app-id:
+        type: string
+        default: ''
+      steam-depot-id:
+        type: string
+        default: ''
+    secrets:
+      kin-read-token:
+        description: Read access for callers using a private Kin repository
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  distribute:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: AmedeoBiolatti/kin
+          ref: ${{ inputs.kin-ref }}
+          token: ${{ secrets.kin-read-token || github.token }}
+          persist-credentials: false
+          sparse-checkout: tools
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: incoming
+      - if: inputs.installer
+        run: sudo apt-get update && sudo apt-get install -y nsis
+      - name: Stage verified bytes and check any incremental update
+        env:
+          ARCHIVE: ${{ inputs.archive }}
+          PREVIOUS: ${{ inputs.previous }}
+          INSTALLER: ${{ inputs.installer }}
+          APP: ${{ inputs.steam-app-id }}
+          DEPOT: ${{ inputs.steam-depot-id }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$PREVIOUS" ]]; then args+=(--previous "incoming/$PREVIOUS"); fi
+          if [[ "$INSTALLER" == true ]]; then args+=(--installer); fi
+          if [[ -n "$APP" || -n "$DEPOT" ]]; then args+=(--steam-app-id "$APP" --steam-depot-id "$DEPOT"); fi
+          python3 tools/distribute_game.py "incoming/$ARCHIVE" --output staged "${args[@]}"
+          tar -czf distribution.tar.gz -C staged .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}-distribution
+          path: distribution.tar.gz
+          if-no-files-found: error
+          compression-level: 0

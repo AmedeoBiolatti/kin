@@ -4,7 +4,8 @@ import struct
 import zlib
 
 
-def extract_content_pack(path, destination):
+def read_content_pack(path):
+    """Validate the entire index and return file spans for extraction or incremental updates."""
     data = path.read_bytes()
     if len(data) < 32:
         raise ValueError('Truncated content pack')
@@ -41,12 +42,16 @@ def extract_content_pack(path, destination):
         content = data[start:start + length]
         if zlib.crc32(content) != crc:
             raise ValueError('Content pack file checksum mismatch: ' + name)
-        entries.append((name, content))
+        entries.append((name, start, length))
     if cursor != len(index):
         raise ValueError('Trailing content pack index bytes')
-    # Validate the whole index before creating any files.
-    for name, content in entries:
+    return data, entries
+
+
+def extract_content_pack(path, destination):
+    data, entries = read_content_pack(path)
+    for name, start, length in entries:
         target = destination.joinpath(*PurePosixPath(name).parts)
         target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(content)
+        target.write_bytes(data[start:start + length])
     return destination
