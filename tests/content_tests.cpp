@@ -153,6 +153,30 @@ void test_pack_excludes(const fs::path& work) {
         assert(kin::content_pack_excludes(path, filters));
 }
 
+// A file goes into the pack as what `replace` makes of it; one it leaves alone as it is.
+void test_pack_replaces(const fs::path& work) {
+    const fs::path dir = work / "replacing";
+    fs::remove_all(dir);
+    write(dir / "art/rock.png", "pixels");
+    write(dir / "art/rock.txt", "words");
+    std::string asked;
+    const auto written = kin::write_content_pack(
+        dir, work / "replacing.kinpak", {.replace = [&](std::string_view path, std::string_view bytes) {
+                                             asked += std::string{path} + "=" + std::string{bytes} + ";";
+                                             return path.ends_with(".png") ? std::optional<std::string>{"longer blocks"}
+                                                                           : std::nullopt;
+                                         }});
+    assert(written.ok && written.bytes == 13 + 5 && asked == "art/rock.png=pixels;art/rock.txt=words;");
+    kin::mount_content_pack(work / "replaced", kin::ContentPack::open(work / "replacing.kinpak"));
+    assert(kin::read_content_file(work / "replaced/art/rock.png") == "longer blocks");
+    assert(kin::read_content_file(work / "replaced/art/rock.txt") == "words");
+    kin::unmount_content_pack(work / "replaced");
+
+    assert(kin::content_pattern_matches("*_n.png", "a/b_n.png") && !kin::content_pattern_matches("*_n.png", "a/b.png"));
+    assert(kin::content_pattern_matches("a/*", "a/b/c.png") && !kin::content_pattern_matches("a/*", "b/a.png"));
+    assert(kin::content_pattern_matches("*.png", "*odd*.png")); // a name with a star in it, as Linux allows
+}
+
 void test_damaged_packs(const fs::path& work) {
     const std::string good = read(work / "game.kinpak");
     const auto refuses = [&](std::string bytes, std::string_view why) {
@@ -386,6 +410,7 @@ int main() try {
     test_content_paths();
     test_pack_round_trip(work, source);
     test_pack_excludes(work);
+    test_pack_replaces(work);
     test_damaged_packs(work);
     test_mounts(work, source);
     test_mount_through_link(work);

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bc7decomp.h>
 #include <bc7enc.h>
 #include <cmath>
 #include <cstring>
@@ -116,6 +117,16 @@ Level next_level(const Level& from, TextureUse use, kin::JobSystem& jobs) {
     return out;
 }
 
+// A BC4 block's eight values, as its ends give them where the first is the greater (the only blocks made here; equal
+// ends: that one value).
+std::array<i32, 8> channel_values(i32 a, i32 b) {
+    std::array<i32, 8> value{a, b};
+    for (i32 k = 1; k < 7; ++k) {
+        value[static_cast<std::size_t>(k) + 1] = ((7 - k) * a + k * b + 3) / 7;
+    }
+    return value;
+}
+
 // One channel of a block (BC4): the two ends that, moved in from the channel's least and most, miss it by the least,
 // with the six values between them.
 void encode_channel(const std::array<u8, 64>& rgba, std::size_t channel, u8* out) {
@@ -133,11 +144,7 @@ void encode_channel(const std::array<u8, 64>& rgba, std::size_t channel, u8* out
             if (a < b || (a == b && high != low)) {
                 continue;
             }
-            // The values in the block's own order: a, b, then the six between (a > b), as a decoder rounds them.
-            std::array<i32, 8> value{a, b};
-            for (i32 k = 1; k < 7; ++k) {
-                value[static_cast<std::size_t>(k) + 1] = ((7 - k) * a + k * b + 3) / 7;
-            }
+            const std::array<i32, 8> value = channel_values(a, b);
             i32 error = 0;
             u64 bits = 0;
             for (std::size_t i = 0; i < 16; ++i) {
@@ -225,6 +232,51 @@ kin::CompressedImage encode_texture(const kin::Image& image, TextureUse use, kin
             return out;
         }
     }
+}
+
+kin::f64 texture_quality(const kin::Image& image, const kin::CompressedImage& encoded, TextureUse use) {
+    const std::vector<u8>& blocks = encoded.levels.front().bytes;
+    const i32 across = (image.size.x + 3) / 4;
+    const std::size_t channels = use == TextureUse::Normal ? 2 : 4;
+    u64 sum = 0;
+    for (std::size_t b = 0; b < blocks.size() / 16; ++b) {
+        const u8* block = blocks.data() + b * 16;
+        std::array<std::array<u8, 4>, 16> texels{};
+        if (use == TextureUse::Normal) {
+            for (std::size_t c = 0; c < 2; ++c) {
+                const std::array<i32, 8> value = channel_values(block[c * 8], block[c * 8 + 1]);
+                u64 bits = 0;
+                for (std::size_t i = 0; i < 6; ++i) {
+                    bits |= static_cast<u64>(block[c * 8 + 2 + i]) << (8 * i);
+                }
+                for (std::size_t i = 0; i < 16; ++i) {
+                    texels[i][c] = static_cast<u8>(value[bits >> (3 * i) & 7]);
+                }
+            }
+        } else {
+            std::array<bc7decomp::color_rgba, 16> out;
+            bc7decomp::unpack_bc7(block, out.data());
+            for (std::size_t i = 0; i < 16; ++i) {
+                texels[i] = {out[i].r, out[i].g, out[i].b, out[i].a};
+            }
+        }
+        const i32 bx = static_cast<i32>(b) % across * 4, by = static_cast<i32>(b) / across * 4;
+        for (i32 i = 0; i < 16; ++i) {
+            const i32 x = bx + i % 4, y = by + i / 4;
+            if (x >= image.size.x || y >= image.size.y) {
+                continue;
+            }
+            const std::size_t at =
+                (static_cast<std::size_t>(y) * static_cast<std::size_t>(image.size.x) + static_cast<std::size_t>(x)) *
+                4;
+            for (std::size_t c = 0; c < channels; ++c) {
+                const i32 d = static_cast<i32>(image.rgba[at + c]) - texels[static_cast<std::size_t>(i)][c];
+                sum += static_cast<u64>(d * d);
+            }
+        }
+    }
+    const kin::f64 mean = static_cast<kin::f64>(sum) / (static_cast<kin::f64>(image.rgba.size() / 4 * channels));
+    return mean > 0.0 ? 10.0 * std::log10(255.0 * 255.0 / mean) : 99.0;
 }
 
 std::vector<u8> write_dds(const kin::CompressedImage& image) {

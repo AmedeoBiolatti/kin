@@ -587,6 +587,19 @@ Texture Renderer2D::create_texture_compressed(const CompressedImage& image) {
     return texture;
 }
 
+Texture Renderer2D::create_texture(const TextureImage& image, bool srgb) {
+    if (!image.compressed) {
+        return !image.valid() ? Texture{}
+               : srgb         ? create_texture_from_rgba(image.pixels.rgba.data(), image.pixels.size)
+                              : create_texture(image.pixels.size, TextureFormat::Rgba8, image.pixels.rgba.data());
+    }
+    if (image.compressed->srgb() != srgb) {
+        KIN_LOG_WARN("render", srgb ? "a colour texture's file holds linear (UNORM) texels: sampled as stored"
+                                    : "a data texture's file holds sRGB colour: sampled decoded");
+    }
+    return create_texture_compressed(*image.compressed);
+}
+
 Texture Renderer2D::create_texture_from_rgba(const u8* pixels, Vec2i size) {
     try {
         return _backend->create_texture_from_rgba(pixels, size);

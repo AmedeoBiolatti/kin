@@ -1,5 +1,5 @@
 # bc7enc, the BC7 encoder kin_pack compresses textures with (tools/kin_pack/texture_encode.cpp), and its decoder, which
-# the tests read them back with. Tools only: nothing of it goes into a game. Four files of a repository whose archive
+# it compares them with the images by. Tools only: nothing of it goes into a game. Four files of a repository whose archive
 # also holds a 39 MB compiler, so they are fetched one by one, at one commit and by their hashes.
 # FETCHCONTENT_SOURCE_DIR_BC7ENC names a folder that already has them.
 set(FETCHCONTENT_SOURCE_DIR_BC7ENC "" CACHE PATH "A folder with bc7enc's files, instead of fetching them")

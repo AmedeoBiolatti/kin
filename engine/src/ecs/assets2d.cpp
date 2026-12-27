@@ -146,30 +146,17 @@ Texture Assets2D::texture(std::string_view path) {
     Made made{.texture = {}, .time = file_time(path), .failed = false, .last_access = ++_texture_clock};
     const std::filesystem::path file = _manager.resolve(path);
     try {
-        const std::string ext = lowercase_extension(path);
-        if (ext == ".ktx2" || ext == ".dds") {
-            // As the GPU keeps it (texture_file.hpp).
-            const std::optional<std::string> bytes = read_content_file(file);
-            if (!bytes) {
-                throw std::runtime_error("it could not be read");
-            }
-            std::string error;
-            const std::optional<CompressedImage> image =
-                decode_compressed_image({reinterpret_cast<const u8*>(bytes->data()), bytes->size()}, &error);
-            if (!image) {
-                throw std::runtime_error(error);
-            }
-            made.texture = _renderer.create_texture_compressed(*image);
-        } else if (_manager.loaded<Image>(path)) {
+        if (_manager.loaded<Image>(path)) {
             // Its pixels are kept already (image()): make the texture of those.
             const std::shared_ptr<const Image> image = _manager.load<Image>(path);
             made.texture = _renderer.create_texture_from_rgba(image->rgba.data(), image->size);
         } else {
-            const Image image = load_image(file);
+            const TextureImage image = load_texture_image(file); // pixels, or as the GPU keeps it
             if (!image.valid()) {
                 throw std::runtime_error("it is not an image kin reads");
             }
-            made.texture = _renderer.create_texture_from_rgba(image.rgba.data(), image.size);
+            made.texture = image.compressed ? _renderer.create_texture_compressed(*image.compressed)
+                                            : _renderer.create_texture(image, /*srgb=*/true);
         }
         if (!made.texture) {
             throw std::runtime_error("the renderer could not make a texture of it");

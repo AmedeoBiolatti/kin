@@ -71,6 +71,9 @@ endfunction()
 #       [STEAM_REDIST <dir>]   # Steam's API library to ship beside it: the SDK's
 #                              # redistributable_bin folder, a folder holding the
 #                              # library, or the library itself (docs/platform_services.md)
+#       [COMPRESS_TEXTURES <pattern>=<use> ...]  # images its pack holds block-compressed, a quarter
+#                              # of the graphics memory: colour, normal, data, or keep for exceptions
+#                              # (docs/shipping.md, Packs)
 #       [BAKED_LIGHTING]       # its material graphs cooked to read baked lighting too
 #                              # (docs/rendering_3d.md, Baked lighting)
 #       [NO_CONTENT])          # the game has no content folder
@@ -312,7 +315,7 @@ endfunction()
 
 function(kin_game target)
     cmake_parse_arguments(ARG "NO_CONTENT;BAKED_LIGHTING" "CONTENT;NAME;TITLE;VERSION;ICON;MANIFEST;INFO;STEAM_APP_ID;STEAM_REDIST;IMPORTS"
-        "FILES;RUNTIME_TARGETS;PACK_EXCLUDE" ${ARGN})
+        "FILES;RUNTIME_TARGETS;PACK_EXCLUDE;COMPRESS_TEXTURES" ${ARGN})
     if(ARG_UNPARSED_ARGUMENTS)
         message(WARNING "kin_game(${target}): arguments it does not know, ignored: ${ARG_UNPARSED_ARGUMENTS}")
     endif()
@@ -487,6 +490,10 @@ function(kin_game target)
             set(excludes)
             foreach(pattern IN LISTS ARG_PACK_EXCLUDE)
                 list(APPEND excludes --exclude "${pattern}")
+            endforeach()
+            # Images that go in block-compressed ("*_normal.png=normal").
+            foreach(rule IN LISTS ARG_COMPRESS_TEXTURES)
+                list(APPEND excludes --texture "${rule}")
             endforeach()
             add_custom_target(${target}_content
                 COMMAND kin_pack create "${content}" "${pack}" ${excludes}

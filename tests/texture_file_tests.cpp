@@ -7,8 +7,11 @@
 
 #include <cassert>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -224,6 +227,40 @@ void test_compressed_image_valid() {
     assert(!empty.valid() && !kin::CompressedImage{}.valid());
 }
 
+// What a file holds decides how it is read, not its name.
+void test_texture_images() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "kin_texture_image_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto write = [&](const char* name, const std::vector<u8>& bytes) {
+        std::ofstream{dir / name, std::ios::binary}.write(reinterpret_cast<const char*>(bytes.data()),
+                                                          static_cast<std::streamsize>(bytes.size()));
+    };
+    const std::vector<u8> dds = dds_file("DX10", 83, 8, 4, {std::vector<u8>(32, 0x80)});
+    write("rock.png", dds);
+    const kin::TextureImage rock = kin::load_texture_image(dir / "rock.png");
+    assert(rock.valid() && rock.compressed && !rock.pixels.valid());
+    assert(rock.compressed->format == TextureFormat::Bc5RgUnorm && rock.size() == (Vec2i{8, 4}));
+    assert(kin::decode_texture_image(dds).compressed);
+
+    std::vector<u8> cut = dds;
+    cut.resize(cut.size() - 1);
+    write("cut.png", cut);
+    for (const char* name : {"cut.png", "missing.png"}) {
+        bool told = false;
+        try {
+            (void)kin::load_texture_image(dir / name);
+        } catch (const std::runtime_error& error) {
+            // (A build without image loading refuses any other file, and says that.)
+            told = !KIN_ENABLE_IMAGE_IO || std::string{error.what()}.find(name) != std::string::npos;
+        }
+        assert(told);
+    }
+    assert(!kin::decode_texture_image(cut, "cut").valid() && !kin::TextureImage{}.valid());
+    fs::remove_all(dir);
+}
+
 } // namespace
 
 int main() {
@@ -232,6 +269,7 @@ int main() {
     test_ktx2_damage();
     test_dds();
     test_compressed_image_valid();
+    test_texture_images();
     std::cout << "texture file tests passed\n";
     return 0;
 }

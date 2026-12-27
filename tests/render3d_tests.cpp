@@ -26290,6 +26290,12 @@ void test_gpu_compressed_texture_files() {
         const kin::Texture data = assets.load_texture("data.dds", true, false).value_or({});
         error = kin::diagnostics3d_text(assets.diagnostics());
         assert(data.valid() && error.empty() && data.format() == kin::TextureFormat::Bc5RgUnorm);
+        // A pack may hold "rock.png" compressed: the bytes say so, not the name.
+        fs::copy_file(root / "olive.ktx2", root / "rock.png");
+        const kin::Texture rock = assets.load_texture("rock.png", false, true).value_or({});
+        assert(rock.valid() && rock.format() == kin::TextureFormat::Bc1RgbaSrgb);
+        const kin::Texture made = renderer.create_texture(kin::load_texture_image(root / "rock.png"), true);
+        assert(made.valid() && made.format() == kin::TextureFormat::Bc1RgbaSrgb && made.size() == rock.size());
 
         const kin::LoggerConfig saved = kin::logger_config();
         std::vector<kin::LogEvent> events;

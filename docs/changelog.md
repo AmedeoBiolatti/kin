@@ -9,6 +9,10 @@ releases may change APIs.
 
 ### Added
 
+- [Compressed textures in packs](shipping.md#compressed-textures): `kin_game(... COMPRESS_TEXTURES "*_normal.png=normal")`
+  (`kin_pack create ... --texture`) holds a game's images as BC7 or BC5, a quarter of the graphics memory and nothing to
+  decode, under their own names. An image that would show the difference is kept as it is. `load_texture_image` and
+  `Renderer2D::create_texture(TextureImage, srgb)` load either kind; kin's loaders go by a file's bytes, not its name.
 - `ship-3d` and `ship-3d-vs` presets: a shipping build with kin's 3D engine, in `build-ship-3d/`. CI now builds a 3D
   game (Camp walk) this way in the Steam Runtime, checks it needs nothing newer than glibc 2.31, starts it there and
   draws it on Mesa's software Vulkan driver under Vulkan's validation layer; it also packages it for Windows, and builds

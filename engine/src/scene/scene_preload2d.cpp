@@ -2,6 +2,7 @@
 
 #include <kin/assets/asset_manager.hpp>
 #include <kin/assets/image.hpp>
+#include <kin/assets/texture_file.hpp>
 #include <kin/core/json_value.hpp>
 #include <kin/renderer/sprite_catalog.hpp>
 
@@ -38,14 +39,10 @@ std::string relative(std::string path) {
     return p.lexically_normal().generic_string();
 }
 
-// An image the preload decodes on its job (compressed textures load as files).
-bool decoded_image(const std::string& name) {
-    if (infer_asset_type(name) != AssetType::Image) {
-        return false;
-    }
-    auto ext = std::filesystem::path{name}.extension().string();
-    std::ranges::transform(ext, ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext != ".ktx2" && ext != ".dds";
+// An image the preload decodes on its job (compressed textures load as files, whatever they are named).
+bool decoded_image(const std::string& name, const std::string& bytes) {
+    return infer_asset_type(name) == AssetType::Image &&
+           !is_compressed_image({reinterpret_cast<const u8*>(bytes.data()), bytes.size()});
 }
 
 Bundle read_bundle(const std::filesystem::path& root, const std::string& scene,
@@ -88,7 +85,7 @@ Bundle read_bundle(const std::filesystem::path& root, const std::string& scene,
             throw std::runtime_error("scene preload byte limit exceeded");
         }
         const auto first = bytes->find_first_not_of(" \t\r\n");
-        if (decoded_image(name)) {
+        if (decoded_image(name, *bytes)) {
             auto image = decode_image({reinterpret_cast<const u8*>(bytes->data()), bytes->size()}, name);
             if (!image.valid()) {
                 throw std::runtime_error("invalid preload image: " + name);

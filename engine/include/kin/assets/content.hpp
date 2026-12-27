@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -117,7 +118,13 @@ struct ContentPackOptions {
     // the pack ("docs/*", "models/draft.glb"), one without against its name
     // ("README.md", "*.txt"). Case matters, as in pack lookups.
     std::vector<std::string> exclude;
+    // The bytes a file goes in with instead of its own, given its path in the
+    // pack and those; nothing: its own. kin_pack compresses textures with it.
+    std::function<std::optional<std::string>(std::string_view path, std::string_view bytes)> replace;
 };
+
+// Whether `pattern` names the file at `path`, as ContentPackOptions::exclude has it.
+bool content_pattern_matches(std::string_view pattern, std::string_view path);
 
 // An editor's source file or its backup, which no game reads: Blender's .blend
 // (and its .blend1, .blend2 backups), Photoshop, GIMP, Krita, Aseprite,

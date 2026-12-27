@@ -5,11 +5,17 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
+#include <kin/assets/content.hpp>
+#include <kin/assets/image.hpp>
 #include <kin/core/jobs.hpp>
+#include <random>
 #include <string>
 #include <texture_encode.hpp>
-
 using kin::f64;
 using kin::i32;
 using kin::u8;
@@ -123,6 +129,9 @@ void test_quality(kin::JobSystem& jobs) {
     std::printf("colour %.1f dB, with alpha %.1f dB, normals %.1f dB, data %.1f dB\n", colour_db, leaf_db, normal_db,
                 psnr(colour, decode(data, 0), 4));
     assert(colour_db > 40.0 && leaf_db > 38.0 && normal_db > 42.0);
+    // What kin_pack goes by says the same.
+    assert(std::abs(kin_pack::texture_quality(colour, bc7, TextureUse::Colour) - colour_db) < 0.01);
+    assert(std::abs(kin_pack::texture_quality(normal, bc5, TextureUse::Normal) - normal_db) < 0.2);
 }
 
 void test_mips(kin::JobSystem& jobs) {
@@ -174,10 +183,75 @@ void test_sizes_and_files(kin::JobSystem& jobs) {
     }
 }
 
+// kin_pack --texture: images compressed under their own names, those it would harm and those no pattern names as they
+// are.
+void test_pack_tool() {
+    namespace fs = std::filesystem;
+    const fs::path work = fs::temp_directory_path() / "kin_pack_texture_test", dir = work / "content";
+    fs::remove_all(work);
+    fs::create_directories(dir / "maps");
+    const auto read = [](const fs::path& path) {
+        std::ifstream in{path, std::ios::binary};
+        return std::string{std::istreambuf_iterator<char>(in), {}};
+    };
+    kin::save_image(make({64, 64}, bark), dir / "rock_albedo.png");
+    kin::save_image(make({64, 64}, bark), dir / "maps/keep_albedo.png");
+    kin::save_image(make({64, 64}, bark), dir / "icon.png");
+    std::minstd_rand random{7}; // four channels that have nothing to do with each other
+    kin::save_image(make({64, 64},
+                         [&](f64, f64) {
+                             const auto any = [&] { return static_cast<f64>(random() % 256) / 255.0; };
+                             return std::array<f64, 4>{any(), any(), any(), 0.1 + 0.9 * any()};
+                         }),
+                    dir / "noise_albedo.png");
+    std::ofstream{dir / "rock_albedo.txt"} << "words";
+    const auto pack = [&](const std::string& options) {
+        const std::string command = std::string{"\""} + KIN_PACK_TOOL + "\" create \"" + dir.string() + "\" \"" +
+                                    (work / "game.kinpak").string() + "\" " + options + " > \"" +
+                                    (work / "said.txt").string() + "\"";
+#if defined(_WIN32)
+        const int code = std::system(("\"" + command + "\"").c_str()); // (cmd takes the outer quotes off)
+#else
+        const int code = std::system(command.c_str());
+#endif
+        return code == 0 ? read(work / "said.txt") : "failed";
+    };
+    const std::string rules = R"(--texture "maps/*=keep" --texture "*_albedo.png=colour")";
+    const std::string said = pack(rules);
+    assert(said.find("noise_albedo.png kept as it is") != std::string::npos);
+    assert(said.find("1 textures compressed, 1 of them now") != std::string::npos);
+    const auto check = [&](bool compressed) {
+        const auto made = kin::ContentPack::open(work / "game.kinpak");
+        assert(made && made->verify(nullptr) && made->entries().size() == 5);
+        for (const kin::ContentPack::Entry& entry : made->entries()) {
+            const std::span<const std::byte> bytes = made->bytes(entry);
+            const std::string held{reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+            if (entry.path == "rock_albedo.png" && compressed) {
+                const auto image =
+                    kin::decode_compressed_image({reinterpret_cast<const u8*>(held.data()), held.size()});
+                assert(image && image->format == kin::TextureFormat::Bc7RgbaSrgb && image->levels.size() == 7);
+            } else {
+                assert(held == read(dir / entry.path));
+            }
+        }
+    };
+    check(true);
+    assert(pack(rules).find("is up to date") != std::string::npos);
+    assert(pack(rules + " --force").find("1 textures compressed, 0 of them now") !=
+           std::string::npos); // from the cache
+    check(true);
+    assert(pack("").find("5 files") != std::string::npos); // other rules, another pack
+    check(false);
+    assert(!fs::exists(work / "game.kinpak.textures"));
+    assert(pack("--texture \"*.png=blue\"") == "failed");
+    fs::remove_all(work);
+}
+
 } // namespace
 
 int main() {
     kin::JobSystem jobs{{.workers = 3}};
+    test_pack_tool();
     test_quality(jobs);
     test_mips(jobs);
     test_sizes_and_files(jobs);

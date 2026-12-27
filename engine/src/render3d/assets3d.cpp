@@ -489,19 +489,16 @@ Texture Assets3D::load_texture_impl(const std::filesystem::path& path, bool near
     auto result = share_texture(resolved, ~0u, nearest, srgb, [&] {
         Texture texture;
         Renderer2D& renderer = _data->renderer->renderer();
-        std::string extension = resolved.extension().string();
-        for (char& c : extension)
-            c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-        if (extension == ".ktx2" || extension == ".dds") {
-            // Compressed texels and their mip chain, uploaded as they are. The file's format says whether they are
-            // colour: a texture asked for the other way is said once, as it loads, and sampled as stored.
-            const auto bytes = read_content_file(resolved);
-            const auto image =
-                bytes ? decode_compressed_image({reinterpret_cast<const u8*>(bytes->data()), bytes->size()}, &why)
-                      : std::nullopt;
-            if (!bytes)
-                why = "cannot read the file";
-            if (image) {
+        const auto file = read_content_file(resolved);
+        const std::span<const u8> bytes =
+            file ? std::span{reinterpret_cast<const u8*>(file->data()), file->size()} : std::span<const u8>{};
+        if (!file) {
+            why = "cannot read the file";
+        } else if (is_compressed_image(bytes)) {
+            // Compressed texels and their mip chain, uploaded as they are, whatever the file's name says. Its format
+            // says whether they are colour: a texture asked for the other way is said once, as it loads, and sampled
+            // as stored.
+            if (const auto image = decode_compressed_image(bytes, &why)) {
                 if (image->srgb() != srgb) {
                     KIN_LOG_WARN_F("render",
                                    srgb ? "3D: a colour texture's file holds linear (UNORM) texels: sampled as stored"
@@ -513,18 +510,12 @@ Texture Assets3D::load_texture_impl(const std::filesystem::path& path, bool near
                     why = "its format cannot be sampled here";
             }
         } else {
-            const auto bytes = read_content_file(resolved);
-            if (!bytes)
-                why = "cannot read the file";
-            else {
-                const auto image =
-                    decode_image({reinterpret_cast<const u8*>(bytes->data()), bytes->size()}, resolved.string());
-                if (!image.valid())
-                    why = "invalid image data";
-                else
-                    texture = srgb ? renderer.create_texture_from_rgba(image.rgba.data(), image.size)
-                                   : renderer.create_texture(image.size, TextureFormat::Rgba8, image.rgba.data());
-            }
+            const auto image = decode_image(bytes, resolved.string());
+            if (!image.valid())
+                why = "invalid image data";
+            else
+                texture = srgb ? renderer.create_texture_from_rgba(image.rgba.data(), image.size)
+                               : renderer.create_texture(image.size, TextureFormat::Rgba8, image.rgba.data());
         }
         if (texture)
             renderer.set_scale_mode(texture, nearest ? ScaleMode::Nearest : ScaleMode::Mipmapped);
