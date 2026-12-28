@@ -1,160 +1,36 @@
 # Kin
 
 [![CI](https://github.com/AmedeoBiolatti/kin/actions/workflows/ci.yml/badge.svg)](https://github.com/AmedeoBiolatti/kin/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Kin is a C++23 engine for **2D games**, **desktop and phone apps**, and — experimentally — **3D games**, built
-to be driven by people and by AI agents alike. Every game and app it makes can be run headless, seeded, scripted,
-inspected and screenshotted from the command line, so a change can be checked by running it rather than by
-reading it. It starts small, stays honest about its scope, and grows alongside the games built with it;
-[the manifest](docs/manifest.md) explains the design philosophy.
+**Kin is a C++23 engine for 2D games, desktop apps and experimental 3D games.**
+Run the same game in a window or headless. Tests and AI agents can set a seed, send input,
+read game state as JSON and capture screenshots.
 
-| ![The Bistro scene in the afternoon: a Parisian street corner with a café, cobblestones, a scooter and sunlit facades](docs/images/bistro_start.jpg) | ![Signal Siege: a cyan player ship among hundreds of enemies on a dark steel deck](docs/images/signal_siege.png) |
-|:-:|:-:|
-| <sub>**Bistro** in 3D — physically based materials, sun shadows and global illumination from the sky and sun</sub> | <sub>**Signal Siege** — 2D arena survival: 2D lights, particles, bloom, four languages</sub> |
-| ![The mirror atrium: a checkered marble floor, marble columns, a gold torus, a mirror, two glowing portals and a pool](docs/images/atrium.jpg) | ![Run Observatory: a training dashboard with a 10,000-row run list, loss chart and event stream](docs/images/run_observatory.png) |
-| <sub>**[Atrium](https://github.com/AmedeoBiolatti/kin-gallery)** — mirrors, portals, water, reflection probes and material graphs (marble, brass, terrazzo)</sub> | <sub>**Run Observatory** — a data app on ui2: virtualized tables, charts, live updates</sub> |
+[Build the starter](#building) · [Explore examples](#demos-and-examples) · [Start a project](#using-kin-in-a-game) · [Test and ship](#test-and-ship) · [Documentation](#documentation)
 
-> **Status — v0.4.0.** Windows and Linux are supported; Android and the browser
-> (WebGL2) are experimental, and so is 3D (`KIN_EXPERIMENTAL_3D`). APIs are young and may change between
-> minor versions; the [changelog](docs/changelog.md) records every change.
+| ![Signal Siege, a cyan ship dodging enemy fire in a crowded arena](docs/images/signal_siege.png) | ![Bistro, sunlight on a café terrace and cobbled street](docs/images/bistro_start.jpg) | ![Run Observatory, a training dashboard with a run list, loss chart and live events](docs/images/run_observatory.png) |
+|:---:|:---:|:---:|
+| **[2D games](#2d-games)** | **[3D games](#3d-games-experimental)** | **[Apps and tools](#apps-and-tools)** |
 
-## What you can build
-
-### 2D games
-
-| ![The lighting demo at night: lamps, a campfire, a cyan crystal and a flashlight beam, in linear HDR](docs/images/lighting_demo.png) | ![The shapes demo: an orrery of planets with night sides, moons and an SVG rocket around a star](docs/images/shapes_demo.png) | ![Signal Siege in Japanese: the HUD, the wave banner and the controls line translated](docs/images/signal_siege_japanese.png) |
-|:-:|:-:|:-:|
-| <sub>2D lights and shadows in linear HDR, tonemapped and graded</sub> | <sub>Vector shapes and SVG under a camera that zooms and turns</sub> | <sub>Text in any script, right to left, switched while the game runs</sub> |
-
-- **Drawing:** sprites in instanced batches, tilemaps (square, isometric, hex, autotiled terrain), parallax, particles
-  that stream and change over their lives, vector shapes and SVG, clips and masks, cameras that follow, zoom, turn and
-  shake, post-processing, and an opt-in linear HDR pipeline with LUT grading ([rendering](docs/rendering.md)).
-- **Light:** 2D point and cone lights with soft shadows, normal-mapped sprites lit on the GPU.
-- **Animation:** sprite animations, 2D skeletons with weighted meshes, layers and IK ([skeletal](docs/skeleton_2d.md)),
-  state machines, tweens and timers ([animation](docs/animation_system.md)).
-- **Gameplay:** Box2D physics with character controllers and one-way platforms ([2D physics](docs/physics_2d.md)),
-  square/hex pathfinding and [hex grids](docs/hex_grids.md), scenes and doors as data
-  ([scene flow](docs/scene_flow.md)), [saves](docs/saving.md), [dialogue](docs/dialogue.md).
-- **Content:** Aseprite, Tiled and LDtk imports ([importing](docs/importing_2d.md)), hot reload of data and scripts,
-  asset scopes and budgets ([assets](docs/assets.md)), and games shipped as one `.kinpak` ([shipping](docs/shipping.md)).
-
-### 3D games (experimental)
-
-| ![The Bistro street corner at dusk: low orange sun on the cobblestones and long shadows](docs/images/bistro_start_dusk.jpg) | ![The Bistro terrace: a red awning in shade, café chairs and flower boxes of pansies in the sun](docs/images/bistro_terrace.jpg) | ![The atrium's pool: water reflecting a gold torus and columns, an iridescent ring, a mirror on the far wall](docs/images/atrium_water.jpg) |
-|:-:|:-:|:-:|
-| <sub>**Bistro** at dusk: the same scene, the sun moved</sub> | <sub>**Bistro**: light bounced into the shade under the awning</sub> | <sub>**Atrium**: rippled water, a mirror, an iridescent glass ring</sub> |
-| ![Sponza: sunlight through an arcade lighting red and blue curtains, banners overhead](docs/images/sponza_gi.jpg) | ![Industrial yard: a lit warehouse among thousands of crates, barrels and pallets, steam rising](docs/images/industrial_yard.jpg) | ![A Lovely Night of Terror: a carriage with lit windows before a brick manor at night, lanterns glowing in the fog](docs/images/lovely_night.jpg) |
-| <sub>**Sponza**: GI, ambient occlusion, contact shadows, TAA</sub> | <sub>**Industrial yard**: thousands of objects, spot shadows, steam</sub> | <sub>**A Lovely Night of Terror**: lanterns lighting the night fog</sub> |
-
-<sub>Bistro: Amazon Lumberyard Bistro (CC BY 4.0), via Logan Preshaw's and John James Gutib's ports, drawn by kin
-in the external benchmark port of the scene; the scene's assets are not in this repository. Sponza: Crytek, from the
-Khronos glTF Sample Assets, fetched by `tools/reference/fetch.py`. A Lovely Night of Terror is a co-op horror
-game made with kin; it is not in this repository. The atrium and Summit are in the [kin gallery](https://github.com/AmedeoBiolatti/kin-gallery).</sub>
-
-- **Rendering:** physically based materials, sun, point and spot shadows (up to eight shadowed point lights), area
-  lights, voxel global illumination, mirrors, portals, water, reflection probes and screen-space reflections,
-  temporal anti-aliasing, volumetric fog lit by local lights and the sun,
-  auto exposure, bloom, decals, skinning and morph targets, clustered level of detail and instanced batches
-  ([3D rendering](docs/rendering_3d.md), [render graphs](docs/render_graph.md)).
-- **Materials:** node-based material graphs compiled into the stock shaders, and an importer for Unreal, Unity and
-  Godot materials and their graphs (`kin_import_material`).
-- **Physics:** Jolt Physics with character controllers, ragdolls, joints and scene queries
-  ([3D physics](docs/physics_3d.md)).
-- **Scenes:** glTF models, prefabs and pools, `SceneSession3D` for loading, frame stages, physics and rendering in
-  one place, and gameplay in C++ or Lua ([Lua 3D range](examples/README.md#lua-3d-range)).
-
-### Apps and tools
-
-| ![The charts demo: a zoomable waveform, frame-time plots, a histogram and a spectrogram](docs/images/charts_demo.jpg) | ![An IDE window rebuilt from ui2 boxes and labels: menus, a file tree, tabs and a code view](docs/images/nextcode_look.png) | ![The text edit demo: a chat box, a scrolling history and a notes pane](docs/images/text_edit_demo.png) |
-|:-:|:-:|:-:|
-| <sub>Plots, histograms, heat maps and dials</sub> | <sub>An IDE window composed from boxes and labels</sub> | <sub>Multi-line text editing with selection and undo</sub> |
-
-Kin's UI layer, **ui2**, draws game HUDs and whole applications with the same code. It lays out boxes, rows and
-scroll areas like a web page and comes with buttons, sliders, text fields and editors, virtualized lists, tables
-and trees, menus and popovers, docks, inspectors and node graphs, charts, themes from data files, controller and
-touch navigation, input methods, and an optional bridge to the system's screen readers ([UI](docs/ui.md)). An app
-can sleep until something changes (`wait_for_events`), so an idle tool barely uses the CPU. The same apps run on
-Android phones.
-
-```cpp
-#include <kin/runtime/scene_app.hpp>
-#include <kin/ui2/context.hpp>
-#include <kin/ui2/widgets.hpp>
-
-namespace ui2 = kin::ui2;
-
-class Settings final : public kin::Scene {
-public:
-    void render(kin::SceneContext& ctx) override {
-        ctx.renderer.clear(_ui.theme().palette.background);
-        _ui.begin(ctx.input, ctx.renderer, ctx.dt);
-        _ui.begin_layout({0, 0, 480, 200});
-        {
-            auto page = _ui.box(ui2::make_id("page"), ui2::vbox().fill().pad(16).gap(8));
-            _ui.label("Music volume");
-            _ui.widget(_volume, ui2::LayoutStyle{}.w(ui2::grow()));
-            _ui.widget(_save);
-        }
-        _ui.end_layout();
-        _ui.end();
-        _ui.apply(ctx.app, ctx.window); // text input, pointer shape, redraw requests
-        if (_save.clicked) {
-            // write the settings
-        }
-    }
-
-private:
-    ui2::Context _ui;
-    ui2::Slider _volume{.id = ui2::make_id("volume"), .value = 0.8f};
-    ui2::Button _save{.id = ui2::make_id("save"), .label = "Save"};
-};
-
-int main(int argc, char** argv) {
-    kin::SceneManager scenes;
-    scenes.push(std::make_unique<Settings>());
-    return kin::run_scene_app({.window = {.title = "Settings", .width = 480, .height = 200,
-                                          .resizable = true, .wait_for_events = true},
-                               .headless = kin::parse_headless_options(argc, argv)},
-                              scenes);
-}
-```
-
-### Everywhere
-
-- **ECS on [flecs](https://github.com/SanderMertens/flecs)** — native and data-defined components, prefabs, events,
-  a system scheduler with dependency graphs and parallel batches, and live inspection ([ECS](docs/ecs_entities.md)).
-- **Scripting** in Lua (with typed API definitions, a debugger and scenario tests) and experimental sandboxed Python
-  ([scripting](docs/scripting.md), [Python](docs/python_scripting.md)).
-- **Audio** mixed on its own thread: streamed Ogg/MP3/FLAC, effects per bus, adaptive music ([audio](docs/audio.md)).
-- **Input** from keyboards, mice, gamepads for several local players, and touch ([input](docs/input.md));
-  [localization](docs/localization.md); [background jobs](docs/jobs.md); and store services such as Steam
-  achievements, loaded at run time ([platform services](docs/platform_services.md)).
-- **Agent interface** — every game gets deterministic headless runs with a JSON report, a line-JSON/HTTP control
-  server, screenshots, replays and profiling from the same command-line flags
-  ([agent interface](docs/agent_interface.md), [automation](docs/automation.md)).
-
-```sh
-./out/build/dev/bin/hex_demo --headless --frames=120 --seed=7 --report=-   # a seeded run, its report as JSON
-./out/build/dev/bin/hex_demo --server                                       # drive it over line-JSON or HTTP
-```
-
-## Platforms
-
-Windows (MSVC 2022) and Linux (GCC 13+ or Clang 18+) are supported and built in CI. Android (arm64) is
-experimental ([Android builds](docs/android.md)), and so are browser builds on WebGL2 ([web](docs/web.md)).
-Other platforms SDL3 supports may work but are untested.
+**Windows and Linux** are supported. [Android](docs/android.md), [WebGL2](docs/web.md) and 3D are experimental.
+This README tracks `main`. See the [changelog](docs/changelog.md) for changes since [v0.4.0](https://github.com/AmedeoBiolatti/kin/tree/v0.4.0).
+APIs can change between minor versions.
 
 ## Building
 
-Requirements: CMake 3.22+, a C++23 compiler, Git, and network access on the first configure — CMake fetches SDL3,
-SDL3_image, SDL3_ttf, flecs, Box2D, Lua and sol2 with `FetchContent` (and, for 3D, cgltf, meshoptimizer and Jolt
-Physics; `-DFETCHCONTENT_SOURCE_DIR_JOLTPHYSICS=<clone>` reuses a local clone).
+Start with [one playable scene](games/starter/src/main.cpp). It needs no game assets.
+Install **Git, CMake 3.22+, Ninja** and a **C++23 compiler**. CMake fetches dependencies on the first configure.
 
-On Linux, SDL3 also needs the windowing and audio development packages. On Debian/Ubuntu:
+- **Windows** — Use a Visual Studio 2022 developer prompt. For the launch commands below, use Windows paths such as `out\build\dev\bin\starter.exe`.
+- **Linux** — Use GCC 13+ or Clang 18+ and install SDL's windowing and audio development packages.
+
+<details>
+<summary>Debian and Ubuntu dependencies</summary>
 
 ```sh
-sudo apt-get install build-essential cmake ninja-build pkg-config \
+sudo apt-get update
+sudo apt-get install git build-essential cmake ninja-build pkg-config glslc python3 \
     libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev \
     libxss-dev libxtst-dev libxkbcommon-dev libwayland-dev wayland-protocols \
     libdecor-0-dev libegl1-mesa-dev libgl1-mesa-dev libgles2-mesa-dev \
@@ -162,142 +38,201 @@ sudo apt-get install build-essential cmake ninja-build pkg-config \
     libdbus-1-dev libudev-dev libibus-1.0-dev
 ```
 
-Configure a development build once, then build the sample you want to run:
+</details>
 
 ```sh
-cmake --preset dev                                # 2D
-cmake --build --preset dev --target lighting_demo
-./out/build/dev/bin/lighting_demo
-
-cmake --preset dev-3d                             # with the experimental 3D renderer
-cmake --build --preset dev-3d --target camp_walk
-./out/build/dev-3d/bin/camp_walk
+git clone https://github.com/AmedeoBiolatti/kin.git
+cd kin
+cmake --preset dev
+cmake --build --preset dev --target starter
+./out/build/dev/bin/starter
 ```
 
-On Windows, run these from a Visual Studio developer prompt. Executables land in `out/build/<preset>/bin/`. The
-development presets enable precompiled headers, optional compiler-cache discovery and build tests, games and tools
-only when requested; on Linux, `dev-clang` and `dev-3d-clang` offer the same with Clang. To run the tests without a
-display, set `SDL_VIDEO_DRIVER=dummy` and `SDL_AUDIO_DRIVER=dummy`:
+Move the green square with the **arrow keys** and press **Esc** to quit.
+Now run the same scene without opening a window.
 
 ```sh
-cmake --build --preset dev --target kin_scene_tests
-ctest --preset dev -R '^kin-scene$'
+./out/build/dev/bin/starter --headless --render --frames=10 --seed=7 --report=-
+ctest --preset dev -R "^starter-smoke$"
 ```
 
-See [testing](docs/testing.md) for full validation and [faster development builds](docs/build_times.md) for
-caches, games using Kin as a subproject, and measurements. The main build options:
+Look for `"status": "ok"` in the report. With no input, the square stays at **(304, 164)**.
+The [starter](games/starter/src/main.cpp) uses the same position to draw the square and report its coordinates.
 
-| Option | Default | Effect |
-|---|---|---|
-| `KIN_EXPERIMENTAL_3D` | `OFF` (`ON` in `dev-3d`) | The 3D renderer, Jolt physics and 3D scenes |
-| `KIN_BUILD_GAMES` | top-level only | Demos in `games/` |
-| `KIN_BUILD_EXAMPLES` | top-level only | Larger examples in `examples/` |
-| `KIN_BUILD_BENCHMARKS` | top-level only | `kin_bench` and other benchmark runners |
-| `KIN_BUILD_TESTS` | top-level only | Engine tests (with `BUILD_TESTING`) |
-| `KIN_BUILD_ON_DEMAND` | `OFF` (`ON` in development presets) | Keep tools, samples and tests out of the default build; request their targets explicitly |
-| `KIN_ENABLE_PYTHON` | `OFF` | Experimental Python scripting ([Python](docs/python_scripting.md)) |
-| `KIN_SHIPPING` | `OFF` | A build to give to players ([shipping](docs/shipping.md)); the `ship` preset sets it, which turns off release profiling, the render probe, the determinism check and the agent server |
-| `KIN_ENABLE_PROFILING` | `OFF` | Manual profiling macros ([profiling](docs/profiling.md)) |
-| `KIN_ENABLE_RELEASE_PROFILING` | `ON` | Profiling macros in Release builds |
-| `KIN_ENABLE_RENDER_PROBE` | `ON` | Headless render probe, `--probe-render` ([testing](docs/testing.md#render-probe)) |
-| `KIN_ENABLE_DETERMINISM_CHECK` | `ON` | Determinism check, `--check-determinism` ([testing](docs/testing.md#determinism-check)) |
-| `KIN_ENABLE_AGENT_SERVER` | `ON` | The agent server, `--server` ([agent interface](docs/agent_interface.md#server-mode)) |
-| `KIN_ENABLE_NET` | `OFF` | Experimental networking: transports and sync models, `kin::net` ([networking](docs/networking.md)) |
-| `KIN_PACK_CONTENT` | `ON` | Ship a game's content as one `.kinpak` rather than a folder |
-| `KIN_REQUIRE_GPU_SHADERS` | `KIN_SHIPPING` | Stop at configure when the GPU shaders cannot be built (no glslc or `KIN_SPIRV_DIR`) |
+```cpp
+void render(kin::SceneContext& ctx) override {
+    ctx.renderer.clear(kin::Color::rgb(24, 28, 36));
+    ctx.renderer.fill_rect(_position, {32, 32}, kin::Color::rgb(110, 210, 170));
+}
+
+void write_report(kin::JsonWriter& json) const override {
+    json.field("steps", _steps).field("x", _position.x).field("y", _position.y);
+}
+```
 
 ## Demos and examples
 
-Small demos in [`games/`](games), each one focused on a few engine features:
+The development presets build targets on demand. Reuse `dev` for the [small demos](games).
+The [larger examples](examples/README.md) require Python 3 for asset tooling.
+Enable them in the same build to play Signal Siege or open Run Observatory.
 
-| Demo | Shows |
-|---|---|
-| [`starter`](games/starter/README.md) | The smallest runnable game: start new projects here |
-| `lighting_demo` | Ambient, point and cone lights at night, in linear HDR |
-| `shapes_demo` | Vector shapes and SVG turning through an entity hierarchy under a zooming camera |
-| `hex_demo` | Hex coordinates, picking, movement range and A* paths in all four hex layouts |
-| `isometric_demo` | Isometric tilemaps and draw ordering |
-| `charts_demo`, `text_edit_demo`, `studio_demo`, `nextcode_look` | ui2 apps: charts, text editing, editor and IDE layouts |
-| `ecs_systems_demo`, `ecs_graph_demo`, `ecs_parallel_bench` | The ECS system scheduler, from a pipeline to parallel batches |
+```sh
+cmake --preset dev -DKIN_BUILD_EXAMPLES=ON
+cmake --build --preset dev --target signal_siege run_observatory
+./out/build/dev/bin/signal_siege
+./out/build/dev/bin/run_observatory
+```
 
-Larger games and applications in [`examples/`](examples/README.md):
+### 2D games
 
-| Example | | |
-|---|---|---|
-| **Signal Siege** | 2D | Arena survival with menus, upgrades, saves, four languages and a shipping preset; also drawn in 3D with `--view 3d` |
-| **Run Observatory** | App | A simulated training dashboard: 10,000-row tables, charts, an event stream |
-| **2D workflow** | 2D | Imported art, rooms, input contexts, asset budgets and Lua scenario tests |
-| **Python garden** | 2D | A platformer whose gameplay is all Python (`KIN_ENABLE_PYTHON`) |
-| **Signal Breach** | 3D | Signal Siege in first person |
-| **Camp walk**, **Projectile range**, **Lua 3D range** | 3D | Starting points for 3D games on `SceneSession3D`, in C++ and Lua |
-| **Bunker exit** | 3D | Auto exposure, decals and morph targets |
-| **Planar views** | 3D | Mirrors, portals and water |
-| **Industrial yard** | 3D | A large Forward+ workload, shared with a Godot version for comparisons |
-| **Sponza walk** | 3D | A renderer viewer with every feature switchable (Sponza downloaded separately) |
+| ![A campfire and lamps casting shadows at night](docs/images/lighting_demo.png) | ![Planets, moons and an SVG rocket orbiting a star](docs/images/shapes_demo.png) | ![A route through a hex map avoiding mountains and water](docs/images/hex_demo.png) |
+|:---:|:---:|:---:|
+| [Lights and shadows](games/lighting_demo) | [Vector shapes and SVG](games/shapes_demo) | [Hex pathfinding](games/hex_demo) |
 
-Larger games made with kin, such as **Summit** (a climbing expedition, also in the browser), **Blockfield** (a voxel
-world), the mirror **Atrium** and the **Material gallery**, are in the [kin gallery](https://github.com/AmedeoBiolatti/kin-gallery). Each builds against kin
-the way your game would.
+In **[Signal Siege](examples/README.md#signal-siege)**, survive 90 seconds, collect cores and press **U** to spend them on upgrades.
+Try `--locale=ja` or `--locale=ar` to see the same interface in [Japanese](docs/images/signal_siege_japanese.png)
+or [Arabic](docs/images/signal_siege_arabic.png).
 
-## Using kin in a game
+The [2D workshop](examples/2d_workflow/README.md) combines skeletal animation, normal-mapped sprites,
+room transitions and Lua tests. [Import tools](docs/importing_2d.md) read Aseprite, Tiled and LDtk projects.
 
-Start with the [minimal runnable game](games/starter/README.md) and the [project workflow](docs/project_workflow.md)
-for layout, current examples and growth conventions. Existing projects should keep their established structure.
+### 3D games (experimental)
 
-A game is its own project that adds kin's source tree with `add_subdirectory`. As a subproject kin builds only its
-engine: its demos, examples, benchmarks and tests default to on only when kin is the top-level project.
+Start with [Camp Walk](examples/README.md#camp-walk). It includes a playable level, an animated character
+and props you can pick up. Install `glslc` from the Vulkan SDK or your distribution before configuring.
+Native 3D needs a working SDL_GPU backend.
 
-With `FetchContent`:
+```sh
+cmake --preset dev-3d -DKIN_BUILD_EXAMPLES=ON
+cmake --build --preset dev-3d --target camp_walk
+./out/build/dev-3d/bin/camp_walk --graphics=auto
+```
+
+Press **E** near supplies to pick them up. Use **F7** to compare [graphics presets](docs/rendering_3d.md#player-graphics-presets).
+Follow the [C++ scene](examples/camp_walk/main.cpp) or [Lua range](examples/README.md#lua-3d-range) to see how
+`SceneSession3D` loads assets, steps physics and renders the world under a 2D HUD.
+
+| ![Sunlit curtains and banners inside the Sponza atrium](docs/images/sponza_gi.jpg) | ![A brass ring and marble columns reflected in a pool](docs/images/atrium_water.jpg) | ![A warehouse surrounded by stacked crates, barrels and pallets](docs/images/industrial_yard.jpg) |
+|:---:|:---:|:---:|
+| [Sponza](examples/README.md#sponza-walk) | [Atrium](docs/rendering_3d.md#mirrors-and-portals) | [Industrial Yard](examples/industrial_yard/README.md) |
+
+Inspect a glTF model or edit a material with [live preview](docs/asset_preview.md).
+The [rendering guide](docs/rendering_3d.md) covers voxel global illumination, shadow maps, reflections,
+volumetric fog and [material graphs](docs/rendering_3d.md#material-graphs).
+
+<sub>The café at the top is Amazon Lumberyard Bistro ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), rendered in Kin in an external benchmark based on ports by Logan Preshaw and John James Gutib. Crytek's Sponza is a separate download from the Khronos glTF Sample Assets. Atrium, Summit, Blockfield and Material Gallery live in [Kin Gallery](https://github.com/AmedeoBiolatti/kin-gallery) (private repository).</sub>
+
+### Apps and tools
+
+| ![A waveform, frame-time plots and a spectrogram](docs/images/charts_demo.jpg) | ![A code editor layout with menus, a file tree and tabs](docs/images/nextcode_look.png) | ![A chat history beside an editable notes pane](docs/images/text_edit_demo.png) |
+|:---:|:---:|:---:|
+| [Interactive charts](games/charts_demo) | [Editor layout](games/nextcode_look) | [Text editing](games/text_edit_demo) |
+
+[Run Observatory](examples/README.md#run-observatory) uses the same [ui2 widgets](docs/ui.md) as a game HUD
+to display 10,000 rows, live charts and an event stream. For a tool that redraws only when something changes,
+enable `wait_for_events`. An optional [accessibility bridge](docs/ui.md#accessibility) exposes controls to screen readers.
+
+## Using Kin in a game
+
+Copy [`games/starter`](games/starter/README.md#as-a-standalone-game) into your own repository and point
+`KIN_DIR` at a local Kin checkout. Start with `CMakeLists.txt` and `src/main.cpp`.
+When you add a `content/` directory, remove `NO_CONTENT` from `kin_game` to include it in the package.
+
+<details>
+<summary>Integrate Kin into an existing CMake project</summary>
+
+With Kin checked out beside the game, use this minimal `CMakeLists.txt`.
 
 ```cmake
 cmake_minimum_required(VERSION 3.22)
-project(my_game LANGUAGES C CXX)
+project(my_game VERSION 0.1.0 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+add_subdirectory("../kin" kin)
+add_executable(my_game src/main.cpp)
+target_link_libraries(my_game PRIVATE kin::engine)
+kin_game(my_game TITLE "My Game" NO_CONTENT)
+```
+
+To fetch a specific release, replace the `add_subdirectory` line with the following block.
+For features listed under [Unreleased](docs/changelog.md#unreleased), pin a commit that includes them.
+
+```cmake
 include(FetchContent)
 FetchContent_Declare(kin
     GIT_REPOSITORY https://github.com/AmedeoBiolatti/kin.git
     GIT_TAG v0.4.0
 )
 FetchContent_MakeAvailable(kin)
-
-add_executable(my_game src/main.cpp)
-target_link_libraries(my_game PRIVATE kin::engine)
-kin_game(my_game TITLE "My Game")   # content/ beside the CMakeLists
 ```
 
-The game finds that content with `kin::find_content_root(KIN_GAME_CONTENT, argc, argv)`. While it is made, the
-content is read from the source folder; once it ships, from one `.kinpak` beside the executable. The
-`my_game_package` target makes the archive players get from an optimized build; see [shipping](docs/shipping.md).
+As a subproject, Kin leaves its games, examples, benchmarks and engine tests disabled by default.
+Use [`kin::find_content_root`](docs/shipping.md#reading-content) to locate assets in development and in a shipped `.kinpak`.
 
-Or with a local checkout beside the game:
+</details>
 
-```cmake
-set(KIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../kin" CACHE PATH "Source tree of the kin engine")
-add_subdirectory("${KIN_DIR}" kin)
+### Choose what to include
+
+| Your project | Start with |
+|---|---|
+| A native app with its own loop and 2D drawing | [`kin::renderer2d`](docs/rendering.md#standalone-native-rendering) links only 2D shaders, even in a build that also produces a 3D game. |
+| A game using scenes, UI or the [Flecs ECS](docs/ecs_entities.md) | Link `kin::engine`. [Disable unused components](docs/shipping.md#optional-components-and-release-optimization) such as audio, Box2D or Lua to omit their sources and dependencies. |
+| A 3D renderer with your own simulation | Enable `KIN_EXPERIMENTAL_3D` and use the [native draw or ECS APIs](docs/rendering_3d.md#choosing-a-native-rendering-path). These paths can run without Jolt or Lua. |
+| A 3D game with authored scenes | Use [`SceneSession3D`](docs/rendering_3d.md#owning-a-3d-scene-session) with Jolt and Lua. [Select shader groups](docs/shipping.md#selecting-native-3d-shaders) separately to control package size. |
+
+For example, a native 3D viewer that owns its frame loop can turn off `KIN_ENABLE_SCENE3D_RUNTIME`,
+`KIN_ENABLE_PHYSICS3D` and `KIN_ENABLE_SCRIPTING` together. Keep `KIN_BUILD_EXAMPLES` off in that
+configuration because Camp Walk and the other 3D examples rely on the scene runtime.
+
+## Test and ship
+
+Games built on `run_scene_app` can expose a [development server](docs/agent_interface.md#server-mode)
+with `--server`. A test or agent can advance the simulation, send input and check the result.
+See the [workshop scenario](examples/2d_workflow/tests/workshop.json) and [automation guide](docs/automation.md).
+
+Install Python 3.10+ and `glslc` to build and verify a desktop release of Signal Siege.
+
+```sh
+cmake --preset ship
+cmake --build --preset ship --target signal_siege_verify
 ```
 
-Kin installs games, not itself, so `find_package(kin)` is not supported.
+The [verifier](docs/shipping.md#verifying-a-package) extracts the player archive, checks the files and
+runs the game from a read-only installation with a fresh profile. Find the archive and its `.verify.json`
+report in `build-ship/packages/`.
+
+To add game-specific checks to the smoke test, declare a [`QUALITY` suite](docs/game_quality.md#a-suite-in-the-game-repository)
+in `kin_game`. Use a development build with the render probe enabled for audits.
+
+| What to check | Working example |
+|---|---|
+| UI overflow, obscured controls and flicker | [Signal Siege's HUD audit](examples/signal_siege/audit.json) exercises two resolutions, two UI scales and multiple locales in an instrumented build. |
+| Depth conflicts and missing geometry | [Camp Walk's scene audit](examples/camp_walk/audit.json) moves the camera to look for one-frame disappearances and likely causes of flicker. |
+| Visual and performance regressions | [Camp Walk's quality suite](examples/camp_walk/quality.json) specifies cameras, capture frames, a level reload and frame-time and memory budgets. |
+
+[Run audits](docs/game_quality.md#find-defects-without-approved-images) during development.
+For release checks, [approve reference images](docs/game_quality.md#approve-references-deliberately) and
+[compare builds on the same hardware](docs/game_quality.md#measure-and-compare-releases).
+[Distribution tools](docs/shipping.md#staging-a-verified-game) stage verified packages for Windows installers,
+Linux desktops and Steam, including incremental updates and rollback archives.
 
 ## Documentation
 
-| Topic | |
+| Topic | Guides |
 |---|---|
-| Start here | [starting and growing a project](docs/project_workflow.md), [manifest](docs/manifest.md), [changelog](docs/changelog.md) |
-| Agents and automation | [agent interface](docs/agent_interface.md), [automation](docs/automation.md), [testing](docs/testing.md), [profiling](docs/profiling.md) |
-| ECS | [entities](docs/ecs_entities.md), [components](docs/ecs_components.md), [data components](docs/ecs_data_components.md), [systems](docs/ecs_systems.md), [events](docs/ecs_events.md), [prefabs](docs/ecs_prefabs.md), [inspection](docs/ecs_inspection.md), [editor workflow](docs/ecs_editor_workflow.md) |
-| 2D | [rendering](docs/rendering.md), [animation](docs/animation_system.md), [skeletal animation](docs/skeleton_2d.md), [2D physics](docs/physics_2d.md), [2D workflows](docs/2d_workflows.md), [importing](docs/importing_2d.md), [hex grids](docs/hex_grids.md), [scene flow](docs/scene_flow.md) |
-| 3D (experimental) | [3D rendering](docs/rendering_3d.md), [3D physics](docs/physics_3d.md), [render graphs](docs/render_graph.md), [glTF profile](docs/gltf_profile3d.md), [validation](docs/rendering_validation.md) |
-| UI and apps | [UI](docs/ui.md), [localization](docs/localization.md), [input](docs/input.md) |
-| Engine | [audio](docs/audio.md), [assets](docs/assets.md), [hot reload](docs/hot_reload.md), [saving](docs/saving.md), [dialogue](docs/dialogue.md), [scripting](docs/scripting.md), [Lua development](docs/lua_development.md), [Python](docs/python_scripting.md), [files and processes](docs/platform.md), [background jobs](docs/jobs.md), [platform services](docs/platform_services.md), [determinism](docs/determinism.md), [networking](docs/networking.md) (experimental) |
-| Shipping | [shipping a game](docs/shipping.md), [Android](docs/android.md), [web](docs/web.md), [build times](docs/build_times.md), [third-party notices](docs/third_party_notices.md) |
+| Getting started | [Project workflow](docs/project_workflow.md) · [Design principles](docs/manifest.md) · [Build times](docs/build_times.md) · [Changelog](docs/changelog.md) |
+| 2D | [Rendering](docs/rendering.md) · [Importing art and maps](docs/importing_2d.md) · [Animation](docs/animation_system.md) · [Skeletons](docs/skeleton_2d.md) · [Physics](docs/physics_2d.md) · [Hex grids](docs/hex_grids.md) |
+| 3D | [Rendering](docs/rendering_3d.md) · [Render graphs](docs/render_graph.md) · [glTF](docs/gltf_profile3d.md) · [Physics](docs/physics_3d.md) · [Validation](docs/rendering_validation.md) |
+| Gameplay | [Scene flow](docs/scene_flow.md) · [ECS](docs/ecs_entities.md) · [Systems](docs/ecs_systems.md) · [Prefabs](docs/ecs_prefabs.md) · [Saves](docs/saving.md) · [Dialogue](docs/dialogue.md) · [Networking](docs/networking.md) (experimental) |
+| UI and devices | [UI](docs/ui.md) · [Input](docs/input.md) · [Localization](docs/localization.md) · [Audio](docs/audio.md) · [Platform services](docs/platform_services.md) |
+| Development | [Assets](docs/assets.md) · [Hot reload](docs/hot_reload.md) · [Lua](docs/lua_development.md) · [Python](docs/python_scripting.md) (experimental) · [Background jobs](docs/jobs.md) · [Profiling](docs/profiling.md) |
+| Quality and releases | [Testing](docs/testing.md) · [Agent interface](docs/agent_interface.md) · [Determinism](docs/determinism.md) · [Game quality](docs/game_quality.md) · [Diagnostics](docs/game_quality.md#local-diagnostic-bundles) · [Shipping](docs/shipping.md) · [Distribution workflow](docs/shipping.md#reusable-distribution-workflow) |
 
 ## Contributing
 
-Issues and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and the
-[Code of Conduct](.github/CODE_OF_CONDUCT.md). Changes are recorded in the [changelog](docs/changelog.md).
+Issues and pull requests are welcome. Read the [contribution guide](CONTRIBUTING.md) and [Code of Conduct](.github/CODE_OF_CONDUCT.md).
 
 ## License
 
-Kin is released under the [MIT License](LICENSE). Its dependencies are under their own permissive licenses; see
-[docs/third_party_notices.md](docs/third_party_notices.md).
+Kin uses the [MIT License](LICENSE). See [third-party notices](docs/third_party_notices.md) for dependency licenses.
