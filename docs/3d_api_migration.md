@@ -137,10 +137,14 @@ readback errors instead of converting them into successful misses.
 - Particle shadow casting and reception are independent opt-ins on
   `ParticleLook3D`. Casting uses `shadow_cutoff` and a separate bounded stream;
   each map selects at most 16,384 sprites after light-frustum culling.
-- Models must satisfy the tested [kin-gltf/1 profile](gltf_profile3d.md).
-  Distinct skin palettes, morph targets and unsupported pose/UV combinations now
-  fail whole-asset acceptance instead of producing partially usable models.
-  Navmesh agent height/radius now filter triangles during construction. Rebuild
+- Models must satisfy the tested [kin-gltf/2 profile](gltf_profile3d.md).
+  Export each texture's referenced UV set. The five stock maps can now use different
+  placements. Missing sets, distinct skin palettes and unsupported poses fail asset loading.
+  Read the exact imported factor with `material.base_color_linear()`.
+- Rebuild code that uses `MeshVertex3D` or `Material3D`. The expanded vertex holds
+  a tangent frame and four UV offsets. Existing aggregate initializers can omit them.
+  Mesh levels, clusters and lightmap unwraps use new bake versions.
+- Navmesh agent height/radius now filter triangles during construction. Rebuild
   navmeshes with the controller's dimensions and sufficiently tessellated floors.
 - 3D is now opt-in at configure time: use the `3d` preset or explicitly enable
   `KIN_EXPERIMENTAL_3D`. The default and shipping presets exclude it.
@@ -189,8 +193,9 @@ shader-owned output path.
 
 Fragment samplers 0–11 and uniform slots 0–3 are reserved. Slot 2 retains the
 four parameter vec4s as its prefix and appends fog data; slot 3 supplies local
-lights. Existing compiled shaders retain their parameter layout and original
-shading behavior. No scene/prefab or C++ material layout change is required.
+lights. Recompile both stages of prebuilt mesh and surface shaders together.
+The mesh varyings now include the tangent and map coordinates, and the lightmap
+layer shares a flat varying with the object origin.
 
 ## Type names
 

@@ -17,7 +17,7 @@ layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) uniform sampler2D uBase;     // the material's base colour (white without)
 layout(set = 0, binding = 1) uniform sampler2D uEmissive; // the emissive map (any texture without: p.flags.w)
 layout(std430, set = 0, binding = 2) readonly buffer Vertices {
-    uint vertices[]; // GpuMeshVertex: position, normal, uv (floats), colour (sRGB bytes): 9 words each
+    uint vertices[]; // GpuMeshVertex: position, normal, uv (floats), colour (sRGB bytes): 15 words each
 };
 layout(std430, set = 0, binding = 3) readonly buffer Indices {
     uint indices[];
@@ -110,18 +110,19 @@ struct Tri {
 // What the attributes need of its corners (world space).
 struct Corners {
     vec3 normal[3];
-    vec2 uv[3];
+    vec2 uv[3], emissive_uv[3];
     vec4 colour[3]; // linear
     uint copy;
 };
 
-void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 uv, out vec4 colour) {
+void corner(uint copy, uint index, out vec3 position, out vec3 normal, out vec2 uv, out vec2 emissive_uv, out vec4 colour) {
     const uint vertex = p.mesh.z + index;
-    const uint at = vertex * 9u;
+    const uint at = vertex * 15u;
     position = vec3(uintBitsToFloat(vertices[at]), uintBitsToFloat(vertices[at + 1u]), uintBitsToFloat(vertices[at + 2u]));
     normal =
         vec3(uintBitsToFloat(vertices[at + 3u]), uintBitsToFloat(vertices[at + 4u]), uintBitsToFloat(vertices[at + 5u]));
     uv = vec2(uintBitsToFloat(vertices[at + 6u]), uintBitsToFloat(vertices[at + 7u]));
+    emissive_uv = uv + unpackHalf2x16(vertices[at + 14u]);
     colour = unpackUnorm4x8(vertices[at + 8u]);
     colour.rgb = decode(colour.rgb);
     if (p.flags.x != 0u) {
@@ -157,7 +158,7 @@ bool load(uint copy, uint triangle, out Tri t, out Corners k) {
     const uint first = p.mesh.x + triangle * 3u;
     vec3 position[3];
     for (uint i = 0u; i < 3u; ++i) {
-        corner(copy, indices[first + i], position[i], k.normal[i], k.uv[i], k.colour[i]);
+        corner(copy, indices[first + i], position[i], k.normal[i], k.uv[i], k.emissive_uv[i], k.colour[i]);
         position[i] *= level.grid.x;
     }
     k.copy = copy;
@@ -335,8 +336,8 @@ void surface_at(Tri t, Corners k, ivec3 voxel, out vec3 b, out vec2 uv) {
     b = nearest(vec3(voxel) + 0.5, t.v0, t.v1, t.v2);
     uv = k.uv[0] * b.x + k.uv[1] * b.y + k.uv[2] * b.z;
 }
-float mip_for(Tri t, Corners k, vec2 texels) {
-    const vec2 a = k.uv[1] - k.uv[0], c = k.uv[2] - k.uv[0];
+float mip_for(Tri t, vec2 coords[3], vec2 texels) {
+    const vec2 a = coords[1] - coords[0], c = coords[2] - coords[0];
     const float uv_area = abs(a.x * c.y - a.y * c.x) * texels.x * texels.y; // texels, twice the triangle's
     const float voxel_area = length(t.n);                                   // voxels, twice the triangle's
     return max(0.5 * log2(max(uv_area / voxel_area, 1e-20)), 0.0);
@@ -348,7 +349,7 @@ vec4 base_at(Tri t, Corners k, vec3 b, vec2 uv) {
     if (p.terrain1.w > 0.5) {
         return copies[k.copy].colour * vertex; // (its base map holds heights)
     }
-    vec4 tex = textureLod(uBase, uv, mip_for(t, k, vec2(textureSize(uBase, 0))));
+    vec4 tex = textureLod(uBase, uv, mip_for(t, k.uv, vec2(textureSize(uBase, 0))));
     if (level.first.w != 0u) {
         tex.rgb = decode(tex.rgb);
     }
@@ -388,7 +389,11 @@ void visit(Tri t, Corners k, ivec3 voxel, ivec3 st, uint item) {
     if (p.material.x > 0.0) {
         vec3 own = p.emission.w > 0.5 ? vec3(1.0) : base.rgb;
         if (p.flags.w != 0u) {
-            own = textureLod(uEmissive, uv, mip_for(t, k, vec2(textureSize(uEmissive, 0)))).rgb;
+            vec2 coords[3] = k.emissive_uv;
+            if (p.flags.w == 2u)
+                coords = k.uv; // the surface proxy is baked over the base UV square
+            vec2 at = coords[0] * b.x + coords[1] * b.y + coords[2] * b.z;
+            own = textureLod(uEmissive, at, mip_for(t, coords, vec2(textureSize(uEmissive, 0)))).rgb;
             if (level.first.w != 0u && p.flags.w == 1u) {
                 own = decode(own);
             }

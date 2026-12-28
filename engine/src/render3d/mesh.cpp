@@ -103,9 +103,15 @@ Status3D MeshData3D::validate() const {
         }
     }
     for (std::size_t i = 0; i < vertices.size(); ++i) {
-        if (!finite(vertices[i].position) || !finite(vertices[i].normal)) {
-            return fail("vertex " + std::to_string(i) + " is not finite");
+        const auto& v = vertices[i];
+        if (!finite(v.position) || !finite(v.normal) || !finite(v.tangent.xyz()) ||
+            (v.tangent.w != 0 && std::abs(v.tangent.w) != 1)) {
+            return fail("vertex " + std::to_string(i) + " is not finite or has invalid tangent handedness");
         }
+        for (auto uv : {v.uv, v.metallic_roughness_uv_delta, v.normal_uv_delta, v.occlusion_uv_delta,
+                        v.emissive_uv_delta})
+            if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
+                return fail("vertex " + std::to_string(i) + " has non-finite UVs");
     }
     if (!skin.empty()) {
         if (skin.size() != vertices.size()) {
@@ -338,6 +344,10 @@ void MeshData3D::append(const MeshData3D& other, const Mat4f& transform) {
     for (MeshVertex3D v : other.vertices) {
         v.position = transform.apply(v.position);
         v.normal = normalize(normals.apply_vector(v.normal));
+        if (v.tangent.w != 0) {
+            const Vec3f t = normalize(transform.apply_vector(v.tangent.xyz()));
+            v.tangent = {t.x, t.y, t.z, mirrored ? -v.tangent.w : v.tangent.w};
+        }
         vertices.push_back(v);
     }
     const auto add = [&](u32 a, u32 b, u32 c) {

@@ -1073,10 +1073,8 @@ bool NativeRayScene::prepare_materials(const NativeRayDraws& geometry, GpuRender
             // One mip earlier halves the distance, equivalent to 4x UV area.
             return std::abs(m.uv_scale.x * m.uv_scale.y) * std::exp2(2 * earlier);
         };
-        const auto channel = [renderer](u8 a, u8 b) {
-            if (renderer)
-                return renderer->_srgb_to_linear[a] * renderer->_srgb_to_linear[b];
-            return kin::srgb_to_linear(float(a) / 255) * kin::srgb_to_linear(float(b) / 255);
+        const auto channel = [renderer](f32 factor, u8 tint) {
+            return factor * (renderer ? renderer->_srgb_to_linear[tint] : kin::srgb_to_linear(float(tint) / 255));
         };
         const bool history =
             !reflections && geometry.scene && geometry.scene->global_illumination.probes.native_adaptive_history;
@@ -1124,14 +1122,15 @@ bool NativeRayScene::prepare_materials(const NativeRayDraws& geometry, GpuRender
                 material.triangles = {u32(entry->blas->input.offset / sizeof(f32)), entry->blas->count, attributes,
                                       surface_maps};
                 material.uv = {m.uv_scale.x, m.uv_scale.y, m.uv_offset.x, m.uv_offset.y};
-                material.mask = {float(m.color.a) * float(tint.a) / (255.f * 255.f), m.alpha_cutoff,
+                const auto factor = m.base_color_linear();
+                material.mask = {factor.a * float(tint.a) / 255.f, m.alpha_cutoff,
                                  float(m.emission_mode == EmissionMode3D::Independent), 0};
                 const u32 bank = history ? u32(m.native_emission_group) : 0;
                 native_require(bank <= 2, "invalid native emission group");
                 grouped |= bank != 0;
                 material.maps = {base, emission, decode, bank};
-                material.albedo_side = {channel(m.color.r, tint.r), channel(m.color.g, tint.g),
-                                        channel(m.color.b, tint.b), m.double_sided ? 1.f : 0.f};
+                material.albedo_side = {channel(factor.r, tint.r), channel(factor.g, tint.g),
+                                        channel(factor.b, tint.b), m.double_sided ? 1.f : 0.f};
                 material.emission =
                     m.emission_mode == EmissionMode3D::Independent
                         ? Vec4f{m.emission_color.r * m.emissive, m.emission_color.g * m.emissive,

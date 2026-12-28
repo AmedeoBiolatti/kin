@@ -744,9 +744,8 @@ private:
     }
 
     // --- texture coordinates
-    // A material's placing of its textures on the mesh: the TEXCOORD set they sample and the KHR_texture_transform
-    // they apply to it. The mesh holds one set of texture coordinates, so the transform is applied to them as they are
-    // read, which a material can only have when all of its textures agree on it.
+    // Resolve the texture view independently for each role. Bake the base placement into uv so
+    // shadow, picking and depth keep the exact same coverage without additional bindings.
     struct UvTransform {
         f32 offset[2] = {0.0f, 0.0f};
         f32 rotation = 0.0f;
@@ -757,7 +756,6 @@ private:
             return offset[0] == other.offset[0] && offset[1] == other.offset[1] && rotation == other.rotation &&
                    scale[0] == other.scale[0] && scale[1] == other.scale[1] && texcoord == other.texcoord;
         }
-        bool identity() const { return *this == UvTransform{.texcoord = texcoord}; }
         // As the extension's reference shader: scale, then rotate, then offset.
         Vec2f apply(Vec2f uv) const {
             const f32 c = std::cos(rotation), s = std::sin(rotation);
@@ -780,45 +778,6 @@ private:
             }
         }
         return t;
-    }
-
-    // The placing all of `m`'s textures share, or null for none to apply (no material, no textures, TEXCOORD_0 with no
-    // transform, or textures that disagree: said once for the material, and its coordinates are read as they are).
-    const UvTransform* uv_transform(const cgltf_material* m) {
-        if (!m) {
-            return nullptr;
-        }
-        const auto found = _uv_transforms.find(m);
-        if (found != _uv_transforms.end()) {
-            return found->second ? &*found->second : nullptr;
-        }
-        std::optional<UvTransform> shared;
-        bool agree = true;
-        const cgltf_texture_view* views[] = {
-            m->has_pbr_metallic_roughness ? &m->pbr_metallic_roughness.base_color_texture : nullptr,
-            m->has_pbr_metallic_roughness ? &m->pbr_metallic_roughness.metallic_roughness_texture : nullptr,
-            &m->normal_texture, &m->occlusion_texture, &m->emissive_texture};
-        for (const cgltf_texture_view* view : views) {
-            if (!view || !view->texture) {
-                continue;
-            }
-            const UvTransform t = uv_transform_of(*view);
-            if (!shared) {
-                shared = t;
-            } else if (!(*shared == t)) {
-                agree = false;
-            }
-        }
-        if (!agree) {
-            unsupported("a material's textures require matching KHR_texture_transform and "
-                        "TEXCOORD sets",
-                        m->name ? m->name : "material");
-            shared.reset();
-        } else if (shared && shared->texcoord == 0 && shared->identity()) {
-            shared.reset();
-        }
-        const auto& kept = _uv_transforms.emplace(m, shared).first->second;
-        return kept ? &*kept : nullptr;
     }
 
     // Why a primitive's geometry cannot be read, or null. cgltf hands back zeros, or nothing, for compressed and sparse
@@ -918,24 +877,40 @@ private:
         if (!positions) {
             return data;
         }
-        // The texture coordinates the material samples: its set, transformed as it says, else TEXCOORD_0 as it is.
-        const UvTransform* placing = uv_transform(primitive.material);
-        const cgltf_accessor* uvs = attribute(primitive, cgltf_attribute_type_texcoord);
-        if (!uvs && !placing && primitive.material) {
-            const auto& m = *primitive.material;
-            if (m.pbr_metallic_roughness.base_color_texture.texture ||
-                m.pbr_metallic_roughness.metallic_roughness_texture.texture || m.normal_texture.texture ||
-                m.occlusion_texture.texture || m.emissive_texture.texture)
-                unsupported("textured primitives require their TEXCOORD set", name);
-        }
-        if (placing && placing->texcoord != 0) {
-            if (const cgltf_accessor* set =
-                    attribute_index(primitive, cgltf_attribute_type_texcoord, placing->texcoord)) {
-                uvs = set;
-            } else {
-                unsupported("material requires a missing TEXCOORD set; export that UV set",
-                            std::string{name} + ": TEXCOORD_" + std::to_string(placing->texcoord));
+        const auto* material = primitive.material;
+        const auto* pbr =
+            material && material->has_pbr_metallic_roughness ? &material->pbr_metallic_roughness : nullptr;
+        const cgltf_texture_view* views[] = {
+            pbr ? &pbr->base_color_texture : nullptr, pbr ? &pbr->metallic_roughness_texture : nullptr,
+            material ? &material->normal_texture : nullptr, material ? &material->occlusion_texture : nullptr,
+            material ? &material->emissive_texture : nullptr};
+        constexpr const char* roles[] = {"base color", "metallic-roughness", "normal", "occlusion", "emissive"};
+        std::array<UvTransform, 5> placing{};
+        std::array<const cgltf_accessor*, 5> sets{};
+        std::size_t primary = 0;
+        bool textured = false;
+        for (std::size_t k = 0; k < sets.size(); ++k) {
+            if (!views[k] || !views[k]->texture)
+                continue;
+            placing[k] = uv_transform_of(*views[k]);
+            const auto* set = attribute_index(primitive, cgltf_attribute_type_texcoord, placing[k].texcoord);
+            if (!set || set->type != cgltf_type_vec2 || set->count != positions->count || unreadable(set)) {
+                unsupported("material requires a readable TEXCOORD set for each map",
+                            std::string{name} + ": " + roles[k] + " TEXCOORD_" + std::to_string(placing[k].texcoord));
+                continue;
             }
+            sets[k] = set;
+            if (!textured) {
+                primary = k;
+                textured = true;
+            }
+        }
+        const auto* uvs = textured ? sets[primary] : attribute(primitive, cgltf_attribute_type_texcoord);
+        const auto* tangents = attribute(primitive, cgltf_attribute_type_tangent);
+        if (tangents &&
+            (tangents->type != cgltf_type_vec4 || tangents->count != positions->count || unreadable(tangents))) {
+            refuse(name, "TANGENT must be a readable VEC4 per vertex");
+            return {};
         }
         if (const char* why = refusal(primitive, uvs, skin != nullptr)) {
             refuse(name, why);
@@ -952,9 +927,31 @@ private:
                 read = cgltf_accessor_read_float(normals, i, &v.normal.x, 3) && read;
             if (uvs) {
                 read = cgltf_accessor_read_float(uvs, i, &v.uv.x, 2) && read;
-                if (placing) {
-                    v.uv = placing->apply(v.uv);
+                if (textured) {
+                    const Vec2f raw = v.uv;
+                    v.uv = placing[primary].apply(raw);
+                    Vec2f* delta[] = {nullptr, &v.metallic_roughness_uv_delta, &v.normal_uv_delta,
+                                      &v.occlusion_uv_delta, &v.emissive_uv_delta};
+                    for (std::size_t k = 1; k < sets.size(); ++k) {
+                        if (!sets[k] || placing[k] == placing[primary])
+                            continue;
+                        Vec2f other = raw;
+                        if (sets[k] != uvs)
+                            read = cgltf_accessor_read_float(sets[k], i, &other.x, 2) && read;
+                        const Vec2f mapped = placing[k].apply(other);
+                        *delta[k] = {mapped.x - v.uv.x, mapped.y - v.uv.y};
+                    }
                 }
+            }
+            if (tangents) {
+                read = cgltf_accessor_read_float(tangents, i, &v.tangent.x, 4) && read;
+                const f32 magnitude = length(v.tangent.xyz());
+                if (std::abs(v.tangent.w) != 1.0f || !std::isfinite(magnitude) || magnitude <= 1e-8f) {
+                    refuse(name, "TANGENT requires a direction and handedness +1 or -1");
+                    return {};
+                }
+                const auto t = v.tangent.xyz() / magnitude;
+                v.tangent = {t.x, t.y, t.z, v.tangent.w};
             }
             if (colors) {
                 cgltf_float c[4] = {1, 1, 1, 1};
@@ -1032,10 +1029,15 @@ private:
                         flat.morph_targets[t].positions.push_back(data.morph_targets[t].positions[at[k]]);
                 }
             }
-            return flat;
+            data = std::move(flat);
         }
-        for (MeshVertex3D& v : data.vertices) {
+        for (MeshVertex3D& v : data.vertices)
             v.normal = normalize(v.normal);
+        // KHR_texture_transform changes the tangent basis when it rotates or reflects the normal map.
+        const bool changed_frame = placing[2].rotation != 0 || placing[2].scale[0] <= 0 || placing[2].scale[1] <= 0;
+        if (sets[2] && (!tangents || changed_frame) && !generate_tangents(data)) {
+            refuse(name, "could not generate normal map tangents");
+            return {};
         }
         return data;
     }
@@ -1244,7 +1246,6 @@ private:
     u32 _parts_sunk = 0;                                        // the parts handed to the sink so far
     std::size_t _node_parts = 0;                                // parts that hang from one
     std::vector<SkinKey> _skin_keys;                            // the skins made, to fold the same again into them
-    std::map<const cgltf_material*, std::optional<UvTransform>> _uv_transforms; // by material, once looked at
 };
 
 // Parses glTF bytes (and loads the buffers they name) into cgltf's data; null with `error` set when it does not read.
@@ -1494,7 +1495,8 @@ private:
         }
         if (m->has_pbr_metallic_roughness) {
             const cgltf_pbr_metallic_roughness& pbr = m->pbr_metallic_roughness;
-            out.color = to_color(pbr.base_color_factor);
+            const auto* rgba = pbr.base_color_factor;
+            out.set_base_color({rgba[0], rgba[1], rgba[2], rgba[3]});
             out.texture = texture(pbr.base_color_texture.texture, /*srgb=*/true);
             out.metallic = pbr.metallic_factor;
             out.roughness = pbr.roughness_factor;

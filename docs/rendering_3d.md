@@ -779,6 +779,11 @@ instance's tint), `texture` (the base colour's, by the mesh's UVs),
 double-sided (it is then lit as the mesh it mirrors). A glTF node that mirrors is
 imported with its mesh mirrored instead, and needs nothing.
 
+`Material3D::set_base_color(LinearColor)` preserves floating-point factors, including alpha for a
+cutout. The glTF loader uses this for `baseColorFactor`. `base_color_linear()` returns the effective
+factor. `color` holds its sRGB byte approximation. Assigning a different byte colour or applying a
+`.kinmaterials` colour override replaces the imported factor.
+
 Surfaces are glTF's metallic-roughness model, lit in linear light with a
 Lambert diffuse and a Cook-Torrance specular (GGX distribution, Smith
 visibility, Schlick Fresnel) for the sun, the fill light and point lights:
@@ -789,13 +794,14 @@ visibility, Schlick Fresnel) for the sun, the fill light and point lights:
   floored at 0.045 (a mirror would be a pixel-wide highlight that shimmers).
 - `metallic_roughness`: a texture with roughness in G and metallic in B,
   times the two factors. `normal` (with `normal_scale`): a tangent-space
-  normal map (green up, as glTF stores it); the tangent frame comes from the
-  UVs on the GPU, so meshes need no tangents. A map of two channels holds x
-  and y only, and z is rebuilt: BC5 (`TextureFormat::Bc5RgUnorm`), the format
-  normal maps are best kept in (each channel compressed on its own, where BC1
-  bends fine relief by tens of degrees), or any whose blue reads 0. No normal
-  of a map points into the surface, so a texel whose z would is read so too;
-  the others are read as they are. `occlusion` (R, with
+  normal map (green up). Kin uses `MeshVertex3D::tangent` and its handedness in `w`.
+  Imported normal-mapped geometry without tangents gets MikkTSpace frames, as do
+  rotated and reflected normal map placements. `generate_tangents(mesh)` also works
+  on procedural geometry. It can split vertices at seams. A zero tangent uses
+  derivatives, with the geometric normal as fallback for degenerate UVs.
+  BC5 and legacy maps with zero blue reconstruct Z from X and Y. RGB maps keep
+  the mean vector through mip filtering. When `Scene3D::specular_aa` is positive,
+  lost vector length broadens the highlight before the filtered direction is normalized. `occlusion` (R, with
   `occlusion_strength`) dims the ambient light only. `emissive_texture`: a
   colour decoded to linear light. `material.set_emission({r,g,b}, strength)` selects independent emission:
   linear `emission_color` × `emissive` × the map (white when absent), unaffected by base colour, vertex colour or
@@ -2717,6 +2723,46 @@ shadowed, fogged and GI-lit as kin's own materials are.
 parameters' layout; `r3d.compile_material_graph(path)` compiles it now (development). Nodes not wired to an output are
 left out.
 
+#### Authoring a graph instance
+
+Give a graph parameter a `label`, `group` or `description` to explain its control.
+A float may also declare inclusive `min` and `max` limits and a positive `step`.
+The compiler checks the default against the limits. Material files check
+overrides at binding time. The step guides editors and leaves values unrounded.
+For example, save this as `materials/paint.kingraph` under the content root.
+
+```json
+{
+  "schema": "kin.material-graph/1",
+  "name": "Enamel",
+  "parameters": [
+    {"name": "paint", "type": "color", "label": "Paint colour", "group": "Body",
+     "default": [0.05, 0.44, 0.32, 1]},
+    {"name": "wear", "type": "float", "label": "Roughness", "group": "Finish",
+     "description": "Worn paint scatters more light", "default": 0.32, "min": 0.05, "max": 1, "step": 0.01}
+  ],
+  "nodes": [],
+  "outputs": {"base_color": "paint.rgb", "roughness": "wear", "metallic": 0.15}
+}
+```
+
+Run the tools from the content root so the graph reference is portable.
+The instance command prints a new file to standard output. Choose a fresh
+destination to keep any existing edits.
+
+```sh
+kin_material_graph check materials/paint.kingraph
+kin_material_graph instance materials/paint.kingraph > materials/paint.kinmaterials
+kin_asset_preview --root . --materials materials/paint.kinmaterials --watch
+```
+
+Edit `material.params` and save to see changes on the [preview sphere](asset_preview.md#previewing-a-material).
+The template copies numeric defaults. Add texture paths by parameter name as needed.
+`kin_material_graph layout materials/paint.kingraph` prints the control metadata,
+defaults, offsets and texture slots as JSON. The layout stores a colour as
+`vec4` with `color: true`. Both `layout` and `instance` also accept the cooked
+`.kingraph.spv` file without needing its source.
+
 **As assets.** A `.kinmaterials` file names a graph and its parameters' values, which merge one by one across the
 base, part and variant layers (a variant can change only the tint):
 
@@ -2730,7 +2776,10 @@ base, part and variant layers (a variant can change only the tint):
 Numbers go into `shader_params` (a graph's parameters take its place; unnamed ones keep their defaults); a texture
 (a path, or `{"asset", "sampler"}`) is bound in its parameter's slot, sRGB or linear as the graph says. Unknown names,
 a number for a texture, too many numbers and parameters without a graph are errors; `"graph": null` clears the
-surface (and what its parameters did). `Assets3D::load_material_graph(path)` loads graphs, cached by path:
+surface (and what its parameters did). A different graph starts a fresh set of
+overrides. Use `"params": {"tint": null}` to reset one parameter to the graph
+default while keeping other overrides. For a texture, this leaves the underlying
+stock slot or the empty layer in effect. `Assets3D::load_material_graph(path)` loads graphs, cached by path:
 
 - **cooked**, `<graph>.spv` beside the source: the layout and every variant's SPIR-V (optimised: glslc -O, as
   surface shaders compiled at run time are too), deflated, with a hash of what it holds, in one file (about 330 KB:
@@ -2748,7 +2797,9 @@ surface (and what its parameters did). `Assets3D::load_material_graph(path)` loa
 
 Invalidating the graph or its cooked file (`SceneSession3D` does, for watched material files' dependencies) rebinds
 the materials that use it: editing a graph reloads it. `kin_material_graph check <graph>` prints its errors (each
-naming its node) or its parameters; `kin_material_graph glsl <graph> <out>` its GLSL; `kin_material_graph nodes` the
+naming its node) or its parameters. The `check`, `glsl` and `cook` commands also report nonfatal compiler warnings on stderr,
+including the responsible node when a mask falls back to base alpha or a vertex offset is omitted.
+`kin_material_graph glsl <graph> <out>` its GLSL; `kin_material_graph nodes` the
 node types.
 
 ### Custom lighting responses
@@ -6121,6 +6172,28 @@ unique across imported model parts; otherwise use a zero-based index in `model.p
 Two rules in the same layer cannot select the same part, including a name/index alias.
 Prefer names where possible because indices follow the imported part order.
 
+To share a material across files, set `parent` to a content-root-relative
+material path, or select a specific variant with an object. For example, save
+this as `materials/enamel.kinmaterials` to reuse the paint instance above.
+
+```json
+{
+  "schema": "kin.materials3d/1",
+  "parent": "materials/paint.kinmaterials",
+  "material": {"params": {"wear": 0.18}},
+  "variants": {
+    "worn": {"material": {"params": {"wear": 0.85, "paint": [0.8, 0.065, 0.03, 1]}}}
+  }
+}
+```
+
+A further child can use `"parent": {"asset": "materials/enamel.kinmaterials", "variant": "worn"}`.
+Kin applies each parent's base and selected variant before the child's layers.
+The variant requested by a draw selects a variant in the child only. A parent
+path alone selects its base. The chain can include up to 16 files, including
+the child. Cycles, missing parents and unknown variants are errors. Only the
+final texture and shader references load. Every parent is a reload dependency.
+
 Fields correspond directly to `Material3D`: sRGB byte `color` (RGB/RGBA array or
 `{r,g,b,a}` object), metallic/roughness, emissive intensity, normal_scale,
 occlusion_strength, alpha_cutoff, unlit, double_sided, casts_shadow, receives_shadow,
@@ -6128,6 +6201,9 @@ wireframe, blend and wrap_u/wrap_v. Blend values are `opaque`, `alpha`, `additiv
 `mask`; wrapping is `clamp`, `repeat`, `mirror`. Metallic, roughness, occlusion strength
 and alpha cutoff are in [0,1], emissive in [0,1e6], normal scale in [0,100]. Unknown
 fields, non-finite values, invalid enums and out-of-range values return diagnostics.
+For exact linear factors, use `"base_color_linear": [0.1, 0.2, 0.3, 0.5009]`
+instead of `color`. Each channel is in [0,1] and alpha defaults to one. Either
+form replaces the earlier colour. Supplying both in one patch is an error.
 `shader` names a compiled material fragment shader relative to the content root;
 `null` explicitly clears an imported or inherited shader. `shader_params` supplies
 exactly 16 finite numbers (four vec4s, read through `kin_param`). For example:
@@ -6213,9 +6289,11 @@ The expedition's existing imported appearance remains unchanged.
 plus the offset (Godot's `uv1_scale` / `uv1_offset`, Unity's tiling and offset), in every pass: the lit and unlit
 colour, the normal map's frame, a cut-out's coverage in the main, shadow, pick, pre- and visibility passes and the
 temporal anti-aliasing's coverage. `.kinmaterials` take them as `"uv_scale": [x, y]` and `"uv_offset": [x, y]`. A
-glTF model's `KHR_texture_transform` is applied to its UVs when it loads, as before; these apply on top. Not yet: the
-GI's voxels read the base map untransformed (a tiled map's mean colour is much the same), and WebGL2 ignores them.
-Identity (the default) reads exactly what it read before.
+glTF model can select a different UV set and `KHR_texture_transform` for each stock map.
+Kin bakes the primary placement into `MeshVertex3D::uv` and stores each other placement relative to it
+in the corresponding `*_uv_delta` field. The global transform applies on top in native and WebGL2
+mesh shading. GI voxelization uses imported base and emission placements without the additional
+material-wide transform. Graph nodes with explicit UV inputs continue to use those inputs.
 
 ### Importing other engines' materials
 

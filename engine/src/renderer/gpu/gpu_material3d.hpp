@@ -51,7 +51,7 @@ inline u32 sampler_identity(const std::optional<TextureSampler3D>& sampler) {
                  u32(sampler->mip) << 6);
 }
 inline bool taa_material_hash(u64& key, const Material3D& material, const ITextureBackend* texture) {
-    taa_hash(key, material.color);
+    taa_hash(key, material.base_color_linear());
     taa_hash(key, material.emission_color);
     taa_hash(key, material.emission_mode);
     taa_hash(key, material.emissive);

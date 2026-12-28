@@ -3,6 +3,8 @@
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
+layout(location = 7) in vec4 aMrNormal;
+layout(location = 8) out vec2 vMetalUv;
 layout(location = 3) in vec4 aColor;
 
 #include "kin_instance.inc.glsl"
@@ -15,7 +17,7 @@ layout(std430, set = 0, binding = 1) readonly buffer Previous {
 #define KIN_SKIN_PREVIOUS
 #include "kin_skin.inc.glsl"
 #ifdef KIN_MORPH_PREVIOUS
-// A skinned mesh with morph targets: its vertices as drawn the frame before (9 words each), after the skin's buffers.
+// A skinned mesh with morph targets: its vertices as drawn the frame before (15 words each), after the skin's buffers.
 layout(std430, set = 0, binding = 6) readonly buffer PreviousVertices {
     uint previous_vertices[];
 };
@@ -55,7 +57,7 @@ void main() {
     gl_ClipDistance[0] = kin_clip_distance(draw.clip, world.xyz, instance.normal1.w, draw.first.z, instance.normal0.w);
     vCurrent = (draw.current * world).xyw;
 #ifdef KIN_MORPH_PREVIOUS
-    const uint was = uint(gl_VertexIndex) * 9u;
+    const uint was = uint(gl_VertexIndex) * 15u;
     const vec3 old_position = vec3(uintBitsToFloat(previous_vertices[was]), uintBitsToFloat(previous_vertices[was + 1u]),
                                    uintBitsToFloat(previous_vertices[was + 2u]));
     const vec4 previous_world = before * (skin_matrix_previous(at, skin) * vec4(old_position, 1.0));
@@ -66,5 +68,6 @@ void main() {
     vOldInCurrent = (draw.current * previous_world).xyw;
     vNormal = mat3(instance.normal0.xyz, instance.normal1.xyz, instance.normal2.xyz) * normalize(mat3(skin) * aNormal);
     vUV = aUV;
+    vMetalUv = aUV + aMrNormal.xy;
     vAlpha = instance.color.a * aColor.a;
 }

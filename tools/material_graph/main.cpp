@@ -1,6 +1,8 @@
 // kin_material_graph: material graphs (kin/render3d/material_graph3d.hpp) at the command line.
 //
 //   kin_material_graph check <graph>            its errors (each naming its node), else its parameters
+//   kin_material_graph layout <graph>           controls and parameter packing as JSON (also accepts .kingraph.spv)
+//   kin_material_graph instance <graph>         an editable .kinmaterials instance on stdout
 //   kin_material_graph glsl <graph> <out>       its surface shader's GLSL (for kin_compile_surface_shader)
 //   kin_material_graph cook <graph> [<out>]     cooked: its layout and every variant's SPIR-V, by glslc, in one file
 //                                               (default <graph>.spv: where Assets3D::load_material_graph looks)
@@ -11,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <kin/render3d/material_asset3d.hpp>
 #include <kin/render3d/material_graph3d.hpp>
 #include <sstream>
 #include <string>
@@ -20,7 +23,7 @@ namespace {
 
 int usage() {
     std::cerr << "usage: kin_material_graph check <graph> | glsl <graph> <out> | cook [--baked-lighting] <graph> [<out>]"
-                 " | nodes\n";
+                 " | layout <graph> | instance <graph> | nodes\n";
     return 2;
 }
 
@@ -71,7 +74,9 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    if (argc < 3 || (command != "check" && command != "glsl" && command != "cook") || (command == "glsl" && argc < 4))
+    const bool author = command == "layout" || command == "instance";
+    if (argc < 3 || (!author && command != "check" && command != "glsl" && command != "cook") ||
+        (command == "glsl" && argc < 4) || (author && argc != 3))
         return usage();
     const std::filesystem::path source = argv[2];
     bool ok = false;
@@ -80,6 +85,10 @@ int main(int argc, char** argv) {
         std::cerr << "kin_material_graph: cannot read " << source.string() << '\n';
         return 1;
     }
+    const auto warnings = [&](const kin::CompiledMaterialGraph3D& graph) {
+        for (const auto& w : graph.warnings)
+            std::cerr << source.string() << ": warning: " << (w.node.empty() ? "" : w.node + ": ") << w.message << '\n';
+    };
     if (command == "cook") {
         std::string why;
         const auto cooked = kin::cook_material_graph3d(text, &why, {.baked_lighting = baked_lighting});
@@ -91,6 +100,7 @@ int main(int argc, char** argv) {
                     std::cerr << source.string() << ": " << line << '\n';
             return 1;
         }
+        warnings(cooked->graph);
         const std::filesystem::path out =
             argc > 3 ? std::filesystem::path(argv[3]) : std::filesystem::path(source.string() + ".spv");
         if (out.has_parent_path())
@@ -104,7 +114,22 @@ int main(int argc, char** argv) {
         }
         return 0;
     }
-    const auto graph = kin::compile_material_graph3d(text);
+    kin::CompiledMaterialGraph3D graph;
+    auto graph_path = source;
+    if (author && source.extension() == ".spv") {
+        std::string why;
+        auto cooked = kin::unpack_cooked_material_graph3d(
+            {reinterpret_cast<const kin::u8*>(text.data()), text.size()}, &why);
+        if (!cooked) {
+            std::cerr << source.string() << ": " << why << '\n';
+            return 1;
+        }
+        graph = std::move(cooked->graph);
+        graph_path.replace_extension();
+    } else {
+        graph = kin::compile_material_graph3d(text);
+    }
+    warnings(graph);
     if (!graph.ok()) {
         for (const auto& e : graph.errors)
             std::cerr << source.string() << ": " << (e.node.empty() ? "" : e.node + ": ") << e.message << '\n';
@@ -115,14 +140,51 @@ int main(int argc, char** argv) {
         file << graph.surface;
         return file ? 0 : 1;
     }
+    if (command == "layout") {
+        std::cout << kin::write_material_graph_layout3d(graph) << '\n';
+        return 0;
+    }
+    if (command == "instance") {
+        kin::MaterialsAsset3D instance;
+        auto& m = instance.base.material;
+        m.graph = graph_path;
+        for (const auto& p : graph.parameters)
+            if (p.type != kin::GraphType3D::Texture)
+                m.params[p.name] = {.value = p.value, .count = p.size};
+        const auto output = kin::write_materials3d_asset(instance);
+        const auto parsed = kin::parse_materials3d_asset(output, source);
+        if (!parsed) {
+            std::cerr << kin::diagnostics3d_text(parsed.diagnostics) << '\n';
+            return 1;
+        }
+        std::cout << output;
+        return 0;
+    }
     std::cout << (graph.name.empty() ? source.filename().string() : graph.name) << ": compiles\n";
     for (const auto& p : graph.parameters) {
-        std::cout << "  " << p.name << ": " << type_name(p.type);
-        if (p.type == kin::GraphType3D::Texture)
-            std::cout << " (slot " << int(p.slot) << (p.srgb ? ", sRGB" : ", linear") << (p.data ? ", data" : "")
-                      << ")";
-        else
+        std::cout << "  ";
+        if (!p.group.empty())
+            std::cout << "[" << p.group << "] ";
+        std::cout << p.name << ": " << (p.color ? "color" : type_name(p.type));
+        if (!p.label.empty())
+            std::cout << " (" << p.label << ")";
+        if (p.type == kin::GraphType3D::Texture) {
+            std::cout << (p.layered() ? " (layer " : " (slot ") << (p.layered() ? p.layer : kin::u32(p.slot))
+                      << (p.srgb ? ", sRGB" : ", linear") << (p.data ? ", data" : "") << ")";
+        } else {
+            std::cout << " = ";
+            for (kin::u32 i = 0; i < p.size; ++i)
+                std::cout << (i ? ", " : "") << p.value[i];
+            if (p.min)
+                std::cout << " min " << *p.min;
+            if (p.max)
+                std::cout << " max " << *p.max;
+            if (p.step)
+                std::cout << " step " << *p.step;
             std::cout << " (shader_params[" << p.offset << "..])";
+        }
+        if (!p.description.empty())
+            std::cout << "  " << p.description;
         std::cout << '\n';
     }
     return 0;

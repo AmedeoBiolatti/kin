@@ -20,12 +20,12 @@ inline constexpr std::string_view modes[] = {"lit",      "base",      "normals",
 inline constexpr int max_action_keys = 9; // 1 to 9 play the animator's actions
 struct Options {
     std::filesystem::path root, model, materials, animator;
-    std::string variant, clip;
+    std::string variant, clip, shape;
     std::vector<std::pair<std::string, float>> parameters; // --set NAME=VALUE, for the animator
     int width = 960, height = 640, mode = 0, part = -1;
     float yaw = 35, pitch = 25, turntable = 0, time = 0, turn = 0;
     bool hud = false, bounds = false, ground = true, shadows = true, ao = false, orthographic = false, help = false,
-         inspect = false, skeleton = false, panel = true;
+         inspect = false, watch = false, skeleton = false, panel = true;
     std::vector<char*> runtime;
 };
 inline int integer(std::string_view text, int low, int high) {
@@ -81,6 +81,12 @@ inline Options parse(int argc, char** argv) {
             o.model = value();
         else if (key == "--materials")
             o.materials = value();
+        else if (key == "--shape") {
+            o.shape = value();
+            if (o.shape != "sphere" && o.shape != "cube" && o.shape != "plane")
+                throw std::invalid_argument("--shape expects sphere, cube or plane");
+        } else if (arg == "--watch")
+            o.watch = true;
         else if (key == "--variant")
             o.variant = value();
         else if (key == "--clip")
@@ -141,11 +147,22 @@ inline Options parse(int argc, char** argv) {
     }
     if (o.help)
         return o;
-    if (!o.help && o.model.empty())
-        throw std::invalid_argument("--model FILE is required");
+    if (!o.model.empty() && !o.shape.empty())
+        throw std::invalid_argument("choose --model or --shape");
+    if (o.model.empty()) {
+        if (o.materials.empty())
+            throw std::invalid_argument("provide --model FILE or --materials FILE");
+        if (o.shape.empty())
+            o.shape = "sphere";
+        if (!o.clip.empty())
+            throw std::invalid_argument("--clip requires a model");
+        if (!o.animator.empty())
+            throw std::invalid_argument("--animator requires a model");
+    }
     if (o.root.empty()) {
-        o.model = std::filesystem::absolute(o.model).lexically_normal();
-        o.root = o.model.parent_path();
+        auto& source = o.model.empty() ? o.materials : o.model;
+        source = std::filesystem::absolute(source).lexically_normal();
+        o.root = source.parent_path();
         if (!o.animator.empty()) {
             // The animator names its files from the game's root: the nearest folder over both that has them.
             o.animator = std::filesystem::absolute(o.animator).lexically_normal();

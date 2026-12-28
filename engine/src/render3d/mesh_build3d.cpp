@@ -40,7 +40,7 @@ MeshBuild3D build_mesh3d(const MeshData3D& given, MeshOptions3D options, const M
                 out.layout_missed = true;
         }
         BakeCache* bake = !layout && inputs.bake_cache && inputs.bake_cache->enabled() ? inputs.bake_cache : nullptr;
-        BakeKey key{"lightmap-uv3d", 2};
+        BakeKey key{"lightmap-uv3d", 3};
         if (bake) {
             key.bytes(given.vertices.data(), given.vertices.size() * sizeof(MeshVertex3D));
             key.value(wanted.triangles);

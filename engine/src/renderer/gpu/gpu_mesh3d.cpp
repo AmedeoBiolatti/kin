@@ -1,3 +1,4 @@
+#include "gpu_half.hpp"
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
 #include "gpu_memory.hpp"
@@ -89,7 +90,19 @@ std::shared_ptr<GpuClusterChunk> GpuRenderer3D::allocate_cluster_range(u32 indic
     return chunk;
 }
 
-static_assert(sizeof(GpuMeshVertex) == 9 * sizeof(u32), "morph_blend.comp reads and writes 9 words a vertex");
+static_assert(sizeof(GpuMeshVertex) == 15 * sizeof(u32) && offsetof(GpuMeshVertex, ao_emission) == 13 * sizeof(u32),
+              "morph_blend and GI voxelization read packed vertex words");
+
+static GpuMeshVertex pack_vertex(const MeshVertex3D& v) {
+    const auto snorm = [](f32 x) { return static_cast<i16>(meshopt_quantizeSnorm(x, 16)); };
+    return {v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z,
+            v.uv.x, v.uv.y, v.color.r, v.color.g, v.color.b, v.color.a,
+            {snorm(v.tangent.x), snorm(v.tangent.y), snorm(v.tangent.z), snorm(v.tangent.w)},
+            {to_half(v.metallic_roughness_uv_delta.x), to_half(v.metallic_roughness_uv_delta.y),
+             to_half(v.normal_uv_delta.x), to_half(v.normal_uv_delta.y)},
+            {to_half(v.occlusion_uv_delta.x), to_half(v.occlusion_uv_delta.y),
+             to_half(v.emissive_uv_delta.x), to_half(v.emissive_uv_delta.y)}};
+}
 
 bool GpuRenderer3D::set_morph_weights(IMeshBackend3D& base, std::span<const f32> weights) {
     auto* mesh = dynamic_cast<GpuMesh3D*>(&base);
@@ -392,8 +405,7 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                     const std::size_t g = first + i; // the mesh's vertices, then the levels' own
                     const MeshVertex3D& v =
                         g < vertex_count ? data.vertices[g] : chain->extra_vertices[g - vertex_count];
-                    to[i] = {v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z,
-                             v.uv.x,       v.uv.y,       v.color.r,    v.color.g,  v.color.b,  v.color.a};
+                    to[i] = pack_vertex(v);
                 }
             },
             mesh->vertex_offset);
@@ -614,8 +626,7 @@ std::shared_ptr<IMeshBackend3D> GpuRenderer3D::create_mesh(const MeshData3D& sou
                        auto* to = reinterpret_cast<GpuMeshVertex*>(out);
                        for (std::size_t i = begin; i < end; ++i) {
                            const MeshVertex3D& v = data.vertices[first + i];
-                           to[i] = {v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z,
-                                    v.uv.x,       v.uv.y,       v.color.r,    v.color.g,  v.color.b,  v.color.a};
+                           to[i] = pack_vertex(v);
                        }
                    });
             if (delta_count > 0)
@@ -668,7 +679,7 @@ void GpuRenderer3D::prepare_shadow_mesh(GpuMesh3D& mesh, const MeshData3D& sourc
         const u32 index_bytes = static_cast<u32>(geometry.indices.size() * sizeof(u32));
         if (mesh.buffer_pool) {
             // The same pool serves both strides; every subsequent full-mesh
-            // allocation must still start at a whole 36-byte vertex.
+            // allocation must still start at a whole vertex.
             const u32 padded = static_cast<u32>((vertex_bytes + sizeof(GpuMeshVertex) - 1) / sizeof(GpuMeshVertex) *
                                                 sizeof(GpuMeshVertex));
             mesh.shadow_allocation = mesh.buffer_pool->allocate(padded, index_bytes);
@@ -709,8 +720,7 @@ bool GpuRenderer3D::update_mesh_vertices(IMeshBackend3D& base, std::span<const M
             auto* to = reinterpret_cast<GpuMeshVertex*>(out.data());
             for (std::size_t i = 0; i < vertices.size(); ++i) {
                 const MeshVertex3D& v = vertices[i];
-                to[i] = {v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z,
-                         v.uv.x,       v.uv.y,       v.color.r,    v.color.g,  v.color.b,  v.color.a};
+                to[i] = pack_vertex(v);
             }
         };
         // Cycled: a frame still drawing the old vertices keeps them.
@@ -742,7 +752,13 @@ bool GpuRenderer3D::read_mesh(const IMeshBackend3D& base, u32 vertex_count, Mesh
     for (u32 i = 0; i < vertex_count; ++i) {
         GpuMeshVertex v;
         std::memcpy(&v, bytes.data() + std::size_t(i) * sizeof(GpuMeshVertex), sizeof v);
-        out.vertices[i] = {{v.x, v.y, v.z}, {v.nx, v.ny, v.nz}, {v.u, v.v}, Color::rgba(v.r, v.g, v.b, v.a)};
+        out.vertices[i] = {{v.x, v.y, v.z}, {v.nx, v.ny, v.nz}, {v.u, v.v}, Color::rgba(v.r, v.g, v.b, v.a),
+                           {v.tangent[0] / 32767.f, v.tangent[1] / 32767.f,
+                            v.tangent[2] / 32767.f, v.tangent[3] / 32767.f},
+                           {from_half(v.mr_normal[0]), from_half(v.mr_normal[1])},
+                           {from_half(v.mr_normal[2]), from_half(v.mr_normal[3])},
+                           {from_half(v.ao_emission[0]), from_half(v.ao_emission[1])},
+                           {from_half(v.ao_emission[2]), from_half(v.ao_emission[3])}};
     }
     const GpuMesh3D::Level& level = mesh->levels[0];
     const u32 count = level.index_count;

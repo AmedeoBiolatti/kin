@@ -77,6 +77,28 @@ void compiles() {
     CHECK(s.find("n_scaled") < s.find("n_rust") && s.find("n_rust") < s.find("const vec3 n_color"));
 }
 
+void controls() {
+    const auto g = compile_material_graph3d(graph(
+        R"({"name":"tint","type":"color","label":"Paint colour","group":"Body","default":[1,0,0,1]},
+           {"name":"wear","type":"float","min":0,"max":1,"step":0.05,"description":"Exposed metal","default":0.4})",
+        "", R"("base_color":"tint.rgb","metallic":"wear")"));
+    CHECK(g.ok());
+    const auto layout = write_material_graph_layout3d(g);
+    const auto back = read_material_graph_layout3d(layout);
+    CHECK(back && back->parameters.size() == 2);
+    const auto& tint = back->parameters[0];
+    CHECK(tint.color && tint.type == GraphType3D::Vec4 && tint.label == "Paint colour" && tint.group == "Body");
+    const auto& wear = back->parameters[1];
+    CHECK(wear.description == "Exposed metal" && wear.min == 0 && wear.max == 1 && wear.step == .05f);
+    CHECK(material_graph_params3d(*back)[wear.offset] == .4f);
+    for (const auto* fields : {R"("min":2,"max":1)", R"("min":1,"default":0)", R"("step":0)", R"("label":3)",
+                               R"("default":"bad")", R"("type":"vec3","step":1)"}) {
+        const auto bad = compile_material_graph3d(graph(std::string{R"({"name":"wear",)"} + fields + "}", "",
+                                                        R"("roughness":"wear")"));
+        CHECK(!bad.ok() && bad.errors.front().node == "wear");
+    }
+}
+
 void errors() {
     const auto bad = compile_material_graph3d(graph(
         R"({"name": "albedo", "type": "texture", "slot": "base"},
@@ -238,6 +260,7 @@ void cooked() {
     auto bytes = pack_cooked_material_graph3d(made);
     const auto unpacked = unpack_cooked_material_graph3d(bytes, &why);
     CHECK(unpacked && unpacked->graph.parameters.size() == 3 && unpacked->spirv[7] == made.spirv[7]);
+    CHECK(unpacked->graph.parameters.front().color);
     CHECK(unpacked->graph.surface == g.surface && !g.surface.empty()); // version 5: the GLSL, for WebGL2
     auto cut = bytes;
     cut.resize(cut.size() / 2); // the data cut, not only zlib's trailing check
@@ -595,6 +618,7 @@ void deep_chains() {
 
 int main() {
     compiles();
+    controls();
     errors();
     every_node_compiles();
     documented_example();

@@ -225,7 +225,56 @@ void profile(Renderer3D& renderer, bool gpu) {
     check(bool(assets.load_model("transformed.gltf").value_or({})), "shared texture placement rejected");
     auto different = quad;
     replace(different, "\"index\": 0", placement);
-    rejected("uv-conflict.gltf", different, "matching KHR_texture_transform");
+    source.write("independent.gltf", different);
+    check(bool(assets.load_model("independent.gltf")), "independent texture placement rejected");
+    const auto placed = read_model_data(different, source.root / "independent.gltf");
+    check(placed && placed->parts.size() == 1, "no geometry for independent maps");
+    for (const auto& v : placed->parts[0].mesh.vertices) {
+        const auto map = [&](Vec2f delta) { return Vec2f{v.uv.x + delta.x, v.uv.y + delta.y}; };
+        const auto mr = map(v.metallic_roughness_uv_delta);
+        check(v.uv == Vec2f{2 * mr.x + .25f, 3 * mr.y + .5f} && map(v.normal_uv_delta) == mr &&
+                  map(v.occlusion_uv_delta) == mr && std::abs(v.tangent.w) == 1 && v.tangent.x > .99f,
+              "base transform leaked to another map or tangent frame");
+    }
+    {
+        // Two independent UV sets, a transformed emission map and a tangent deliberately different from +U.
+        auto json = std::string{R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+            "nodes":[{"mesh":0},{"mesh":0,"scale":[-1,1,1]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TANGENT":2,
+                "TEXCOORD_0":3,"TEXCOORD_1":4},"material":0}]}],
+            "materials":[{"pbrMetallicRoughness":{"baseColorFactor":[0.0001,0.25,0.6,0.4999],
+                "baseColorTexture":{"index":0}},"normalTexture":{"index":0,"texCoord":1},
+                "emissiveTexture":{"index":0,"extensions":{"KHR_texture_transform":{"texCoord":1,
+                    "rotation":1.57079632679,"offset":[1,0]}}}}],
+            "textures":[{"source":0}],"images":[{"uri":"shared%20pixel.png"}],
+            "buffers":[{"byteLength":168,"uri":"data:application/octet-stream;base64,)"
+            "AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAA"
+            "gD8AAAAAAACAvwAAAAAAAIA/AAAAAAAAgL8AAAAAAACAPwAAAAAAAIC/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/"
+            "AACAPgAAAD8AAEA/AAAAPwAAgD4AAIA/"
+            R"("}],"bufferViews":[{"buffer":0,"byteLength":168}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+                {"bufferView":0,"byteOffset":36,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":0,"byteOffset":72,"componentType":5126,"count":3,"type":"VEC4"},
+                {"bufferView":0,"byteOffset":120,"componentType":5126,"count":3,"type":"VEC2"},
+                {"bufferView":0,"byteOffset":144,"componentType":5126,"count":3,"type":"VEC2"}]})"};
+        source.write("frames.gltf", json);
+        const auto data = read_model_data(json, source.root / "frames.gltf");
+        check(data && data->parts.size() == 2, "independent UV sets rejected");
+        const auto& v = data->parts[0].mesh.vertices.front();
+        check(v.tangent == Vec4f{0, 1, 0, -1} && data->parts[1].mesh.vertices.front().tangent.w == 1,
+              "authored tangent or mirror handedness lost");
+        check(v.uv == Vec2f{} && v.normal_uv_delta == Vec2f{.25f, .5f} &&
+                  std::abs(v.emissive_uv_delta.x - .5f) < 1e-5f && std::abs(v.emissive_uv_delta.y - .25f) < 1e-5f,
+              "per-map UV selection or rotation lost");
+        auto model = assets.load_model("frames.gltf").value_or({});
+        check(model && (!gpu || model->parts[0].material.base_color_linear() == LinearColor{.0001f, .25f, .6f, .4999f}),
+              "base factor quantized at load");
+        auto missing_set = json;
+        replace(missing_set, R"("texCoord":1)", R"("texCoord":2)");
+        rejected("uv-missing-normal.gltf", missing_set, "normal TEXCOORD_2");
+        replace(json, R"("TANGENT":2)", R"("TANGENT":1)");
+        rejected("bad-tangent.gltf", json, "TANGENT");
+    }
     auto missing = quad;
     replace(missing, "\"TEXCOORD_0\": 1", "\"_UNUSED_UV\": 1");
     rejected("uv-missing.gltf", missing, "TEXCOORD");

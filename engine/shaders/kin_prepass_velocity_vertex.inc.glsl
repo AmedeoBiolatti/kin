@@ -8,6 +8,8 @@
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
+layout(location = 7) in vec4 aMrNormal;
+layout(location = 8) out vec2 vMetalUv;
 layout(location = 3) in vec4 aColor;
 
 #include "kin_instance.inc.glsl"
@@ -29,12 +31,12 @@ layout(std430, set = 0, binding = 1 + KIN_VS_SHIFT) readonly buffer Previous {
 #endif
 #ifdef KIN_MORPH_PREVIOUS
 // A mesh with morph targets (prepass_velocity_morph.vert): its vertices as they were drawn the frame before (GpuMeshVertex,
-// 9 words each; the position first), so that a change of shape moves the pixels as the copy's own motion does.
+// 15 words each; the position first), so that a change of shape moves the pixels as the copy's own motion does.
 layout(std430, set = 0, binding = 2 + KIN_VS_SHIFT) readonly buffer PreviousVertices {
     uint previous_vertices[];
 };
 vec3 kin_previous_position() {
-    const uint at = uint(gl_VertexIndex) * 9u;
+    const uint at = uint(gl_VertexIndex) * 15u;
     return vec3(uintBitsToFloat(previous_vertices[at]), uintBitsToFloat(previous_vertices[at + 1u]),
                 uintBitsToFloat(previous_vertices[at + 2u]));
 }
@@ -89,5 +91,6 @@ void main() {
     vOldInCurrent = (draw.current * previous_world).xyw;
     vNormal = mat3(instance.normal0.xyz, instance.normal1.xyz, instance.normal2.xyz) * aNormal;
     vUV = aUV;
+    vMetalUv = aUV + aMrNormal.xy;
     vAlpha = instance.color.a * aColor.a;
 }

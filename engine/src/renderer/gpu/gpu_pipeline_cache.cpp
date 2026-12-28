@@ -371,8 +371,7 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::create(const GpuPipelineKey& key, SDL
     SDL_GPUVertexBufferDescription vb{};
     vb.slot = 0;
     SDL_GPUVertexBufferDescription vbs[2]{};
-    SDL_GPUVertexAttribute
-        attrs[7]{}; // at most five in the first buffer, whichever layout, and the skin's two in a second
+    SDL_GPUVertexAttribute attrs[9]{}; // seven mesh attributes plus two skin attributes
     u32 attr_count = 0;
     u32 slot = 0;
     const auto attribute = [&](SDL_GPUVertexElementFormat format, u32 offset) {
@@ -449,6 +448,17 @@ SDL_GPUGraphicsPipeline* GpuPipelineCache::create(const GpuPipelineKey& key, SDL
         slot = 1;
         attribute(SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2, 0);
         buffer_count = 2;
+    }
+    if (layout == GpuVertexLayout::MeshVertices || layout == GpuVertexLayout::SkinnedMeshVertices ||
+        layout == GpuVertexLayout::LightmappedMeshVertices) {
+        slot = 0;
+        // Locations 4 and 5 are reserved for skin or lightmap streams.
+        attribute(SDL_GPU_VERTEXELEMENTFORMAT_SHORT4_NORM, offsetof(GpuMeshVertex, tangent));
+        attrs[attr_count - 1].location = 6;
+        attribute(SDL_GPU_VERTEXELEMENTFORMAT_HALF4, offsetof(GpuMeshVertex, mr_normal));
+        attrs[attr_count - 1].location = 7;
+        attribute(SDL_GPU_VERTEXELEMENTFORMAT_HALF4, offsetof(GpuMeshVertex, ao_emission));
+        attrs[attr_count - 1].location = 8;
     }
     SDL_GPUVertexInputState vertex_input{};
     vertex_input.num_vertex_buffers = buffer_count;

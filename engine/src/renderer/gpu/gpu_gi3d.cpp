@@ -915,7 +915,7 @@ u64 GpuRenderer3D::gi_proxy_key(const Material3D& m) {
     key.add(m.surface.backend().get());
     key.add(m.surface.traits().emission); // (whether its emission is kept)
     key.add(m.shader_params);
-    key.add(m.color);
+    key.add(m.base_color_linear());
     key.add(m.emissive);
     key.add(m.emission_mode);
     key.add(m.emission_color);
@@ -1496,7 +1496,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         }
         GiKey material;
         material.add(mesh->serial);
-        material.add(m.color);
+        material.add(m.base_color_linear());
         material.add(m.blend);
         material.add(m.alpha_cutoff);
         material.add(m.emits_light()); // emitter membership, not strength
@@ -1690,7 +1690,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         // where its surface reads them (SurfaceTraits3D).
         const bool proxied = jobs[c.job].proxy != nullptr;
         const SurfaceTraits3D traits = proxied ? m.surface.traits() : SurfaceTraits3D{};
-        const Color colour = proxied ? colors::white : m.color;
+        const LinearColor colour = proxied ? LinearColor{} : m.base_color_linear();
         Color tint = c.instance->tint;
         if (!traits.vertex_color) {
             tint.r = tint.g = tint.b = 255;
@@ -1698,10 +1698,10 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
         if (!traits.vertex_alpha) {
             tint.a = 255;
         }
-        record.colour[0] = srgb_to_linear(colour.r) * srgb_to_linear(tint.r);
-        record.colour[1] = srgb_to_linear(colour.g) * srgb_to_linear(tint.g);
-        record.colour[2] = srgb_to_linear(colour.b) * srgb_to_linear(tint.b);
-        record.colour[3] = static_cast<f32>(colour.a) / 255.0f * static_cast<f32>(tint.a) / 255.0f;
+        record.colour[0] = colour.r * srgb_to_linear(tint.r);
+        record.colour[1] = colour.g * srgb_to_linear(tint.g);
+        record.colour[2] = colour.b * srgb_to_linear(tint.b);
+        record.colour[3] = colour.a * static_cast<f32>(tint.a) / 255.0f;
         record.skin[0] = c.skin;
         return record;
     };
@@ -1981,10 +1981,11 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             const Material3D& m = j.draw->material;
             const bool independent = m.emission_mode == EmissionMode3D::Independent;
             const Color tint = c.instance->tint;
+            const LinearColor base = m.base_color_linear();
             const Vec3f radiance = independent ? Vec3f{m.emission_color.r, m.emission_color.g, m.emission_color.b}
-                                               : Vec3f{srgb_to_linear(m.color.r) * srgb_to_linear(tint.r),
-                                                       srgb_to_linear(m.color.g) * srgb_to_linear(tint.g),
-                                                       srgb_to_linear(m.color.b) * srgb_to_linear(tint.b)};
+                                               : Vec3f{base.r * srgb_to_linear(tint.r),
+                                                       base.g * srgb_to_linear(tint.g),
+                                                       base.b * srgb_to_linear(tint.b)};
             const Vec3f c0{t.m[0], t.m[1], t.m[2]}, c1{t.m[4], t.m[5], t.m[6]}, c2{t.m[8], t.m[9], t.m[10]};
             const bool mirrored = dot(c0, cross(c1, c2)) < 0.0f;
             for (std::size_t i = 0; i + 2 < corners.size(); i += 3) {

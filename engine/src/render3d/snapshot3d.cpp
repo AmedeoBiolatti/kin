@@ -350,6 +350,12 @@ Result3D<SnapshotStats3D> write_scene_snapshot(Renderer3D& renderer, const Scene
             const u32 u16x = u32(std::lround(std::clamp((v[k].uv.x - lo.x) / span.x, 0.0f, 1.0f) * 65535.0f));
             const u32 u16y = u32(std::lround(std::clamp((v[k].uv.y - lo.y) / span.y, 0.0f, 1.0f) * 65535.0f));
             out.color = Color{u8(u16x & 0xFF), u8(u16x >> 8), u8(u16y & 0xFF), u8(u16y >> 8)};
+            // The material below multiplies UVs by span, including the other maps' offsets.
+            for (auto* delta : {&out.metallic_roughness_uv_delta, &out.normal_uv_delta,
+                                &out.occlusion_uv_delta, &out.emissive_uv_delta}) {
+                delta->x /= span.x;
+                delta->y /= span.y;
+            }
             out.uv = atlas[i][k];
             on_page[page_of[i][k / 3]].vertices.push_back(out);
         }
@@ -545,7 +551,7 @@ Result3D<SnapshotStats3D> write_scene_snapshot(Renderer3D& renderer, const Scene
     for (u32 i = 0; i < copies.size(); ++i) {
         const Copy& c = copies[i];
         const Material3D& m = c.material;
-        const LinearColor tint = to_linear(c.instance.tint), base = to_linear(m.color);
+        const LinearColor tint = to_linear(c.instance.tint), base = m.base_color_linear();
         const LinearRgb colour{base.r * tint.r, base.g * tint.g, base.b * tint.b};
         // The emission without maps: the base colour's share, or a colour of its own (the vertex colours times the
         // first, as kin's are).

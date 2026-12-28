@@ -20,7 +20,7 @@ struct MaterialTexture3D {
 // map slot).
 struct MaterialGraphValue3D {
     std::array<f32, 4> value{};
-    u32 count = 0; // numbers given (0: a texture)
+    u32 count = 0; // 0 without a texture resets a named override to the graph default
     std::optional<MaterialTexture3D> texture;
 };
 
@@ -28,6 +28,7 @@ struct MaterialGraphValue3D {
 // component codec (sRGB bytes); texture roles choose sRGB or linear on binding.
 struct MaterialPatch3D {
     std::optional<Color> color;
+    std::optional<LinearColor> base_color_linear; // alternative to color, without byte quantization
     std::optional<std::filesystem::path> shader; // SPIR-V; empty clears it
     std::optional<std::array<f32, 16>> shader_params;
     std::optional<f32> metallic, roughness, emissive, normal_scale, occlusion_strength, alpha_cutoff;
@@ -62,6 +63,9 @@ struct MaterialsAsset3D {
     std::filesystem::path source;
     MaterialVariant3D base;
     std::map<std::string, MaterialVariant3D> variants;
+    // Resolved against the content root on binding. Apply the parent's selected layers before this file.
+    std::filesystem::path parent;
+    std::string parent_variant;
 };
 
 // CPU-only; 1 MiB per source, 128 variants, 256 part rules per layer.

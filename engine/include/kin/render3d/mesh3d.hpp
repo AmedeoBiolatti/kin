@@ -21,6 +21,10 @@ struct MeshVertex3D {
     Vec3f normal{0.0f, 1.0f, 0.0f}; // length 1, away from the front face
     Vec2f uv{};
     Color color = colors::white; // times the draw's colour
+    // Tangent in mesh space, w = bitangent sign. Zero uses the derivative frame.
+    Vec4f tangent{};
+    // Per-map UVs relative to uv (base colour). Zeroes preserve shared placement.
+    Vec2f metallic_roughness_uv_delta{}, normal_uv_delta{}, occlusion_uv_delta{}, emissive_uv_delta{};
 };
 
 // An axis-aligned box.
@@ -98,6 +102,9 @@ struct MeshData3D {
     // joint 0 (the joints themselves are kept as they are, not renumbered).
     void append(const MeshData3D& other, const Mat4f& transform = Mat4f::identity());
 };
+
+// Build MikkTSpace frames from the normal map UVs. Split shared vertices where frames disagree.
+bool generate_tangents(MeshData3D& mesh);
 
 // The vertices of `data` blended by `weights` (one for each of its morph targets; missing ones count as 0), into `out`
 // (resized to the vertex count). Targets of weight 0 cost nothing.

@@ -22,10 +22,12 @@ uniform int uBlend;
 // A decal (decal.vert's box) has no mesh: what it shades is the surface the view's depth and normals hold under the
 // pixel, put here by main before the lighting reads them.
 vec3 vWorld, vNormal, vLocal, vObject;
+vec4 vTangent = vec4(0.0), vMrNormal = vec4(0.0), vAoEmission = vec4(0.0);
 vec2 vUV;
 vec4 vColor;
 #else
 in vec3 vWorld;
+in vec4 vTangent, vMrNormal, vAoEmission;
 in vec3 vNormal;
 in vec2 vUV;
 in vec4 vColor;
@@ -50,31 +52,22 @@ vec3 encode(vec3 c) {
 }
 // The maps' UV (native kin_map_uv: the material's scale and offset), and a render target's rows flipped.
 vec2 map_uv() { return vUV * uUvTransform.xy + uUvTransform.zw; }
-vec2 uv_for(bool flip) { vec2 uv = map_uv(); return vec2(uv.x, flip ? 1.0 - uv.y : uv.y); }
+vec2 uv_for(bool flip, vec2 delta) { vec2 uv = map_uv() + delta * uUvTransform.xy; return vec2(uv.x, flip ? 1.0 - uv.y : uv.y); }
 // The face's normal toward the viewer, before any normal map.
 vec3 geometric_normal() {
     float front = front_facing();
     return dot(vNormal, vNormal) < 1e-20 ? normalize(cross(dFdx(vWorld), dFdy(vWorld))) : normalize(vNormal) * front;
 }
+#include "kin_normal_map.inc.glsl"
 vec3 normal_for_surface() {
     vec3 dx = dFdx(vWorld), dy = dFdy(vWorld);
     // GL framebuffer Y increases upward; this cross product faces the viewer.
     float front = gl_FrontFacing ? 1.0 : -1.0;
     vec3 n = dot(vNormal, vNormal) < 1e-20 ? normalize(cross(dx, dy)) : normalize(vNormal) * front;
     if (!uHasNormal) return n;
-    vec2 uv = uv_for(uFlip[1]);
-    vec2 du = dFdx(uv), dv = dFdy(uv);
-    float det = du.x * dv.y - dv.x * du.y;
-    if (abs(det) < 1e-20) return n;
-    vec3 t = (dx * dv.y - dy * du.y) * sign(det);
-    vec3 b = (dy * du.x - dx * dv.x) * sign(det);
-    t = normalize(t - n * dot(n, t));
-    b = normalize(b - n * dot(n, b));
-    vec3 mapped = texture(uNormal, uv).xyz * 2.0 - 1.0;
-    // A map of two channels (RG, BC5: blue reads 0) holds x and y: z makes the normal a unit one.
-    if (mapped.z < 0.0) mapped.z = sqrt(max(1.0 - dot(mapped.xy, mapped.xy), 0.0));
-    mapped.xy *= uNormalScale;
-    return normalize(front * (t * mapped.x - b * mapped.y) + n * mapped.z);
+    vec2 uv = uv_for(uFlip[1], vMrNormal.zw);
+    vec2 scale = uUvTransform.xy * vec2(1.0, uFlip[1] ? -1.0 : 1.0);
+    return kin_filter_normal(texture(uNormal, uv).rgb, false, uNormalScale, n, front, uv, scale, vWorld, vTangent);
 }
 // A light of size squared `r2` `d2` away is a sphere: its highlight no sharper than the angle it spans (kin_sphere_light).
 Surface sphere_light(Surface s, float r2, float d2) {
@@ -107,7 +100,7 @@ vec3 lighting(Lit L) {
     // Specular anti-aliasing, as kin_lit's: the roughness raised by how much the normal turns across the pixel.
     if (uSpecularAa > 0.0) {
         vec3 dn_dx = dFdx(n), dn_dy = dFdy(n);
-        float widen = min(2.0 * uSpecularAa * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy)), 0.18);
+        float widen = min(2.0 * uSpecularAa * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy) + kin_normal_variance), 0.18);
         roughness = sqrt(min(1.0, roughness * roughness + widen));
         coat_roughness = sqrt(min(1.0, coat_roughness * coat_roughness + widen));
     }
@@ -178,20 +171,20 @@ vec3 lighting(Lit L) {
                           coat_above)*L.occlusion + L.backlight*behind*L.occlusion;
 }
 vec4 base_color() {
-    vec4 texel = texture(uTexture, uv_for(uFlip[0]));
+    vec4 texel = texture(uTexture, uv_for(uFlip[0], vec2(0.0)));
     // Offscreen textures contain premultiplied display color, unlike uploaded RGBA.
     if (uFlip[0] && texel.a > 0.0) texel.rgb /= texel.a;
-    return vec4(decode(texel.rgb)*vColor.rgb*decode(uColor.rgb), texel.a*vColor.a*uColor.a);
+    return vec4(decode(texel.rgb)*vColor.rgb*uColor.rgb, texel.a*vColor.a*uColor.a);
 }
 vec2 metallic_roughness() {
-    vec3 mr = texture(uMetalRough,uv_for(uFlip[2])).rgb;
+    vec3 mr = texture(uMetalRough,uv_for(uFlip[2], vMrNormal.xy)).rgb;
     return vec2(clamp(uMetallic*mr.b,0.0,1.0), clamp(uRoughness*mr.g,0.045,1.0));
 }
 float occlusion_of() {
-    return mix(1.0,texture(uOcclusion,uv_for(uFlip[3])).r,uOcclusionStrength);
+    return mix(1.0,texture(uOcclusion,uv_for(uFlip[3], vAoEmission.xy)).r,uOcclusionStrength);
 }
 vec3 emission_of(vec3 base) {
-    vec3 emission = uHasEmission ? decode(texture(uEmission,uv_for(uFlip[4])).rgb)
+    vec3 emission = uHasEmission ? decode(texture(uEmission,uv_for(uFlip[4], vAoEmission.zw)).rgb)
                                  : uIndependentEmission ? vec3(1.0) : base;
     if (uIndependentEmission) emission *= uEmissionColor;
     return emission * uEmissive;
@@ -223,7 +216,7 @@ struct KinMaterial {
     vec4 surface[16];
 };
 uniform KinMaterial material;
-vec4 kin_vertex_color() { return vColor * vec4(decode(uColor.rgb), uColor.a); }
+vec4 kin_vertex_color() { return vColor * vec4(uColor.rgb, uColor.a); }
 #define vColor kin_vertex_color()
 vec4 kin_env_specular(vec2 uv, float lod) { return vec4(0.0); }
 vec2 environment_uv(vec3 d) { return vec2(0.0); }

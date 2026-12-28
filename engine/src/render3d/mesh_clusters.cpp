@@ -262,7 +262,8 @@ MeshClusterBuild3D build_mesh_clusters(const MeshData3D& data, const MeshOptions
             const meshopt_Stream streams[3] = {
                 {base + offsetof(MeshVertex3D, position), sizeof(Vec3f), sizeof(MeshVertex3D)},
                 {base + offsetof(MeshVertex3D, uv), sizeof(Vec2f), sizeof(MeshVertex3D)},
-                {base + offsetof(MeshVertex3D, color), sizeof(Color), sizeof(MeshVertex3D)}};
+                {base + offsetof(MeshVertex3D, color), sizeof(MeshVertex3D) - offsetof(MeshVertex3D, color),
+                 sizeof(MeshVertex3D)}};
             unique = meshopt_generateVertexRemapMulti(remap.data(), indexed ? data.indices.data() : nullptr,
                                                       source_indices, source_vertices, streams, 3);
         } else {
@@ -343,6 +344,8 @@ MeshClusterBuild3D build_mesh_clusters(const MeshData3D& data, const MeshOptions
     if (color_varies) {
         weights.insert(weights.end(), 4, options.color_weight);
     }
+    const mesh_bake::MaterialAttributes material(mesh.vertices);
+    material.weights(weights, options.normal_weight, options.uv_weight);
     const bool with_attributes =
         !weights.empty() && std::any_of(weights.begin(), weights.end(), [](f32 w) { return w > 0.0f; });
     const std::size_t attribute_count = weights.size();
@@ -363,6 +366,7 @@ MeshClusterBuild3D build_mesh_clusters(const MeshData3D& data, const MeshOptions
             a[k++] = static_cast<f32>(v.color.b) / 255.0f;
             a[k++] = static_cast<f32>(v.color.a) / 255.0f;
         }
+        material.write(v, a + k);
     };
 
     std::vector<u32> frontier(mesh.leaf_count);
@@ -535,7 +539,7 @@ MeshClusterBuild3D build_mesh_clusters(const MeshData3D& data, const MeshOptions
 
 // The bake of a build (mesh_clusters_bake_key, save_mesh_clusters). Raise it whenever build_mesh_clusters would make
 // another hierarchy from the same mesh and options (the key then changes, so no old bake is read), or the bytes change.
-constexpr u32 clusters_bake_version = 2;
+constexpr u32 clusters_bake_version = 3;
 static_assert(sizeof(MeshCluster3D) == 84 && sizeof(MeshClusterGroup3D) == 36,
               "a field added to MeshCluster3D or MeshClusterGroup3D must be saved and restored (and "
               "clusters_bake_version raised)");

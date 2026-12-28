@@ -565,6 +565,22 @@ if(KIN_EXPERIMENTAL_3D)
     set_source_files_properties(${_kin_meshopt_sources} PROPERTIES COMPILE_OPTIONS
         "$<$<CXX_COMPILER_ID:GNU,Clang>:-w>;$<$<CXX_COMPILER_ID:MSVC>:/w>")
     set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};meshoptimizer.txt|${meshoptimizer_SOURCE_DIR}/LICENSE.md" CACHE INTERNAL "")
+    # Normal maps baked in MikkTSpace need the same per-corner frames at import.
+    FetchContent_Declare(mikktspace
+        URL https://codeload.github.com/mmikk/MikkTSpace/tar.gz/3e895b49d05ea07e4c2133156cfa94369e19e409
+        URL_HASH SHA256=aeba65ddee85a679133d510d71d00b108f603752f90b15b9ecf7777033f6e351
+        DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+    )
+    FetchContent_GetProperties(mikktspace)
+    if(NOT mikktspace_POPULATED)
+        FetchContent_Populate(mikktspace)
+    endif()
+    target_sources(kin_engine PRIVATE src/render3d/mesh_tangents.cpp "${mikktspace_SOURCE_DIR}/mikktspace.c")
+    set_source_files_properties("${mikktspace_SOURCE_DIR}/mikktspace.c" PROPERTIES
+        COMPILE_OPTIONS "$<$<C_COMPILER_ID:GNU,Clang>:-w>;$<$<C_COMPILER_ID:MSVC>:/w>" SKIP_PRECOMPILE_HEADERS ON)
+    set_source_files_properties(src/render3d/mesh_tangents.cpp PROPERTIES INCLUDE_DIRECTORIES "${mikktspace_SOURCE_DIR}")
+    # The upstream license is in the header.
+    set(KIN_THIRD_PARTY_LICENSES "${KIN_THIRD_PARTY_LICENSES};mikktspace.txt|${mikktspace_SOURCE_DIR}/mikktspace.h" CACHE INTERNAL "")
     if(KIN_ENABLE_LIGHTMAP_UV_GENERATION)
         # Lightmap UVs (generate_lightmap_uv, kin/render3d/baked_lighting3d.hpp): xatlas (MIT), one source file. It has no
         # release tags; pinned at a commit.

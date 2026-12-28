@@ -37,8 +37,8 @@ template <class T> struct CachedUniform {
             glUniform1i(location, next);
         else if constexpr (std::is_same_v<T, GLfloat>)
             glUniform1f(location, next);
-        else if constexpr (std::is_same_v<T, Color>)
-            glUniform4f(location, next.r / 255.0f, next.g / 255.0f, next.b / 255.0f, next.a / 255.0f);
+        else if constexpr (std::is_same_v<T, LinearColor>)
+            glUniform4f(location, next.r, next.g, next.b, next.a);
         else if constexpr (std::is_same_v<T, LinearRgb>)
             glUniform3f(location, next.r, next.g, next.b);
         else if constexpr (std::is_same_v<T, std::array<GLfloat, 4>>)
@@ -244,7 +244,6 @@ struct View final : IViewBackend3D {
 };
 struct Instance {
     Mat4f model;
-    std::array<f32, 9> normal;
     std::array<f32, 4> tint;
     u32 joint_offset = 0;
 };
@@ -254,10 +253,6 @@ struct Skin {
 Instance instance(const MeshInstance3D& copy, u32 joint_offset = 0) {
     Instance value{.model = copy.transform};
     value.joint_offset = joint_offset;
-    const Mat4f normal = copy.transform.inverse().transposed();
-    for (int column = 0; column < 3; ++column)
-        for (int row = 0; row < 3; ++row)
-            value.normal[column * 3 + row] = normal.at(row, column);
     value.tint = {copy.tint.r / 255.0f, copy.tint.g / 255.0f, copy.tint.b / 255.0f, copy.tint.a / 255.0f};
     return value;
 }
@@ -309,12 +304,6 @@ void instance_layout(GLuint buffer) {
                               reinterpret_cast<void*>(offsetof(Instance, model) + c * 16));
         glVertexAttribDivisor(4 + c, 1);
     }
-    for (GLuint c = 0; c < 3; ++c) {
-        glEnableVertexAttribArray(8 + c);
-        glVertexAttribPointer(8 + c, 3, GL_FLOAT, GL_FALSE, sizeof(Instance),
-                              reinterpret_cast<void*>(offsetof(Instance, normal) + c * 12));
-        glVertexAttribDivisor(8 + c, 1);
-    }
     glEnableVertexAttribArray(11);
     glVertexAttribPointer(11, 4, GL_FLOAT, GL_FALSE, sizeof(Instance),
                           reinterpret_cast<void*>(offsetof(Instance, tint)));
@@ -333,6 +322,14 @@ void mesh_layout(const Mesh& mesh, GLuint buffer) {
         glEnableVertexAttribArray(i);
         glVertexAttribPointer(i, counts[i], i == 3 ? GL_UNSIGNED_BYTE : GL_FLOAT, i == 3 ? GL_TRUE : GL_FALSE,
                               sizeof(MeshVertex3D), reinterpret_cast<void*>(offsets[i]));
+    }
+    const std::size_t material_offsets[] = {offsetof(MeshVertex3D, tangent),
+                                            offsetof(MeshVertex3D, metallic_roughness_uv_delta),
+                                            offsetof(MeshVertex3D, occlusion_uv_delta)};
+    for (GLuint i = 0; i < 3; ++i) {
+        glEnableVertexAttribArray(8 + i);
+        glVertexAttribPointer(8 + i, 4, GL_FLOAT, GL_FALSE, sizeof(MeshVertex3D),
+                              reinterpret_cast<void*>(material_offsets[i]));
     }
     if (mesh.skin) {
         glBindBuffer(GL_ARRAY_BUFFER, mesh.skin);
@@ -468,7 +465,7 @@ struct DrawUniforms {
     CachedUniform<std::array<GLint, 5>> flip;
     CachedUniform<GLint> skinned, has_normal, has_emission;
     CachedUniform<GLfloat> metallic, roughness, normal_scale, occlusion_strength;
-    CachedUniform<Color> color;
+    CachedUniform<LinearColor> color;
     CachedUniform<GLint> unlit;
     CachedUniform<GLfloat> emissive;
     CachedUniform<GLint> blend;
@@ -1290,7 +1287,7 @@ struct WebGLRenderer3D::Impl {
         loc.roughness.set(material.roughness);
         loc.normal_scale.set(material.normal_scale);
         loc.occlusion_strength.set(material.occlusion_strength);
-        loc.color.set(material.color);
+        loc.color.set(material.base_color_linear());
         loc.unlit.set(material.unlit);
         loc.emissive.set(material.emissive);
         loc.emission_color.set(material.emission_color);

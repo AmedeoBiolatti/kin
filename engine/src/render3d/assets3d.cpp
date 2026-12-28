@@ -136,12 +136,16 @@ const std::filesystem::path& Assets3D::root() const {
 
 void Assets3D::trim() {
     _data->shaders.remove_if([](const auto& entry) { return entry.shader.expired(); });
+    _data->graphs.remove_if([](const auto& entry) { return entry.surface.expired(); });
+    _data->map_arrays.remove_if([](const auto& entry) { return entry.texture.expired(); });
     _data->models.remove_if([](const auto& entry) { return entry.storage.expired(); });
     _data->textures.remove_if([](const auto& entry) { return entry.texture.expired(); });
     _data->materials.remove_if([](const auto& entry) { return entry.storage.expired(); });
 }
 void Assets3D::clear() {
     _data->shaders.clear();
+    _data->graphs.clear();
+    _data->map_arrays.clear();
     _data->models.clear();
     _data->textures.clear();
     _data->materials.clear();
@@ -151,6 +155,9 @@ void Assets3D::invalidate(const std::filesystem::path& source) {
     _data->shaders.remove_if([&](const auto& entry) { return entry.path == path || entry.shader.expired(); });
     _data->graphs.remove_if([&](const auto& entry) {
         return entry.path == path || entry.path.string() + ".spv" == path.string() || entry.surface.expired();
+    });
+    _data->map_arrays.remove_if([&](const auto& entry) {
+        return entry.texture.expired() || std::ranges::find(entry.paths, path) != entry.paths.end();
     });
     std::vector<std::filesystem::path> owners{path};
     _data->models.remove_if([&](const auto& entry) {

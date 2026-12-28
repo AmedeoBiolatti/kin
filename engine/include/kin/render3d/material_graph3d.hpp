@@ -59,6 +59,10 @@ struct MaterialGraphParameter3D {
     bool data = false; // a texture that isn't the slot's own map (kin's stock reading of the slot is undone)
     u32 layer = ~0u;   // a texture in the graph maps: its layer (else ~0u)
     bool layered() const { return layer != ~0u; }
+    // Preserve the artist-facing controls in cooked layouts, independently of GPU parameter packing.
+    std::string label, group, description;
+    bool color = false; // a linear RGBA control, packed as vec4
+    std::optional<f32> min, max, step;
 };
 
 struct MaterialGraphError3D {

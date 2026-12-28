@@ -20,7 +20,39 @@
 
 namespace {
 using namespace kin;
+void tangent_frames() {
+    // The two faces share a diagonal, but UV orientation reverses across it. Splitting the
+    // diagonal must preserve skin weights and morph data in the new indices.
+    MeshData3D mesh;
+    mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}}, {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                     {{1, 1, 0}, {0, 0, 1}, {1, 1}}, {{0, 1, 0}, {0, 0, 1}, {1, 0}}};
+    mesh.indices = {0, 1, 2, 0, 2, 3};
+    mesh.skin.resize(4);
+    mesh.morph_targets.push_back({"shift", {}, {}});
+    for (u8 i = 0; i < 4; ++i) {
+        mesh.skin[i].joints[0] = i;
+        mesh.morph_targets[0].positions.push_back({float(i), 0, 0});
+    }
+    const auto original = mesh.indices;
+    assert(generate_tangents(mesh) && mesh.validate());
+    assert(mesh.vertices.size() == 6);
+    for (std::size_t k = 0; k < mesh.indices.size(); ++k) {
+        const auto i = mesh.indices[k];
+        const auto t = mesh.vertices[i].tangent;
+        assert(t.w == (k < 3 ? -1 : 1));
+        assert(k < 3 ? t.x > .99f : t.y > .99f);
+        assert(mesh.skin[i].joints[0] == original[k]);
+        assert(mesh.morph_targets[0].positions[i].x == original[k]);
+    }
+    MeshData3D mirror;
+    mirror.append(mesh, Mat4f::scaling({-2, 1, 3}));
+    assert(mirror.validate() && mirror.vertices[0].tangent.x < -.99f && mirror.vertices[0].tangent.w == 1);
+    mesh.indices[0] = 100;
+    assert(!generate_tangents(mesh));
+}
+
 void cpu() {
+    tangent_frames();
     const auto parsed = parse_materials3d_asset(R"({"schema":"kin.materials3d/1","material":{
         "emissive":3,"emission_color":[0.6,0.2,0.05],"texture":{"asset":"a.png","sampler":{
         "wrap_u":"mirror","wrap_v":"clamp","min":"linear","mag":"nearest","mip":"nearest"}},
@@ -530,6 +562,33 @@ void check_gpu(Renderer2D& renderer) {
         for (std::size_t i = 0; i < mapped.size(); ++i)
             assert(std::abs(int(mapped[i]) - reconstructed[i]) <= 1);
         assert(mapped[at] > 100);
+        // Keep the normal texels fixed but turn the authored +U from X toward Y.
+        for (auto& v : smooth_data.vertices)
+            v.tangent = {0, 1, 0, 1};
+        const auto turned = r3d.create_mesh(smooth_data).value_or({});
+        scene.clear();
+        assert(scene.draw(turned, {}, {.double_sided = true, .normal = normal}));
+        assert(shoot(renderer, r3d, view, scene)[at] < 12);
+        // A minified checker averages to a flat direction. Its lost vector length should
+        // still reduce the direct highlight when specular AA is enabled.
+        const u8 alternating[]{230, 128, 204, 255, 25, 128, 204, 255,
+                               25, 128, 204, 255, 230, 128, 204, 255};
+        const auto bumps = renderer.create_texture({2, 2}, TextureFormat::Rgba8, alternating);
+        assert(bumps);
+        renderer.set_scale_mode(bumps, ScaleMode::Mipmapped);
+        Material3D tiled{.roughness = .2f, .normal = bumps};
+        tiled.uv_scale = {512, 512};
+        tiled.wrap_u = tiled.wrap_v = Wrap3D::Repeat;
+        scene.clear();
+        scene.lights.sun = {.direction = {0, 0, 1}, .color = {.04f, .04f, .04f}};
+        assert(scene.draw(turned, {}, tiled));
+        scene.specular_aa = 0;
+        const auto sharp = shoot(renderer, r3d, view, scene);
+        scene.specular_aa = .5f;
+        const auto softened = shoot(renderer, r3d, view, scene);
+        std::cerr << "normal mip highlight: " << int(sharp[at]) << " -> " << int(softened[at]) << '\n';
+        assert(sharp[at] > softened[at] + 10);
+        scene.specular_aa = 0;
         scene.lights.sun.color = {};
         for (auto& v : data.vertices)
             v.color = colors::white;
@@ -600,6 +659,29 @@ void check_gpu(Renderer2D& renderer) {
             assert(projected);
             const auto i = (u32(projected->pos.y) * 160 + u32(projected->pos.x)) * 4;
             assert(pixels[i + (is_right ? 1 : 0)] > 250 && pixels[i + (is_right ? 0 : 1)] < 3);
+        }
+
+        // The same image's left texel is red, its right green. Only emission uses the second placement.
+        auto independent = data;
+        for (auto& v : independent.vertices) {
+            v.uv = {.25f, .5f};
+            v.emissive_uv_delta = {.5f, 0};
+        }
+        const auto two_maps = r3d.create_mesh(independent).value_or({});
+        material.texture = image;
+        material.unlit = true;
+        scene.clear();
+        assert(scene.draw(two_maps, {}, material));
+        const auto mixed = shoot(renderer, r3d, view, scene);
+        assert(mixed[at] > 250 && mixed[at + 1] > 250 && mixed[at + 2] < 3);
+        // Both alphas round to byte 128. Only the second should survive a 0.501 cutoff.
+        Material3D masked{.unlit = true, .blend = Blend3D::Mask, .alpha_cutoff = .501f};
+        for (const float alpha : {.5009f, .5011f}) {
+            masked.set_base_color({1, 1, 1, alpha});
+            scene.clear();
+            assert(scene.draw(two_maps, {}, masked));
+            const auto cut = shoot(renderer, r3d, view, scene);
+            assert(alpha < masked.alpha_cutoff ? cut[at] < 3 : cut[at] > 250);
         }
 
         const auto sphere = r3d.create_mesh(meshes::sphere(1, 32, 16), {.clusters = true}).value_or({});

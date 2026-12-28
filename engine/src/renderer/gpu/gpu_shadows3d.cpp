@@ -72,7 +72,7 @@ void shadow_sampler_key(CacheBytes& payload, const Material3D& material, const G
 // What a cut-out's shadow is a function of besides its mesh, its copies and its base map: the alpha it is cut by.
 void cutout_key(CacheBytes& payload, const Material3D& material) {
     payload.value(material.alpha_cutoff);
-    payload.value(material.color.a);
+    payload.value(material.base_color_linear().a);
     payload.value(material.uv_scale);
     payload.value(material.uv_offset);
     payload.value(material.wrap_u);
@@ -2072,8 +2072,9 @@ void GpuRenderer3D::build_local_shadows(FrameCtx& ctx) {
                     }
                     GpuInstance3D g{};
                     std::memcpy(g.model, ref.instances[i].transform.m, sizeof(g.model));
-                    const Color m = ref.draw->material.color, tint = ref.instances[i].tint;
-                    g.color[3] = static_cast<f32>(m.a) / 255.0f * static_cast<f32>(tint.a) / 255.0f;
+                    const LinearColor m = ref.draw->material.base_color_linear();
+                    const Color tint = ref.instances[i].tint;
+                    g.color[3] = m.a * static_cast<f32>(tint.a) / 255.0f;
                     std::memcpy(out.data() + static_cast<std::size_t>(slot) * sizeof(g), &g, sizeof(g));
                 }
             };

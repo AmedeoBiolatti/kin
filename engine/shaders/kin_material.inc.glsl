@@ -28,6 +28,7 @@
 #ifdef KIN_DECAL
 // A decal (decal.frag) shades the surface under it, found from the pre-pass's depth: no mesh's varyings, but the
 // same names, set by its main() before it calls anything here.
+vec4 vTangent = vec4(0.0), vMrNormal = vec4(0.0), vAoEmission = vec4(0.0);
 vec3 vNormal;
 vec4 vColor;
 vec2 vUV;
@@ -37,13 +38,16 @@ layout(location = 0) in vec3 vNormal;
 layout(location = 1) in vec4 vColor; // linear, straight alpha
 layout(location = 2) in vec2 vUV;
 layout(location = 3) in vec3 vWorld;
+layout(location = 13) in vec4 vTangent;
+layout(location = 14) in vec4 vMrNormal;
+layout(location = 15) in vec4 vAoEmission;
+layout(location = 10) flat in vec4 vObjectLayer;
 #endif
 #ifdef KIN_SURFACE
 // The copy's origin in the world (kin_mesh_vertex.inc.glsl's, flat): a surface's object position (as the offset's, at
 // a vertex: kin_surface_vertex.inc.glsl).
-layout(location = 10) flat in vec3 vObject;
 vec3 kin_object_position() {
-    return vObject;
+    return vObjectLayer.xyz;
 }
 // The point in the copy's own space (the mesh's, posed when skinned; before an offset moves it): a surface's local
 // position, which moves and turns with the copy (as the offset's, at a vertex, through its model matrix).
@@ -430,31 +434,11 @@ vec2 kin_map_uv() {
     return vUV * material.uv.xy + material.uv.zw;
 }
 
-// The normal bent by the map. The tangent frame comes from how the world
-// position and the UVs change across the pixel, so meshes need no tangents:
-// the directions u and v increase in, solved from the two derivatives (the
-// same on either way the screen's y runs). glTF's maps have green up and v
-// runs down. `front` is -1 seen from behind, where the whole frame turns.
+#include "kin_normal_map.inc.glsl"
 vec3 mapped_normal(vec3 n, float front) {
-    const vec3 dp1 = dFdx(vWorld), dp2 = dFdy(vWorld);
-    const vec2 uv = kin_map_uv();
-    const vec2 duv1 = dFdx(uv), duv2 = dFdy(uv);
-    const float det = duv1.x * duv2.y - duv2.x * duv1.y;
-    if (abs(det) < 1e-20) {
-        return n; // no UVs to go by here
-    }
-    vec3 t = (dp1 * duv2.y - dp2 * duv1.y) * sign(det);
-    vec3 b = (dp2 * duv1.x - dp1 * duv2.x) * sign(det);
-    t = normalize(t - n * dot(n, t));
-    b = normalize(b - n * dot(n, b));
-    vec3 m = texture(uNormalMap, uv).xyz * 2.0 - 1.0;
-    // No normal of the map points into the surface: where z would (every texel of a map of two channels, BC5, whose
-    // blue reads 0), the map holds x and y only, and z is what makes the normal a unit one.
-    if (m.z < 0.0) {
-        m.z = sqrt(max(1.0 - dot(m.xy, m.xy), 0.0));
-    }
-    m.xy *= material.pbr.z;
-    return normalize(front * (t * m.x - b * m.y) + n * m.z);
+    const vec2 uv = kin_map_uv() + vMrNormal.zw * material.uv.xy;
+    return kin_filter_normal(texture(uNormalMap, uv).rgb, material.maps.x > 1.5, material.pbr.z,
+                             n, front, uv, material.uv.xy, vWorld, vTangent);
 }
 
 #include "kin_brdf.inc.glsl"
@@ -530,7 +514,7 @@ vec2 kin_uv() {
 
 // The material's metallic (x) and roughness (y), the factors times the map.
 vec2 kin_metallic_roughness() {
-    const vec3 mr = texture(uMetalRough, kin_map_uv()).rgb;
+    const vec3 mr = texture(uMetalRough, kin_map_uv() + vMrNormal.xy * material.uv.xy).rgb;
     return vec2(clamp(material.pbr.x * mr.b, 0.0, 1.0),
                 // A floor on the roughness: a perfect mirror would be a single bright pixel.
                 clamp(material.pbr.y * mr.g, 0.045, 1.0));
@@ -538,7 +522,7 @@ vec2 kin_metallic_roughness() {
 
 // How much ambient light the occlusion map lets through.
 float kin_occlusion() {
-    return mix(1.0, texture(uOcclusion, kin_map_uv()).r, material.pbr.w);
+    return mix(1.0, texture(uOcclusion, kin_map_uv() + vAoEmission.xy * material.uv.xy).r, material.pbr.w);
 }
 
 // The material's own light for a surface of colour `base`: its share of the
@@ -546,7 +530,7 @@ float kin_occlusion() {
 vec3 kin_emissive(vec3 base) {
     vec3 own = material.emission.w > 0.5 ? vec3(1.0) : base;
     if (material.maps.y > 0.5) {
-        own = texture(uEmissive, kin_map_uv()).rgb;
+        own = texture(uEmissive, kin_map_uv() + vAoEmission.zw * material.uv.xy).rgb;
         if (frame.flags.y > 0.5) {
             own = decode(own);
         }
@@ -988,7 +972,6 @@ bool kin_gi_resolved(vec3 n, vec3 r, float depth, vec2 depth_slope, out vec3 pro
 #ifdef KIN_LIGHTMAP
 // The copy's place on its lightmap (mesh_lightmap*.vert): uv on the page, and the page's layer (negative: none).
 layout(location = 12) in vec2 vLightmapUV;
-layout(location = 13) flat in float vLightmapLayer;
 #endif
 // The baked probes' light facing `n` at `p` (frame.baked: the grid's corner and size; uBakedProbes: six grids along z,
 // red's, green's and blue's a + b.n, then each probe's visibility, its x, y and z ways' mean and mean square distance
@@ -1044,16 +1027,16 @@ vec3 kin_baked_probes(vec3 p, vec3 n, out float cover) {
 // The stock baked variants: each copy's light from the probes, made once a copy (probe_copies.comp, a copy smaller than
 // the probes' spacing: at its middle, without the facing and the point's own visibility that a pixel's evaluation
 // weighs), four vec4 a copy: red's, green's and blue's a + b.n, then x its cover (negative: none, its pixels take the
-// probes themselves). By the copy's row in its instances (vLightmapLayer: -2 minus it), in the buffer bound with them.
+// probes themselves). By the copy's row in its instances (vObjectLayer.w: -2 minus it), in the buffer bound with them.
 layout(std430, set = 2, binding = KIN_SSR_BINDING + 1) readonly buffer KinProbeCopies {
     vec4 kin_probe_copies[];
 };
 bool kin_probe_copy(vec3 n, out vec3 light, out float share) {
     light = vec3(0.0);
     share = 0.0;
-    if (vLightmapLayer > -1.5)
+    if (vObjectLayer.w > -1.5)
         return false;
-    const uint i = 4u * uint(-2.0 - vLightmapLayer + 0.5);
+    const uint i = 4u * uint(-2.0 - vObjectLayer.w + 0.5);
     if (i + 3u >= uint(kin_probe_copies.length()) || kin_probe_copies[i + 3u].x < 0.0)
         return false;
     const vec4 d = vec4(1.0, n);
@@ -1081,8 +1064,8 @@ bool kin_baked_light(vec3 n, out vec3 light, out float share) {
     light = vec3(0.0);
     share = 0.0;
 #ifdef KIN_LIGHTMAP
-    if (vLightmapLayer >= 0.0) {
-        light = textureLod(uLightmap, vec3(vLightmapUV, vLightmapLayer), 0.0).rgb;
+    if (vObjectLayer.w >= 0.0) {
+        light = textureLod(uLightmap, vec3(vLightmapUV, vObjectLayer.w), 0.0).rgb;
         share = 1.0;
         return true;
     }
@@ -1465,7 +1448,7 @@ vec3 kin_lit_surface(KinSurface surface) {
     // alpha of 0.18 more), spreading the highlight over it.
     if (frame.environment.z > 0.0) {
         const vec3 dn_dx = dFdx(n), dn_dy = dFdy(n);
-        const float widen = min(2.0 * frame.environment.z * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy)), 0.18);
+        const float widen = min(2.0 * frame.environment.z * (dot(dn_dx, dn_dx) + dot(dn_dy, dn_dy) + kin_normal_variance), 0.18);
         roughness = sqrt(min(1.0, roughness * roughness + widen));
         coat_roughness = sqrt(min(1.0, coat_roughness * coat_roughness + widen));
     }
@@ -1716,7 +1699,7 @@ vec3 kin_lit_surface(KinSurface surface) {
         if (kin_baked_light(n, baked, share)) {
             around = mix(around, baked, share);
 #ifdef KIN_LIGHTMAP
-            const bool mapped = share >= 1.0 && vLightmapLayer >= 0.0;
+            const bool mapped = share >= 1.0 && vObjectLayer.w >= 0.0;
 #else
             const bool mapped = false;
 #endif

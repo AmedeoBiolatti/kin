@@ -772,7 +772,7 @@ void test_cluster_bake() {
         ++bad[9]; // leaf_triangles: no longer the leaves' own (leaf_indices() would write past its end)
         assert(!restore_mesh_clusters(bad, restored));
         bad = bytes;
-        bad[bytes.size() - built.vertices.size() * 36 - 8] ^=
+        bad[bytes.size() - built.vertices.size() * sizeof(MeshVertex3D) - 8] ^=
             0x40; // the vertex count's low byte: more or fewer than there are
         assert(!restore_mesh_clusters(bad, restored));
     }
@@ -869,6 +869,26 @@ void test_flat_lod_seams() {
         v.color = colors::white;
     }
     verify(uniform, false);
+
+    // Only the emissive map changes at x = 0. Welding must still keep the two islands apart.
+    for (std::size_t i = 0; i < uniform.vertices.size(); ++i)
+        uniform.vertices[i].emissive_uv_delta.x = soup.vertices[i].color.g != 0 ? .75f : .25f;
+    const auto clusters = build_mesh_clusters(uniform, {.clusters = true});
+    assert(clusters.vertices.size() == 2 * (side + 1) * (side + 1));
+    MeshClusterBuild3D restored;
+    assert(restore_mesh_clusters(save_mesh_clusters(clusters), restored) && same_build(clusters, restored));
+    const auto levels = build_mesh_levels(uniform, {.levels = 4});
+    assert(levels.count() > 1);
+    for (std::size_t level = 1; level < levels.count(); ++level) {
+        const auto& indices = levels.levels[level].indices;
+        const auto offset = [&](u32 i) {
+            return levels.extra_vertices.at(i - uniform.vertices.size()).emissive_uv_delta.x;
+        };
+        for (std::size_t i = 0; i < indices.size(); i += 3) {
+            assert(offset(indices[i]) == offset(indices[i + 1]));
+            assert(offset(indices[i]) == offset(indices[i + 2]));
+        }
+    }
 }
 
 // A mostly flat soup still has authored normals on its exceptional triangle. Neither LOD welding nor cluster

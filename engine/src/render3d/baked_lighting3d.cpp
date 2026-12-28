@@ -100,7 +100,7 @@ Vec3f sphere_direction(Vec2f u) {
 
 struct Corner {
     Vec3f normal;
-    Vec2f uv;
+    Vec2f uv, emission_uv;
     Vec2f lightmap_uv;
     LinearRgb color; // the vertex colour, linear
     f32 alpha = 1.0f;
@@ -635,7 +635,8 @@ LinearRgb hit_radiance(const Shading& sh, const RayHit& hit, Vec3f origin, Vec3f
     LinearRgb out = surface.emission;
     if (!surface.emission_texture.empty() && !black(out))
         out = out *
-              texture_at(surface.emission_texture, interpolate(tri.c[0].uv, tri.c[1].uv, tri.c[2].uv, hit.u, hit.v));
+              texture_at(surface.emission_texture, interpolate(tri.c[0].emission_uv, tri.c[1].emission_uv,
+                                                              tri.c[2].emission_uv, hit.u, hit.v));
     if (!sh.bounce_light)
         return out;
     const LinearRgb albedo = albedo_at(s, tri, hit.u, hit.v);
@@ -870,6 +871,9 @@ Result3D<BakedLightingData3D> bake_lighting(std::span<const BakeSurface3D> surfa
                 const Vec3f wn = normals.apply_vector(v.normal);
                 tri.c[k].normal = length_squared(wn) > 0.0f ? normalize(wn) : Vec3f{0.0f, 1.0f, 0.0f};
                 tri.c[k].uv = v.uv;
+                tri.c[k].emission_uv = surface.emission_uses_base_uv
+                                           ? v.uv
+                                           : Vec2f{v.uv.x + v.emissive_uv_delta.x, v.uv.y + v.emissive_uv_delta.y};
                 tri.c[k].lightmap_uv = mesh.lightmapped() ? mesh.lightmap_uv[idx[k]] : Vec2f{};
                 tri.c[k].color = {lin[v.color.r], lin[v.color.g], lin[v.color.b]};
                 tri.c[k].alpha = static_cast<f32>(v.color.a) / 255.0f;

@@ -94,6 +94,7 @@ MaterialTexture3D texture(const JsonValue& value) {
 }
 MaterialPatch3D patch(const JsonValue& value) {
     fields(value, {"color",
+                   "base_color_linear",
                    "metallic",
                    "roughness",
                    "emissive",
@@ -163,10 +164,11 @@ MaterialPatch3D patch(const JsonValue& value) {
                 for (size_t i = 0; i < item.items().size(); ++i)
                     g.value[i] = number(item.items()[i], -1e9, 1e9, "params");
                 g.count = u32(item.items().size());
-            } else {
+            } else if (!item.is_null()) {
                 g.texture = texture(item); // a texture parameter's map
                 require(!g.texture->asset.empty(), "a texture param needs a texture");
             }
+            // Keep a null reset until binding so a misspelled parameter still produces a diagnostic.
             result.params[name] = g;
         }
     }
@@ -200,6 +202,13 @@ MaterialPatch3D patch(const JsonValue& value) {
         auto parsed = component_field_value_from_json(ComponentFieldKind::Color, *color, error);
         require(parsed.has_value(), "invalid color: " + error);
         result.color = std::get<Color>(*parsed);
+    }
+    if (const auto* v = value.find("base_color_linear")) {
+        require(!result.color, "choose color or base_color_linear");
+        require(v->is_array() && (v->items().size() == 3 || v->items().size() == 4),
+                "base_color_linear requires RGB or RGBA");
+        const auto channel = [&](size_t i) { return number(v->items()[i], 0, 1, "base_color_linear"); };
+        result.base_color_linear = {channel(0), channel(1), channel(2), v->items().size() == 4 ? channel(3) : 1.f};
     }
 #define NUMBER(name, low, high)                                                                                        \
     if (const auto* v = value.find(#name))                                                                             \
@@ -298,13 +307,24 @@ MaterialVariant3D layer(const JsonValue& value, bool root) {
     }
     return result;
 }
+void merge_texture(std::optional<MaterialTexture3D>& to, const std::optional<MaterialTexture3D>& from) {
+    if (!from)
+        return;
+    if (!from->reset_sampler && to && !to->asset.empty())
+        to->asset = from->asset; // inherit the nearest earlier layer's sampler, including a legacy filter
+    else
+        to = from;
+}
 void merge(MaterialPatch3D& to, const MaterialPatch3D& from) {
 #define FIELD(name)                                                                                                    \
     if (from.name)                                                                                                     \
     to.name = from.name
     FIELD(shader);
     FIELD(shader_params);
-    FIELD(color);
+    if (from.color || from.base_color_linear) {
+        to.color = from.color;
+        to.base_color_linear = from.base_color_linear;
+    }
     FIELD(metallic);
     FIELD(roughness);
     FIELD(emissive);
@@ -328,15 +348,22 @@ void merge(MaterialPatch3D& to, const MaterialPatch3D& from) {
     FIELD(wrap_v);
     FIELD(uv_scale);
     FIELD(uv_offset);
+    if (from.graph && to.graph && from.graph != to.graph)
+        to.params.clear(); // a different graph has a different parameter layout
     FIELD(graph);
-    FIELD(texture);
-    FIELD(normal);
-    FIELD(metallic_roughness);
-    FIELD(occlusion);
-    FIELD(emissive_texture);
 #undef FIELD
-    for (const auto& [name, value] : from.params)
-        to.params[name] = value;
+    merge_texture(to.texture, from.texture);
+    merge_texture(to.normal, from.normal);
+    merge_texture(to.metallic_roughness, from.metallic_roughness);
+    merge_texture(to.occlusion, from.occlusion);
+    merge_texture(to.emissive_texture, from.emissive_texture);
+    for (const auto& [name, value] : from.params) {
+        auto& current = to.params[name];
+        if (value.texture && current.texture)
+            merge_texture(current.texture, value.texture);
+        else
+            current = value;
+    }
 }
 void apply_layer(std::vector<MaterialPatch3D>& patches, const MaterialVariant3D& layer, const Model3D& model) {
     for (auto& target : patches)
@@ -357,6 +384,28 @@ void apply_layer(std::vector<MaterialPatch3D>& patches, const MaterialVariant3D&
                 "part selector not found: " + (rule.index ? std::to_string(*rule.index) : rule.name));
         require(selected.insert(index).second, "multiple rules select the same part");
         merge(patches[index], rule.material);
+    }
+}
+
+// Resolve layers before loading textures or shaders. Overridden references need no resources or watches.
+void apply_asset(std::vector<MaterialPatch3D>& patches, const MaterialsAsset3D& asset, std::string_view variant,
+                 const Model3D& model, const std::filesystem::path& root, std::vector<std::filesystem::path>& files) {
+    const auto source = (root / asset.source).lexically_normal();
+    require(std::ranges::find(files, source) == files.end(), "material parent cycle at " + source.string());
+    require(files.size() < 16, "material parent chain exceeds 16 files at " + source.string());
+    files.push_back(source);
+    if (!asset.parent.empty()) {
+        auto parent = load_materials3d_asset((root / asset.parent).lexically_normal());
+        if (!parent)
+            throw std::runtime_error(parent.diagnostics.front());
+        apply_asset(patches, *parent, asset.parent_variant, model, root, files);
+    }
+    apply_layer(patches, asset.base, model);
+    if (!variant.empty()) {
+        const auto selected = asset.variants.find(std::string(variant));
+        require(selected != asset.variants.end(),
+                "unknown material variant '" + std::string(variant) + "' in " + source.string());
+        apply_layer(patches, selected->second, model);
     }
 }
 } // namespace
@@ -419,8 +468,11 @@ void write_patch(JsonWriter& json, const MaterialPatch3D& p) {
             .value(u32(p.color->b))
             .value(u32(p.color->a))
             .end_array();
+    if (const auto& c = p.base_color_linear)
+        json.key("base_color_linear").begin_array().value(tidy(c->r)).value(tidy(c->g))
+            .value(tidy(c->b)).value(tidy(c->a)).end_array();
     if (p.shader)
-        json.field("shader", p.shader->generic_string());
+        p.shader->empty() ? json.key("shader").value_null() : json.field("shader", p.shader->generic_string());
     if (p.shader_params) {
         json.key("shader_params").begin_array();
         for (const f32 v : *p.shader_params)
@@ -486,6 +538,8 @@ void write_patch(JsonWriter& json, const MaterialPatch3D& p) {
             json.key(name);
             if (v.texture) {
                 write_texture(json, *v.texture);
+            } else if (!v.count) {
+                json.value_null();
             } else if (v.count == 1) {
                 json.value(tidy(v.value[0]));
             } else {
@@ -540,6 +594,13 @@ std::string write_materials3d_asset(const MaterialsAsset3D& asset) {
     std::ostringstream out;
     JsonWriter json(out);
     json.begin_object().field("schema", "kin.materials3d/1");
+    if (!asset.parent.empty()) {
+        if (asset.parent_variant.empty())
+            json.field("parent", asset.parent.generic_string());
+        else
+            json.key("parent").begin_object().field("asset", asset.parent.generic_string())
+                .field("variant", asset.parent_variant).end_object();
+    }
     write_layer(json, asset.base);
     if (!asset.variants.empty()) {
         json.key("variants").begin_object();
@@ -555,18 +616,32 @@ std::string write_materials3d_asset(const MaterialsAsset3D& asset) {
     return out.str();
 }
 
-Result3D<MaterialsAsset3D> parse_materials3d_asset(std::string_view text, const std::filesystem::path& source) {
+Result3D<MaterialsAsset3D> parse_materials3d_asset(std::string_view input, const std::filesystem::path& source) {
     Result3D<MaterialsAsset3D> result;
     try {
-        require(text.size() <= 1024 * 1024, "material source exceeds 1 MiB");
-        const auto parsed = parse_json(text);
+        require(input.size() <= 1024 * 1024, "material source exceeds 1 MiB");
+        const auto parsed = parse_json(input);
         require(parsed.ok(), "invalid JSON: " + parsed.error);
         const auto& json = *parsed.value;
-        fields(json, {"schema", "material", "parts", "variants"});
+        fields(json, {"schema", "parent", "material", "parts", "variants"});
         const auto* schema = json.find("schema");
         require(schema && schema->is_string() && schema->as_string() == "kin.materials3d/1",
                 "unsupported material schema");
         MaterialsAsset3D asset{.source = source.lexically_normal(), .base = layer(json, true)};
+        if (const auto* parent = json.find("parent")) {
+            if (parent->is_object()) {
+                fields(*parent, {"asset", "variant"});
+                require(parent->find("asset"), "a parent requires an asset");
+                asset.parent = text(*parent->find("asset"));
+                if (const auto* v = parent->find("variant"))
+                    asset.parent_variant = text(*v);
+            } else {
+                asset.parent = text(*parent);
+            }
+            asset.parent = asset.parent.lexically_normal();
+            require(!asset.parent.has_root_path() && *asset.parent.begin() != ".." && asset.parent != ".",
+                    "parent must be a path under the content root");
+        }
         if (const auto* variants = json.find("variants")) {
             require(variants->is_object() && variants->members().size() <= 128,
                     "variants must be an object of at most 128 variants");
@@ -596,15 +671,8 @@ MaterialBinding3D build_materials3d_binding(const MaterialsAsset3D& asset, const
     require(model && model->valid() && model->parts.size() <= 4096,
             "materials require a valid model with at most 4096 parts");
     std::vector<MaterialPatch3D> patches(model->parts.size());
-    apply_layer(patches, asset.base, *model);
-    if (!variant.empty()) {
-        const auto selected = asset.variants.find(std::string(variant));
-        require(selected != asset.variants.end(), "unknown material variant '" + std::string(variant) + "'");
-        apply_layer(patches, selected->second, *model);
-    }
     MaterialBinding3D result{.model = model};
-    if (!asset.source.empty())
-        result.source_files.push_back((assets.root() / asset.source).lexically_normal());
+    apply_asset(patches, asset, variant, *model, assets.root(), result.source_files);
     // A per-build lookup also shares maps when the bounded library cache is off.
     std::map<std::tuple<std::filesystem::path, bool, bool>, Texture> textures;
     const auto resolve = [&](const MaterialTexture3D& reference, bool srgb) -> Texture {
@@ -656,7 +724,12 @@ MaterialBinding3D build_materials3d_binding(const MaterialsAsset3D& asset, const
     material.name = *p.name
         if (p.shader_params) // a custom shader's 16 floats (a graph's "params" fill the rest of them below)
             std::copy(p.shader_params->begin(), p.shader_params->end(), material.shader_params.begin());
-        FIELD(color);
+        if (p.color) {
+            material.color = *p.color;
+            material.base_color_source = {};
+        }
+        if (p.base_color_linear)
+            material.set_base_color(*p.base_color_linear);
         FIELD(metallic);
         FIELD(roughness);
         FIELD(emissive);
@@ -721,6 +794,8 @@ MaterialBinding3D build_materials3d_binding(const MaterialsAsset3D& asset, const
             for (const auto& [name, v] : p.params) {
                 const auto param = std::ranges::find(layout->parameters, name, &MaterialGraphParameter3D::name);
                 require(param != layout->parameters.end(), "the graph has no parameter '" + name + "'");
+                if (!v.count && !v.texture)
+                    continue;
                 if (param->type == GraphType3D::Texture && param->layered()) {
                     require(v.texture.has_value(), "parameter '" + name + "' is a texture");
                     if (layers.size() <= param->layer)
@@ -761,6 +836,8 @@ MaterialBinding3D build_materials3d_binding(const MaterialsAsset3D& asset, const
                 } else {
                     require(v.count >= 1 && v.count <= param->size,
                             "parameter '" + name + "' takes " + std::to_string(param->size) + " number(s)");
+                    require((!param->min || v.value[0] >= *param->min) && (!param->max || v.value[0] <= *param->max),
+                            "parameter '" + name + "' is outside its declared range");
                     std::array<f32, 4> value = param->value;
                     for (u32 k = 0; k < v.count; ++k)
                         value[k] = v.value[k];

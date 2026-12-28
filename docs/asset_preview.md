@@ -1,6 +1,6 @@
 # Inspecting a 3D asset
 
-`kin_asset_preview` opens one glTF/GLB using the same `Assets3D`, material
+`kin_asset_preview` opens a glTF/GLB or a material on a built-in shape using the same `Assets3D`, material
 bindings and renderer as a game. It needs a build with `KIN_EXPERIMENTAL_3D=ON`
 and the GPU backend. It downloads no content and creates no physics world.
 
@@ -19,6 +19,27 @@ Use `--materials FILE --variant NAME` to select another binding or variant.
 Without `--root`, the model's parent is the asset root (with an animator, the nearest
 folder over both that has the files it names); supply the game root when sidecars refer to paths
 such as `3d/materials/...`.
+
+## Previewing a material
+
+Pass `--materials` without `--model` for a sphere. Use `--shape cube` to check
+edges or `--shape plane` to check tiling. The shape has one part named
+`sphere`, `cube` or `plane`, with UVs and generated tangents. Use the actual model
+for bindings that select its named parts or depend on its imported maps.
+
+```sh
+KIN_RENDER_BACKEND=gpu out/build/dev-3d/bin/kin_asset_preview \
+  --root content --materials materials/enamel.kinmaterials --variant worn \
+  --shape sphere --watch --hud
+```
+
+Without `--root`, a standalone preview uses the material file's directory.
+The [material authoring guide](rendering_3d.md#authoring-a-graph-instance)
+shows how to start a binding from a graph. The preview clock drives graph
+time, including `--time` and the Space key. The report includes the active
+shape, binding path, variant and each part's linear base colour.
+
+## Controls
 
 | Control | Action |
 |---|---|
@@ -103,10 +124,14 @@ Standard Kin `--server` actions use the `preview.*` names exposed by
 F1/F2 belong to the ordinary application runtime; the driven server has no runtime
 overlay. Its `preview.hud` action provides the compact information panel instead.
 
-Reload prepares a replacement before changing the active asset. Missing/invalid
-models, bindings or clips retain the previous working model and report an error;
-the HUD shows it even when otherwise hidden. Except for a character and its animator,
-reload is explicit and does not poll files. Blender materials are not baked again.
+Reload prepares a replacement before changing the active asset. Failed edits
+keep the last good preview and show an error even when the HUD is hidden.
+Use R for a full reload. Character previews always watch the model and animator.
+With `--watch`, the viewer polls the active model, binding, parent materials,
+graphs and selected maps for changes. It reloads
+after a save settles, preserving unaffected resources. A deleted file triggers
+a reload when it reappears. If a failed edit introduced a new dependency,
+press R after fixing it. The viewer does not rebake Blender materials.
 
 The viewer retains one asset, material table, bounded pose data and one view.
 It rejects model sources over 32 MiB, more than 256 parts or 16 skeletons; these

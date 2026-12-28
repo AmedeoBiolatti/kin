@@ -32,6 +32,33 @@ namespace {
 
 using Type = GraphType3D;
 
+// Source graphs and cooked parameter layouts expose the same controls to an inspector.
+std::string read_controls(const JsonValue& item, MaterialGraphParameter3D& p) {
+    for (auto [key, dest] : {std::pair{"label", &p.label}, {"group", &p.group}, {"description", &p.description}}) {
+        if (const auto* v = item.find(key)) {
+            if (!v->is_string())
+                return std::string(key) + " must be a string";
+            *dest = v->as_string();
+        }
+    }
+    for (auto [key, dest] : {std::pair{"min", &p.min}, {"max", &p.max}, {"step", &p.step}}) {
+        if (const auto* v = item.find(key)) {
+            if (p.type != Type::Float)
+                return "only a float parameter can have min, max or step";
+            if (!v->is_number() || !std::isfinite(f32(v->as_number())))
+                return std::string(key) + " must be a finite number";
+            *dest = f32(v->as_number());
+        }
+    }
+    if (p.min && p.max && *p.min > *p.max)
+        return "min must not exceed max";
+    if (p.step && *p.step <= 0)
+        return "step must be positive";
+    if ((p.min && p.value[0] < *p.min) || (p.max && p.value[0] > *p.max))
+        return "default is outside the parameter range";
+    return {};
+}
+
 const char* glsl_type(Type t) {
     switch (t) {
     case Type::Float:
@@ -804,6 +831,7 @@ private:
                 }
                 param.type = t->second.first;
                 param.size = t->second.second;
+                param.color = type == "color";
                 // vec3 and vec4 start a vec4 of their own, vec2 an even float: each read in one access. The first
                 // place free so (a float in a vec3's fourth, or after a lone float), in the order they are declared.
                 const u32 align = param.size >= 3 ? 4 : param.size;
@@ -824,11 +852,18 @@ private:
                 for (u32 k = at; k < at + param.size; ++k)
                     taken[k] = true;
                 if (const auto* d = p.find("default")) {
-                    if (d->is_number())
+                    const auto numeric = [](const JsonValue& v) {
+                        return v.is_number() && std::isfinite(f32(v.as_number()));
+                    };
+                    if (numeric(*d))
                         param.value[0] = f32(d->as_number());
-                    else if (d->is_array())
-                        for (size_t i = 0; i < std::min<size_t>(4, d->items().size()); ++i)
+                    else if (d->is_array() && !d->items().empty() && d->items().size() <= 4 &&
+                             std::ranges::all_of(d->items(), numeric)) {
+                        for (size_t i = 0; i < d->items().size(); ++i)
                             param.value[i] = f32(d->items()[i].as_number());
+                    } else {
+                        error(param.name, "default requires 1 to 4 finite numbers");
+                    }
                 }
                 const u32 vec = param.offset / 4, first = param.offset % 4;
                 std::string expr = "kin_surface_param(" + std::to_string(vec) + ")";
@@ -837,6 +872,8 @@ private:
                 _prologue.push_back("    const " + std::string(glsl_type(param.type)) + " p_" + param.name + " = " +
                                     expr + ";");
             }
+            if (const auto why = read_controls(p, param); !why.empty())
+                error(param.name, why);
             _params[param.name] = out.parameters.size();
             out.parameters.push_back(param);
         }
@@ -1241,6 +1278,20 @@ std::string write_material_graph_layout3d(const CompiledMaterialGraph3D& graph) 
     json.key("parameters").begin_array();
     for (const auto& p : graph.parameters) {
         json.begin_object().field("name", p.name).field("type", type_name(p.type));
+        if (p.color)
+            json.field("color", true);
+        if (!p.label.empty())
+            json.field("label", p.label);
+        if (!p.group.empty())
+            json.field("group", p.group);
+        if (!p.description.empty())
+            json.field("description", p.description);
+        if (p.min)
+            json.field("min", *p.min);
+        if (p.max)
+            json.field("max", *p.max);
+        if (p.step)
+            json.field("step", *p.step);
         if (p.type == GraphType3D::Texture) {
             if (p.layered())
                 json.field("slot", "layers").field("layer", p.layer);
@@ -1323,6 +1374,11 @@ std::optional<CompiledMaterialGraph3D> read_material_graph_layout3d(std::string_
                 for (size_t i = 0; i < std::min<size_t>(4, v->items().size()); ++i)
                     p.value[i] = f32(v->items()[i].as_number());
         }
+        p.color = item.bool_at("color", false);
+        if (p.color && p.type != Type::Vec4)
+            return fail(p.name + ": a color control requires a vec4");
+        if (const auto error = read_controls(item, p); !error.empty())
+            return fail(p.name + ": " + error);
         g.parameters.push_back(p);
     }
     // (A layout from before them: the defaults, what the GI scene took then.)

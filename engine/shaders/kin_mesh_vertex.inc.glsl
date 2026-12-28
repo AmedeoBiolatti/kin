@@ -6,6 +6,13 @@ layout(location = 1) in vec3 aNormal;
 layout(location = 2) in vec2 aUV;
 layout(location = 3) in vec4 aColor; // sRGB
 
+layout(location = 6) in vec4 aTangent;
+layout(location = 7) in vec4 aMrNormal;
+layout(location = 8) in vec4 aAoEmission;
+layout(location = 13) out vec4 vTangent;
+layout(location = 14) out vec4 vMrNormal;
+layout(location = 15) out vec4 vAoEmission;
+
 #include "kin_instance.inc.glsl"
 
 #if defined(KIN_SKIN) && defined(KIN_INDEXED)
@@ -69,7 +76,8 @@ layout(location = 1) out vec4 vColor;
 layout(location = 2) out vec2 vUV;
 layout(location = 3) out vec3 vWorld;
 layout(location = 4) flat out uint vId; // the copy's pick id, plus one (0: none)
-layout(location = 10) flat out vec3 vObject; // the copy's origin in the world (a surface's kin_object_position())
+// Share the two flat values to keep the full velocity + lightmap variant within 16 locations.
+layout(location = 10) flat out vec4 vObjectLayer; // world origin (xyz), lightmap layer or probe row (w)
 layout(location = 11) out vec3 vLocal; // the point in the copy's own space (a surface's kin_local_position())
 #ifdef KIN_DRAW_MATERIALS
 layout(location = 9) flat out uint vMaterial;
@@ -91,7 +99,6 @@ layout(std430, set = 0, binding = 1 + KIN_VS_SHIFT) readonly buffer KinLightmaps
 // The copy's place on its lightmap (baked lighting): written by every variant, none (layer -1) but the lightmapped
 // ones', so that any fragment shader reading the bake (custom ones too) meets them.
 layout(location = 12) out vec2 vLightmapUV;
-layout(location = 13) flat out float vLightmapLayer;
 
 #include "kin_srgb.inc.glsl"
 
@@ -138,23 +145,33 @@ void main() {
 #endif
     vColor = instance.color * vec4(decode(aColor.rgb), aColor.a);
     vUV = aUV;
+    vMrNormal = aMrNormal;
+    vAoEmission = aAoEmission;
+    mat3 directions = mat3(instance.model);
+#ifdef KIN_SKIN
+    directions *= mat3(skin);
+#endif
+    // Match the cofactor normal's orientation. The fragment turns the entire frame on back faces.
+    vTangent = vec4(sign(determinant(mat3(instance.model))) * (directions * aTangent.xyz), aTangent.w);
+#ifdef KIN_SKIN
+    vTangent.w *= sign(determinant(mat3(skin)));
+#endif
     if (draw.first.w == 1u) {
         const vec4 bytes = floor(aColor * 255.0 + 0.5);
         vUV = vec2(bytes.x + bytes.y * 256.0, bytes.z + bytes.w * 256.0) / 65535.0;
         vColor = instance.color;
     }
     vId = floatBitsToUint(instance.normal0.w);
-    vObject = instance.model[3].xyz;
     vLightmapUV = vec2(0.0);
     // No lightmap: -2 minus the copy's row in its instances (the stock baked variants find its probes' light there,
     // probe_copies.comp's; every other reader takes any negative layer for none).
-    vLightmapLayer = -2.0 - float(at);
+    vObjectLayer = vec4(instance.model[3].xyz, -2.0 - float(at));
 #ifdef KIN_LIGHTMAP
     const uint placed = floatBitsToUint(instance.normal2.w);
     if (placed != 0u && 2u * placed <= uint(kin_lightmaps.length())) {
         const vec4 at = kin_lightmaps[2u * (placed - 1u)];
         vLightmapUV = aLightmapUV * at.xy + at.zw;
-        vLightmapLayer = kin_lightmaps[2u * placed - 1u].x;
+        vObjectLayer.w = kin_lightmaps[2u * placed - 1u].x;
     }
 #endif
 #ifdef KIN_VELOCITY

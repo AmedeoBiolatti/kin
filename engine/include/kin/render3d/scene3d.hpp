@@ -290,8 +290,8 @@ struct Material3D {
     // data, as glTF stores them); none: 1.
     Texture metallic_roughness{};
     // Tangent-space normals (linear data, green up, as glTF stores them),
-    // their slope times `normal_scale`; none: the mesh's normals. The tangents
-    // come from the UVs, so the mesh needs them.
+    // their slope times `normal_scale`; none: the mesh's normals. Uses the mesh tangent frame when present,
+    // otherwise derives the frame from the normal map UVs.
     Texture normal{};
     f32 normal_scale = 1.0f;
     // Ambient light let through, in R (linear data), by `occlusion_strength`
@@ -353,6 +353,22 @@ struct Material3D {
     enum class EmissionGroup : u8 { None, A, B };
     EmissionGroup native_emission_group = EmissionGroup::None;
 #endif
+    // Retain glTF's linear factor, including alpha near a mask threshold. The byte colour remains
+    // usable for inspection and existing code that replaces it. An explicit asset patch clears the source.
+    struct BaseColorSource {
+        LinearColor factor{};
+        Color encoded = colors::white;
+        friend bool operator==(const BaseColorSource&, const BaseColorSource&) = default;
+    };
+    BaseColorSource base_color_source{};
+    void set_base_color(LinearColor factor) {
+        color = to_srgb(factor);
+        base_color_source = {factor, color};
+    }
+    LinearColor base_color_linear() const {
+        return color == base_color_source.encoded ? base_color_source.factor : to_linear(color);
+    }
+
     bool uv_identity() const { return uv_scale.x == 1 && uv_scale.y == 1 && uv_offset.x == 0 && uv_offset.y == 0; }
 
     void set_emission(LinearRgb color, f32 strength = 1.0f) {
@@ -1204,7 +1220,7 @@ public:
     // The pose is copied into the scene once and every skinned part points at that range (BrainStem's 59 parts keep one
     // set of 18 matrices, not 59). `id` is the picking value for every part; a nonzero
     // history_id identifies the model and is subdivided per part for temporal matching.
-    // Asset loaders reject models requiring distinct skin palettes (kin-gltf/1).
+    // Asset loaders reject models requiring distinct skin palettes (kin-gltf/2).
     // Only skeletons[0] is posed by this overload.
     Status3D draw_skinned(const Model3D& model, std::span<const Mat4f> joint_matrices, const Mat4f& transform,
                           Color tint = colors::white, u32 id = 0, u64 history_id = 0);

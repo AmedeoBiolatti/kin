@@ -87,7 +87,6 @@ struct GpuSdfInstance {
     u8 stroke_r = 0, stroke_g = 0, stroke_b = 0, stroke_a = 0;
 };
 
-// A 3D mesh's vertex (mesh.vert): 36 bytes.
 // A skinned mesh's second vertex stream: four joint indices and four weights (unorm, summing to 255), a byte each.
 struct GpuSkinVertex {
     u8 j0 = 0, j1 = 0, j2 = 0, j3 = 0;
@@ -95,11 +94,14 @@ struct GpuSkinVertex {
 };
 static_assert(sizeof(GpuSkinVertex) == 8);
 
+// A 3D mesh's vertex (mesh.vert): 60 bytes.
 struct GpuMeshVertex {
     f32 x = 0.0f, y = 0.0f, z = 0.0f;
     f32 nx = 0.0f, ny = 1.0f, nz = 0.0f;
     f32 u = 0.0f, v = 0.0f;
     u8 r = 255, g = 255, b = 255, a = 255;
+    i16 tangent[4]{}; // signed normalized
+    u16 mr_normal[4]{}, ao_emission[4]{}; // half precision UV differences
 };
 
 // None: no vertex buffer (a fullscreen triangle made in the shader).

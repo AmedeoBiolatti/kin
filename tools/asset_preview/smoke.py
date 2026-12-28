@@ -106,6 +106,40 @@ def main():
             restored=action('reload');assert restored['reloads']==2 and not restored['reload_error']
             assert restored['source_parts']==initial['source_parts']
             rpc('server.shutdown');assert process.wait(timeout=5)==0
+            # A material preview has no model file. Watch a parent and retain the last good
+            # binding through a malformed edit, then pick up its replacement without pressing R.
+            parent=root/'paint.kinmaterials'
+            def paint(rgb):
+                parent.write_text(json.dumps({'schema':'kin.materials3d/1',
+                                              'material':{'unlit':True,'base_color_linear':rgb}}))
+            paint([1,0,0])
+            binding.write_text(json.dumps({'schema':'kin.materials3d/1','parent':parent.name,
+                                           'variants':{'wet':{'material':{'roughness':.15}}}}))
+            process=subprocess.Popen([str(args.binary.resolve()),'--materials',str(binding),'--variant=wet',
+                                      '--watch','--no-ground','--no-shadows','--width=400','--height=320','--server'],
+                                     cwd=output,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=log)
+            def wait_for(predicate):
+                deadline=time.monotonic()+8
+                while time.monotonic()<deadline:
+                    rpc('sim.tick',count=1)
+                    now=state()
+                    if predicate(now):return now
+                    time.sleep(.1)
+                raise RuntimeError('preview did not pick up a material edit')
+            sphere=wait_for(lambda s:s['draws']>0)
+            assert sphere['shape']=='sphere' and sphere['variant']=='wet' and sphere['source_parts']==1
+            assert abs(sphere['parts'][0]['roughness']-.15)<1e-5
+            red=shot('paint-red')
+            parent.write_text('{')
+            failed=wait_for(lambda s:s['reload_error'])
+            # The error banner changes the screenshot while the material stays live.
+            assert failed['reloads']==1 and failed['draws'] and failed['parts']==sphere['parts']
+            shot('paint-retained')
+            paint([0,.5,1])
+            now=wait_for(lambda s:s['reloads']==2)
+            assert not now['reload_error'] and now['parts'][0]['base_color_linear']==[0,.5,1,1]
+            assert shot('paint-blue')!=red
+            rpc('server.shutdown');assert process.wait(timeout=5)==0
             # The driven server has no runtime overlay/profiling sinks. Exercise
             # the actual application sink with the ordinary headless runner.
             with (output/'profile.log').open('w') as profile_log:

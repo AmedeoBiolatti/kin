@@ -196,6 +196,7 @@ std::shared_ptr<IPreparedSceneBackend3D> GpuRenderer3D::prepare(const Scene3D& s
             const auto instances =
                 draw.batch ? draw.batch.instances() : source.instances().subspan(draw.first, draw.count);
             const auto bounds = draw.mesh.bounds();
+            const auto base = draw.material.base_color_linear();
             const auto fill = [&](u32 begin, u32 end) {
                 for (u32 i = begin; i < end; ++i) {
                     const auto& instance = instances[i];
@@ -208,7 +209,7 @@ std::shared_ptr<IPreparedSceneBackend3D> GpuRenderer3D::prepare(const Scene3D& s
                                     centre, radius);
                     prepared->scales[first + i] = sphere_of(instance.transform, centre, radius, world, world_radius);
                     prepared->spheres[first + i] = {world.x, world.y, world.z, world_radius};
-                    prepared->records[first + i] = pack_instance(instance, draw.material.color, draw.clip);
+                    prepared->records[first + i] = pack_instance(instance, base, draw.clip);
                 }
             };
             constexpr u32 chunk = 1024;
@@ -269,8 +270,7 @@ void GpuRenderer3D::upload_joints(FrameCtx& ctx) {
     ctx.joints_uploaded = true;
 }
 
-GpuInstance3D GpuRenderer3D::pack_instance(const MeshInstance3D& instance, Color material, DrawClip3D clip) const {
-    const Color m = material;
+GpuInstance3D GpuRenderer3D::pack_instance(const MeshInstance3D& instance, LinearColor m, DrawClip3D clip) const {
     GpuInstance3D g;
     std::memcpy(g.model, instance.transform.m, sizeof(g.model));
     const Mat4f& t = instance.transform;
@@ -287,10 +287,10 @@ GpuInstance3D GpuRenderer3D::pack_instance(const MeshInstance3D& instance, Color
     std::memcpy(&normal[11], &instance.lightmap, sizeof(instance.lightmap));
     std::memcpy(g.normal, normal, sizeof(g.normal));
     const Color tint = instance.tint;
-    g.color[0] = _srgb_to_linear[m.r] * _srgb_to_linear[tint.r];
-    g.color[1] = _srgb_to_linear[m.g] * _srgb_to_linear[tint.g];
-    g.color[2] = _srgb_to_linear[m.b] * _srgb_to_linear[tint.b];
-    g.color[3] = static_cast<f32>(m.a) / 255.0f * static_cast<f32>(tint.a) / 255.0f;
+    g.color[0] = m.r * _srgb_to_linear[tint.r];
+    g.color[1] = m.g * _srgb_to_linear[tint.g];
+    g.color[2] = m.b * _srgb_to_linear[tint.b];
+    g.color[3] = m.a * static_cast<f32>(tint.a) / 255.0f;
     return g;
 }
 
@@ -307,7 +307,7 @@ void GpuRenderer3D::retain_instances(DrawRef& ref, FrameCtx& ctx) {
         return;
     const auto& batch = draw.batch;
     const u64 id = batch.identity(), frame = _retained_frames;
-    const Color color = draw.material.color;
+    const LinearColor color = draw.material.base_color_linear();
     // The batch's table in this colour; else one of its tables in another colour unused for a whole GPU frame (an
     // animated colour uploads once a frame into the same table or two, as one table did, rather than leaving a table
     // behind for every colour); else a new one.
@@ -571,9 +571,9 @@ void GpuRenderer3D::retain_scene_instances(FrameCtx& ctx) {
                     // Unused (skinned/transparent/custom) rows are never indexed.
                     std::memset(out.data(), 0, out.size());
                     visit([&](const DrawRef& ref) {
+                        const auto base = ref.draw->material.base_color_linear();
                         for (u32 i = 0; i < ref.draw->count; ++i) {
-                            const auto record =
-                                pack_instance(ref.instances[i], ref.draw->material.color, ref.draw->clip);
+                            const auto record = pack_instance(ref.instances[i], base, ref.draw->clip);
                             std::memcpy(out.data() + std::size_t(ref.draw->first + i) * sizeof(record), &record,
                                         sizeof(record));
                         }
@@ -2055,7 +2055,7 @@ void GpuRenderer3D::cull_and_upload(FrameCtx& ctx) {
             if (ctx.prepared) {
                 _preparation_rows[at] = ref.prepared_first + static_cast<u32>(&instance - ref.instances);
             } else {
-                const GpuInstance3D g = pack_instance(instance, ref.draw->material.color, ref.draw->clip);
+                const GpuInstance3D g = pack_instance(instance, ref.draw->material.base_color_linear(), ref.draw->clip);
                 std::memcpy(out + static_cast<std::size_t>(at) * sizeof(GpuInstance3D), &g, sizeof(g));
             }
         };

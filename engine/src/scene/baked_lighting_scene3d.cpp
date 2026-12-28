@@ -61,7 +61,7 @@ struct Pictures {
 // A material's diffuse colour and its light, with their pictures (Material3D: the base colour without what a metal
 // reflects; the emission as the stock shaders give it).
 void material_light(const Material3D& m, Color tint, Pictures& pictures, BakeSurface3D& surface) {
-    const LinearRgb base = to_linear_rgb(m.color);
+    const LinearRgb base = linear_rgb(m.base_color_linear());
     const LinearRgb t = to_linear_rgb(tint);
     const f32 diffuse = 1.0f - std::clamp(m.metallic, 0.0f, 1.0f);
     surface.albedo = {base.r * t.r * diffuse, base.g * t.g * diffuse, base.b * t.b * diffuse};
@@ -70,6 +70,7 @@ void material_light(const Material3D& m, Color tint, Pictures& pictures, BakeSur
         // An unlit surface shows its colour as it is: light as much as it shows.
         surface.emission = {base.r * t.r, base.g * t.g, base.b * t.b};
         surface.emission_texture = surface.albedo_texture;
+        surface.emission_uses_base_uv = true;
         surface.albedo = {};
         return;
     }
@@ -84,6 +85,7 @@ void material_light(const Material3D& m, Color tint, Pictures& pictures, BakeSur
     } else {
         surface.emission = base * m.emissive;
         surface.emission_texture = surface.albedo_texture;
+        surface.emission_uses_base_uv = true;
     }
 }
 
@@ -268,7 +270,7 @@ Result3D<LightBakeStats3D> bake_scene_lighting(EcsWorld& world, Renderer3D& rend
         surface.texel_scale = texel_scale;
         surface.double_sided = material.double_sided;
         surface.blend = material.blend;
-        surface.alpha = static_cast<f32>(material.color.a) / 255.0f * static_cast<f32>(tint.a) / 255.0f;
+        surface.alpha = material.base_color_linear().a * static_cast<f32>(tint.a) / 255.0f;
         surface.alpha_cutoff = material.alpha_cutoff;
         owner.part_surface.push_back(static_cast<i32>(surfaces.size()));
         surfaces.push_back(surface);

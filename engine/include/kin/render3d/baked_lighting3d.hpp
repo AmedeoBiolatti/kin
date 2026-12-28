@@ -123,6 +123,7 @@ struct BakeSurface3D {
     Blend3D blend = Blend3D::Opaque;
     f32 alpha = 1.0f;
     f32 alpha_cutoff = 0.5f;
+    bool emission_uses_base_uv = false; // unlit or legacy emission using the base texture
 };
 
 // Where the rays that leave the scene end: the sky. The hemisphere of Lights3D (ambient above, ground_ambient below:

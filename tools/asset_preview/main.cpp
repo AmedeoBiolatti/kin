@@ -20,14 +20,15 @@ namespace kin::asset_preview {
 namespace {
 class Preview final : public Scene {
     Options _options;
-    FileWatcher& _files; // of a character, to load again what is saved
+    FileWatcher& _files;
     std::vector<u32> _watches;
-    bool _model_changed = false, _animator_changed = false;
+    bool _model_changed = false, _animator_changed = false, _materials_changed = false;
     std::unique_ptr<Character> _character;
     std::unique_ptr<Renderer3D> _renderer;
     std::unique_ptr<Assets3D> _assets;
     std::shared_ptr<const Model3D> _model;
     std::shared_ptr<const MaterialBinding3D> _binding;
+    std::filesystem::path _sidecar;
     std::vector<Material3D> _materials;
     std::vector<Pose3D> _poses;
     std::vector<std::vector<Mat4f>> _joints;
@@ -46,17 +47,22 @@ class Preview final : public Scene {
         auto native = r.scoped_native_coordinates();
         return r.output_size();
     }
-    // A character's own files go on changing as they are worked on.
     void watch_files() {
         for (const u32 id : _watches)
             _files.unwatch(id);
         _watches.clear();
-        if (!_character)
-            return;
-        for (const auto& file : _model->source_files)
-            _watches.push_back(_files.watch(file, [this](const auto&) { _model_changed = true; }));
-        for (const auto& file : _character->files())
-            _watches.push_back(_files.watch(file, [this](const auto&) { _animator_changed = true; }));
+        if (_character || _options.watch)
+            for (const auto& file : _model->source_files)
+                _watches.push_back(_files.watch(file, [this](const auto&) { _model_changed = true; }));
+        if (_character)
+            for (const auto& file : _character->files())
+                _watches.push_back(_files.watch(file, [this](const auto&) { _animator_changed = true; }));
+        if (_options.watch && _binding)
+            for (const auto& file : _binding->source_files)
+                _watches.push_back(_files.watch(file, [this](const auto& path) {
+                    _assets->invalidate(path);
+                    _materials_changed = true;
+                }));
     }
     std::unique_ptr<Character> make_character(std::shared_ptr<const Model3D> model) const {
         if (_options.animator.empty())
@@ -83,20 +89,40 @@ class Preview final : public Scene {
             std::cerr << "Asset preview reload: " << _error << '\n';
         }
     }
-    bool reload() {
+    std::shared_ptr<const Model3D> preview_model() {
+        if (!_options.shape.empty()) {
+            if (_model)
+                return _model;
+            auto data = _options.shape == "cube"    ? meshes::box({2, 2, 2})
+                        : _options.shape == "plane" ? meshes::plane({2, 2}, 32)
+                                                    : meshes::sphere(1, 96, 48);
+            if (!generate_tangents(data))
+                throw std::runtime_error("cannot generate preview tangents");
+            auto mesh = _renderer->create_mesh(data);
+            if (!mesh)
+                throw std::runtime_error(diagnostics3d_text(mesh.diagnostics));
+            auto model = std::make_shared<Model3D>();
+            model->parts.push_back({.name = _options.shape, .mesh = *mesh});
+            model->bounds = mesh->bounds();
+            return model;
+        }
+        const auto size = content_file_size(_options.root / _options.model);
+        if (!size || *size > 32u * 1024u * 1024u)
+            throw std::runtime_error("model missing or exceeds the preview's 32 MiB source limit");
+        auto model = _assets->load_model(_options.model).value_or({});
+        if (!model)
+            throw std::runtime_error(diagnostics3d_text(_assets->diagnostics()));
+        return model.shared();
+    }
+    bool reload(bool full = true) {
         try {
-            const auto path = _options.model.is_absolute() ? _options.model : _options.root / _options.model;
-            const auto size = content_file_size(path);
-            if (!size || *size > 32u * 1024u * 1024u)
-                throw std::runtime_error("model missing or exceeds the preview's 32 MiB source limit");
-            _assets->clear(); // old handles remain live until the candidate is valid
-            auto candidate = _assets->load_model(_options.model).value_or({});
-            if (!candidate)
-                throw std::runtime_error(diagnostics3d_text(_assets->diagnostics()));
+            if (full)
+                _assets->clear(); // old handles remain live until the candidate is valid
+            auto candidate = preview_model();
             if (candidate->parts.size() > 256 || candidate->skeletons.size() > 16)
                 throw std::runtime_error("preview supports at most 256 parts and 16 skeletons");
             const auto bounds = candidate->bounds;
-            const float radius = bounds.radius();
+            const float radius = _options.shape == "sphere" ? bounds.size().x * .5f : bounds.radius();
             if (!std::isfinite(radius) || radius < 1e-6f || radius > 100000)
                 throw std::runtime_error("model needs finite, nondegenerate bounds");
             if (_options.part >= int(candidate->parts.size()))
@@ -115,7 +141,7 @@ class Preview final : public Scene {
             }
             std::shared_ptr<const MaterialBinding3D> binding;
             if (!sidecar.empty()) {
-                auto loaded = _assets->load_materials(sidecar, candidate.shared(), _options.variant).value_or({});
+                auto loaded = _assets->load_materials(sidecar, candidate, _options.variant).value_or({});
                 if (!loaded)
                     throw std::runtime_error(diagnostics3d_text(_assets->diagnostics()));
                 binding = loaded.shared();
@@ -128,11 +154,12 @@ class Preview final : public Scene {
                 joints.emplace_back();
                 compute_joint_matrices(skeleton, poses.back(), joints.back());
             }
-            auto character = make_character(candidate.shared());
+            auto character = make_character(candidate);
             // Commit only after all import, binding and pose checks succeed.
             _character = std::move(character);
-            _model = candidate.shared();
+            _model = std::move(candidate);
             _binding = std::move(binding);
+            _sidecar = std::move(sidecar);
             _poses = std::move(poses);
             _joints = std::move(joints);
             _radius = radius;
@@ -164,6 +191,7 @@ class Preview final : public Scene {
                 if (!_inspect)
                     throw std::runtime_error("inspection shader unavailable; rebuild with glslc");
                 material.shader = _inspect;
+                material.surface = {};
                 material.shader_params.fill(0);
                 material.shader_params[0] = float(_options.mode);
                 if (_options.mode != 1)
@@ -243,7 +271,11 @@ class Preview final : public Scene {
                             .overflow = ui2::TextOverflow::Ellipsis};
             ui2::run(_ui, item);
         };
-        label(12, _options.model.filename().string() + "   " + std::string(modes[_options.mode]) + "   " +
+        auto title = _options.shape.empty() ? _options.model.filename().string()
+                                            : _options.materials.filename().string() + " / " + _options.shape;
+        if (!_options.variant.empty())
+            title += " / " + _options.variant;
+        label(12, title + "   " + std::string(modes[_options.mode]) + "   " +
                       (_frozen ? "frozen" : "live") + "   F1 stats");
         label(33, "RMB orbit / MMB pan / wheel zoom / HOME frame / TAB mode / . part");
         label(54, "R reload / B bounds / G floor / S sun / A AO / O ortho / K joints / SPACE freeze / RIGHT step");
@@ -349,11 +381,15 @@ public:
             _options.pitch = 25;
             _elapsed = 0;
         }
+        if (_options.watch)
+            _files.poll(); // The driven preview server does not run the windowed asset pump.
         if (pressed("reload") || _model_changed)
             reload();
+        else if (_materials_changed)
+            reload(false);
         else if (_animator_changed)
             reload_character();
-        _model_changed = _animator_changed = false;
+        _model_changed = _animator_changed = _materials_changed = false;
         for (int i = 0; _character && i < max_action_keys; ++i)
             if (pressed(("action" + std::to_string(i + 1)).c_str()))
                 _character->play_action(size_t(i));
@@ -383,6 +419,7 @@ public:
         }
         prepare_materials();
         _scene.clear();
+        _scene.time = _options.time + _elapsed;
         const float fit = 1 / std::min(1.f, float(size.x) / size.y);
         // A character stands on the floor as it does in a game, and is followed as it goes; anything else is put on it.
         const Vec3f origin = _character ? _character->position() : _offset;
@@ -474,6 +511,9 @@ public:
     }
     void write_report(JsonWriter& json) const override {
         json.field("model", _options.model.generic_string())
+            .field("shape", _options.shape)
+            .field("materials", _sidecar.generic_string())
+            .field("variant", _options.variant)
             .field("mode", modes[_options.mode])
             .field("part", _options.part)
             .field("reloads", _reloads)
@@ -508,6 +548,7 @@ public:
         for (size_t i = 0; i < _model->parts.size(); ++i) {
             const auto& part = _model->parts[i];
             const auto& m = _binding ? _binding->materials[i] : part.material;
+            const auto base = m.base_color_linear();
             json.begin_object()
                 .field("index", u64(i))
                 .field("name", part.name)
@@ -517,6 +558,13 @@ public:
                 .field("mr_map", bool(m.metallic_roughness))
                 .field("metallic", m.metallic)
                 .field("roughness", m.roughness)
+                .key("base_color_linear")
+                .begin_array()
+                .value(base.r)
+                .value(base.g)
+                .value(base.b)
+                .value(base.a)
+                .end_array()
                 .key("base_srgba")
                 .begin_array()
                 .value(u32(m.color.r))
@@ -540,6 +588,9 @@ int main(int argc, char** argv) {
         auto options = kin::asset_preview::parse(argc, argv);
         if (options.help) {
             std::cout << "kin_asset_preview --model FILE [--root ASSET_ROOT] [--materials FILE] [--variant NAME]\n"
+                         "kin_asset_preview --materials FILE [--shape sphere|cube|plane] [--variant NAME]"
+                         " [--root ASSET_ROOT]\n"
+                         "  --watch reload changed source files automatically\n"
                          "  --mode lit|base|normals|uv|metallic|roughness|alpha|wireframe\n"
                          "  --part N --clip NAME --time SECONDS --turntable DEGREES_PER_SECOND --skeleton\n"
                          "  --animator FILE.kinanimator --set PARAMETER=VALUE --turn DEGREES_PER_SECOND --no-panel\n"

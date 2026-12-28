@@ -52,8 +52,10 @@ bool is_flat_soup(const MeshData3D& data) {
 // soups use the attribute-aware branch below; refusing a reduction is preferable to replacing a UV/colour seam.
 bool uniform_flat_attributes(const MeshData3D& data) {
     const auto& first = data.vertices.front();
-    return std::all_of(data.vertices.begin(), data.vertices.end(),
-                       [&](const MeshVertex3D& v) { return v.uv == first.uv && v.color == first.color; });
+    return std::all_of(data.vertices.begin(), data.vertices.end(), [&](const MeshVertex3D& v) {
+        return v.uv == first.uv && v.color == first.color && v.tangent == first.tangent &&
+               mesh_bake::MaterialAttributes::deltas(v) == mesh_bake::MaterialAttributes::deltas(first);
+    });
 }
 
 } // namespace
@@ -84,7 +86,8 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
     };
 
     // Flat soups weld by position only when attributes are uniform (the kiln's 15 M vertices: no attribute array).
-    // Otherwise UV/colour seams remain distinct and six appearance attributes guide simplification. The levels index
+    const mesh_bake::MaterialAttributes material(data.vertices);
+    // Otherwise UV/colour seams remain distinct and appearance attributes guide simplification. The levels index
     // vertices of the chain's own: each welded vertex they use, once, with the UV and colour of the mesh's first
     // corner there and a zero normal, which the shader takes for flat and replaces with the face's (from the
     // derivatives of the position, as for flat clusters). A vertex for each corner of each level, to carry its
@@ -97,7 +100,7 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
         const std::array<meshopt_Stream, 3> streams{
             {{&data.vertices[0].position, 3 * sizeof(f32), sizeof(MeshVertex3D)},
              {&data.vertices[0].uv, sizeof(Vec2f), sizeof(MeshVertex3D)},
-             {&data.vertices[0].color, sizeof(Color), sizeof(MeshVertex3D)}}};
+             {&data.vertices[0].color, sizeof(MeshVertex3D) - offsetof(MeshVertex3D, color), sizeof(MeshVertex3D)}}};
         const std::size_t unique = meshopt_generateVertexRemapMulti(current.data(), nullptr, vertex_count, vertex_count,
                                                                     streams.data(), uniform ? 1 : streams.size());
         std::vector<u32> from(unique, ~0u); // a corner of the mesh for each welded position
@@ -113,15 +116,18 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
             positions[w * 3 + 2] = p.z;
         }
         std::vector<f32> attributes;
-        const float weights[6] = {options.uv_weight,    options.uv_weight,    options.color_weight,
+        std::vector<f32> weights = {options.uv_weight,    options.uv_weight,    options.color_weight,
                                   options.color_weight, options.color_weight, options.color_weight};
+        material.weights(weights, options.normal_weight, options.uv_weight);
+        const auto stride = weights.size();
         if (!uniform) {
-            attributes.resize(unique * 6);
+            attributes.resize(unique * stride);
             for (std::size_t w = 0; w < unique; ++w) {
                 const auto& v = data.vertices[from[w]];
                 const f32 values[6] = {
                     v.uv.x, v.uv.y, v.color.r / 255.0f, v.color.g / 255.0f, v.color.b / 255.0f, v.color.a / 255.0f};
-                std::copy_n(values, 6, attributes.data() + w * 6);
+                std::copy_n(values, 6, attributes.data() + w * stride);
+                material.write(v, attributes.data() + w * stride + 6);
             }
         }
         std::vector<u32> simplified, ordered;
@@ -142,7 +148,7 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
                                            3 * sizeof(f32), target_of(current_triangles), max_error, flags, &relative)
                         : meshopt_simplifyWithAttributes(simplified.data(), current.data(), current.size(),
                                                          positions.data(), unique, 3 * sizeof(f32), attributes.data(),
-                                                         6 * sizeof(f32), weights, 6, nullptr,
+                                                         stride * sizeof(f32), weights.data(), stride, nullptr,
                                                          target_of(current_triangles), max_error, flags, &relative);
             if (stops(kept / 3, current_triangles)) {
                 break;
@@ -210,11 +216,14 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
     // What the simplifier minds besides where the surface is: normals, UVs, vertex colours, and lightmap UVs (as UVs:
     // a lightmap's charts keep their seams, and a level reads the lightmap where its triangles are).
     const bool lightmap = data.lightmapped();
-    const float weights[11] = {options.normal_weight, options.normal_weight, options.normal_weight,
+    std::vector<f32> weights = {options.normal_weight, options.normal_weight, options.normal_weight,
                                options.uv_weight,     options.uv_weight,     options.color_weight,
                                options.color_weight,  options.color_weight,  options.color_weight,
                                options.uv_weight,     options.uv_weight};
-    const std::size_t stride = lightmap ? 11 : 9;
+    const std::size_t base_count = lightmap ? 11 : 9;
+    weights.resize(base_count);
+    material.weights(weights, options.normal_weight, options.uv_weight);
+    const auto stride = weights.size();
     std::size_t attribute_count = 0;
     for (std::size_t k = 0; k < stride; ++k) {
         attribute_count += weights[k] > 0.0f ? 1 : 0;
@@ -229,6 +238,7 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
                 a[9] = data.lightmap_uv[i].x;
                 a[10] = data.lightmap_uv[i].y;
             }
+            material.write(v, a + base_count);
             a[0] = v.normal.x;
             a[1] = v.normal.y;
             a[2] = v.normal.z;
@@ -254,7 +264,7 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
             attribute_count > 0
                 ? meshopt_simplifyWithAttributes(simplified.data(), current.data(), current.size(), positions,
                                                  vertex_count, sizeof(MeshVertex3D), attributes.data(),
-                                                 stride * sizeof(f32), weights, stride, nullptr,
+                                                 stride * sizeof(f32), weights.data(), stride, nullptr,
                                                  target_of(current_triangles), max_error, flags, &relative)
                 : meshopt_simplify(simplified.data(), current.data(), current.size(), positions, vertex_count,
                                    sizeof(MeshVertex3D), target_of(current_triangles), max_error, flags, &relative);
@@ -273,7 +283,7 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
 
 // The bake of a chain (mesh_levels_bake_key, save_mesh_levels). Raise it whenever build_mesh_levels would make another
 // chain from the same mesh and options (the key then changes, so no old bake is read), or the bytes change.
-constexpr u32 levels_bake_version = 4;
+constexpr u32 levels_bake_version = 5;
 
 u64 mesh_levels_bake_key(const MeshData3D& data, const MeshOptions3D& options) {
     BakeKey key{"kin.mesh_levels", levels_bake_version};

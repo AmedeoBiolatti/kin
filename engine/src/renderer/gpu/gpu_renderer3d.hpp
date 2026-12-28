@@ -142,7 +142,7 @@ struct GpuClusterChunk {
 // A mesh's buffers. Games may keep meshes past the renderer (in scenes that
 // outlive it): like textures they hold the device's shared handle, and skip
 // the release once it is gone.
-// A mesh with morph targets, blended on the GPU (morph_blend.comp): its vertices at rest (GpuMeshVertex, 9 words each)
+// A mesh with morph targets, blended on the GPU (morph_blend.comp): its vertices at rest (GpuMeshVertex, 15 words each)
 // and every target's offsets (6 floats a vertex, target after target), shared by the mesh's copies.
 struct GpuMorphSource {
     GpuBuffer base, deltas;
@@ -2357,7 +2357,7 @@ private:
                                  // _retained_claims (eviction's order)
         u64 serial = ~0ull,
             layout = 0; // the GPU frame (submission) it was last claimed in; the batch layout_revision it holds
-        Color color{};
+        LinearColor color{};
         std::weak_ptr<const void> lifetime;
         std::weak_ptr<const u64> scene_lifetime;
         bool direct = false;
@@ -2410,7 +2410,7 @@ private:
     u64 _instance_generation = 0, _local_instance_generation = 0, _joints_generation = 0, _offsets_generation = 0;
     std::vector<u32> _retained_visible;
     std::shared_ptr<GpuBuffer> _retained_indices;
-    GpuInstance3D pack_instance(const MeshInstance3D& instance, Color material,
+    GpuInstance3D pack_instance(const MeshInstance3D& instance, LinearColor material,
                                 DrawClip3D clip = DrawClip3D::camera) const;
     void retain_instances(DrawRef& ref, FrameCtx& ctx);
     static bool scene_retention_eligible(const DrawRef& ref);

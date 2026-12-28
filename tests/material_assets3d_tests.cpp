@@ -74,8 +74,22 @@ void cpu() {
     check(parsed.ok() && parsed.value->variants.size() == 4, "valid material variants rejected");
     check(parsed.value->base.material.texture && parsed.value->base.material.texture->asset.empty(),
           "explicit texture clearing lost");
+    const auto authored = parse_materials3d_asset(R"({"schema":"kin.materials3d/1",
+        "parent":{"asset":"paint.kinmaterials","variant":"red"},
+        "material":{"base_color_linear":[0.05,0.2,0.6,0.5009],"params":{"tint":null},"shader":null}})");
+    check(authored.ok(), "material instance rejected");
+    const auto back = parse_materials3d_asset(write_materials3d_asset(*authored));
+    check(back && back->parent == "paint.kinmaterials" && back->parent_variant == "red" &&
+              back->base.material.base_color_linear == LinearColor{.05f, .2f, .6f, .5009f} &&
+              back->base.material.params.at("tint").count == 0 && back->base.material.shader &&
+              back->base.material.shader->empty(),
+          "material instance lost fields on save");
     for (const auto* text :
          {R"({"schema":"kin.materials3d/1","material":{"shader":12}})",
+          R"({"schema":"kin.materials3d/1","parent":{"variant":"wet"}})",
+          R"({"schema":"kin.materials3d/1","parent":"../outside.kinmaterials"})",
+          R"({"schema":"kin.materials3d/1","material":{"color":[1,2,3],"base_color_linear":[0,0,1]}})",
+          R"({"schema":"kin.materials3d/1","material":{"base_color_linear":[0,0,0,1.1]}})",
           R"({"schema":"kin.materials3d/1","material":{"shader_params":[1,2,3]}})",
           R"({"schema":"kin.materials3d/1","material":{"shader_params":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,"bad"]}})",
           R"({"schema":"unknown"})", R"({"schema":"kin.materials3d/1","metallic":0.1})",
@@ -261,12 +275,14 @@ void material_gpu(Renderer2D& renderer) {
     if (shader_compiler_available()) {
         write(scratch.path / "glow.kingraph", R"({"schema": "kin.material-graph/1", "name": "glow",
             "parameters": [{"name": "tint", "type": "color", "default": [1, 1, 1, 1]},
-                           {"name": "albedo", "type": "texture", "slot": "base"}],
+                           {"name": "albedo", "type": "texture", "slot": "base"},
+                           {"name": "wear", "type": "float", "min": 0, "max": 1, "step": 0.1, "default": 0.2}],
             "nodes": [{"id": "map", "type": "texture", "texture": "albedo"},
                       {"id": "color", "type": "multiply", "inputs": {"a": "map.rgb", "b": "tint.rgb"}}],
             "outputs": {"base_color": "color", "roughness": 1}})");
         write(scratch.path / "graph.kinmaterials", R"({"schema":"kin.materials3d/1","material":{
-            "graph": "glow.kingraph", "params": {"tint": [0, 1, 0, 1], "albedo": "shared pixel.png"}},
+            "graph": "glow.kingraph", "params": {"tint": [0, 1, 0, 1],
+            "albedo": {"asset":"shared pixel.png","sampler":{"wrap_u":"mirror"}}}},
             "variants": {"red": {"material": {"params": {"tint": [1, 0, 0]}}},
                          "off": {"material": {"graph": null}}}})");
         auto green = assets.load_materials("graph.kinmaterials", model, {}).value_or({});
@@ -280,9 +296,20 @@ void material_gpu(Renderer2D& renderer) {
               "a variant's param did not merge over the base's (or the graph was compiled twice)");
         const auto off = assets.load_materials("graph.kinmaterials", model, "off").value_or({});
         check(off && !off->materials[0].surface, "graph: null did not clear the surface");
+        write(scratch.path / "child.kinmaterials", R"({"schema":"kin.materials3d/1","parent":"graph.kinmaterials",
+            "material":{"params":{"tint":null,"wear":0.75,"albedo":{"asset":"shared pixel.png","sampler":"inherit"}}}})");
+        const auto child = assets.load_materials("child.kinmaterials", model, {}).value_or({});
+        check(child && child->materials[0].surface == green->materials[0].surface &&
+                  child->materials[0].texture == green->materials[0].texture &&
+                  child->materials[0].texture_samplers[0] &&
+                  child->materials[0].texture_samplers[0]->wrap_u == Wrap3D::Mirror &&
+                  child->materials[0].shader_params[0] == 1 && child->materials[0].shader_params[4] == .75f,
+              "inherited graph lost its texture, reset or parameter override");
         for (const char* bad :
              {R"({"schema":"kin.materials3d/1","material":{"params":{"tint":[1,0,0,1]}}})",
               R"({"schema":"kin.materials3d/1","material":{"graph":"glow.kingraph","params":{"nope":1}}})",
+              R"({"schema":"kin.materials3d/1","parent":"graph.kinmaterials","material":{"params":{"nope":null}}})",
+              R"({"schema":"kin.materials3d/1","parent":"graph.kinmaterials","material":{"params":{"wear":1.1}}})",
               R"({"schema":"kin.materials3d/1","material":{"graph":"glow.kingraph","params":{"albedo":1}}})",
               R"({"schema":"kin.materials3d/1","material":{"graph":"missing.kingraph"}})"}) {
             write(scratch.path / "badgraph.kinmaterials", bad);
@@ -336,8 +363,11 @@ void material_gpu(Renderer2D& renderer) {
             const std::string graph_text = read(scratch.path / "glow.kingraph");
             std::filesystem::remove(scratch.path / "glow.kingraph");
             Assets3D source_less{r3d, scratch.path};
-            check(source_less.load_material_graph("glow.kingraph").value_or({}).surface,
-                  "the cooked graph did not load without its source");
+            auto held = source_less.load_material_graph("glow.kingraph").value_or({});
+            check(held.surface && held.graph.parameters.back().max == 1, "cooked graph lost its parameter range");
+            source_less.clear();
+            const auto fresh = source_less.load_material_graph("glow.kingraph").value_or({});
+            check(fresh.surface && fresh.surface != held.surface, "clear retained a cached graph");
             write(scratch.path / "glow.kingraph", read(scratch.path / "graph.kinmaterials")); // newer, not a graph
             Assets3D stale{r3d, scratch.path};
             check(!stale.load_material_graph("glow.kingraph").value_or({}).surface &&
@@ -371,6 +401,18 @@ void material_gpu(Renderer2D& renderer) {
               maps->materials[0].texture_samplers[0]->mip == MipFilter3D::None,
           "independent nearest sampling duplicated an image or lost its filter");
 
+    {
+        Assets3D maps{r3d, scratch.path};
+        const std::filesystem::path layers[] = {"shared pixel.png"};
+        const auto first = maps.load_map_array(layers).value_or({});
+        check(first && maps.load_map_array(layers).value_or({}) == first, "graph maps not shared");
+        maps.invalidate("shared pixel.png");
+        const auto edited = maps.load_map_array(layers).value_or({});
+        check(edited && edited != first, "a changed layer did not invalidate the graph map array");
+        maps.clear();
+        const auto fresh = maps.load_map_array(layers).value_or({});
+        check(fresh && fresh != edited, "clear retained a cached graph map array");
+    }
     auto parts = assets.load_model("parts.glb").value_or({}).shared();
     write(scratch.path / "parts.kinmaterials", R"({"schema":"kin.materials3d/1","material":{"roughness":0.9},
       "parts":[{"part":0,"material":{"metallic":0.4}}],"variants":{"wet":{"material":{"roughness":0.2},
@@ -381,6 +423,36 @@ void material_gpu(Renderer2D& renderer) {
               layered->materials[0].roughness == .2f && layered->materials[1].emissive == 3 &&
               layered->materials[2].emissive == parts->parts[2].material.emissive,
           "per-part layering incorrect");
+    {
+        write(scratch.path / "base.kinmaterials", read(scratch.path / "parts.kinmaterials"));
+        write(scratch.path / "finish.kinmaterials", R"({"schema":"kin.materials3d/1",
+            "parent":{"asset":"base.kinmaterials","variant":"wet"},
+            "material":{"texture":"absent.png","normal":{"asset":"absent.png","filter":"nearest"},
+                        "base_color_linear":[0.1,0.2,0.3,0.5009]}})");
+        write(scratch.path / "instance.kinmaterials", R"({"schema":"kin.materials3d/1",
+            "parent":"finish.kinmaterials","material":{"texture":null,"roughness":0.1,
+                "normal":{"asset":"shared pixel.png","sampler":"inherit"}},
+            "variants":{"blue":{"parts":[{"part":0,"material":{"color":[0,0,255]}}]}}})");
+        const auto load = [&] { return assets.load_materials("instance.kinmaterials", parts, "blue").value_or({}); };
+        const auto before = load();
+        check(before && before->materials[0].metallic == .4f && before->materials[1].emissive == 3 &&
+                  before->materials[1].roughness == .1f && before->materials[0].base_color_linear().b == 1 &&
+                  before->materials[1].base_color_linear().a == .5009f && !before->materials[0].texture &&
+                  before->materials[0].texture_samplers[2] &&
+                  before->materials[0].texture_samplers[2]->min == TextureFilter3D::Nearest,
+              "parent variant and part overrides merged incorrectly");
+        write(scratch.path / "base.kinmaterials",
+              R"({"schema":"kin.materials3d/1","parent":"./instance.kinmaterials"})");
+        assets.invalidate("base.kinmaterials");
+        check(!load() && diagnostics3d_text(assets.diagnostics()).find("cycle") != std::string::npos,
+              "parent cycle accepted or dependency not tracked");
+        write(scratch.path / "base.kinmaterials", R"({"schema":"kin.materials3d/1",
+            "variants":{"wet":{"material":{"metallic":0.7}}}})");
+        assets.invalidate("base.kinmaterials");
+        const auto after = load();
+        check(after && after->materials[0].metallic == .7f && before->materials[0].metallic == .4f,
+              "an inherited material failed to rebind or changed its last good handle");
+    }
     {
         Scene3D direct;
         const Material3D wrong[] = {{}};

@@ -442,6 +442,32 @@ void baked_point_light_matches_the_shader() {
     CHECK(realtime.ok() && near(lightmap_at(*realtime, 0, {0.5f, 0.5f}), {}, 1e-6f));
 }
 
+// A two-colour ceiling lights the floor with the emissive map's green texel, or with
+// the red base texel when the base texture itself is the light source.
+void independent_emission_uv() {
+    const MeshData3D floor = quad(4.0f);
+    MeshData3D ceiling = quad(4.0f, {0, -1, 0});
+    for (auto& vertex : ceiling.vertices) {
+        vertex.uv = {.25f, .5f};
+        vertex.emissive_uv_delta = {.5f, 0};
+    }
+    const u8 texels[]{255, 0, 0, 255, 0, 255, 0, 255};
+    BakeSurface3D surfaces[] = {{.mesh = &floor},
+                                {.mesh = &ceiling,
+                                 .transform = Mat4f::translation({0, 1, 0}),
+                                 .emission = {1, 1, 1},
+                                 .emission_texture = {texels, {2, 1}}}};
+    for (bool base : {false, true}) {
+        surfaces[1].emission_uses_base_uv = base;
+        auto baked = bake_lighting(surfaces, dark(), uniform_sky({}), quick());
+        CHECK(baked.ok());
+        if (baked) {
+            const auto c = lightmap_at(*baked, 0, {.5f, .5f});
+            CHECK(base ? c.r > .1f && c.g < .001f : c.g > .1f && c.r < .001f);
+        }
+    }
+}
+
 // Light bounces: a floor in a mixed sun's light lights a ceiling the sun cannot reach (its bounce is baked, its
 // direct light not), and a baked sun's bounce is the same.
 void bounced_light_from_mixed_and_baked_lights() {
@@ -767,6 +793,7 @@ int main() {
     lightmapped_levels_of_detail();
     open_plane_sees_the_sky();
     baked_point_light_matches_the_shader();
+    independent_emission_uv();
     bounced_light_from_mixed_and_baked_lights();
     inside_texels_and_occlusion();
     probes_hold_the_light_from_all_round();
