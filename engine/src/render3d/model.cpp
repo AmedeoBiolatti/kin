@@ -1503,9 +1503,12 @@ private:
             out.metallic_roughness = texture(pbr.metallic_roughness_texture.texture, /*srgb=*/false);
         }
         out.normal = texture(m->normal_texture.texture, /*srgb=*/false);
-        out.normal_scale = m->normal_texture.scale;
+        // Absent glTF slots are zero-initialized. Keep the material defaults for maps assigned later.
+        if (m->normal_texture.texture)
+            out.normal_scale = m->normal_texture.scale;
         out.occlusion = texture(m->occlusion_texture.texture, /*srgb=*/false);
-        out.occlusion_strength = m->occlusion_texture.scale;
+        if (m->occlusion_texture.texture)
+            out.occlusion_strength = m->occlusion_texture.scale;
         out.emissive_texture = texture(m->emissive_texture.texture, /*srgb=*/true);
         out.set_emission({m->emissive_factor[0], m->emissive_factor[1], m->emissive_factor[2]},
                          m->has_emissive_strength ? m->emissive_strength.emissive_strength : 1.0f);

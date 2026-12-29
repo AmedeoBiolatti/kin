@@ -115,7 +115,7 @@ std::optional<CompiledMaterialGraph3D> read_material_graph_layout3d(std::string_
 // A cooked graph (<graph>.spv beside its source, `kin_material_graph cook`, cmake's kin_cook_material_graph): its
 // layout and its surface shader's variants, compiled (SurfaceVariant3D's order), in one file.
 struct CookedMaterialGraph3D {
-    CompiledMaterialGraph3D graph; // its layout (no source: `surface` empty)
+    CompiledMaterialGraph3D graph; // layout and GLSL for WebGL2 (`surface` can be empty in older files)
     std::array<std::vector<u8>, surface_variant_count3d> spirv;
 };
 std::vector<u8> pack_cooked_material_graph3d(const CookedMaterialGraph3D& cooked);

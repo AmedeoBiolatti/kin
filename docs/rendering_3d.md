@@ -1494,8 +1494,11 @@ the plan's G5b results.
   always use the usual limit. The configured hysteresis and shorter light-specific limits still apply.
   When the lights change, the probes check that history (voxel rays only). It takes a sun, fill or ambient light, or an
   environment's intensity, that changed by a tenth, a sun or fill turned three degrees, a lamp that came or went, moved
-  half a probe spacing, turned, or changed by more than half, or an emitter's strength that did (a flicker is less).
-  Then, for two sweeps of each level, a probe whose new light differs from its history by more than 5% plus one and a
+  half a probe spacing or turned about three degrees. A change to either spot cone angle above three degrees,
+  or a change in lamp colour, radius, bulb size or emission greater than half the larger value also triggers a check.
+  Checks continue for two sweeps of each level after relighting. Each level counts the probes actually scheduled.
+  When a level cannot use its share of a batch, other levels use the remaining slots.
+  A probe whose new light differs from its history by more than 5% plus one and a
   half times its usual noise starts its lighting history again. Its distances average afresh from its next visit. Each
   probe keeps that noise in its data's `w`, past 1. During those sweeps each column of the grid takes its turn apart
   from its neighbours, so that the new light comes in evenly. The same check follows once something that spans two
@@ -2781,7 +2784,7 @@ overrides. Use `"params": {"tint": null}` to reset one parameter to the graph
 default while keeping other overrides. For a texture, this leaves the underlying
 stock slot or the empty layer in effect. `Assets3D::load_material_graph(path)` loads graphs, cached by path:
 
-- **cooked**, `<graph>.spv` beside the source: the layout and every variant's SPIR-V (optimised: glslc -O, as
+- **cooked**, `<graph>.spv` beside the source: the layout, surface GLSL for WebGL2 and every variant's SPIR-V (optimised: glslc -O, as
   surface shaders compiled at run time are too), deflated, with a hash of what it holds, in one file (about 330 KB:
   twelve shaders of kin's lighting), made by
   `kin_material_graph cook <graph>` or at build time by `kin_cook_material_graph(<var> SOURCE <graph> [OUTPUT
@@ -3269,7 +3272,11 @@ changed (its scene follows when something else makes it voxelize again; area-lig
 **Animation.** `AnimationPlayer3D::morph_weights()` (by model part; an empty entry is a part no playing clip moves)
 blends the playing clips' weight channels as the pose is blended: transitions, crossfades (a fade in the middle of another
 fades out the held weights), blends, layers by their weight (additive ones add their change from their first frame) and
-actions. A model needs a skeleton (a skin or animated nodes) for the player; weights-only animations of a model with
+actions. Crossfades blend missing tracks against the mesh's initial weights. Layers and actions leave parts they
+do not animate alone. `Animator3D` supplies these initial weights automatically. For a standalone player with
+nonzero initial weights, call `player.set_morph_rest(part, weights)` after binding the skeleton and before
+playback. Binding a skeleton resets the defaults to zero.
+A model needs a skeleton (a skin or animated nodes) for the player; weights-only animations of a model with
 neither are applied with `apply_clip_morphs`.
 
 **Entities.** A `MorphWeights3D` on an entity with a `SkinnedMeshRenderer3D` or `ModelRenderer3D` gives it weights of
@@ -3501,6 +3508,9 @@ Without a machine, `Animator3D::clip` names the base clip (changing it is a tran
 takes the time of the first of `fades` that matches, else the machine's own `blend` for that transition when it has one, else
 `fade_seconds`; for a cut, give `fades` an entry of 0 seconds. States repeat unless `once` lists them (`loop = false`: none
 repeats); a transition on `finished` leaves a state that does not repeat at its end, and never one that does.
+At negative speed, `Animator3D` starts a non-repeating clip or layer at its duration and a non-repeating
+blend at phase 1. Playback finishes at zero. With `AnimationPlayer3D` directly, pass the starting time or
+phase explicitly, for example `player.play(&clip, false, clip.duration)` after `player.set_speed(-1)`.
 
 **Between fixed steps.** `collect(scene, presentation, poses, ik, alpha)` (what `SceneFrame3D` and `SceneSession3D` call) draws
 the pose between the last two steps' at `alpha`, for an entity that is itself drawn between them (a physics body or character, a

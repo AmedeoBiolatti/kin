@@ -708,10 +708,12 @@ candidate and uncertain files; it never removes files. The same report verifies
 the installed content, including bytes extracted from its `.kinpak`.
 
 With `"discover_dependencies": true` in the manifest, the asset report follows
-scene and prefab references, including overrides, material variants and texture
+scene and prefab references, including overrides, material parents, variants and texture
 parameters, external glTF and GLB files, animator assets, collider meshes and
 baked lighting pages and probes. Package verification always scans recognized
-formats, even without a manifest. It also checks referenced material SPIR-V
+formats, even without a manifest. It rejects missing material parents, unknown
+parent variants, cycles and chains longer than 16 files including the child.
+It also checks referenced material SPIR-V
 and cooked graph headers. A cooked graph can ship without its source.
 Custom fields, scripts and paths built in code still need explicit declarations.
 Incomplete declarations keep uncertain files and do not fail verification.

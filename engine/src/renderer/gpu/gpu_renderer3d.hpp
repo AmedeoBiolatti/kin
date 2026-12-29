@@ -737,6 +737,7 @@ private:
             struct Lamp {
                 Vec3f at, way;
                 LinearRgb colour;
+                f32 radius, size, inner = 0, outer = 0;
             };
             bool valid = false;
             std::array<Vec3f, 2> ways{};        // the sun's and the fill's (unit)

@@ -678,11 +678,13 @@ bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const 
     const std::size_t points = lights.points.size(), count = points + lights.spots.size();
     const auto lamp = [&](std::size_t i) {
         if (i < points) {
-            return Lamp{lights.points[i].position, {}, lights.points[i].color};
+            const auto& l = lights.points[i];
+            return Lamp{l.position, {}, l.color, l.radius, l.size};
         }
         const SpotLightSource3D& l = lights.spots[i - points];
-        return Lamp{l.position, unit(l.direction), l.color};
+        return Lamp{l.position, unit(l.direction), l.color, l.radius, l.size, l.inner_angle, l.outer_angle};
     };
+    const auto resized = [](f32 a, f32 b) { return std::abs(a - b) > .5f * std::max(a, b); };
     bool found = !valid || lamps.size() != count;
     for (std::size_t i = 0; i < colours.size() && !found; ++i) {
         found = differs(colours[i], new_colours[i], 0.1f);
@@ -693,7 +695,9 @@ bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const 
     for (std::size_t i = 0; i < count && !found; ++i) {
         const Lamp was = lamps[i], now = lamp(i);
         found = length_squared(was.at - now.at) > step * step || turned(was.way, now.way) ||
-                differs(was.colour, now.colour, 0.5f);
+                differs(was.colour, now.colour, 0.5f) || resized(was.radius, now.radius) ||
+                resized(was.size, now.size) || std::abs(was.inner - now.inner) > 3.0f ||
+                std::abs(was.outer - now.outer) > 3.0f;
     }
     // (An emitter more is a copy more, not a light that changed.)
     for (std::size_t i = 0; i < std::min(emitters.size(), emitting.size()) && !found; ++i) {
@@ -3763,10 +3767,27 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             }
         }
     }
-    const u32 weights = (1u << levels) - 1;
-    const auto level_share = [&](u32 room, u32 k, u32 given) {
-        return k + 1 == levels ? room - given : room * (1u << (levels - 1 - k)) / weights;
+    using LevelCounts = std::array<u32, max_gi_levels>;
+    const auto level_shares = [&](u32 queued, const LevelCounts& pending) {
+        LevelCounts shares{};
+        const u32 room = batch_size - queued, weights = (1u << levels) - 1;
+        // Rotate rounding for tiny budgets so even a single slot eventually reaches every level.
+        const u32 rounding = room < weights ? g.ticks % weights : 0;
+        u32 weight = 0, given = 0, capacity = total - queued;
+        for (u32 k = 0; k < levels; ++k) {
+            const u32 available = per_level - pending[k];
+            capacity -= available;
+            weight += 1u << (levels - 1 - k);
+            // Aim for the cumulative weighted share. Take at least what later levels cannot use,
+            // and leave any excess for them when this level would visit a probe twice.
+            const u32 target = (room * weight + rounding) / weights;
+            const u32 required = room > capacity ? room - capacity : 0;
+            shares[k] = std::min(available, std::max({target, required, given}) - given);
+            given += shares[k];
+        }
+        return shares;
     };
+    LevelCounts visits{};
     std::vector<u32> batch;
     batch.reserve(batch_size);
     const std::size_t taken = std::min<std::size_t>(g.pending.size(), batch_size);
@@ -3781,19 +3802,17 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             }
         }
         batch.push_back(entry);
+        ++visits[entry >> 24];
         g.waiting[(entry >> 24) * per_level + (entry & 0xffffffu)] = 2;
     }
     g.pending.erase(g.pending.begin(), g.pending.begin() + static_cast<std::ptrdiff_t>(taken));
     if (g.pending.empty() && !g.initial_revisits.empty())
         std::vector<u32>{}.swap(g.initial_revisits);
     {
-        const u32 room = static_cast<u32>(batch_size - batch.size());
-        u32 given = 0;
+        const auto shares = level_shares(static_cast<u32>(taken), visits);
         for (u32 k = 0; k < levels; ++k) {
-            // The last level takes what the others' rounding left.
-            const u32 share = level_share(room, k, given);
-            given += share;
-            const u32 until = static_cast<u32>(batch.size()) + share;
+            const u32 share = shares[k];
+            const auto start = batch.size();
             u32& next = g.next[k];
 #ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
             if (split_history) {
@@ -3816,9 +3835,7 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
             u32& left = g.light_check.left[k];
             const bool apart = left > 0;
             checking |= apart ? 1u << k : 0u;
-            if (g.light_check.wait == 0)
-                left -= std::min(left, std::max(share, 1u));
-            for (u32 tried = 0; batch.size() < until && tried < per_level; ++tried) {
+            for (u32 tried = 0; batch.size() < start + share && tried < per_level; ++tried) {
                 u32 i = next;
                 if (apart) {
                     const u32 plane = counts[0] * counts[1], column = next % plane;
@@ -3830,6 +3847,10 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
                     batch.push_back(i | (k << 24));
                 }
             }
+            visits[k] += static_cast<u32>(batch.size() - start);
+            // Count actual visits, including the queued probes at the start of the batch.
+            if (g.light_check.wait == 0)
+                left -= std::min(left, visits[k]);
         }
     }
     for (const u32 entry : batch) {
@@ -3995,16 +4016,15 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
         // Aim for four sweeps of faster updates, retaining 0.6^8 (under 2%) over
         // at least two visits. Each bounce first waits for a probe and a light sweep.
         u32 changing = 0;
+        const auto regular = level_shares(0, {});
         for (auto& change : g.lamp_changes) {
             if (!lamp_history || !change.tick)
                 continue;
             const u32 age = g.ticks - change.tick;
             auto& opening = u.openings[changing];
             bool active = false;
-            u32 given = 0;
             for (u32 k = 0; k < levels; ++k) {
-                const u32 share = level_share(batch_size, k, given);
-                given += share;
+                const u32 share = regular[k];
                 const u32 period = share ? (per_level + share - 1) / share : per_level;
                 u32 steps = 8;
                 f32 keep = .6f;

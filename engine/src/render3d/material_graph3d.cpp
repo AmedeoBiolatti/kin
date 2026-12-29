@@ -1394,8 +1394,9 @@ std::optional<CompiledMaterialGraph3D> read_material_graph_layout3d(std::string_
     return g;
 }
 
-// KINGRAPH, the version (4), the payload's size and its FNV-1a hash, then the payload deflated (zlib): the number of
-// variants, the layout's bytes, then each variant's, each after its length (little-endian u32). Version 3 is the same
+// KINGRAPH, the version (5), the payload's size and its FNV-1a hash, then the payload deflated (zlib): the number of
+// variants, the layout, each variant and the GLSL, each after its length (little-endian u32).
+// Version 4 omits the GLSL. Version 3 is the same as 4
 // with 16 floats of parameters (the merged draws' variants read them 4 vec4s a copy: not used); version 2 without
 // the number (8 variants); version 1 that payload as it is.
 static u32 fnv1a(std::span<const u8> bytes) {
@@ -1563,7 +1564,7 @@ std::optional<CookedMaterialGraph3D> cook_material_graph3d(std::string_view text
     }
     if (!ok)
         return fail(w);
-    cooked.graph.surface.clear();
+    // WebGL2 compiles the surface GLSL carried alongside the native variants.
     return cooked;
 }
 

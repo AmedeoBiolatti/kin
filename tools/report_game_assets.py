@@ -10,7 +10,7 @@ import unicodedata
 import sys
 
 sys.dont_write_bytecode = True
-from asset_dependencies import discover, reference
+from asset_dependencies import discover, material_parent_errors, reference
 
 
 class ManifestError(ValueError):
@@ -145,11 +145,14 @@ def analyze(root, manifest_file, *, packaged=False, shader_groups=None):
         # A game can have unrelated JSON named lighting.json. Only parse bakes
         # referenced by scene components, after scanning scenes and prefabs.
         lighting = set()
+        materials = {}
         for path in sorted(inventory, key=lambda p: (Path(p).name == "lighting.json", p)):
             try:
                 scanned = discover(root, path, inventory, unique_object, packaged=packaged, lighting=path in lighting)
                 if scanned is None:
                     continue
+                if "material" in scanned:
+                    materials[path] = scanned["material"]
                 lighting.update(edge["target"] for edge in scanned["edges"]
                                 if edge["location"].endswith("/SceneEnvironment3D/baked_lighting"))
                 scans[path] = {key: scanned[key] for key in ("format", "notes")}
@@ -168,6 +171,8 @@ def analyze(root, manifest_file, *, packaged=False, shader_groups=None):
                 edges.extend(scanned["edges"])
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
                 diagnostic("error", "dependency-discovery", path, str(error))
+        for path, message in material_parent_errors(materials):
+            diagnostic("error", "material-parent", path, message)
     starts = set(roots)
     reasons = {path: {"entry-root"} for path in roots}
     for name, members in groups.items():

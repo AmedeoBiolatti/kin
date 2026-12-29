@@ -440,12 +440,12 @@ SDL_GPUGraphicsPipeline* GpuRenderer3D::pipeline(const MeshPipelineRequest& requ
 }
 
 GpuRenderer3D::MaterialUniforms GpuRenderer3D::material_uniforms(const Material3D& material, Unlit unlit) {
+    // Zero encodes blending. A zero-cutoff mask accepts every alpha and writes opaque pixels.
+    const bool mask = material.blend == Blend3D::Mask;
+    const bool opaque = mask || (material.blend == Blend3D::Opaque && !material.wireframe);
+    const f32 cutoff = mask && material.alpha_cutoff > 0.0f ? material.alpha_cutoff : (opaque ? -1.0f : 0.0f);
     return {{unlit != Unlit::Off && material.emission_mode == EmissionMode3D::Independent ? 0.0f : material.emissive,
-             material.unlit || material.wireframe ? 1.0f : 0.0f, material.receives_shadow ? 1.0f : 0.0f,
-             // (a cut-out's cutoff; negative: opaque, its alpha means nothing; 0: blended by it)
-             material.blend == Blend3D::Mask                            ? std::max(material.alpha_cutoff, 1e-6f)
-             : material.blend == Blend3D::Opaque && !material.wireframe ? -1.0f
-                                                                        : 0.0f},
+             material.unlit || material.wireframe ? 1.0f : 0.0f, material.receives_shadow ? 1.0f : 0.0f, cutoff},
             {material.metallic, material.roughness, material.normal_scale, material.occlusion_strength},
             {material.normal ? (material.normal.format() == TextureFormat::Bc5RgUnorm ? 2.0f : 1.0f) : 0.0f,
              material.emissive_texture ? 1.0f : 0.0f,

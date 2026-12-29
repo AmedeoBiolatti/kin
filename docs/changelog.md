@@ -176,6 +176,14 @@ releases may change APIs.
 
 ### Fixed
 
+- Package verification follows inherited materials and rejects missing parents, unknown parent variants,
+  cycles and chains longer than 16 files. Recook material graphs to include their surface GLSL for WebGL2.
+- Normal and occlusion maps assigned after glTF import keep their default strengths. Native rendering and
+  picking agree on fully transparent pixels at a zero mask cutoff.
+- Facial animation blends against the initial mesh weights when a clip has no morph track. Reverse
+  one-shots finish at zero, including blend spaces.
+- Voxel GI counts scheduled probe visits, redistributes spare slots and responds to changes in lamp
+  radius, bulb size and spot angles.
 - Python scripts (experimental) run from a game's pack. They were looked for on the disk alone, so a packed game had none.
 - Cancelled jobs can release objects that call back into the job pool without deadlocking it.
 - GPU cleanup leaves submitted command buffers alone even when submission fails. A missing required mesh
