@@ -4,8 +4,8 @@
 // the mean of the rays' distances and their squares, weighted by the cosine to the 50th (each texel sees a narrow
 // cone). Each update retains at most `hysteresis` of the previous result. Young probes limit that share by age,
 // with a shorter lighting history while bounce feedback builds up across batches. The irradiance's alpha counts
-// the updates (1 once traced). While the sun or a lamp has lately changed, a probe whose light differs from its history
-// by more than its usual noise (kept in its data's w, past 1) starts its lighting history again.
+// the updates (1 once traced). A full lighting check can restart a probe whose change exceeds its usual noise
+// (kept in its data's w, past 1). A separate lamp check adjusts only the lamp estimate, preserving the probe age.
 // The border texels hold their octahedral neighbours, so that filtering across a tile's edge reads the other side of
 // the sphere. A probe whose rays meet more than a quarter backs is inside something: it gives nothing until that
 // changes.
@@ -36,7 +36,7 @@ struct Opening {
 };
 layout(std140, set = 2, binding = 0) uniform Params {
     KinGiProbes probes;
-    uvec4 batch; // x: a bit for each level that checks its lighting history, y: probes, z: lighting rays per probe,
+    uvec4 batch; // x: levels checking all light (bits 0..3) or lamps only (4..7), y: probes, z: rays per probe,
                  // w: optional second answer offset in vec4s
     mat4 rotation;
     vec4 misc;   // x: hysteresis, y: distance cap (spacings), z: signed emission reference, w: changing openings
@@ -381,7 +381,14 @@ void main() {
                 // Native rays store non-solar light here. Voxel rays store lamp
                 // light, so an opening can cut its history without cutting the sky.
                 const float keep_other = stale ? 0.0 : min(lighting_keep, p.emission_history[k]);
-                const vec3 other_keep = min(irradiance_history, keep_other);
+                vec3 other_keep = min(irradiance_history, keep_other);
+                if ((p.batch.x >> (KIN_GI_MAX_LEVELS + k) & 1u) != 0u) {
+                    // Track lamp motion per channel. A disappearing beam leaves at most 4% after two
+                    // visits. Small fluctuations keep more history. A shutter can still respond faster.
+                    const vec3 peak = max(other, steady.rgb);
+                    const vec3 change = abs(other - steady.rgb) / max(peak, vec3(1e-5));
+                    other_keep = min(other_keep, mix(vec3(0.9), vec3(0.2), change));
+                }
                 const vec3 filtered = mix(other, steady.rgb, other_keep);
                 // The displayed tile excludes any muted estimate. Never subtract it a second
                 // time or let an old, incompatible group contribute when a different lamp returns.

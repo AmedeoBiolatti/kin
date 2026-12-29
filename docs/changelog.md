@@ -184,6 +184,8 @@ releases may change APIs.
   one-shots finish at zero, including blend spaces.
 - Voxel GI counts scheduled probe visits, redistributes spare slots and responds to changes in lamp
   radius, bulb size and spot angles.
+- Moving lamps in linked rooms no longer reset voxel GI history for sunlight and sky,
+  reducing flicker on stationary surfaces as a lamp moves.
 - Python scripts (experimental) run from a game's pack. They were looked for on the disk alone, so a packed game had none.
 - Cancelled jobs can release objects that call back into the job pool without deadlocking it.
 - GPU cleanup leaves submitted command buffers alone even when submission fails. A missing required mesh
