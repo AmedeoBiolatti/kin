@@ -27,7 +27,8 @@ Link `kin::engine` for 3D. A separate 2D executable in the same build can link
 | Scene selection and game loop | [`SceneSession3D`](#owning-a-3d-scene-session) | World, lifecycle, frame stages, view and [background preparation](#loading-a-scene-in-the-background). Requires the scripted scene runtime. |
 
 The first three paths work with `KIN_ENABLE_SCENE3D_RUNTIME=OFF`,
-`KIN_ENABLE_PHYSICS3D=OFF` and `KIN_ENABLE_SCRIPTING=OFF`. Shader selection is
+`KIN_ENABLE_PHYSICS3D=OFF` and `KIN_ENABLE_SCRIPTING=OFF`. Keep `KIN_BUILD_EXAMPLES`
+off with them, as the 3D examples need the scene runtime. Shader selection is
 independent. Native builds default to all groups. See [selecting native 3D shaders](shipping.md#selecting-native-3d-shaders)
 for a smaller build.
 

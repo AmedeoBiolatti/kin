@@ -7,15 +7,36 @@
 Run the same game in a window or headless. Tests and AI agents can set a seed, send input,
 read game state as JSON and capture screenshots.
 
-[Build the starter](#building) · [Explore examples](#demos-and-examples) · [Start a project](#using-kin-in-a-game) · [Test and ship](#test-and-ship) · [Documentation](#documentation)
+[What's included](#whats-included) · [Build the starter](#building) · [Explore examples](#demos-and-examples) · [Start a project](#using-kin-in-a-game) · [Test and ship](#test-and-ship) · [Documentation](#documentation)
 
 | ![Signal Siege, a cyan ship dodging enemy fire in a crowded arena](docs/images/signal_siege.png) | ![Bistro, sunlight on a café terrace and cobbled street](docs/images/bistro_start.jpg) | ![Run Observatory, a training dashboard with a run list, loss chart and live events](docs/images/run_observatory.png) |
 |:---:|:---:|:---:|
 | **[2D games](#2d-games)** | **[3D games](#3d-games-experimental)** | **[Apps and tools](#apps-and-tools)** |
 
 **Windows and Linux** are supported. [Android](docs/android.md), [WebGL2](docs/web.md) and 3D are experimental.
+macOS and other platforms are untested.
 This README tracks `main`. See the [changelog](docs/changelog.md) for changes since [v0.4.0](https://github.com/AmedeoBiolatti/kin/tree/v0.4.0).
 APIs can change between minor versions.
+
+## What's included
+
+- **2D rendering:** batched sprites, tilemaps, [parallax](docs/rendering.md#parallax-layers), particles, [vector shapes and SVG](docs/rendering.md#shapes),
+  [lights and shadows](docs/rendering.md#lighting), [custom shaders](docs/rendering.md#custom-shaders) and an optional [HDR pipeline](docs/rendering.md#the-linear-pipeline).
+- **2D gameplay:** [Box2D physics](docs/physics_2d.md) with character controllers and one-way platforms, [sprite animation](docs/animation_system.md),
+  [skeletons](docs/skeleton_2d.md), square and [hex](docs/hex_grids.md) pathfinding, [saves](docs/saving.md) and [dialogue](docs/dialogue.md).
+- **3D rendering (experimental):** [material graphs](docs/rendering_3d.md#material-graphs), [global illumination](docs/rendering_3d.md#global-illumination), [baked lighting](docs/rendering_3d.md#baked-lighting),
+  [mirrors and portals](docs/rendering_3d.md#mirrors-and-portals), [terrain](docs/rendering_3d.md#terrain), [volumetric clouds](docs/rendering_3d.md#volumetric-clouds) and fog, [subsurface scattering](docs/rendering_3d.md#subsurface-scattering),
+  [decals](docs/rendering_3d.md#decals), [particles and weather](docs/rendering_3d.md#particles-and-weather), [depth of field and motion blur](docs/rendering_3d.md#camera-effects) and [temporal upscaling](docs/rendering_3d.md#temporal-upscaling).
+- **3D gameplay (experimental):** glTF models, [Jolt physics](docs/physics_3d.md) with character controllers, ragdolls and ropes, animations
+  [retargeted between rigs](docs/rendering_3d.md#clips-from-other-files), [foot placement](docs/rendering_3d.md#inverse-kinematics) and [material import](docs/rendering_3d.md#importing-other-engines-materials) from Godot, Unity and Unreal.
+- **UI:** [`ui2`](docs/ui.md) builds game HUDs and whole apps with text editing, lists, tables, trees, docks, node graphs, [charts](docs/ui.md#charts)
+  and [themes from data files](docs/ui.md#themes-from-data). It takes keyboard, mouse, [controller](docs/ui.md#controllers) and [touch](docs/ui.md#touch) input.
+- **ECS and scripting:** [Flecs entities](docs/ecs_entities.md) with [prefabs](docs/ecs_prefabs.md) and [parallel systems](docs/ecs_systems.md#threading),
+  [Lua](docs/lua_development.md) with breakpoints and [hot reload](docs/hot_reload.md), and experimental [Python](docs/python_scripting.md).
+- **Input, audio and services:** [several local players](docs/input.md#local-players), [adaptive music](docs/audio.md#adaptive-music) and effects,
+  [localization](docs/localization.md), and Steam achievements and leaderboards through [platform services](docs/platform_services.md).
+- **Automation and networking:** headless runs with [JSON reports](docs/agent_interface.md), [gameplay scenarios](docs/automation.md), [profiling](docs/profiling.md),
+  and experimental [lockstep and rollback](docs/networking.md) for 2 to 8 players.
 
 ## Building
 
@@ -80,7 +101,7 @@ Enable them in the same build to play Signal Siege or open Run Observatory.
 cmake --preset dev -DKIN_BUILD_EXAMPLES=ON
 cmake --build --preset dev --target signal_siege run_observatory
 ./out/build/dev/bin/signal_siege
-./out/build/dev/bin/run_observatory
+./out/build/dev/bin/run_observatory --stress
 ```
 
 ### 2D games
@@ -100,7 +121,7 @@ room transitions and Lua tests. [Import tools](docs/importing_2d.md) read Asepri
 
 Start with [Camp Walk](examples/README.md#camp-walk). It includes a playable level, an animated character
 and props you can pick up. Install `glslc` from the Vulkan SDK or your distribution before configuring.
-Native 3D needs a working SDL_GPU backend.
+Native 3D needs a Vulkan driver, on Windows as well as Linux.
 
 ```sh
 cmake --preset dev-3d -DKIN_BUILD_EXAMPLES=ON
@@ -112,15 +133,14 @@ Press **E** near supplies to pick them up. Use **F7** to compare [graphics prese
 Follow the [C++ scene](examples/camp_walk/main.cpp) or [Lua range](examples/README.md#lua-3d-range) to see how
 `SceneSession3D` loads assets, steps physics and renders the world under a 2D HUD.
 
-| ![Sunlit curtains and banners inside the Sponza atrium](docs/images/sponza_gi.jpg) | ![A brass ring and marble columns reflected in a pool](docs/images/atrium_water.jpg) | ![A warehouse surrounded by stacked crates, barrels and pallets](docs/images/industrial_yard.jpg) |
+| ![A character holding a lantern by a campfire, with a tent, barrels and bottles to collect](docs/images/camp_walk.jpg) | ![Sunlit curtains and banners inside the Sponza atrium](docs/images/sponza_gi.jpg) | ![A brass ring and marble columns reflected in a pool](docs/images/atrium_water.jpg) |
 |:---:|:---:|:---:|
-| [Sponza](examples/README.md#sponza-walk) | [Atrium](docs/rendering_3d.md#mirrors-and-portals) | [Industrial Yard](examples/industrial_yard/README.md) |
+| [Camp Walk](examples/README.md#camp-walk) | [Sponza](examples/README.md#sponza-walk) | [Mirrors, portals and water](docs/rendering_3d.md#mirrors-and-portals) |
 
 Inspect a glTF model or edit a material with [live preview](docs/asset_preview.md).
-The [rendering guide](docs/rendering_3d.md) covers voxel global illumination, shadow maps, reflections,
-volumetric fog and [material graphs](docs/rendering_3d.md#material-graphs).
+See the [3D rendering guide](docs/rendering_3d.md) for each feature and its cost.
 
-<sub>The café at the top is Amazon Lumberyard Bistro ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), rendered in Kin in an external benchmark based on ports by Logan Preshaw and John James Gutib. Crytek's Sponza is a separate download from the Khronos glTF Sample Assets. Atrium, Summit, Blockfield and Material Gallery live in [Kin Gallery](https://github.com/AmedeoBiolatti/kin-gallery) (private repository).</sub>
+<sub>The café at the top is Amazon Lumberyard Bistro ([CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)), rendered in Kin in an external benchmark based on ports by Logan Preshaw and John James Gutib. Crytek's Sponza is a separate download from the Khronos glTF Sample Assets. The pool belongs to a showcase that is not in this repository.</sub>
 
 ### Apps and tools
 
@@ -129,7 +149,7 @@ volumetric fog and [material graphs](docs/rendering_3d.md#material-graphs).
 | [Interactive charts](games/charts_demo) | [Editor layout](games/nextcode_look) | [Text editing](games/text_edit_demo) |
 
 [Run Observatory](examples/README.md#run-observatory) uses the same [ui2 widgets](docs/ui.md) as a game HUD
-to display 10,000 rows, live charts and an event stream. For a tool that redraws only when something changes,
+to display live charts, an event stream and a table of 10,000 rows with `--stress`. For a tool that redraws only when something changes,
 enable `wait_for_events`. An optional [accessibility bridge](docs/ui.md#accessibility) exposes controls to screen readers.
 
 ## Using Kin in a game
@@ -181,10 +201,6 @@ Use [`kin::find_content_root`](docs/shipping.md#reading-content) to locate asset
 | A 3D renderer with your own simulation | Enable `KIN_EXPERIMENTAL_3D` and use the [native draw or ECS APIs](docs/rendering_3d.md#choosing-a-native-rendering-path). These paths can run without Jolt or Lua. |
 | A 3D game with authored scenes | Use [`SceneSession3D`](docs/rendering_3d.md#owning-a-3d-scene-session) with Jolt and Lua. [Select shader groups](docs/shipping.md#selecting-native-3d-shaders) separately to control package size. |
 
-For example, a native 3D viewer that owns its frame loop can turn off `KIN_ENABLE_SCENE3D_RUNTIME`,
-`KIN_ENABLE_PHYSICS3D` and `KIN_ENABLE_SCRIPTING` together. Keep `KIN_BUILD_EXAMPLES` off in that
-configuration because Camp Walk and the other 3D examples rely on the scene runtime.
-
 ## Test and ship
 
 Games built on `run_scene_app` can expose a [development server](docs/agent_interface.md#server-mode)
@@ -202,20 +218,8 @@ The [verifier](docs/shipping.md#verifying-a-package) extracts the player archive
 runs the game from a read-only installation with a fresh profile. Find the archive and its `.verify.json`
 report in `build-ship/packages/`.
 
-To add game-specific checks to the smoke test, declare a [`QUALITY` suite](docs/game_quality.md#a-suite-in-the-game-repository)
-in `kin_game`. Use a development build with the render probe enabled for audits.
-
-| What to check | Working example |
-|---|---|
-| UI overflow, obscured controls and flicker | [Signal Siege's HUD audit](examples/signal_siege/audit.json) exercises two resolutions, two UI scales and multiple locales in an instrumented build. |
-| Depth conflicts and missing geometry | [Camp Walk's scene audit](examples/camp_walk/audit.json) moves the camera to look for one-frame disappearances and likely causes of flicker. |
-| Visual and performance regressions | [Camp Walk's quality suite](examples/camp_walk/quality.json) specifies cameras, capture frames, a level reload and frame-time and memory budgets. |
-
-[Run audits](docs/game_quality.md#find-defects-without-approved-images) during development.
-For release checks, [approve reference images](docs/game_quality.md#approve-references-deliberately) and
-[compare builds on the same hardware](docs/game_quality.md#measure-and-compare-releases).
-[Distribution tools](docs/shipping.md#staging-a-verified-game) stage verified packages for Windows installers,
-Linux desktops and Steam, including incremental updates and rollback archives.
+Add [quality suites](docs/game_quality.md) to check a game's UI, 3D scenes, reference images and performance before release.
+[Distribution tools](docs/shipping.md#staging-a-verified-game) stage verified packages for Windows installers, Linux desktops and Steam.
 
 ## Documentation
 
