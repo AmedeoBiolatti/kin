@@ -731,22 +731,29 @@ private:
         };
         std::array<LampChange, 2 * max_portal_sun_maps> lamp_changes{}; // old and new receiving regions
         u32 ticks = 0;                                                  // renders that had the GI scene
-        // The lights as they were when they last changed enough for the probes to check their histories, and what is
-        // left of that check: the renders until every voxel is lit by them, then each level's probes to visit.
+        // Compare each group with its own last significant change, so moving lamps
+        // cannot hide a slow change of sunlight or prolong a full lighting check.
         struct LightCheck {
             struct Lamp {
                 Vec3f at, way;
                 LinearRgb colour;
             };
-            bool valid = false;
-            std::array<Vec3f, 2> ways{};        // the sun's and the fill's (unit)
-            std::array<LinearRgb, 5> colours{}; // theirs, the ambient's, the ground's, the environment's strength
+            std::array<Vec3f, 2> ways{};        // sun and fill directions
+            std::array<LinearRgb, 5> colours{}; // sun, fill, ambient, ground, environment
             std::vector<Lamp> lamps;            // points, then spots
             std::vector<Vec4f> emitters;
-            u32 moving = 0; // the renders until something wide enough to block light counts as at rest
-            u32 wait = 0;
-            std::array<u32, max_gi_levels> left{};
-            bool changed(const Lights3D& lights, std::span<const Vec4f> emitting, f32 step);
+            u32 moving = 0; // renders until a large blocker counts as at rest
+
+            struct Sweep {
+                u32 wait = 0;                          // renders until every voxel has been relit
+                std::array<u32, max_gi_levels> left{}; // probe visits after that
+
+                void begin_frame(u32 per_level, bool relit, bool rested = false);
+                bool advance(u32 level, u32 share);
+            } full, lamp_only;
+
+            void update(const Lights3D& lights, std::span<const Vec4f> emitting, f32 step, u32 per_level, bool fresh,
+                        bool separate_lamps);
         } light_check;
         u64 renders = 0;
         GpuTexture irradiance, moments, probe_data;

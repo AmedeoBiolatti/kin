@@ -1492,17 +1492,25 @@ the plan's G5b results.
   feedback. The second and third lighting updates then retain at most one third and one half of
   the old light respectively. From the fourth visit they use the usual limit. Distance moments
   always use the usual limit. The configured hysteresis and shorter light-specific limits still apply.
-  When the lights change, the probes check that history (voxel rays only). It takes a sun, fill or ambient light, or an
-  environment's intensity, that changed by a tenth, a sun or fill turned three degrees, a lamp that came or went, moved
-  half a probe spacing, turned, or changed by more than half, or an emitter's strength that did (a flicker is less).
-  Then, for two sweeps of each level, a probe whose new light differs from its history by more than 5% plus one and a
-  half times its usual noise starts its lighting history again. Its distances average afresh from its next visit. Each
-  probe keeps that noise in its data's `w`, past 1. During those sweeps each column of the grid takes its turn apart
-  from its neighbours, so that the new light comes in evenly. The same check follows once something that spans two
-  probe spacings or more in two directions (a door, a wall) moved, came or went and has then been at rest for 8
-  renders. It does not run while that moves, and smaller things never start it: they wait for the usual history, as
-  does whatever changes behind something wide that never stops. A scene where none of this happens gives the same
-  picture as before.
+
+  Voxel GI tracks lamps separately from sunlight, fill, ambient light, the environment and emission.
+  Each group compares against its own last significant change, so gradual changes in sunlight still add up
+  while a lamp moves. A check starts when the sun, fill, ambient or environment changes by more than 10%,
+  a directional light turns about three degrees, or emission changes by more than 50%. Lamps trigger a check
+  when added or removed, moved more than half a probe spacing, turned about three degrees or changed by
+  more than 50%. Checks begin immediately and continue for two sweeps of each level after the voxels are relit.
+  Neighbouring columns update at different times to spread the change across the grid.
+
+  * **Lamp checks** use the separate lamp tile available in linked rooms. Each colour channel retains at most
+    90% of its history for small changes, falling linearly to 20% when a beam appears or disappears.
+    Young probes and changing portal openings can retain less. Probe age, visibility and the ordinary blend
+    for sunlight, sky and emission stay intact.
+  * **Full checks** take precedence during overlap and also handle lamps in views without a separate tile.
+    A moving lamp with its own tile cannot extend a full check. A probe restarts its lighting history when
+    the relative change exceeds 5% plus 1.5 times its usual noise (stored above 1 in the probe data's `w`).
+    Its distance estimates start averaging afresh on the next visit. Adding, removing or moving a blocker
+    at least two probe spacings wide in two dimensions triggers a full check after eight renders at rest.
+
   With three windows' 49,152 probes and 2,048 updated a render, a probe is updated only every 14 to 56
   renders, and at 0.97 an update a new probe, or the bounced light building up, took most of a minute to settle (in
   `canyon`, a street against Cycles, the shade was 21% short after 480 renders; now 9%, 7% when settled; in the

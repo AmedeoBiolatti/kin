@@ -658,12 +658,27 @@ Mat4f ray_rotation(u64 n) {
 
 } // namespace
 
-// Whether the scene's lights differ from those held here (then replaced by them) by enough for the probes to check
-// their histories: a sun, fill or sky a tenth brighter, darker or of another colour, one turned three degrees; a lamp
-// more than half brighter or darker (less is a flicker, which the history is there to even out), moved by `step` or
-// turned; a lamp more or less. Small changes add up: they are measured from the lights last held, not the render
-// before's.
-bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const Vec4f> emitting, f32 step) {
+// Start checking immediately. Once the voxels are relit, visit every probe twice
+// to catch the lighting change and its bounces.
+void GpuView3D::Gi::LightCheck::Sweep::begin_frame(u32 per_level, bool relit, bool rested) {
+    if (relit)
+        wait = gi_light_turns;
+    else if (wait)
+        --wait;
+    if (relit || rested)
+        left.fill(2 * per_level);
+}
+
+bool GpuView3D::Gi::LightCheck::Sweep::advance(u32 level, u32 share) {
+    if (!left[level])
+        return false;
+    if (!wait)
+        left[level] -= std::min(left[level], std::max(share, 1u));
+    return true;
+}
+
+void GpuView3D::Gi::LightCheck::update(const Lights3D& lights, std::span<const Vec4f> emitting, f32 step, u32 per_level,
+                                       bool fresh, bool separate_lamps) {
     const auto unit = [](Vec3f v) { return length_squared(v) > 0.0f ? normalize(v) : Vec3f{0.0f, 1.0f, 0.0f}; };
     const auto turned = [](Vec3f a, Vec3f b) { return length_squared(a - b) > 0.003f; };
     const auto differs = [](LinearRgb a, LinearRgb b, f32 share) {
@@ -675,6 +690,27 @@ bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const 
     const std::array<LinearRgb, 5> new_colours{
         lights.sun.color, lights.fill.color, lights.ambient,
         lights.ground_ambient.enabled ? lights.ground_ambient.color : lights.ambient, LinearRgb{sky, sky, sky}};
+    bool global_changed = fresh;
+    for (std::size_t i = 0; i < colours.size() && !global_changed; ++i) {
+        global_changed = differs(colours[i], new_colours[i], 0.1f);
+    }
+    for (std::size_t i = 0; i < ways.size() && !global_changed; ++i) {
+        global_changed = turned(ways[i], new_ways[i]) && differs(new_colours[i], {0.0f, 0.0f, 0.0f}, 0.1f);
+    }
+    // New emitters get a baseline without restarting the existing probes.
+    for (std::size_t i = 0; i < std::min(emitters.size(), emitting.size()) && !global_changed; ++i) {
+        const Vec4f a = emitters[i], b = emitting[i];
+        global_changed = differs({a.x, a.y, a.z}, {b.x, b.y, b.z}, 0.5f);
+    }
+    if (global_changed) {
+        ways = new_ways;
+        colours = new_colours;
+        emitters.assign(emitting.begin(), emitting.end());
+    } else if (emitters.size() < emitting.size()) {
+        const auto added = emitting.subspan(emitters.size());
+        emitters.insert(emitters.end(), added.begin(), added.end());
+    }
+
     const std::size_t points = lights.points.size(), count = points + lights.spots.size();
     const auto lamp = [&](std::size_t i) {
         if (i < points) {
@@ -683,38 +719,27 @@ bool GpuView3D::Gi::LightCheck::changed(const Lights3D& lights, std::span<const 
         const SpotLightSource3D& l = lights.spots[i - points];
         return Lamp{l.position, unit(l.direction), l.color};
     };
-    bool found = !valid || lamps.size() != count;
-    for (std::size_t i = 0; i < colours.size() && !found; ++i) {
-        found = differs(colours[i], new_colours[i], 0.1f);
-    }
-    for (std::size_t i = 0; i < ways.size() && !found; ++i) {
-        found = turned(ways[i], new_ways[i]) && differs(new_colours[i], {0.0f, 0.0f, 0.0f}, 0.1f);
-    }
-    for (std::size_t i = 0; i < count && !found; ++i) {
+    bool lamp_changed = fresh || lamps.size() != count;
+    for (std::size_t i = 0; i < count && !lamp_changed; ++i) {
         const Lamp was = lamps[i], now = lamp(i);
-        found = length_squared(was.at - now.at) > step * step || turned(was.way, now.way) ||
-                differs(was.colour, now.colour, 0.5f);
+        lamp_changed = length_squared(was.at - now.at) > step * step || turned(was.way, now.way) ||
+                       differs(was.colour, now.colour, 0.5f);
     }
-    // (An emitter more is a copy more, not a light that changed.)
-    for (std::size_t i = 0; i < std::min(emitters.size(), emitting.size()) && !found; ++i) {
-        const Vec4f a = emitters[i], b = emitting[i];
-        found = differs({a.x, a.y, a.z}, {b.x, b.y, b.z}, 0.5f);
-    }
-    if (found) {
-        valid = true;
-        ways = new_ways;
-        colours = new_colours;
+    if (lamp_changed) {
         lamps.resize(count);
-        for (std::size_t i = 0; i < count; ++i) {
+        for (std::size_t i = 0; i < count; ++i)
             lamps[i] = lamp(i);
-        }
-        emitters.clear();
     }
-    if (emitters.size() < emitting.size()) {
-        const auto held = static_cast<std::ptrdiff_t>(emitters.size());
-        emitters.insert(emitters.end(), emitting.begin() + held, emitting.end());
+
+    // Wait for a moving blocker to settle. Checking every frame causes flicker.
+    const bool rested = moving && --moving == 0;
+    if (fresh) {
+        full = {};
+        lamp_only = {};
+        return;
     }
-    return found;
+    full.begin_frame(per_level, global_changed || (lamp_changed && !separate_lamps), rested);
+    lamp_only.begin_frame(per_level, lamp_changed && separate_lamps);
 }
 
 void GpuRenderer3D::record_gi_scene(FrameCtx& ctx) {
@@ -1983,8 +2008,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             const Color tint = c.instance->tint;
             const LinearColor base = m.base_color_linear();
             const Vec3f radiance = independent ? Vec3f{m.emission_color.r, m.emission_color.g, m.emission_color.b}
-                                               : Vec3f{base.r * srgb_to_linear(tint.r),
-                                                       base.g * srgb_to_linear(tint.g),
+                                               : Vec3f{base.r * srgb_to_linear(tint.r), base.g * srgb_to_linear(tint.g),
                                                        base.b * srgb_to_linear(tint.b)};
             const Vec3f c0{t.m[0], t.m[1], t.m[2]}, c1{t.m[4], t.m[5], t.m[6]}, c2{t.m[8], t.m[9], t.m[10]};
             const bool mirrored = dot(c0, cross(c1, c2)) < 0.0f;
@@ -3724,28 +3748,16 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
     }
     g.previous_sun = sunlight;
     g.sun_history_valid = split_history;
+    // Switching to native rays invalidates the voxel checks. Native rays use the limits above.
+    if (g.ray_selected) {
+        if (fresh)
+            g.light_check = {};
+    } else
 #endif
-    // Two sweeps for the probes to check their histories against a changed light: the first finds the change, the
-    // second its bounces. (Native rays shorten every probe's history instead, above.) New probes have nothing old to
-    // check.
-    bool check = !fresh;
-#ifdef KIN_EXPERIMENTAL_VULKAN_ACCESS
-    check = check && !g.ray_selected;
-    g.light_check.valid = g.light_check.valid && !g.ray_selected;
-#endif
-    if (g.light_check.wait > 0)
-        --g.light_check.wait;
-    // The same once something wide has come to rest. Not while it moves: checking costs some flicker, and some things
-    // never stop.
-    const bool rested = g.light_check.moving > 0 && --g.light_check.moving == 0;
-    const bool relit = g.light_check.changed(lights, g.emitters.strength, 0.5f * g.cell * static_cast<f32>(spacing));
-    if ((relit || rested) && check) {
-        g.light_check.wait = relit ? gi_light_turns : g.light_check.wait;
-        g.light_check.left.fill(2 * per_level);
-    } else if (!check) {
-        g.light_check.left.fill(0);
+    {
+        g.light_check.update(lights, g.emitters.strength, 0.5f * g.cell * f32(spacing), per_level, fresh, lamp_history);
     }
-    u32 checking = 0; // a bit a level
+    u32 checking = 0; // bits 0..3: full check, 4..7: lamp history only
     const u32 stride = rays + (adaptive ? 16u : 0u);
     const u32 most = std::max(1u, max_gi_rays / stride);
     const u32 batch_size = std::min(settings.per_render == 0 ? most : std::min(settings.per_render, most), total);
@@ -3813,11 +3825,12 @@ bool GpuRenderer3D::gi_probes(SDL_GPUCommandBuffer* commands, GpuView3D& view, c
 #endif
             // While they check, neighbours are visited apart (each column of the grid at its own turn): the new light
             // comes in evenly, instead of a plane of probes at a time.
-            u32& left = g.light_check.left[k];
-            const bool apart = left > 0;
-            checking |= apart ? 1u << k : 0u;
-            if (g.light_check.wait == 0)
-                left -= std::min(left, std::max(share, 1u));
+            // Both sweeps consume their share even when a full check takes precedence.
+            const bool full = g.light_check.full.advance(k, share);
+            const bool lamps = g.light_check.lamp_only.advance(k, share);
+            const bool apart = full || lamps;
+            if (apart)
+                checking |= 1u << (full ? k : max_gi_levels + k);
             for (u32 tried = 0; batch.size() < until && tried < per_level; ++tried) {
                 u32 i = next;
                 if (apart) {
