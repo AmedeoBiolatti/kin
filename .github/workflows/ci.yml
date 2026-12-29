@@ -41,6 +41,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.select.outputs.run }}
+      docs_only: ${{ steps.select.outputs.docs_only }}
       full: ${{ steps.select.outputs.full }}
       camp: ${{ steps.select.outputs.camp }}
       siege: ${{ steps.select.outputs.siege }}
@@ -55,6 +56,7 @@ jobs:
         with:
           script: |
             let run = true;
+            let docsOnly = false;
             let paths = null;
             if (context.eventName === 'push' && context.ref.startsWith('refs/heads/') && context.ref !== 'refs/heads/main') {
               const branch = context.ref.replace('refs/heads/', '');
@@ -64,8 +66,8 @@ jobs:
               run = data.length === 0;
             }
             // Documentation alone cannot change a build or a test. The jobs
-            // below are skipped, which counts as passing for required checks
-            // (a workflow-level paths filter would leave them pending).
+            // below are skipped, and build-docs-only reports the required
+            // checks (a workflow-level paths filter would leave them pending).
             // docs/third_party_notices.md is the exception: packages ship it.
             const isDocumentation = path =>
               (path.startsWith('docs/') && path !== 'docs/third_party_notices.md') || /^[^/]+\.md$/.test(path);
@@ -88,12 +90,14 @@ jobs:
                 if (paths && paths.length > 0 && paths.every(isDocumentation)) {
                   core.info(`Only documentation changed (${paths.length} files): skipping the builds.`);
                   run = false;
+                  docsOnly = true;
                 }
               } catch (error) {
                 core.warning(`Could not list the changed files, running everything: ${error.message}`);
               }
             }
             core.setOutput('run', String(run));
+            core.setOutput('docs_only', String(docsOnly));
             const plan = require('./.github/scripts/ci-plan.cjs')(paths, context.eventName);
             for (const [key, value] of Object.entries(plan)) core.setOutput(key, String(value));
             await core.summary.addHeading('Build selection').addCodeBlock(JSON.stringify({run, ...plan})).write();
@@ -410,6 +414,22 @@ jobs:
             build/packages/*.assets.json
             build/asset-reports/*.assets.json
             build/packages/release-audit.json
+
+  # A skipped matrix job is one check called "matrix.name", so the ruleset would
+  # wait for ever for the three it requires from the build job above. On a pull
+  # request that changes only documentation, this job reports them. It must not
+  # run where the builds are skipped for another reason: they would look passed.
+  build-docs-only:
+    needs: select-run
+    if: github.event_name == 'pull_request' && needs.select-run.outputs.docs_only == 'true'
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        name: [Linux GCC, Linux Clang, Windows MSVC]
+    steps:
+      - run: echo "Only documentation changed, so there is nothing to build."
 
   # Signal Siege as Linux players get it. It is built in the Steam Runtime
   # (sniper, glibc 2.31), so it runs on Steam Deck and older distributions,
