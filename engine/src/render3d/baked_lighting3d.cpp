@@ -634,9 +634,8 @@ LinearRgb hit_radiance(const Shading& sh, const RayHit& hit, Vec3f origin, Vec3f
         return {};
     LinearRgb out = surface.emission;
     if (!surface.emission_texture.empty() && !black(out))
-        out = out *
-              texture_at(surface.emission_texture, interpolate(tri.c[0].emission_uv, tri.c[1].emission_uv,
-                                                              tri.c[2].emission_uv, hit.u, hit.v));
+        out = out * texture_at(surface.emission_texture, interpolate(tri.c[0].emission_uv, tri.c[1].emission_uv,
+                                                                     tri.c[2].emission_uv, hit.u, hit.v));
     if (!sh.bounce_light)
         return out;
     const LinearRgb albedo = albedo_at(s, tri, hit.u, hit.v);

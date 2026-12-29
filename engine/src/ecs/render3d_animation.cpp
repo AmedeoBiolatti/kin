@@ -56,6 +56,9 @@ void bind_animator(Animator3D& a, const std::shared_ptr<const Model3D>& model, u
         return;
     a.events.clear();
     a.player.set_skeleton(&skeleton);
+    for (u32 part = 0; part < model->parts.size(); ++part)
+        if (const auto* mesh = model->parts[part].mesh.morph_source())
+            a.player.set_morph_rest(part, mesh->morph_weights);
     a.player.play(nullptr);
     a.player.clear_layers();
     a.bound = model.get();
@@ -275,6 +278,7 @@ void WorldRenderState3D::advance_animators(f32 dt) {
         const u32 index = target.skeleton; // 0, the first skin, for a SkinnedMeshRenderer3D
         const Skeleton3D& skeleton = model->skeletons[index];
         bind_animator(a, *target.model, index);
+        a.player.set_speed(a.speed);
         // The state machine: one transition a step (kin/anim's evaluate, consuming matched triggers), never to the
         // state it is in.
         Wanted want;
@@ -331,16 +335,16 @@ void WorldRenderState3D::advance_animators(f32 dt) {
                 for (const Animator3D::BlendEntry& e : want.blend->entries) {
                     points.push_back(blend_point3d(*want.blend, e, find_clip(*model, index, a.library.get(), e.clip)));
                 }
-                blend.phase = loop ? a.player.in_step(points) : 0.0f;
+                blend.phase = loop ? a.player.in_step(points) : (a.speed < 0.0f ? 1.0f : 0.0f);
                 a.player.transition_to_blend(points, blend, seconds);
             } else {
                 const AnimClip3D* clip = find_clip(*model, index, a.library.get(), want.clip);
-                a.player.transition_to(clip, seconds, loop, loop ? a.player.in_step(clip) : 0.0f);
+                const f32 start = loop ? a.player.in_step(clip) : (a.speed < 0.0f && clip ? clip->duration : 0.0f);
+                a.player.transition_to(clip, seconds, loop, start);
             }
         }
         if (want.blend)
             a.player.set_blend_parameter(blend.parameter, blend.across);
-        a.player.set_speed(a.speed);
         a.player.set_loop(loop);
         // Layers over the base, as data: the clip by name and the mask by its joint, looked up when they change. What
         // the picture differs by then is carried over, as with a change of state.
@@ -355,11 +359,14 @@ void WorldRenderState3D::advance_animators(f32 dt) {
         for (std::size_t i = 0; i < a.layers.size(); ++i) {
             const Animator3D::LayerConfig& config = a.layers[i];
             AnimationPlayer3D::Layer& layer = a.player.layer(static_cast<u32>(i));
+            const auto start = [&] {
+                return !config.loop && config.speed < 0 && layer.clip ? layer.clip->duration : 0.f;
+            };
             if (!key_is(a.applied_layers[i], {config.clip, "|", config.mask_joint, config.include_root ? "+" : "-"})) {
                 a.applied_layers[i] = config.clip + "|" + config.mask_joint + (config.include_root ? "+" : "-");
                 change(config.fade_seconds);
                 layer.clip = config.clip.empty() ? nullptr : find_clip(*model, index, a.library.get(), config.clip);
-                layer.time = 0.0f;
+                layer.time = start();
                 const i32 joint = config.mask_joint.empty() ? -1 : find_joint(skeleton, config.mask_joint);
                 layer.mask =
                     joint >= 0 ? PoseMask3D::subtree(skeleton, joint, 1.0f, config.include_root) : PoseMask3D{};
@@ -374,7 +381,7 @@ void WorldRenderState3D::advance_animators(f32 dt) {
                                                                           : dt / config.fade_seconds;
                 f32& now = a.layer_shares[i];
                 if (now <= 0.0f && asked > 0.0f)
-                    layer.time = 0.0f;
+                    layer.time = start();
                 now += std::clamp(asked - now, -step, step);
                 share = now;
             }

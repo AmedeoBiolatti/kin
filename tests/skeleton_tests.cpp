@@ -2319,6 +2319,17 @@ void test_ecs_animator_finished_and_fades() {
     at().state = "land";
     state.animate(dt);
     assert(at().state == "land");
+    // Entering a reverse one-shot starts at the end, for both clips and blend spaces.
+    at().speed = -1;
+    at().blend_spaces["land"] = {"speed", {{"wave", 0.0f}}};
+    at().state = "jump";
+    state.animate(dt);
+    assert(at().state == "jump" && close(at().player.time(), .5f - dt) && !at().player.finished());
+    const int reverse_jump = steps_in("jump");
+    assert(reverse_jump >= 30 && reverse_jump <= 31);
+    assert(at().state == "land" && at().player.blending() && close(at().player.time(), 1 - dt / .7f));
+    const int reverse_land = steps_in("land");
+    assert(reverse_land >= 42 && reverse_land <= 43 && at().state == "idle");
 }
 
 // Drawn between two steps, the pose is between their poses, when its entity is drawn between them too or stood still.
@@ -2989,6 +3000,20 @@ void test_change_blend_loop() {
         assert(player.finished() == !loop);
         assert(events.count == 1 && events.entries[0]->name == (loop ? "early" : "late"));
         assert(close(player.pose().joints[0].translation.x, loop ? 0.25f : 1.0f));
+    }
+    player.set_speed(-1);
+    for (bool blend : {false, true}) {
+        if (blend)
+            player.play_blend(points, 1, false, 1);
+        else
+            player.play(&left, false, left.duration);
+        assert(!player.finished());
+        player.update(.25f);
+        assert(!player.finished());
+        player.update(1);
+        assert(player.finished() && player.time() == 0);
+        player.set_loop(true);
+        assert(!player.finished());
     }
 }
 

@@ -92,7 +92,8 @@ void cpu() {
           R"({"schema":"kin.materials3d/1","material":{"base_color_linear":[0,0,0,1.1]}})",
           R"({"schema":"kin.materials3d/1","material":{"shader_params":[1,2,3]}})",
           R"({"schema":"kin.materials3d/1","material":{"shader_params":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,"bad"]}})",
-          R"({"schema":"unknown"})", R"({"schema":"kin.materials3d/1","metallic":0.1})",
+          R"({"schema":"unknown"})",
+          R"({"schema":"kin.materials3d/1","metallic":0.1})",
           R"({"schema":"kin.materials3d/1","material":{"roughnes":0.1}})",
           R"({"schema":"kin.materials3d/1","material":{"roughness":-0.1}})",
           R"({"schema":"kin.materials3d/1","material":{"metallic":1.1}})",
@@ -414,6 +415,11 @@ void material_gpu(Renderer2D& renderer) {
         check(fresh && fresh != edited, "clear retained a cached graph map array");
     }
     auto parts = assets.load_model("parts.glb").value_or({}).shared();
+    // The imported material has no normal or AO slots. Assigning only the maps should enable both.
+    const auto assigned = assets.load_materials("maps.kinmaterials", parts, {}).value_or({});
+    check(assigned && assigned->materials[0].normal && assigned->materials[0].normal_scale == 1 &&
+              assigned->materials[0].occlusion && assigned->materials[0].occlusion_strength == 1,
+          "import disabled normal or occlusion maps assigned later");
     write(scratch.path / "parts.kinmaterials", R"({"schema":"kin.materials3d/1","material":{"roughness":0.9},
       "parts":[{"part":0,"material":{"metallic":0.4}}],"variants":{"wet":{"material":{"roughness":0.2},
       "parts":[{"part":1,"material":{"emissive":3}}]}}})");
@@ -582,10 +588,15 @@ void material_gpu(Renderer2D& renderer) {
             const std::string kept = glslc ? glslc : "";
             set_env("KIN_GLSLC", "/nonexistent/glslc");
             const auto shipped = packed_assets.load_materials("graph.kinmaterials", model, {}).value_or({});
+            const auto inherited = packed_assets.load_materials("child.kinmaterials", model, {}).value_or({});
+            const auto graph = packed_assets.load_material_graph("glow.kingraph").value_or({});
             error = kin::diagnostics3d_text(packed_assets.diagnostics());
             set_env("KIN_GLSLC", kept.empty() ? nullptr : kept.c_str());
             check(shipped && shipped->materials[0].surface && shipped->materials[0].shader_params[1] == 1,
                   "the cooked graph in a pack did not load without glslc");
+            check(inherited && inherited->materials[0].surface == shipped->materials[0].surface &&
+                      inherited->materials[0].shader_params[4] == .75f && !graph.graph.surface.empty(),
+                  "packed inheritance lost the cooked graph's GLSL or a child override");
         }
 #ifdef KIN_TEST_MATERIAL_SHADER
         const auto packed_shader = packed_assets.load_materials("shader.kinmaterials", model, {}).value_or({});

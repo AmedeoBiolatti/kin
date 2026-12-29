@@ -140,6 +140,28 @@ class GameVerificationTests(unittest.TestCase):
         self.assertEqual((error["code"], error["path"]), ("missing-file", "water.png"))
         self.assertIn("title.kinscene", error["message"])
 
+    def test_inherited_materials_in_strict_package(self):
+        self.files["assets/title.kinscene"] = json.dumps({"entities": [{"components": {
+            "ModelMaterials3D": {"asset": "materials/child.kinmaterials"}}}]}).encode()
+
+        def material(name, **fields):
+            self.files["assets/" + name] = json.dumps({"schema": "kin.materials3d/1", **fields}).encode()
+
+        for parent in ("base.kinmaterials", {"asset": "base.kinmaterials", "variant": "blue"}):
+            material("materials/child.kinmaterials", parent=parent)
+            self.package()
+            error = self.verify("--strict")[0]
+            self.assertEqual((error["code"], error["path"]), ("missing-file", "base.kinmaterials"))
+        material("base.kinmaterials", variants={"red": {}})
+        self.package()
+        self.assertEqual(self.verify("--strict")[0]["code"], "material-parent")
+        material("base.kinmaterials", variants={"blue": {}}, parent="materials/child.kinmaterials")
+        self.package()
+        self.assertEqual(self.verify("--strict")[0]["code"], "material-parent")
+        material("base.kinmaterials", variants={"blue": {}})
+        self.package()
+        self.verify("--strict", passed=True)
+
     def test_inventory_executable_and_licenses(self):
         self.package(game=b"changed")
         self.assertIn("checksums", self.verify()[0]["message"])

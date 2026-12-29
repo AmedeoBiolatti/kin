@@ -112,9 +112,31 @@ def scan_materials(document, add, request, inventory, packaged):
         for index, part in enumerate(data.get("parts", [])):
             material(part["material"], f"{at}/parts/{index}/material")
 
+    if "parent" in document:
+        add(document["parent"], "/parent")
     layer(document, "")
     for name, data in document.get("variants", {}).items():
         layer(data, "/variants/" + name)
+
+
+def material_parent_errors(materials):
+    """Check the same root-relative chains and variant selections as apply_asset."""
+    for path, info in materials.items():
+        parent, variant = info["parent"], info["variant"]
+        if parent not in materials:  # Missing files are reported by the normal dependency check.
+            continue
+        if variant and variant not in materials[parent]["variants"]:
+            yield path, f"Unknown material variant '{variant}' in {parent}"
+        chain = [path]
+        while parent in materials:
+            if parent in chain:
+                yield path, f"Material parent cycle at {parent}"
+                break
+            if len(chain) == 16:
+                yield path, f"Material parent chain exceeds 16 files at {parent}"
+                break
+            chain.append(parent)
+            parent = materials[parent]["parent"]
 
 
 def gltf_json(source, object_hook):
@@ -155,6 +177,7 @@ def discover(root, path, inventory, object_hook, *, packaged=False, lighting=Fal
                                        ".kinmaterials", ".kinanimator", ".kincollider", ".gltf", ".glb"):
         return None
     edges, notes, requests = [], [], []
+    material = None
 
     def request(group, location):
         requests.append({"group": group, "location": location})
@@ -194,6 +217,15 @@ def discover(root, path, inventory, object_hook, *, packaged=False, lighting=Fal
                 add("layouts.bin", "saved layouts", True)
         elif suffix == ".kinmaterials" and document.get("schema") == "kin.materials3d/1":
             scan_materials(document, add, request, inventory, packaged)
+            parent = document.get("parent")
+            variant = None
+            if isinstance(parent, dict):
+                variant = parent.get("variant")
+                if "variant" in parent and (not isinstance(variant, str) or not 1 <= len(variant) <= 4096):
+                    raise ValueError(f"Invalid parent variant in {path}")
+                parent = parent["asset"]
+            material = {"parent": posixpath.normpath(parent) if parent else None,
+                        "variant": variant, "variants": sorted(document.get("variants", {}))}
         elif suffix == ".kinanimator" and document.get("schema") == "kin.animator3d/1":
             if document.get("machine"):
                 add(document["machine"], "/machine")
@@ -245,5 +277,8 @@ def discover(root, path, inventory, object_hook, *, packaged=False, lighting=Fal
             if tokens[0] in ("texture", "clip"):
                 add(tokens[2], f"line:{number}", suffix == ".kinaudio")
         complete = True
-    return {"format": suffix[1:], "complete": complete, "edges": edges, "notes": notes,
-            "shader_requests": requests}
+    result = {"format": suffix[1:], "complete": complete, "edges": edges, "notes": notes,
+              "shader_requests": requests}
+    if material is not None:
+        result["material"] = material
+    return result

@@ -183,6 +183,22 @@ class DependencyTrackingTests(unittest.TestCase):
         self.assertEqual(next(f for f in audit["files"] if f["path"] == "spark.png")["root_chain"],
                          ["scenes/main.kinscene", "prefabs/hero.kinprefab", "spark.png"])
 
+    def test_material_parent_chain_reachability_and_limit(self):
+        (self.assets / "prefabs/hero.kinprefab").write_text(json.dumps({"entities": [{"components": {
+            "ModelMaterials3D": {"asset": "0.kinmaterials"}}}]}))
+        for i in range(16):
+            fields = {"parent": f"{i + 1}.kinmaterials"} if i < 15 else {"material": {"texture": "paint.png"}}
+            (self.assets / f"{i}.kinmaterials").write_text(json.dumps({"schema": "kin.materials3d/1", **fields}))
+        (self.assets / "paint.png").write_bytes(b"paint")
+        report = self.report()
+        self.assertTrue(report["valid"], report["diagnostics"])
+        chain = next(f["root_chain"] for f in report["files"] if f["path"] == "paint.png")
+        self.assertEqual(chain[2:-1], [f"{i}.kinmaterials" for i in range(16)])
+        (self.assets / "extra.kinmaterials").write_text(json.dumps({
+            "schema": "kin.materials3d/1", "parent": "0.kinmaterials"}))
+        self.assertTrue(any(d["code"] == "material-parent" and d["path"] == "extra.kinmaterials"
+                            for d in self.report()["diagnostics"]))
+
     def test_glb_and_gltf_external_uris_are_model_relative(self):
         model = self.assets / "scenes/model.glb"
         chunk = json.dumps({"images": [{"uri": "../textures/wood%20grain.png"}, {"bufferView": 0}],

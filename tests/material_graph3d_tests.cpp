@@ -304,7 +304,7 @@ void cooked() {
     CHECK(parse_json(std::string(200, '[') + std::string(200, ']')).ok());
     if (shader_compiler_available()) {
         const auto now = cook_material_graph3d(graph("", "", R"("roughness": 0.25)"), &why);
-        CHECK(now.has_value());
+        CHECK(now && !now->graph.surface.empty());
         for (u32 i = 0; i < surface_mask_variant3d; ++i) {
             const auto& v = now->spirv[i];
             CHECK(v.size() > 20 && v[0] == 3 && v[1] == 2 && v[2] == 35 && v[3] == 7);
@@ -329,6 +329,7 @@ void cooked() {
     if (!built)
         std::cerr << why << '\n';
     CHECK(built && built->graph.parameters.size() == 1 && built->graph.parameters[0].name == "tint");
+    CHECK(!built->graph.surface.empty());
     std::cout << "the graph cooked at build time reads back\n";
 #endif
 #ifdef KIN_TEST_COOKED_CONTENT
@@ -337,6 +338,7 @@ void cooked() {
     const std::vector<u8> folder_file{std::istreambuf_iterator<char>{folder_in}, std::istreambuf_iterator<char>{}};
     const auto beside = unpack_cooked_material_graph3d(folder_file, &why);
     CHECK(beside && beside->graph.parameters.size() == 1 && beside->graph.parameters[0].name == "tint");
+    CHECK(!beside->graph.surface.empty());
     std::cout << "a content folder's graph cooked beside it reads back\n";
 #endif
 }

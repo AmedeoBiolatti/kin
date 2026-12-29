@@ -285,6 +285,9 @@ public:
 
     void set_skeleton(const Skeleton3D* skeleton);
     const Skeleton3D* skeleton() const { return _skeleton; }
+    // Set after binding the skeleton, before playback. Missing tracks use the mesh's initial weights
+    // (zero by default). Animator3D supplies them automatically. Rebinding clears them.
+    void set_morph_rest(u32 part, std::span<const f32> weights);
 
     // --- the base layer
     // Starts `clip` at `time` at once (no fade), replacing what played.
@@ -353,7 +356,7 @@ public:
             return _fade_seconds > 0.0f ? _fade_elapsed / _fade_seconds : 1.0f;
         return _base_carry.seconds > 0.0f ? _base_carry.elapsed / _base_carry.seconds : 1.0f;
     }
-    bool finished() const; // the base clip (or blend) does not loop and its time has reached its end
+    bool finished() const; // a non-looping base has reached its end in the playback direction
 
     // --- layers above the base, in order (index 0 first)
     // A layer plays `clip` over the pose below it, joint by joint by `mask` times `weight`; additive layers add the
@@ -418,7 +421,9 @@ public:
     // blends, layers by their weight (additive ones add their change from their first frame) and actions. By model
     // part (Model3D::parts): an empty entry is a part no playing clip moves. Empty when no clip has morph channels.
     // Made by update(); apply them with Renderer3D::set_morph_weights (or WorldRenderState3D::apply_morphs).
-    const std::vector<std::vector<f32>>& morph_weights() const { return _morphs; }
+    const std::vector<std::vector<f32>>& morph_weights() const {
+        return _morph_rest.empty() ? _morphs : _morph_absolute;
+    }
     // The matrices of that pose (compute_joint_matrices).
     void joint_matrices(std::vector<Mat4f>& out) const;
     void joint_matrices(std::span<Mat4f> out) const;
@@ -508,8 +513,8 @@ private:
     // The whole picture before a change of something in it, and what `carry` has to take over `seconds` after it.
     void look_before();
     void look_after(Carry& carry, f32 seconds);
-    // A playing's morph weights, by part, into `out` (cleared first).
-    static void sample_morphs(const Playing& p, Morphs& out);
+    // Offsets from the mesh's rest weights, by part, into `out` (cleared first).
+    void sample_morphs(const Playing& p, Morphs& out) const;
     void sample_base_morphs(Morphs& out);
     void compose_morphs();
     Playing blend_of(std::span<const BlendPoint3D> points, const BlendPlayback3D& playback) const;
@@ -551,6 +556,7 @@ private:
     Pose3D _pose, _previous;
     Pose3D _scratch, _scratch2, _reference, _was, _was_next, _is;
     Morphs _morphs, _frozen_morphs, _morph_scratch, _morph_reference, _morph_was;
+    Morphs _morph_rest, _morph_absolute;
 };
 
 } // namespace kin

@@ -1882,6 +1882,18 @@ void history_contracts(Window& window) {
     checks("a small move", false);
     scene.lights.points[0].position.x += .5f;
     checks("a move", true);
+    scene.lights.points[0].radius *= .9f;
+    checks("a small radius change", false);
+    scene.lights.points[0].radius *= .25f;
+    checks("a shorter range", true);
+    scene.lights.points[0].size = .5f;
+    checks("a larger bulb", true);
+    scene.lights.spots.emplace_back();
+    checks("a new spot", true);
+    scene.lights.spots[0].outer_angle += 15;
+    checks("a wider cone", true);
+    scene.lights.spots[0].inner_angle -= 10;
+    checks("a narrower inner cone", true);
     scene.lights.sun.direction = {1, 1, 0};
     checks("a turn of a black sun", false);
     scene.lights.sun.color = {1, 1, 1};
@@ -1912,6 +1924,27 @@ void history_contracts(Window& window) {
     for (int i = 0; i < 16; ++i)
         draw(other, 1);
     need(observer.checking == 0, "lamp checks end after the lamp stops");
+    // Four 8x8x8 grids fit in the budget. The nearest grid's nominal share exceeds two full
+    // sweeps, but a probe can only receive one update in each dispatch.
+    const auto previous_gi = scene.global_illumination;
+    auto& gi = scene.global_illumination;
+    gi.side = gi.height = 32;
+    gi.levels = 4;
+    gi.area = {{-32, -32, -32}, {32, 32, 32}};
+    gi.probes.rays = 16;
+    gi.probes.per_render = 2048;
+    other.reset_history();
+    draw(other, 0);
+    draw(other, 1);
+    scene.lights.points[0].radius *= .25f;
+    for (int tick = 0; tick < 10; ++tick) {
+        draw(other, 1);
+        need(r3d.debug_stats().gi_probes_updated == 2048, "unused slots should reach the other levels");
+        need(observer.checking == 15 * lamp_check, "every level needs two sweeps after relighting");
+    }
+    draw(other, 1);
+    need(observer.checking == 0, "two full sweeps finish the lamp check");
+    gi = previous_gi;
     scene.portals.clear();
     scene.lights.sun.color = {1, 1, 1};
     // Nor does what moves, until something wide in two directions (two probe spacings, 1.6 m) has been at rest for 8

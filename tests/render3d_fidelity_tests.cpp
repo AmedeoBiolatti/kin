@@ -24,8 +24,10 @@ void tangent_frames() {
     // The two faces share a diagonal, but UV orientation reverses across it. Splitting the
     // diagonal must preserve skin weights and morph data in the new indices.
     MeshData3D mesh;
-    mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}}, {{1, 0, 0}, {0, 0, 1}, {1, 0}},
-                     {{1, 1, 0}, {0, 0, 1}, {1, 1}}, {{0, 1, 0}, {0, 0, 1}, {1, 0}}};
+    mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}},
+                     {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                     {{1, 1, 0}, {0, 0, 1}, {1, 1}},
+                     {{0, 1, 0}, {0, 0, 1}, {1, 0}}};
     mesh.indices = {0, 1, 2, 0, 2, 3};
     mesh.skin.resize(4);
     mesh.morph_targets.push_back({"shift", {}, {}});
@@ -535,7 +537,7 @@ void check_gpu(Renderer2D& renderer) {
 
     for (const bool linear : {false, true}) {
         assert(renderer.set_color_space(linear ? ColorSpace::Linear : ColorSpace::Gamma));
-        view = r3d.create_view({160, 120}, {.samples = 1, .background = colors::black}).value_or({});
+        view = r3d.create_view({160, 120}, {.samples = 1, .background = colors::black, .pick = true}).value_or({});
         assert(view);
         // A zero normal requests flat reconstruction; a usable UV frame must still apply the normal map.
         auto smooth_data = data;
@@ -571,8 +573,7 @@ void check_gpu(Renderer2D& renderer) {
         assert(shoot(renderer, r3d, view, scene)[at] < 12);
         // A minified checker averages to a flat direction. Its lost vector length should
         // still reduce the direct highlight when specular AA is enabled.
-        const u8 alternating[]{230, 128, 204, 255, 25, 128, 204, 255,
-                               25, 128, 204, 255, 230, 128, 204, 255};
+        const u8 alternating[]{230, 128, 204, 255, 25, 128, 204, 255, 25, 128, 204, 255, 230, 128, 204, 255};
         const auto bumps = renderer.create_texture({2, 2}, TextureFormat::Rgba8, alternating);
         assert(bumps);
         renderer.set_scale_mode(bumps, ScaleMode::Mipmapped);
@@ -682,6 +683,17 @@ void check_gpu(Renderer2D& renderer) {
             assert(scene.draw(two_maps, {}, masked));
             const auto cut = shoot(renderer, r3d, view, scene);
             assert(alpha < masked.alpha_cutoff ? cut[at] < 3 : cut[at] > 250);
+        }
+        // A mask accepts equality, including fully transparent pixels at a zero cutoff.
+        masked.set_base_color({1, 0, 0, 0});
+        for (const float cutoff : {0.0f, .5f}) {
+            masked.alpha_cutoff = cutoff;
+            scene.clear();
+            assert(scene.draw(white, {}, masked, colors::white, 17));
+            const auto cut = shoot(renderer, r3d, view, scene);
+            const auto hit = r3d.pick(view, {80, 60});
+            assert(hit && hit->hit == (cutoff == 0));
+            assert(hit->hit ? hit->id == 17 && cut[at] > 250 : cut[at] < 3);
         }
 
         const auto sphere = r3d.create_mesh(meshes::sphere(1, 32, 16), {.clusters = true}).value_or({});
@@ -845,6 +857,9 @@ void check_gpu(Renderer2D& renderer) {
         assert(model);
         return model->parts[0].material;
     };
+    const Material3D disabled = load(R"([{"normalTexture":{"index":0,"scale":0},
+        "occlusionTexture":{"index":0,"strength":0}}])");
+    assert(disabled.normal && disabled.normal_scale == 0 && disabled.occlusion && disabled.occlusion_strength == 0);
     const Material3D wax = load(R"([{"extensions":{"KHR_materials_diffuse_transmission":{
         "diffuseTransmissionFactor":0.75},"KHR_materials_volume":{"thicknessFactor":0.02,"attenuationDistance":0.01,
         "attenuationColor":[0.5,0.25,0.125]}}}])");

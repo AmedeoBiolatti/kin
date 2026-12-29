@@ -737,6 +737,7 @@ private:
             struct Lamp {
                 Vec3f at, way;
                 LinearRgb colour;
+                f32 radius, size, inner = 0, outer = 0;
             };
             std::array<Vec3f, 2> ways{};        // sun and fill directions
             std::array<LinearRgb, 5> colours{}; // sun, fill, ambient, ground, environment
@@ -749,7 +750,7 @@ private:
                 std::array<u32, max_gi_levels> left{}; // probe visits after that
 
                 void begin_frame(u32 per_level, bool relit, bool rested = false);
-                bool advance(u32 level, u32 share);
+                void advance(u32 level, u32 visits);
             } full, lamp_only;
 
             void update(const Lights3D& lights, std::span<const Vec4f> emitting, f32 step, u32 per_level, bool fresh,

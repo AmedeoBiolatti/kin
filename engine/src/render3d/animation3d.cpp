@@ -393,10 +393,22 @@ void AnimationPlayer3D::set_skeleton(const Skeleton3D* skeleton) {
         action.carry.seconds = 0.0f;
     }
     _skeleton = skeleton;
+    _morph_rest.clear();
+    _morphs.clear();
+    _morph_absolute.clear();
     _pose = skeleton ? skeleton->rest_pose() : Pose3D{};
     _previous = _pose;
     _base_carry.seconds = _layer_carry.seconds = 0.0f;
     _cut = true;
+}
+
+void AnimationPlayer3D::set_morph_rest(u32 part, std::span<const f32> weights) {
+    if (part >= _morph_rest.size()) {
+        if (std::ranges::all_of(weights, [](f32 w) { return w == 0; }))
+            return;
+        _morph_rest.resize(std::size_t(part) + 1);
+    }
+    _morph_rest[part].assign(weights.begin(), weights.end());
 }
 
 namespace {
@@ -1079,10 +1091,10 @@ void AnimationPlayer3D::set_blend_parameter(f32 parameter, f32 across) {
 }
 
 bool AnimationPlayer3D::finished() const {
-    if (!_base.blend.empty()) {
-        return !_base.loop && _base.time >= 1.0f;
-    }
-    return _base.clip && !_base.loop && _base.time >= _base.clip->duration;
+    if (_base.loop || (!_base.clip && _base.blend.empty()))
+        return false;
+    const f32 end = _base.blend.empty() ? _base.clip->duration : 1.0f;
+    return _base.speed < 0.0f ? _base.time <= 0.0f : _base.time >= end;
 }
 
 AnimationPlayer3D::Layer& AnimationPlayer3D::layer(u32 index) {
@@ -1593,9 +1605,15 @@ void AnimationPlayer3D::update(f32 dt, std::span<const ClipEventTrack3D> tracks,
         _from_frozen = false;
     }
     compose_morphs();
+    if (!_morph_rest.empty()) {
+        _morph_absolute = _morphs;
+        for (std::size_t p = 0; p < std::min(_morph_absolute.size(), _morph_rest.size()); ++p)
+            for (std::size_t t = 0; t < std::min(_morph_absolute[p].size(), _morph_rest[p].size()); ++t)
+                _morph_absolute[p][t] += _morph_rest[p][t];
+    }
 }
 
-void AnimationPlayer3D::sample_morphs(const Playing& p, Morphs& out) {
+void AnimationPlayer3D::sample_morphs(const Playing& p, Morphs& out) const {
     for (auto& part : out)
         part.clear();
     std::vector<f32> weights;
@@ -1608,8 +1626,11 @@ void AnimationPlayer3D::sample_morphs(const Playing& p, Morphs& out) {
                 auto& to = out[part];
                 if (to.empty())
                     to.assign(weights.size(), 0.0f);
-                for (std::size_t t = 0; t < std::min(to.size(), weights.size()); ++t)
-                    to[t] += weights[t] * share;
+                for (std::size_t t = 0; t < std::min(to.size(), weights.size()); ++t) {
+                    const f32 rest =
+                        part < _morph_rest.size() && t < _morph_rest[part].size() ? _morph_rest[part][t] : 0;
+                    to[t] += (weights[t] - rest) * share;
+                }
             }
         }
     };
@@ -1626,17 +1647,19 @@ namespace {
 bool has_morphs(const AnimClip3D* clip) {
     return clip && !clip->morphs.empty();
 }
-// `to` toward `from` by `share`, part by part; a part only one side moves takes that side's weights.
-void mix_morphs(std::vector<std::vector<f32>>& to, const std::vector<std::vector<f32>>& from, f32 share) {
+// A crossfade returns unkeyed parts to rest. A layer only changes parts it keys.
+void mix_morphs(std::vector<std::vector<f32>>& to, const std::vector<std::vector<f32>>& from, f32 share, bool overlay) {
     if (to.size() < from.size())
         to.resize(from.size());
-    for (std::size_t p = 0; p < from.size(); ++p) {
-        if (from[p].empty())
-            continue;
-        if (to[p].empty()) {
-            to[p] = from[p];
+    for (std::size_t p = 0; p < to.size(); ++p) {
+        if (p >= from.size() || from[p].empty()) {
+            if (!overlay)
+                for (f32& weight : to[p])
+                    weight *= 1.0f - share;
             continue;
         }
+        if (to[p].empty())
+            to[p].assign(from[p].size(), 0.0f);
         for (std::size_t t = 0; t < std::min(to[p].size(), from[p].size()); ++t)
             to[p][t] += (from[p][t] - to[p][t]) * share;
     }
@@ -1652,7 +1675,7 @@ void AnimationPlayer3D::sample_base_morphs(Morphs& out) {
         else
             sample_morphs(_from, _morph_scratch);
         // The old weights mixed in by what is left of the fade.
-        mix_morphs(out, _morph_scratch, 1.0f - fade_weight(0.0f));
+        mix_morphs(out, _morph_scratch, 1.0f - fade_weight(0.0f), false);
     }
     _base_carry.apply(out);
 }
@@ -1680,7 +1703,7 @@ void AnimationPlayer3D::compose_morphs() {
             return;
         sample_morphs(Playing{clip, time, 1.0f, loop, {}, 0.0f}, _morph_scratch);
         if (!additive) {
-            mix_morphs(_morphs, _morph_scratch, weight);
+            mix_morphs(_morphs, _morph_scratch, weight, true);
             return;
         }
         sample_morphs(Playing{clip, 0.0f, 1.0f, loop, {}, 0.0f}, _morph_reference);

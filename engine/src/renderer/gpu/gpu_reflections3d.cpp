@@ -1,6 +1,6 @@
-#include "gpu_half.hpp"
 #include "gpu_device.hpp"
 #include "gpu_frame3d.hpp"
+#include "gpu_half.hpp"
 #include "gpu_lighting3d.hpp"
 #include "gpu_memory.hpp"
 #include "gpu_renderer2d_backend.hpp"

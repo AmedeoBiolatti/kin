@@ -172,6 +172,49 @@ void player_morphs() {
     player.play(nullptr);
     player.update(0.1f);
     assert(player.morph_weights().empty());
+    // A clip with no face track can still be the base of a partial expression.
+    auto idle = low;
+    idle.morphs.clear();
+    player.play(&idle);
+    player.layer(0) = {.clip = &high, .weight = .25f};
+    player.update(.1f);
+    assert(near(player.morph_weights()[2][0], .25f));
+    player.clear_layers();
+    player.crossfade_to(&high, 1);
+    player.update(.25f);
+    assert(near(player.morph_weights()[2][0], .25f));
+    player.update(.75f);
+    player.crossfade_to(&idle, 1);
+    player.update(.25f);
+    assert(near(player.morph_weights()[2][0], .75f));
+    player.update(.75f);
+    assert(player.morph_weights().empty());
+    assert(player.play_action(&high, {.fade_in = 1, .fade_out = 1}));
+    player.update(.25f);
+    assert(near(player.morph_weights()[2][0], .25f));
+    player.update(1);
+    assert(near(player.morph_weights()[2][0], .75f));
+    player.update(.75f);
+    assert(player.morph_weights().empty());
+
+    // A nonzero rest weight participates in blends and fades. A layer on another part leaves it alone.
+    const f32 rest[] = {.2f};
+    player.set_morph_rest(2, rest);
+    const BlendPoint3D points[] = {{&idle, 0}, {&high, 1}};
+    player.play_blend(points, .25f);
+    auto other = high;
+    other.morphs[0].parts = {0};
+    player.layer(0) = {.clip = &other, .weight = .5f};
+    player.update(.1f);
+    assert(near(player.morph_weights()[2][0], .4f) && near(player.morph_weights()[0][0], .5f));
+    player.clear_layers();
+    player.crossfade_to(&idle, 1);
+    player.update(.5f);
+    assert(near(player.morph_weights()[2][0], .3f));
+    player.set_skeleton(&sk);
+    player.play_blend(points, .25f);
+    player.update(.1f);
+    assert(near(player.morph_weights()[2][0], .25f));
     std::cout << "surface details: the player blends morph weights through fades and layers\n";
 }
 
@@ -584,6 +627,33 @@ void ecs(Fixture& f) {
         const auto q = render(world, state);
         assert(Fixture::at(q, 48, 27)[0] > 200 && Fixture::at(q, 79, 69)[0] > 200);
         assert(twin.get<MorphWeights3D>()->meshes[0] != own.get<MorphWeights3D>()->meshes[0]);
+    }
+    {
+        // The animator gets the mesh's initial weights, even when only a reverse layer keys the face.
+        kin::EcsWorld world;
+        WorldRenderState3D state{world};
+        auto model = std::make_shared<Model3D>();
+        auto face = quad(.5f, {1, 0, 0});
+        face.morph_weights = {.2f};
+        model->parts.push_back({.mesh = f.r3d.create_mesh(face).value_or({})});
+        model->node_skeleton = 0;
+        auto& root = model->skeletons.emplace_back();
+        root.names = {"root"};
+        root.parents = {-1};
+        root.rest.resize(1);
+        root.inverse_bind.resize(1);
+        model->clips = {{.name = "idle", .duration = 1},
+                        {.name = "slide",
+                         .duration = 1,
+                         .morphs = {{.parts = {0}, .targets = 1, .times = {0, 1}, .values = {0, 1}}}}};
+        auto actor = world.raw().entity().set(Transform3D{}).set(ModelRenderer3D{.model = model}).set(MorphWeights3D{});
+        actor.set(
+            Animator3D{.clip = "idle",
+                       .layers = {{.clip = "slide", .weight = .25f, .speed = -1, .loop = false, .fade_seconds = 0}}});
+        state.animate(.25f);
+        state.apply_morphs(f.r3d);
+        const auto& copy = actor.get<MorphWeights3D>()->meshes;
+        assert(copy.size() == 1 && copy[0] && near(copy[0].morph_weights()[0], .2f + .25f * (.75f - .2f)));
     }
     {
         // Authored: a .kinscene names the decal's picture; instantiate_scene3d binds it.

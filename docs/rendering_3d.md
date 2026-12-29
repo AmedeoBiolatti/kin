@@ -1497,8 +1497,11 @@ the plan's G5b results.
   Each group compares against its own last significant change, so gradual changes in sunlight still add up
   while a lamp moves. A check starts when the sun, fill, ambient or environment changes by more than 10%,
   a directional light turns about three degrees, or emission changes by more than 50%. Lamps trigger a check
-  when added or removed, moved more than half a probe spacing, turned about three degrees or changed by
-  more than 50%. Checks begin immediately and continue for two sweeps of each level after the voxels are relit.
+  when added or removed, moved more than half a probe spacing, or turned about three degrees.
+  Changes to either spot cone angle above three degrees also trigger a check, as do changes in colour,
+  radius or bulb size greater than half the larger value. Checks begin immediately and continue for two
+  sweeps of each level after the voxels are relit. Each level counts the probes actually scheduled.
+  When a level cannot use its share of a batch, other levels use the remaining slots.
   Neighbouring columns update at different times to spread the change across the grid.
 
   * **Lamp checks** use the separate lamp tile available in linked rooms. Each colour channel retains at most
@@ -2789,7 +2792,7 @@ overrides. Use `"params": {"tint": null}` to reset one parameter to the graph
 default while keeping other overrides. For a texture, this leaves the underlying
 stock slot or the empty layer in effect. `Assets3D::load_material_graph(path)` loads graphs, cached by path:
 
-- **cooked**, `<graph>.spv` beside the source: the layout and every variant's SPIR-V (optimised: glslc -O, as
+- **cooked**, `<graph>.spv` beside the source: the layout, surface GLSL for WebGL2 and every variant's SPIR-V (optimised: glslc -O, as
   surface shaders compiled at run time are too), deflated, with a hash of what it holds, in one file (about 330 KB:
   twelve shaders of kin's lighting), made by
   `kin_material_graph cook <graph>` or at build time by `kin_cook_material_graph(<var> SOURCE <graph> [OUTPUT
@@ -3277,7 +3280,11 @@ changed (its scene follows when something else makes it voxelize again; area-lig
 **Animation.** `AnimationPlayer3D::morph_weights()` (by model part; an empty entry is a part no playing clip moves)
 blends the playing clips' weight channels as the pose is blended: transitions, crossfades (a fade in the middle of another
 fades out the held weights), blends, layers by their weight (additive ones add their change from their first frame) and
-actions. A model needs a skeleton (a skin or animated nodes) for the player; weights-only animations of a model with
+actions. Crossfades blend missing tracks against the mesh's initial weights. Layers and actions leave parts they
+do not animate alone. `Animator3D` supplies these initial weights automatically. For a standalone player with
+nonzero initial weights, call `player.set_morph_rest(part, weights)` after binding the skeleton and before
+playback. Binding a skeleton resets the defaults to zero.
+A model needs a skeleton (a skin or animated nodes) for the player; weights-only animations of a model with
 neither are applied with `apply_clip_morphs`.
 
 **Entities.** A `MorphWeights3D` on an entity with a `SkinnedMeshRenderer3D` or `ModelRenderer3D` gives it weights of
@@ -3509,6 +3516,9 @@ Without a machine, `Animator3D::clip` names the base clip (changing it is a tran
 takes the time of the first of `fades` that matches, else the machine's own `blend` for that transition when it has one, else
 `fade_seconds`; for a cut, give `fades` an entry of 0 seconds. States repeat unless `once` lists them (`loop = false`: none
 repeats); a transition on `finished` leaves a state that does not repeat at its end, and never one that does.
+At negative speed, `Animator3D` starts a non-repeating clip or layer at its duration and a non-repeating
+blend at phase 1. Playback finishes at zero. With `AnimationPlayer3D` directly, pass the starting time or
+phase explicitly, for example `player.play(&clip, false, clip.duration)` after `player.set_speed(-1)`.
 
 **Between fixed steps.** `collect(scene, presentation, poses, ik, alpha)` (what `SceneFrame3D` and `SceneSession3D` call) draws
 the pose between the last two steps' at `alpha`, for an entity that is itself drawn between them (a physics body or character, a
