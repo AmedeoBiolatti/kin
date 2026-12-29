@@ -37,7 +37,7 @@ jobs, which split that work, both pass). CI also checks formatting, the 2D-only 
 lavapipe coverage and Linux/Windows shipping builds. The builds cache compiles
 with ccache (a pull request reuses the cache `main` last saved, so the first
 build after a toolchain or dependency change is slow), and are skipped when a
-change only touches documentation.
+change only touches documentation (the required checks then pass without building).
 [docs/testing.md](docs/testing.md) covers the test layout, the test profiles CI
 uses and how to keep tests fast and deterministic.
 
