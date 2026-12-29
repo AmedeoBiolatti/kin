@@ -238,7 +238,8 @@ void profile(Renderer3D& renderer, bool gpu) {
     }
     {
         // Two independent UV sets, a transformed emission map and a tangent deliberately different from +U.
-        auto json = std::string{R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
+        auto json = std::string{
+            R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,1]}],
             "nodes":[{"mesh":0},{"mesh":0,"scale":[-1,1,1]}],
             "meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TANGENT":2,
                 "TEXCOORD_0":3,"TEXCOORD_1":4},"material":0}]}],

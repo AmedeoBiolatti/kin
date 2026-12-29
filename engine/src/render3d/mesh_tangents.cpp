@@ -1,7 +1,6 @@
 #include <kin/render3d/mesh3d.hpp>
-#include <mikktspace.h>
-
 #include <limits>
+#include <mikktspace.h>
 
 namespace kin {
 namespace {

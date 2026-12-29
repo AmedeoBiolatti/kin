@@ -351,8 +351,8 @@ Result3D<SnapshotStats3D> write_scene_snapshot(Renderer3D& renderer, const Scene
             const u32 u16y = u32(std::lround(std::clamp((v[k].uv.y - lo.y) / span.y, 0.0f, 1.0f) * 65535.0f));
             out.color = Color{u8(u16x & 0xFF), u8(u16x >> 8), u8(u16y & 0xFF), u8(u16y >> 8)};
             // The material below multiplies UVs by span, including the other maps' offsets.
-            for (auto* delta : {&out.metallic_roughness_uv_delta, &out.normal_uv_delta,
-                                &out.occlusion_uv_delta, &out.emissive_uv_delta}) {
+            for (auto* delta : {&out.metallic_roughness_uv_delta, &out.normal_uv_delta, &out.occlusion_uv_delta,
+                                &out.emissive_uv_delta}) {
                 delta->x /= span.x;
                 delta->y /= span.y;
             }

@@ -448,8 +448,8 @@ GpuRenderer3D::MaterialUniforms GpuRenderer3D::material_uniforms(const Material3
              material.unlit || material.wireframe ? 1.0f : 0.0f, material.receives_shadow ? 1.0f : 0.0f, cutoff},
             {material.metallic, material.roughness, material.normal_scale, material.occlusion_strength},
             {material.normal ? (material.normal.format() == TextureFormat::Bc5RgUnorm ? 2.0f : 1.0f) : 0.0f,
-             material.emissive_texture ? 1.0f : 0.0f,
-             pass_of(material) == Pass::Opaque ? 1.0f : 0.0f, pass_of(material) == Pass::Additive ? 1.0f : 0.0f},
+             material.emissive_texture ? 1.0f : 0.0f, pass_of(material) == Pass::Opaque ? 1.0f : 0.0f,
+             pass_of(material) == Pass::Additive ? 1.0f : 0.0f},
             {material.emission_color.r, material.emission_color.g, material.emission_color.b,
              material.emission_mode == EmissionMode3D::Independent ? 1.0f : 0.0f},
             {material.uv_scale.x, material.uv_scale.y, material.uv_offset.x, material.uv_offset.y}};

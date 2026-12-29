@@ -108,8 +108,8 @@ Status3D MeshData3D::validate() const {
             (v.tangent.w != 0 && std::abs(v.tangent.w) != 1)) {
             return fail("vertex " + std::to_string(i) + " is not finite or has invalid tangent handedness");
         }
-        for (auto uv : {v.uv, v.metallic_roughness_uv_delta, v.normal_uv_delta, v.occlusion_uv_delta,
-                        v.emissive_uv_delta})
+        for (auto uv :
+             {v.uv, v.metallic_roughness_uv_delta, v.normal_uv_delta, v.occlusion_uv_delta, v.emissive_uv_delta})
             if (!std::isfinite(uv.x) || !std::isfinite(uv.y))
                 return fail("vertex " + std::to_string(i) + " has non-finite UVs");
     }

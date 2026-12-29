@@ -117,7 +117,7 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
         }
         std::vector<f32> attributes;
         std::vector<f32> weights = {options.uv_weight,    options.uv_weight,    options.color_weight,
-                                  options.color_weight, options.color_weight, options.color_weight};
+                                    options.color_weight, options.color_weight, options.color_weight};
         material.weights(weights, options.normal_weight, options.uv_weight);
         const auto stride = weights.size();
         if (!uniform) {
@@ -217,9 +217,9 @@ MeshLodChain3D build_mesh_levels(const MeshData3D& data, const MeshOptions3D& op
     // a lightmap's charts keep their seams, and a level reads the lightmap where its triangles are).
     const bool lightmap = data.lightmapped();
     std::vector<f32> weights = {options.normal_weight, options.normal_weight, options.normal_weight,
-                               options.uv_weight,     options.uv_weight,     options.color_weight,
-                               options.color_weight,  options.color_weight,  options.color_weight,
-                               options.uv_weight,     options.uv_weight};
+                                options.uv_weight,     options.uv_weight,     options.color_weight,
+                                options.color_weight,  options.color_weight,  options.color_weight,
+                                options.uv_weight,     options.uv_weight};
     const std::size_t base_count = lightmap ? 11 : 9;
     weights.resize(base_count);
     material.weights(weights, options.normal_weight, options.uv_weight);

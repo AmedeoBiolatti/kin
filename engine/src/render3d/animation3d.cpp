@@ -1648,8 +1648,7 @@ bool has_morphs(const AnimClip3D* clip) {
     return clip && !clip->morphs.empty();
 }
 // A crossfade returns unkeyed parts to rest. A layer only changes parts it keys.
-void mix_morphs(std::vector<std::vector<f32>>& to, const std::vector<std::vector<f32>>& from, f32 share,
-                bool overlay) {
+void mix_morphs(std::vector<std::vector<f32>>& to, const std::vector<std::vector<f32>>& from, f32 share, bool overlay) {
     if (to.size() < from.size())
         to.resize(from.size());
     for (std::size_t p = 0; p < to.size(); ++p) {

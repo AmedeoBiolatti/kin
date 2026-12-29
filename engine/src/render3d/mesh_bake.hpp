@@ -107,8 +107,8 @@ inline bool read_vertices(BakeReader& r, std::vector<MeshVertex3D>& vertices) {
             }
             for (float* f : {&v.tangent.x, &v.tangent.y, &v.tangent.z, &v.tangent.w})
                 r.value(*f);
-            for (auto* uv : {&v.metallic_roughness_uv_delta, &v.normal_uv_delta, &v.occlusion_uv_delta,
-                             &v.emissive_uv_delta}) {
+            for (auto* uv :
+                 {&v.metallic_roughness_uv_delta, &v.normal_uv_delta, &v.occlusion_uv_delta, &v.emissive_uv_delta}) {
                 r.value(uv->x);
                 r.value(uv->y);
             }

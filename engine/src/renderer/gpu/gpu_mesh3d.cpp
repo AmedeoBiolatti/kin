@@ -1,6 +1,6 @@
-#include "gpu_half.hpp"
 #include "gpu_device.hpp"
 #include "gpu_geometry_batch.hpp"
+#include "gpu_half.hpp"
 #include "gpu_memory.hpp"
 #include "gpu_renderer2d_backend.hpp"
 #include "gpu_renderer3d.hpp"
@@ -95,13 +95,23 @@ static_assert(sizeof(GpuMeshVertex) == 15 * sizeof(u32) && offsetof(GpuMeshVerte
 
 static GpuMeshVertex pack_vertex(const MeshVertex3D& v) {
     const auto snorm = [](f32 x) { return static_cast<i16>(meshopt_quantizeSnorm(x, 16)); };
-    return {v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z,
-            v.uv.x, v.uv.y, v.color.r, v.color.g, v.color.b, v.color.a,
+    return {v.position.x,
+            v.position.y,
+            v.position.z,
+            v.normal.x,
+            v.normal.y,
+            v.normal.z,
+            v.uv.x,
+            v.uv.y,
+            v.color.r,
+            v.color.g,
+            v.color.b,
+            v.color.a,
             {snorm(v.tangent.x), snorm(v.tangent.y), snorm(v.tangent.z), snorm(v.tangent.w)},
             {to_half(v.metallic_roughness_uv_delta.x), to_half(v.metallic_roughness_uv_delta.y),
              to_half(v.normal_uv_delta.x), to_half(v.normal_uv_delta.y)},
-            {to_half(v.occlusion_uv_delta.x), to_half(v.occlusion_uv_delta.y),
-             to_half(v.emissive_uv_delta.x), to_half(v.emissive_uv_delta.y)}};
+            {to_half(v.occlusion_uv_delta.x), to_half(v.occlusion_uv_delta.y), to_half(v.emissive_uv_delta.x),
+             to_half(v.emissive_uv_delta.y)}};
 }
 
 bool GpuRenderer3D::set_morph_weights(IMeshBackend3D& base, std::span<const f32> weights) {
@@ -752,13 +762,16 @@ bool GpuRenderer3D::read_mesh(const IMeshBackend3D& base, u32 vertex_count, Mesh
     for (u32 i = 0; i < vertex_count; ++i) {
         GpuMeshVertex v;
         std::memcpy(&v, bytes.data() + std::size_t(i) * sizeof(GpuMeshVertex), sizeof v);
-        out.vertices[i] = {{v.x, v.y, v.z}, {v.nx, v.ny, v.nz}, {v.u, v.v}, Color::rgba(v.r, v.g, v.b, v.a),
-                           {v.tangent[0] / 32767.f, v.tangent[1] / 32767.f,
-                            v.tangent[2] / 32767.f, v.tangent[3] / 32767.f},
-                           {from_half(v.mr_normal[0]), from_half(v.mr_normal[1])},
-                           {from_half(v.mr_normal[2]), from_half(v.mr_normal[3])},
-                           {from_half(v.ao_emission[0]), from_half(v.ao_emission[1])},
-                           {from_half(v.ao_emission[2]), from_half(v.ao_emission[3])}};
+        out.vertices[i] = {
+            {v.x, v.y, v.z},
+            {v.nx, v.ny, v.nz},
+            {v.u, v.v},
+            Color::rgba(v.r, v.g, v.b, v.a),
+            {v.tangent[0] / 32767.f, v.tangent[1] / 32767.f, v.tangent[2] / 32767.f, v.tangent[3] / 32767.f},
+            {from_half(v.mr_normal[0]), from_half(v.mr_normal[1])},
+            {from_half(v.mr_normal[2]), from_half(v.mr_normal[3])},
+            {from_half(v.ao_emission[0]), from_half(v.ao_emission[1])},
+            {from_half(v.ao_emission[2]), from_half(v.ao_emission[3])}};
     }
     const GpuMesh3D::Level& level = mesh->levels[0];
     const u32 count = level.index_count;

@@ -469,8 +469,13 @@ void write_patch(JsonWriter& json, const MaterialPatch3D& p) {
             .value(u32(p.color->a))
             .end_array();
     if (const auto& c = p.base_color_linear)
-        json.key("base_color_linear").begin_array().value(tidy(c->r)).value(tidy(c->g))
-            .value(tidy(c->b)).value(tidy(c->a)).end_array();
+        json.key("base_color_linear")
+            .begin_array()
+            .value(tidy(c->r))
+            .value(tidy(c->g))
+            .value(tidy(c->b))
+            .value(tidy(c->a))
+            .end_array();
     if (p.shader)
         p.shader->empty() ? json.key("shader").value_null() : json.field("shader", p.shader->generic_string());
     if (p.shader_params) {
@@ -598,8 +603,11 @@ std::string write_materials3d_asset(const MaterialsAsset3D& asset) {
         if (asset.parent_variant.empty())
             json.field("parent", asset.parent.generic_string());
         else
-            json.key("parent").begin_object().field("asset", asset.parent.generic_string())
-                .field("variant", asset.parent_variant).end_object();
+            json.key("parent")
+                .begin_object()
+                .field("asset", asset.parent.generic_string())
+                .field("variant", asset.parent_variant)
+                .end_object();
     }
     write_layer(json, asset.base);
     if (!asset.variants.empty()) {

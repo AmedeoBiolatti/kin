@@ -29,7 +29,7 @@ struct MaterialGraphValue3D {
 struct MaterialPatch3D {
     std::optional<Color> color;
     std::optional<LinearColor> base_color_linear; // alternative to color, without byte quantization
-    std::optional<std::filesystem::path> shader; // SPIR-V; empty clears it
+    std::optional<std::filesystem::path> shader;  // SPIR-V; empty clears it
     std::optional<std::array<f32, 16>> shader_params;
     std::optional<f32> metallic, roughness, emissive, normal_scale, occlusion_strength, alpha_cutoff;
     std::optional<bool> unlit, double_sided, casts_shadow, receives_shadow, receives_decals, wireframe;

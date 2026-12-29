@@ -24,8 +24,10 @@ void tangent_frames() {
     // The two faces share a diagonal, but UV orientation reverses across it. Splitting the
     // diagonal must preserve skin weights and morph data in the new indices.
     MeshData3D mesh;
-    mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}}, {{1, 0, 0}, {0, 0, 1}, {1, 0}},
-                     {{1, 1, 0}, {0, 0, 1}, {1, 1}}, {{0, 1, 0}, {0, 0, 1}, {1, 0}}};
+    mesh.vertices = {{{0, 0, 0}, {0, 0, 1}, {0, 0}},
+                     {{1, 0, 0}, {0, 0, 1}, {1, 0}},
+                     {{1, 1, 0}, {0, 0, 1}, {1, 1}},
+                     {{0, 1, 0}, {0, 0, 1}, {1, 0}}};
     mesh.indices = {0, 1, 2, 0, 2, 3};
     mesh.skin.resize(4);
     mesh.morph_targets.push_back({"shift", {}, {}});
@@ -571,8 +573,7 @@ void check_gpu(Renderer2D& renderer) {
         assert(shoot(renderer, r3d, view, scene)[at] < 12);
         // A minified checker averages to a flat direction. Its lost vector length should
         // still reduce the direct highlight when specular AA is enabled.
-        const u8 alternating[]{230, 128, 204, 255, 25, 128, 204, 255,
-                               25, 128, 204, 255, 230, 128, 204, 255};
+        const u8 alternating[]{230, 128, 204, 255, 25, 128, 204, 255, 25, 128, 204, 255, 230, 128, 204, 255};
         const auto bumps = renderer.create_texture({2, 2}, TextureFormat::Rgba8, alternating);
         assert(bumps);
         renderer.set_scale_mode(bumps, ScaleMode::Mipmapped);

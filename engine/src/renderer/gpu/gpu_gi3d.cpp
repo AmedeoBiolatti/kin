@@ -1987,8 +1987,7 @@ bool GpuRenderer3D::gi_scene(SDL_GPUCommandBuffer* commands, GpuView3D& view, co
             const Color tint = c.instance->tint;
             const LinearColor base = m.base_color_linear();
             const Vec3f radiance = independent ? Vec3f{m.emission_color.r, m.emission_color.g, m.emission_color.b}
-                                               : Vec3f{base.r * srgb_to_linear(tint.r),
-                                                       base.g * srgb_to_linear(tint.g),
+                                               : Vec3f{base.r * srgb_to_linear(tint.r), base.g * srgb_to_linear(tint.g),
                                                        base.b * srgb_to_linear(tint.b)};
             const Vec3f c0{t.m[0], t.m[1], t.m[2]}, c1{t.m[4], t.m[5], t.m[6]}, c2{t.m[8], t.m[9], t.m[10]};
             const bool mirrored = dot(c0, cross(c1, c2)) < 0.0f;

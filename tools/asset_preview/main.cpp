@@ -275,8 +275,8 @@ class Preview final : public Scene {
                                             : _options.materials.filename().string() + " / " + _options.shape;
         if (!_options.variant.empty())
             title += " / " + _options.variant;
-        label(12, title + "   " + std::string(modes[_options.mode]) + "   " +
-                      (_frozen ? "frozen" : "live") + "   F1 stats");
+        label(12, title + "   " + std::string(modes[_options.mode]) + "   " + (_frozen ? "frozen" : "live") +
+                      "   F1 stats");
         label(33, "RMB orbit / MMB pan / wheel zoom / HOME frame / TAB mode / . part");
         label(54, "R reload / B bounds / G floor / S sun / A AO / O ortho / K joints / SPACE freeze / RIGHT step");
         char line[160];

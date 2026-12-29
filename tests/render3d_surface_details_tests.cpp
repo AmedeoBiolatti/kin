@@ -643,11 +643,13 @@ void ecs(Fixture& f) {
         root.rest.resize(1);
         root.inverse_bind.resize(1);
         model->clips = {{.name = "idle", .duration = 1},
-                        {.name = "slide", .duration = 1,
+                        {.name = "slide",
+                         .duration = 1,
                          .morphs = {{.parts = {0}, .targets = 1, .times = {0, 1}, .values = {0, 1}}}}};
         auto actor = world.raw().entity().set(Transform3D{}).set(ModelRenderer3D{.model = model}).set(MorphWeights3D{});
-        actor.set(Animator3D{.clip = "idle", .layers = {{.clip = "slide", .weight = .25f, .speed = -1,
-                                                       .loop = false, .fade_seconds = 0}}});
+        actor.set(
+            Animator3D{.clip = "idle",
+                       .layers = {{.clip = "slide", .weight = .25f, .speed = -1, .loop = false, .fade_seconds = 0}}});
         state.animate(.25f);
         state.apply_morphs(f.r3d);
         const auto& copy = actor.get<MorphWeights3D>()->meshes;
