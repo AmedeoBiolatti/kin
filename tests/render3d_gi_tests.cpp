@@ -519,6 +519,24 @@ void update_contracts(Window& window) {
             near(split.texel(0, 0), 4, "expired shutter restores normal history");
             near(split.texel(11, 3), 2.f / 3, "lamp history retains its age");
             split.reset();
+
+            // A moving lamp loses red completely and dims green slightly. A noisy blue sky
+            // sample arrives on the same visit. Only the lamp should respond quickly.
+            for (int i = 0; i < 16; ++i)
+                update({10, 6, 2, 1}, {4, 4, 0, 0});
+            split.params.batch[0] = 1u << max_gi_levels;
+            update({6, 5, 4, .5f}, {0, 3, 0, 0});
+            near(split.texel(3, 3, 3), 17, "lamp motion preserves probe age");
+            near(split.texel(3, 3, 2), 2.2f, "lamp motion preserves the sky blend");
+            near(split.moments[0], .95f, "lamp motion preserves distance history");
+            const float red = split.texel(11, 3);
+            need(red > 0 && red < 1, "a departing beam fades on the first visit");
+            need(split.texel(11, 3, 1) - 3 > red / 4, "a smaller lamp change retains more history");
+            update({6, 5, 2, 1}, {0, 3, 0, 0});
+            need(split.texel(11, 3) < .17f, "a departing beam clears within two visits");
+            near(split.texel(3, 3), 6 + split.texel(11, 3), "unrelated red survives the departing lamp");
+            split.params.batch[0] = 0;
+            split.reset();
         }
         split.params.light_history[0] = .25f;
         update({10, 6, 2, 1}, {2, 4, 2, 0});
@@ -1872,6 +1890,30 @@ void history_contracts(Window& window) {
     checks("a turn of the sun", true);
     scene.lights.ambient = {.1f, .1f, .1f};
     checks("a darker sky", true);
+    // Linked rooms keep a separate lamp estimate. Two small changes in sunlight
+    // must add up even when the lamp moves far enough to trigger a check each time.
+    constexpr u32 lamp_check = 1u << max_gi_levels;
+    scene.portals.push_back({{{}, {}, {2, 2}}, {{2, 0, 0}, {}, {2, 2}}});
+    draw(other, 1);
+    const auto move_lamp = [&] {
+        auto& x = scene.lights.points[0].position.x;
+        x = x > 0 ? -.5f : .5f;
+        draw(other, 1);
+    };
+    scene.lights.sun.color = {.94f, .94f, .94f};
+    move_lamp();
+    need(observer.checking == lamp_check, "linked lamp move checks only lamp history");
+    scene.lights.sun.color = {.88f, .88f, .88f};
+    move_lamp();
+    need(observer.checking == 1, "lamp motion must not hide a gradual sun change");
+    for (int i = 0; i < 16; ++i)
+        move_lamp();
+    need(observer.checking == lamp_check, "lamp motion does not prolong a sun change");
+    for (int i = 0; i < 16; ++i)
+        draw(other, 1);
+    need(observer.checking == 0, "lamp checks end after the lamp stops");
+    scene.portals.clear();
+    scene.lights.sun.color = {1, 1, 1};
     // Nor does what moves, until something wide in two directions (two probe spacings, 1.6 m) has been at rest for 8
     // renders: a door that opened, not a pole that fell, nor what never stops.
     auto panel = r3d.create_mesh(meshes::box({2, 2, .1f})).value_or({});
