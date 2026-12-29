@@ -287,7 +287,9 @@ void check_webgl_instances(Renderer2D& r, Renderer3D& r3d) {
     pixel(view, 32, Color::rgb(255, 0, 0));
     pixel(view, 44, Color::rgb(255, 255, 0));
     // Refused cache allocations still draw through the original streaming path.
-    copies.assign(36000, {.transform = Mat4f::translation({100, 0, 0})});
+    // Exceed the shared 4 MiB budget with the transforms alone, regardless of other instance fields.
+    constexpr std::size_t count = (4 * 1024 * 1024) / sizeof(Mat4f) + 1;
+    copies.assign(count, {.transform = Mat4f::translation({100, 0, 0})});
     copies.back().transform = {};
     scene.clear();
     require(bool(scene.draw_instanced(mesh, copies, {.unlit = true})), "Instance cache pressure submission failed");
